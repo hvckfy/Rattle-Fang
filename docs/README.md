@@ -52,7 +52,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Experimental cleartext HTTP/2 and unary gRPC pilots, stream ownership, resource limits and remaining gates. |
 | [Response compression evaluation](COMPRESSION_EVALUATION.md) | Evaluated codec/proxy choices, HTTP negotiation, security and resource gates; no native implementation. |
 | [OpenAPI description evaluation](OPENAPI_EVALUATION.md) | External route descriptions versus co-located metadata, independent consumer checks and explicit unsupported scope. |
-| [OpenAPI generator](../tools/fang-openapi-codegen/README.md) | Generate model types, optional literal GET/POST declarations, or closed scalar JSON codecs from bounded OpenAPI 3.2.0 JSON. |
+| [OpenAPI generator](../tools/fang-openapi-codegen/README.md) | Generate model types, optional literal GET/POST declarations, or closed scalar and bounded scalar-array JSON codecs from bounded OpenAPI 3.2.0 JSON. |
 | [Build-time static asset evaluation](STATIC_ASSETS_EVALUATION.md) | Optional generated-source consumer, bounded manifest and hosted proof/size comparison; no runtime filesystem serving. |
 
 ### Store and query data

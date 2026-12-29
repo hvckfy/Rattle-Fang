@@ -272,7 +272,138 @@ fn scalar_json_codec_contracts() {
     assert!(escaped.to_json().is_err());
 }
 
+fn bounded_array_codec_contracts() {
+    let Ok(values) = fang_array_codecs::Model_Arrays::from_json(
+        b"{\"zero\":[],\"labels\":[\"a\\n\xc3\xa9\",\"{,[]}\"],\"numbers64\":[-9223372036854775808,9223372036854775807],\"numbers32\":[-2147483648,2147483647],\"\\u0066lags\":[true,false]}",
+    ) else { panic!("bounded array decode failed"); };
+    assert_eq!(values.f_flags.as_slice(), &[true, false]);
+    assert_eq!(values.f_labels.len(), 2);
+    assert_eq!(values.f_labels[0].as_bytes(), b"a\n\xc3\xa9");
+    assert_eq!(values.f_labels[1].as_str(), "{,[]}");
+    assert_eq!(values.f_numbers32.as_ref().unwrap().as_slice(), &[i32::MIN, i32::MAX]);
+    assert_eq!(values.f_numbers64.as_ref().unwrap().as_slice(), &[i64::MIN, i64::MAX]);
+    assert_eq!(values.f_zero.as_ref().unwrap().len(), 0);
+
+    let Ok(wire) = values.to_json() else { panic!("bounded array encode failed"); };
+    assert_eq!(
+        wire.as_slice(),
+        b"{\"flags\":[true,false],\"labels\":[\"a\\u000a\xc3\xa9\",\"{,[]}\"],\"numbers32\":[-2147483648,2147483647],\"numbers64\":[-9223372036854775808,9223372036854775807],\"zero\":[]}",
+    );
+    let Ok(roundtrip) = fang_array_codecs::Model_Arrays::from_json(&wire) else {
+        panic!("encoded array model refused");
+    };
+    let Ok(repeated) = roundtrip.to_json() else { panic!("roundtrip encode failed"); };
+    assert_eq!(repeated.as_slice(), wire.as_slice());
+
+    let Ok(empty) = fang_array_codecs::Model_Arrays::from_json(b"{\"flags\":[],\"labels\":[]}") else {
+        panic!("required empty arrays refused");
+    };
+    assert_eq!(empty.f_flags.len(), 0);
+    assert_eq!(empty.f_labels.len(), 0);
+    assert!(empty.f_numbers32.is_none());
+    assert!(empty.f_numbers64.is_none());
+    assert!(empty.f_zero.is_none());
+    let Ok(empty_json) = empty.to_json() else { panic!("empty arrays encode failed"); };
+    assert_eq!(empty_json.as_slice(), b"{\"flags\":[],\"labels\":[]}");
+
+    let Ok(present_empty) = fang_array_codecs::Model_Arrays::from_json(
+        b"{\"flags\":[],\"labels\":[],\"numbers32\":[],\"numbers64\":[],\"zero\":[]}",
+    ) else { panic!("present empty arrays refused"); };
+    assert_eq!(present_empty.f_numbers32.as_ref().unwrap().len(), 0);
+    assert_eq!(present_empty.f_numbers64.as_ref().unwrap().len(), 0);
+    assert_eq!(present_empty.f_zero.as_ref().unwrap().len(), 0);
+    let Ok(present_wire) = present_empty.to_json() else { panic!("present empty encode failed"); };
+    assert_eq!(present_wire.as_slice(), b"{\"flags\":[],\"labels\":[],\"numbers32\":[],\"numbers64\":[],\"zero\":[]}");
+
+    let invalid_inputs: &[&[u8]] = &[
+        b"{}", b"{\"flags\":[]}", b"{\"labels\":[]}",
+        b"{\"flags\":null,\"labels\":[]}", b"{\"flags\":[],\"labels\":null}",
+        b"{\"flags\":[],\"labels\":[],\"numbers32\":null}",
+        b"{\"flags\":[],\"labels\":[],\"numbers64\":null}",
+        b"{\"flags\":[],\"labels\":[],\"zero\":null}",
+        b"{\"flags\":[true,false,true],\"labels\":[]}",
+        b"{\"flags\":[],\"labels\":[\"a\",\"b\",\"c\"]}",
+        b"{\"flags\":[],\"labels\":[],\"numbers32\":[1,2,3]}",
+        b"{\"flags\":[],\"labels\":[],\"zero\":[true]}",
+        b"{\"flags\":[null],\"labels\":[]}", b"{\"flags\":[0],\"labels\":[]}",
+        b"{\"flags\":true,\"labels\":[]}", b"{\"flags\":[],\"labels\":{}}",
+        b"{\"flags\":[],\"labels\":[null]}", b"{\"flags\":[],\"labels\":[[]]}",
+        b"{\"flags\":[],\"labels\":[{}]}", b"{\"flags\":[],\"labels\":[false]}",
+        b"{\"flags\":[],\"labels\":[],\"numbers32\":[2147483648]}",
+        b"{\"flags\":[],\"labels\":[],\"numbers32\":[-2147483649]}",
+        b"{\"flags\":[],\"labels\":[],\"numbers64\":[9223372036854775808]}",
+        b"{\"flags\":[],\"labels\":[],\"numbers64\":[-9223372036854775809]}",
+        b"{\"flags\":[],\"labels\":[],\"numbers64\":[1.0]}",
+        b"{\"flags\":[],\"labels\":[],\"numbers32\":[1e0]}",
+        b"{\"flags\":[],\"labels\":[],\"numbers32\":[\"1\"]}",
+        b"{\"flags\":[],\"labels\":[\"\xff\"]}",
+        b"{\"flags\":[],\"labels\":[],\"flags\":[]}",
+        b"{\"flags\":[],\"labels\":[],\"\\u0066lags\":[]}",
+        b"{\"flags\":[],\"labels\":[],\"unknown\":[]}",
+    ];
+    for invalid in invalid_inputs {
+        assert!(fang_array_codecs::Model_Arrays::from_json(*invalid).is_err());
+    }
+
+    // Verify the exact maximum and one extra element in both directions.
+    let mut counted_wire = b"{\"flags\":[],\"labels\":[],\"numbers64\":[".to_vec();
+    for i in 0..256 {
+        if i != 0 { counted_wire.push(b','); }
+        counted_wire.push(b'0');
+    }
+    counted_wire.extend_from_slice(b"]}");
+    let Ok(mut counted) = fang_array_codecs::Model_Arrays::from_json(&counted_wire) else {
+        panic!("256-element input refused");
+    };
+    assert_eq!(counted.f_numbers64.as_ref().unwrap().len(), 256);
+    let Ok(counted_encoded) = counted.to_json() else { panic!("256-element encode refused"); };
+    assert_eq!(counted_encoded.as_slice(), counted_wire.as_slice());
+    counted.f_numbers64.as_mut().unwrap().push(0);
+    assert!(counted.to_json().is_err());
+    counted_wire.pop();
+    counted_wire.pop();
+    counted_wire.extend_from_slice(b",0]}");
+    assert!(fang_array_codecs::Model_Arrays::from_json(&counted_wire).is_err());
+
+    let mut too_many = fang_array_codecs::Model_Arrays {
+        f_flags: vec![true, false, true], f_labels: vec![], f_numbers32: None, f_numbers64: None, f_zero: None,
+    };
+    assert!(too_many.to_json().is_err());
+    too_many.f_flags = vec![];
+    too_many.f_labels = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    assert!(too_many.to_json().is_err());
+    too_many.f_labels = vec![];
+    too_many.f_numbers32 = Some(vec![1, 2, 3]);
+    assert!(too_many.to_json().is_err());
+    too_many.f_numbers32 = None;
+    too_many.f_zero = Some(vec![false]);
+    assert!(too_many.to_json().is_err());
+
+    // {"x":["..."]} has ten bytes of framing. Encoded byte and element
+    // ceilings are distinct, including the expansion of control bytes.
+    let Ok(text) = String::from_utf8(vec![b'x'; 65_526]) else { panic!("test string invalid"); };
+    let exact = fang_array_codecs::Model_TextArray { f_x: vec![text] };
+    let Ok(mut exact_json) = exact.to_json() else { panic!("exact array byte cap refused"); };
+    assert_eq!(exact_json.len(), 65_536);
+    assert_eq!(&exact_json[..7], b"{\"x\":[\"");
+    assert_eq!(&exact_json[65_533..], b"\"]}");
+    let Ok(decoded) = fang_array_codecs::Model_TextArray::from_json(&exact_json) else {
+        panic!("exact array input cap refused");
+    };
+    assert_eq!(decoded.f_x[0].as_bytes(), exact.f_x[0].as_bytes());
+    exact_json.push(b' ');
+    assert!(fang_array_codecs::Model_TextArray::from_json(&exact_json).is_err());
+
+    let Ok(big) = String::from_utf8(vec![b'x'; 65_527]) else { panic!("test string invalid"); };
+    let long = fang_array_codecs::Model_TextArray { f_x: vec![big] };
+    assert!(long.to_json().is_err());
+    let Ok(escaped) = String::from_utf8(vec![0u8; 10_922]) else { panic!("test string invalid"); };
+    let expanded = fang_array_codecs::Model_TextArray { f_x: vec![escaped] };
+    assert!(expanded.to_json().is_err());
+}
+
 fn main() {
+    bounded_array_codec_contracts();
     scalar_json_codec_contracts();
     literal_mixed_contracts();
     literal_post_contracts();
