@@ -394,6 +394,16 @@ def check_chunk_decoder():
         raise AssertionError("incorrect terminal framing admitted by fixture decoder")
 
 
+def check_final_fds(f, baseline):
+    # The fixture has served its last connection and waits for one byte, so this
+    # check does not race with its exit. Do not retry or waive a failed observation.
+    assert f.process.poll() is None, "fixture exited before FD verification"
+    wait_fds(f.process, baseline)
+    assert f.process.poll() is None, "fixture exited during FD verification"
+    assert f.process.stdin.write("y") == 1
+    f.process.stdin.flush()
+
+
 def expect_failed_stream(f):
     never = b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n"
     with open_tls(f) as tls, tls.makefile("rb") as reader:
@@ -443,16 +453,9 @@ def exercise_body_deadlines(f):
         closed = time.monotonic()
         assert 2.5 <= closed - started < 3.8, "unexpected isolated overall deadline"
         assert closed - last < 1, "overall case could instead be idle expiry"
-    # The fixture has finished both serve outcomes and must stay alive until
-    # the original descriptor assertion completes, rather than race /proc
-    # observation with process exit. Do not retry or waive a failed observation.
     assert select.select([f.process.stdout], [], [], 2)[0], "missing body-deadline FD checkpoint"
     assert f.process.stdout.readline() == "BODY_DEADLINES_FDS_READY\n", "invalid body-deadline FD checkpoint"
-    assert f.process.poll() is None, "fixture exited before FD verification"
-    wait_fds(f.process, baseline)
-    assert f.process.poll() is None, "fixture exited during FD verification"
-    assert f.process.stdin.write("y") == 1
-    f.process.stdin.flush()
+    check_final_fds(f, baseline)
 
 
 def exercise_producer_results(f):
@@ -538,7 +541,15 @@ def exercise_streams(f):
         delay = time.monotonic() - started
         assert 0.65 <= delay < 2, f"unexpected streaming idle deadline {delay:.3f}s"
     assert f.request(CLOSE_GET)[0] == HEALTH
-    wait_fds(f.process, baseline)
+    # Both workers print their outcomes and finish before the checkpoint. If the
+    # fixture exits instead, its output ends here without the marker.
+    for line in f.process.stdout:
+        if line == "STREAMS_FDS_READY\n":
+            break
+        print(line, end="")
+    else:
+        raise AssertionError("missing stream FD checkpoint")
+    check_final_fds(f, baseline)
 
 
 def exercise_cancel(f):
@@ -566,7 +577,7 @@ def main(executable):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
-                                       stdin=subprocess.PIPE if mode == "body-deadlines" else None,
+                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams") else None,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 ready = process.stdout.readline()
