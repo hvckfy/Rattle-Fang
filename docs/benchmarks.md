@@ -525,7 +525,7 @@ Handlers in this matrix do almost no work. [Run 50970115646](https://github.com/
 
 ### Where new connections wait
 
-[Run 51051736625](https://github.com/hvckfy/Rattle-Fang/actions/runs/51051736625) repeats the new-TCP comparison on three runners (one AMD EPYC 7763, two AMD EPYC 9V45). Before is `d0b6e36`, after is [`cfa98d2`](https://github.com/hvckfy/Rattle-Fang/commit/cfa98d2f26c5204de315f9a335f2eea02c15848d) with the shared readiness scheduler. [Kernel probes](https://github.com/hvckfy/Rattle-Fang/blob/3e81f1f2f5ffe2756dfb11682bbe0ca93f4e9574/.github/side/stages.bt) record when a request arrives at the server socket and when the server sends the response. The time between them is the server time. The client P99 comes from separate samples without probes. Each range covers the medians of the three runners, with five samples each.
+[Run 51051736625](https://github.com/hvckfy/Rattle-Fang/actions/runs/51051736625) repeats the new-TCP comparison on three runners (one AMD EPYC 7763, two AMD EPYC 9V45). Before is `d0b6e36`, after is [`cfa98d2`](https://github.com/hvckfy/Rattle-Fang/commit/cfa98d2f26c5204de315f9a335f2eea02c15848d) with the shared readiness scheduler. [Kernel probes](https://github.com/hvckfy/Rattle-Fang/issues/675#issuecomment-8171252312) record when a request arrives at the server socket and when the server sends the response. The time between them is the server time. The client P99 comes from separate samples without probes. Each range covers the medians of the three runners, with five samples each.
 
 | Server CPUs | Client GC | Clients | Server P99 ms, before | Server P99 ms, after | Client P99 ms, before | Client P99 ms, after |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -633,7 +633,7 @@ The four runners use keep-alive at 80% rate. RSS (resident memory) and PSS (memo
 | Gin | 15.7 / 19.9 / 43.1 | 15.7 / 19.9 / 43.1 | 4.8 / 17 / 48 | 3.2 / 16 / 56 |
 | Keratine | 5.9 / 6.0 / 6.8 | 5.8 / 6.0 / 6.8 | 3.6 / 13 / 41 | 9.7 / 16 / 59 |
 
-The Fang row is the base `c5c7d62`. The lasting registration in this run is `fa17ccb`, an experiment from before the handling of terminal events was fixed, and it uses the same memory. Neither is the merged version of that change.
+The Fang row is the base `c5c7d62`. The lasting registration in this run is `1542cb5` from [#318](https://github.com/hvckfy/Rattle-Fang/pull/318), merged into that base. It is an experiment from before the handling of terminal events was fixed, and it uses the same memory. Neither is the merged version of that change. The [report of the run](https://github.com/hvckfy/Rattle-Fang/issues/276#issuecomment-7973894194) names both revisions.
 
 **Where the slowest requests wait.** [Run 51212970238](https://github.com/hvckfy/Rattle-Fang/actions/runs/51212970238) compares the same Fang revisions with Axum on three Xeon runners and one EPYC runner, with 16 pairs per cell. It measures two different tails in the split at 80% rate:
 
