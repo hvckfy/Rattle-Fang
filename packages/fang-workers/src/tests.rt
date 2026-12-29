@@ -204,3 +204,137 @@ fn maximum_count_and_repeated_fifo_reuse() {
     }
     assert_eq!(queue.snapshot().refused, 2);
 }
+
+#[test]
+fn documented_running_handoff_example() {
+    let running = RunningBudget::new(1, 8).unwrap();
+    let mut queue = Queue::new(2, 10).unwrap();
+    assert!(queue.try_push(String::from("report"), 8).is_ok());
+    assert!(queue.try_push(String::from("summary"), 2).is_ok());
+
+    let (item, permit) = queue.try_start(&running).unwrap().unwrap();
+    assert_eq!(item.job.as_str(), "report");
+    assert_eq!(permit.cost(), item.cost);
+    assert_eq!(queue.snapshot().queued_cost, 2);
+    assert_eq!(running.snapshot().running_cost, 8);
+    assert!(matches!(queue.try_start(&running), Err(Refusal::Full)));
+
+    // The local work has ended. The owner returns this running charge.
+    permit.finish();
+    let (item, permit) = queue.try_start(&running).unwrap().unwrap();
+    assert_eq!(item.job.as_str(), "summary");
+    drop(permit);
+    assert!(queue.try_start(&running).unwrap().is_none());
+    assert_eq!(running.snapshot().running_jobs, 0);
+}
+
+#[test]
+fn running_budget_count_cost_and_zero_boundaries() {
+    assert!(RunningBudget::new(0, 0).is_none());
+    assert!(RunningBudget::new(MAX_RUNNING + 1, 0).is_none());
+    assert!(RunningBudget::new(MAX_RUNNING, u64::MAX).is_some());
+    let running = RunningBudget::new(2, u64::MAX).unwrap();
+    let full = running.try_reserve(u64::MAX).unwrap();
+    let zero = running.try_reserve(0).unwrap();
+    assert_eq!(running.snapshot(), RunningSnapshot {
+        running_jobs: 2, running_cost: u64::MAX, max_jobs: 2,
+        max_cost: u64::MAX, refused: 0, closed: false,
+    });
+    assert!(matches!(running.try_reserve(0), Err(Refusal::Full)));
+    drop(zero);
+    assert!(matches!(running.try_reserve(1), Err(Refusal::CostLimit)));
+    assert_eq!(running.snapshot().running_jobs, 1);
+    assert_eq!(running.snapshot().running_cost, u64::MAX);
+    assert_eq!(running.snapshot().refused, 2);
+    full.finish();
+    assert_eq!(running.snapshot().running_jobs, 0);
+    assert_eq!(running.snapshot().running_cost, 0);
+
+    let zero_budget = RunningBudget::new(1, 0).unwrap();
+    assert!(matches!(zero_budget.try_reserve(1), Err(Refusal::CostLimit)));
+    let permit = zero_budget.try_reserve(0).unwrap();
+    assert!(matches!(zero_budget.try_reserve(0), Err(Refusal::Full)));
+    drop(permit);
+    assert_eq!(zero_budget.snapshot().running_jobs, 0);
+}
+
+#[test]
+fn running_permits_release_only_their_issuing_budget() {
+    let a = RunningBudget::new(2, 9).unwrap();
+    let b = RunningBudget::new(1, 9).unwrap();
+    let first = a.try_reserve(2).unwrap();
+    let second = a.try_reserve(7).unwrap();
+    let other = b.try_reserve(7).unwrap();
+    second.finish();
+    assert_eq!(a.snapshot().running_jobs, 1);
+    assert_eq!(a.snapshot().running_cost, 2);
+    assert_eq!(b.snapshot().running_jobs, 1);
+    assert_eq!(b.snapshot().running_cost, 7);
+    drop(first);
+    assert_eq!(a.snapshot().running_jobs, 0);
+    assert_eq!(a.snapshot().running_cost, 0);
+    assert_eq!(b.snapshot().running_cost, 7);
+    drop(other);
+    assert_eq!(b.snapshot().running_jobs, 0);
+    assert_eq!(b.snapshot().running_cost, 0);
+}
+
+#[test]
+fn running_refusal_preserves_fifo_queue_charge_and_drain() {
+    let mut queue = Queue::new(3, 10).unwrap();
+    assert!(queue.try_push(String::from("first"), 6).is_ok());
+    assert!(queue.try_push(String::from("second"), 4).is_ok());
+    assert!(queue.try_push(String::from("third"), 0).is_ok());
+    queue.close();
+
+    let running = RunningBudget::new(2, 6).unwrap();
+    let (item, first) = queue.try_start(&running).unwrap().unwrap();
+    assert_eq!(item.job.as_str(), "first");
+    let before = queue.snapshot();
+    assert_eq!(before.queued_jobs, 2);
+    assert_eq!(before.queued_cost, 4);
+    assert!(matches!(queue.try_start(&running), Err(Refusal::CostLimit)));
+    assert_eq!(queue.snapshot(), before);
+    first.finish();
+
+    let (item, second) = queue.try_start(&running).unwrap().unwrap();
+    assert_eq!(item.job.as_str(), "second");
+    let before = queue.snapshot();
+    running.close();
+    assert!(matches!(queue.try_start(&running), Err(Refusal::Closed)));
+    assert_eq!(queue.snapshot(), before);
+    assert_eq!(running.snapshot().running_jobs, 1);
+    assert_eq!(running.snapshot().running_cost, 4);
+    drop(second);
+
+    let another = RunningBudget::new(1, 0).unwrap();
+    let (item, third) = queue.try_start(&another).unwrap().unwrap();
+    assert_eq!(item.job.as_str(), "third");
+    assert_eq!(item.cost, 0);
+    assert!(queue.try_start(&another).unwrap().is_none());
+    assert_eq!(another.snapshot().refused, 0);
+    third.finish();
+    assert_eq!(queue.snapshot().queued_jobs, 0);
+    assert_eq!(queue.snapshot().queued_cost, 0);
+    assert!(queue.snapshot().closed);
+}
+
+#[test]
+fn running_close_and_forgotten_permit_retain_active_charge() {
+    let running = RunningBudget::new(1, 2).unwrap();
+    let permit = running.try_reserve(2).unwrap();
+    running.close();
+    running.close();
+    assert!(matches!(running.try_reserve(0), Err(Refusal::Closed)));
+    assert_eq!(running.snapshot().running_jobs, 1);
+    assert_eq!(running.snapshot().running_cost, 2);
+    drop(permit);
+    assert_eq!(running.snapshot().running_jobs, 0);
+    assert_eq!(running.snapshot().running_cost, 0);
+    assert!(running.snapshot().closed);
+
+    let retained = RunningBudget::new(1, 0).unwrap();
+    std::mem::forget(retained.try_reserve(0).unwrap());
+    assert_eq!(retained.snapshot().running_jobs, 1);
+    assert!(matches!(retained.try_reserve(0), Err(Refusal::Full)));
+}
