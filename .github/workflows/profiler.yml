@@ -81,6 +81,13 @@ jobs:
       - name: Let Bazel reuse restored proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      # Without this, every output base of this job proves the standard library again. The cache starts empty
+      # and goes with the runner, so each proof is still checked in this job.
+      - name: Let Bazel reuse the proofs that this job makes
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir "$RUNNER_TEMP/proofs"
+          echo "build --disk_cache=$RUNNER_TEMP/proofs" >> ~/.bazelrc
       - name: Check profiler parsers and bounds
         run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py'
       - name: Build the proof-enabled profiling fixture
