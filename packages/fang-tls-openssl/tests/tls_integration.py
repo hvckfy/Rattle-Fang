@@ -85,6 +85,9 @@ def peer(listener, ctx, action, count, errors):
                     if action in ("success", "upgrade"):
                         assert exact(tls, 4) == b"ping"
                         tls.sendall(b"pong")
+                    elif action == "bounds":
+                        assert exact(tls, 1048577) == b"\x55" * 1048577
+                        tls.sendall(b"pong")
                     elif action == "disconnect":
                         os.close(tls.detach())
                     elif action == "clean-eof":
@@ -144,6 +147,7 @@ if __name__ == "__main__":
             run(ctx, "success", "success", "127.0.0.1", ca)
         ctx = context(key, cert, ssl.TLSVersion.TLSv1_3)
         run(ctx, "upgrade", "upgrade", "localhost", ca)
+        run(ctx, "bounds", "bounds", "localhost", ca)
         run(ctx, "reject", "reject", "wrong.example", ca)
         run(ctx, "reject", "reject", "127.0.0.2", ca)
         run(ctx, "reject", "reject", "localhost", other)

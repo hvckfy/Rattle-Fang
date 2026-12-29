@@ -54,6 +54,42 @@ fn send_ping(stream: &mut TlsStream) -> io::Result<()> {
     Ok(())
 }
 
+fn check_bounds(stream: &mut TlsStream) -> io::Result<()> {
+    // Empty calls still validate the timeout, and invalid input must not
+    // retire an otherwise usable connection. No operation waits for 24 hours.
+    for timeout in [
+        Duration::from_nanos(1), Duration::from_nanos(999_999),
+        Duration::from_millis(1), Duration::from_nanos(1_000_001),
+        Duration::from_secs(86_400),
+    ] {
+        assert_eq!(stream.read_with_timeout(&mut [], timeout)?, 0);
+        assert_eq!(stream.write_with_timeout(&[], timeout)?, 0);
+    }
+    for timeout in [Duration::from_secs(0), Duration::from_nanos(86_400_000_000_001)] {
+        assert!(matches!(stream.read_with_timeout(&mut [], timeout), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        assert!(matches!(stream.write_with_timeout(&[], timeout), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+    }
+
+    // One byte over the adapter cap, on the heap. The peer checks the
+    // complete payload while each public call reports only bounded progress.
+    let mut buffer = vec![0x55; 1_048_577];
+    let timeout = Duration::from_secs(3);
+    let mut sent = 0;
+    while sent < buffer.len() {
+        let n = stream.write_with_timeout(&buffer[sent..], timeout)?;
+        assert!(n > 0 && n <= 1_048_576 && n <= buffer.len() - sent);
+        sent += n;
+    }
+    let mut received = 0;
+    while received < 4 {
+        let n = stream.read_with_timeout(&mut buffer[received..], timeout)?;
+        assert!(n > 0 && n <= 4 - received);
+        received += n;
+    }
+    assert_eq!(&buffer[..4], b"pong");
+    Ok(())
+}
+
 fn require_send<T: Send>() {}
 
 fn main() -> io::Result<()> {
@@ -116,8 +152,12 @@ fn main() -> io::Result<()> {
     if mode == b"success" {
         return send_ping(&mut stream);
     }
+    if mode == b"bounds" {
+        return check_bounds(&mut stream);
+    }
     if mode == b"clean-eof" {
         let mut buf = [0; 8];
+        assert_eq!(stream.read_with_timeout(&mut buf, long)?, 0);
         assert_eq!(stream.read_with_timeout(&mut buf, long)?, 0);
         assert!(matches!(stream.write_with_timeout(b"no", long), Err(error) if error.kind() == io::ErrorKind::NotConnected));
         return Ok(());
@@ -154,7 +194,8 @@ fn main() -> io::Result<()> {
     if mode == b"disconnect" {
         let mut buf = [0; 8];
         assert!(stream.read_with_timeout(&mut buf, long).is_err());
-        assert!(stream.write_with_timeout(b"no", long).is_err());
+        assert!(matches!(stream.read_with_timeout(&mut buf, long), Err(error) if error.kind() == io::ErrorKind::NotConnected));
+        assert!(matches!(stream.write_with_timeout(b"no", long), Err(error) if error.kind() == io::ErrorKind::NotConnected));
         return Ok(());
     }
     if mode == b"read-timeout" {

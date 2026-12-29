@@ -1,0 +1,36 @@
+#![dialect(Rattle)]
+
+// Pure scalar contracts used by the actual outbound wrapper. No network,
+// clock, foreign operation, or claims about a foreign return value.
+#[total]
+pub(super) fn duration_ms(nanos: u128) -> Option<u64>
+    ensures {
+        elim result [
+            None ↦ (nanos ≡ 0) ⊎ (86400000000000 < nanos)
+          | Some ms ↦ (0 < nanos) × (nanos ≤ 86400000000000)
+                × (ms ≡ (nanos + 999999) / 1000000)
+                × (0 < ms) × (ms ≤ 86400000)
+        ]
+    }
+{
+    if nanos == 0 || nanos > 86_400_000_000_000 { return None; }
+    let ns = nanos as u64;
+    Some((ns + 999_999) / 1_000_000)
+}
+
+#[total]
+pub(super) fn chunk_len(bytes: usize) -> usize
+    ensures { result ≡ cond (leb bytes 1048576) bytes 1048576 }
+    ensures { (result ≤ bytes) × (result ≤ 1048576) }
+{
+    if bytes > 1_048_576 { 1_048_576 } else { bytes }
+}
+
+// The wrapper checks the signed status before passing a nonnegative count.
+// Admission itself only says whether that count fits the requested chunk.
+#[total]
+pub(super) fn count_fits(actual: usize, requested: usize) -> bool
+    ensures { result ≡ leb actual requested }
+{
+    actual <= requested
+}
