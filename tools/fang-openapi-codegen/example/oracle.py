@@ -1077,6 +1077,155 @@ for old, new in (
         raise AssertionError("malformed reference-array replacement did not apply")
     reject_codecs(invalid)
 
+# The combined flag changes neither operation nor codec grammar; it
+# requires both to be admitted. Existing standalone golden outputs above
+# remain byte-identical.
+COMBINED_MODE = "--literal-json-codecs"
+combined_fixture = (HERE / "literal-json-codecs.json").read_bytes()
+combined_expected = (HERE / "literal-json-codecs.expected.rt.txt").read_bytes()
+combined_document = json.loads(combined_fixture)
+
+
+def accept_combined(data):
+    return accept(data, COMBINED_MODE)
+
+
+def reject_combined(data):
+    reject(data, COMBINED_MODE)
+
+
+if accept_combined(combined_fixture) != combined_expected or accept_combined(combined_fixture) != combined_expected:
+    raise AssertionError("fixed combined codec and operation source mismatch")
+if accept_combined(encode(reverse_members(combined_document))) != combined_expected:
+    raise AssertionError("schema, path or method member order changed combined source")
+
+reject(combined_fixture)
+for mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE):
+    reject(combined_fixture, mode)
+    reject(combined_fixture, COMBINED_MODE, mode)
+    reject(combined_fixture, mode, COMBINED_MODE)
+reject(combined_fixture, COMBINED_MODE, COMBINED_MODE)
+for standalone_codec in (codec_fixture, array_fixture, reference_fixture, reference_array_fixture):
+    reject_combined(standalone_codec)
+for operation_fixture, operation_expected in (
+    (get_fixture, get_expected),
+    (root_get_fixture, root_get_expected),
+    (multi_get_fixture, multi_get_expected),
+    (post_fixture, post_expected),
+    (mixed_fixture, mixed_expected),
+):
+    # The original GET sample contains only closed scalar models or
+    # supported direct references; all operation fixtures here are valid
+    # in the combined profile with their same operation declarations.
+    old_prefix = operation_expected.find(b"\npub struct GetRequest_")
+    if old_prefix == -1:
+        old_prefix = operation_expected.find(b"\npub struct PostRequest_")
+    if old_prefix == -1:
+        raise AssertionError("operation suffix missing from standalone fixture")
+    source = accept_combined(operation_fixture)
+    if not source.endswith(operation_expected[old_prefix:]):
+        raise AssertionError("combined operation declarations changed")
+    if b"pub fn from_json(bytes: &[u8])" not in source or b"pub fn to_json(&self)" not in source:
+        raise AssertionError("combined homogeneous input missing codecs")
+
+# The actual combined fixed golden contains the same complete reference
+# array codecs as that isolated schema fixture, not a reduced model set.
+old_codec_header = b"closed model reference-array JSON codecs."
+combined_header = b"literal operation contracts and JSON codecs."
+if not combined_expected.startswith(reference_array_expected.replace(old_codec_header, combined_header, 1)):
+    raise AssertionError("combined fixture does not retain standalone codec methods")
+
+padded_combined = combined_fixture + b" " * (65536 - len(combined_fixture))
+if accept_combined(padded_combined) != combined_expected:
+    raise AssertionError("exact combined input cap did not retain the same source")
+reject_combined(padded_combined + b" ")
+
+
+def counted_combined(shared, extra):
+    doc = copy.deepcopy(combined_document)
+    doc["paths"] = {}
+    if extra:
+        get = copy.deepcopy(combined_document["paths"]["/batch/history"]["get"])
+        get["operationId"] = "ReadExtra"
+        doc["paths"]["/extra"] = {"get": get}
+    for i in reversed(range(shared)):
+        item = copy.deepcopy(combined_document["paths"]["/batch"])
+        item["get"]["operationId"] = "Read" + str(i)
+        item["post"]["operationId"] = "Write" + str(i)
+        doc["paths"]["/p" + str(i)] = item
+    return encode(doc)
+
+
+combined_eight = accept_combined(counted_combined(4, False))
+offset = -1
+for i in range(4):
+    get = f"pub struct GetRequest_Read{i} {{}}\n".encode()
+    post = f"pub struct PostRequest_Write{i} {{\n    pub body: Model_Batch,\n}}\n".encode()
+    if combined_eight.count(get) != 1 or combined_eight.count(post) != 1:
+        raise AssertionError("combined operation cap lost or duplicated declaration")
+    if not offset < combined_eight.index(get) < combined_eight.index(post):
+        raise AssertionError("combined operations out of path/method order")
+    offset = combined_eight.index(post)
+reject_combined(counted_combined(4, True))
+
+# The combined profile must not waive the already checked codec source
+# bound even though the same large model set fits declaration-only output.
+wide_combined = json.loads(wide_codec)
+wide_get = copy.deepcopy(combined_document["paths"]["/batch/history"]["get"])
+post_response_media(wide_get)["schema"] = ref("Model0")
+wide_combined["paths"] = {"/wide": {"get": wide_get}}
+accept_mixed(encode(wide_combined))
+reject_combined(encode(wide_combined))
+
+# An unused codec model at the exact static value limit remains valid;
+# the corresponding over-limit schema is refused below.
+bounded_combined = copy.deepcopy(combined_document)
+bounded_combined["components"]["schemas"].update(reference_array_bound(126))
+accept_combined(encode(bounded_combined))
+
+# Preserve earlier valid operations while corrupting a later operation or
+# an otherwise unused component. No partial source may survive a refusal.
+for change in (
+    lambda doc: doc["paths"].clear(),
+    lambda doc: doc["paths"]["/batch/history"]["get"].__setitem__("operationId", "writeBatch"),
+    lambda doc: doc["paths"]["/batch"]["post"].__setitem__("operationId", "readBatch"),
+    lambda doc: doc["paths"]["/batch/history"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/batch/history"].update({"delete": {}}),
+    lambda doc: doc["paths"]["/batch"]["get"].update({"requestBody": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"]).__setitem__("required", False),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"]).update({"description": "extra"}),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"])["content"].update({"text/plain": {}}),
+    lambda doc: request_media(doc["paths"]["/batch"]["post"]).__setitem__("schema", ref("Missing")),
+    lambda doc: post_response_media(doc["paths"]["/batch/history"]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: post_response_media(doc["paths"]["/batch/history"]["get"]).update({"example": {}}),
+    lambda doc: doc["paths"]["/batch/history"]["get"]["responses"].update({"204": {}}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["paths"]["/batch"]["post"].update({"security": []}),
+    lambda doc: doc["components"]["schemas"]["Batch"]["properties"]["rows"].pop("maxItems"),
+    lambda doc: doc["components"]["schemas"]["Batch"]["properties"]["rows"].__setitem__("items", ref_array("Entry", 1)),
+    lambda doc: doc["components"]["schemas"]["Entry"]["properties"].update({"cycle": ref("Batch")}),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"missing": ref("Missing")})}),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"values": arrays(1)})}),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"value": ref_array("Unused", 0)})}),
+    lambda doc: doc["components"]["schemas"].update(reference_array_bound(127)),
+):
+    invalid = copy.deepcopy(combined_document)
+    change(invalid)
+    reject_combined(encode(invalid))
+
+combined_compact = encode(combined_document)
+for old, new in (
+    (b'"operationId":"historyBatch"', b'"operationId":"historyBatch","operationId":"historyBatch"'),
+    (b'"/batch/history":', b'"/batch/\\u0068istory":'),
+    (b'"maxItems":256', b'"maxItems":256,"maxItems":256'),
+    (b'"items":{"$ref":', b'"items":{"\\u0024ref":'),
+):
+    invalid = combined_compact.replace(old, new, 1)
+    if invalid == combined_compact:
+        raise AssertionError("malformed combined fixture replacement did not apply")
+    reject_combined(invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -1119,4 +1268,8 @@ actual = accept_codecs(reference_array_fixture)
 if actual != reference_array_expected:
     raise AssertionError("reference-array codec source changed after qualification")
 (generated / "reference_array_codecs.rt").write_bytes(actual)
+actual = accept_combined(combined_fixture)
+if actual != combined_expected:
+    raise AssertionError("combined literal codec source changed after qualification")
+(generated / "literal_json_codecs.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
