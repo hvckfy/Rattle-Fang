@@ -52,6 +52,8 @@ fn read_note(cells: &[Value]) -> Result<Note<'_>, RowError> {
 
 Use the same mapper for rows from `Connection::query` and `Transaction::query`. It changes neither parameter binding nor transaction state. The decoder sees only returned cells: it cannot check column names, an empty result's shape, swapped columns of the same class, a SQL template or an offline schema. The [package probe](tests/probe.rt) uses bound data and maps a mixed-type result within a transaction.
 
+For repeatable mappings, the optional [row snapshot generator](tools/row-codegen/README.md) emits a typed model and decoder from a versioned, ordered list of result columns. It uses the same public accessors; it does not verify or execute SQL.
+
 ## Ownership and limits
 
 Each connection owns one validated, non-reused numeric foreign handle (64 fixed slots process-wide, with non-wrapping generations; allocation can also fail when slots are busy). Separate connections have separate operation locks; no shared global database connection. Statement lifetime is private to one mutable borrow, all statements finalize on every return path, and closing an owned connection releases its database. Bind data is copied by SQLite; result bytes are copied into owned Rattle values before stepping. No foreign pointer or retained caller slice is exposed. A transaction exclusively borrows its connection, uses BEGIN IMMEDIATE, rolls back on drop, and commits explicitly. A failed rollback poisons the connection; closing it remains possible. SQLite automatic rollback never converts a subsequent guard operation into an autocommit write. No nested transactions, statement cache, generic SQL dialect rewriting, pooling or async API yet.
