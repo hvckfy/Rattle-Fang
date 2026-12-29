@@ -322,6 +322,16 @@ export function figuresOf(page) {
   return [...figures].filter(([, figure]) => figure.page === page).map(([name]) => name);
 }
 
+/** Check the generated diagrams of the given pages. `readDiagram` returns '' for a missing file. */
+export function diagramFailures(pages, readDiagram) {
+  const isValid = (svg) =>
+    svg.startsWith('<svg ') && svg.includes('<title>') && !/NaN|Infinity|undefined/.test(svg);
+  return pages
+    .flatMap(figuresOf)
+    .filter((name) => !isValid(readDiagram(name)))
+    .map((name) => `Missing or invalid diagram: ${figureUrl(name)}`);
+}
+
 export async function stageFigures(page, body, directory) {
   const seen = new Set();
   const source = body;

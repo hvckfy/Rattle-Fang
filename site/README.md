@@ -74,8 +74,8 @@ checks that:
   landing page has no sidebar;
 - the links in the prose match the targets that the canonical source resolves to;
 - the page shows exactly its figures from `scripts/figures.mjs`, each with a link to the
-  full-size image, and every diagram file is valid. Only these links can lead to an image
-  file instead of a page;
+  full-size image, and the diagram files of these pages are valid. Only these links can
+  lead to an image file instead of a page;
 - a root-relative `href` or `src` of any other element starts with the base path;
 - the landing page has its getting started and documentation actions in the main block, and
   the benchmark page has a table in a scrollable wrapper.

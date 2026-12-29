@@ -1,10 +1,20 @@
 // Checks the rendered page rules with small HTML documents, and the route table in README.md.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
-import { DOCS, REPO_URL, SITE_BASE, routeFor, sidebarHrefs } from './docs-manifest.mjs';
-import { figureUrl, figuresOf } from './figures.mjs';
+import {
+  DOCS,
+  REPO_URL,
+  ROADMAP_BENCHMARKS_ANCHOR,
+  SITE_BASE,
+  routeFor,
+  sidebarHrefs,
+} from './docs-manifest.mjs';
+import { readDocuments } from './documents.mjs';
+import { diagramFailures, figureUrl, figuresOf } from './figures.mjs';
 import {
   contentLinkFailures,
   figureFailures,
@@ -104,6 +114,35 @@ test('a page must have exactly its own figures, each with a full-size link', () 
   assert.deepEqual(failuresOf(document(`<a href="${url}">Open</a>`)), [
     `no rendered page for link: ${url}`,
   ]);
+});
+
+test('only an optional document may be missing, together with its diagrams', (context) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'fang-pages-'));
+  context.after(() => rmSync(root, { recursive: true }));
+  for (const { source } of DOCS.filter(({ optional }) => !optional)) {
+    mkdirSync(path.dirname(path.join(root, source)), { recursive: true });
+    writeFileSync(path.join(root, source), `# ${source}\n`);
+  }
+  const stagedIds = () => [...readDocuments(root).values()].map(({ id }) => id);
+  const readDiagram = (missing) => (name) => (missing.includes(name) ? '' : '<svg ><title>A</title></svg>');
+  const benchmarks = figuresOf('benchmarks');
+  assert.ok(benchmarks.length > 0);
+
+  const withoutBenchmarks = stagedIds();
+  assert.ok(!withoutBenchmarks.includes('benchmarks'));
+  assert.deepEqual(diagramFailures(withoutBenchmarks, readDiagram(benchmarks)), []);
+  const [required] = figuresOf('getting-started');
+  assert.deepEqual(diagramFailures(withoutBenchmarks, readDiagram([required])), [
+    `Missing or invalid diagram: ${figureUrl(required)}`,
+  ]);
+  const hrefs = sidebarHrefs({ benchmarksStaged: false });
+  assert.ok(hrefs.includes(`${routeFor('roadmap')}#${ROADMAP_BENCHMARKS_ANCHOR}`));
+  assert.ok(!hrefs.some((href) => href.startsWith(routeFor('benchmarks'))));
+
+  writeFileSync(path.join(root, 'docs/benchmarks.md'), '# Benchmarks\n');
+  assert.equal(diagramFailures(stagedIds(), readDiagram(benchmarks)).length, benchmarks.length);
+  rmSync(path.join(root, 'PLAN.md'));
+  assert.throws(stagedIds, /Canonical source missing: PLAN\.md/);
 });
 
 test('the document title must be the only h1 and have the title id', () => {

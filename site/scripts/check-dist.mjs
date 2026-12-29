@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SITE_BASE, routeFor, sidebarHrefs } from './docs-manifest.mjs';
 import { readDocuments } from './documents.mjs';
-import { figureUrl, figures, figuresOf } from './figures.mjs';
+import { diagramFailures, figureUrl, figuresOf } from './figures.mjs';
 import { rewriteLinks } from './links.mjs';
 import {
   contentLinkFailures,
@@ -48,13 +48,14 @@ for (const document of staged.values()) {
   failures.push(...pageProblems.map((problem) => `${source}: ${problem}`));
 }
 
-for (const name of figures.keys()) {
-  const file = path.join(distDir, 'figures', `${name}.svg`);
-  const svg = existsSync(file) ? readFileSync(file, 'utf8') : '';
-  if (!svg.startsWith('<svg ') || !svg.includes('<title>') || /NaN|Infinity|undefined/.test(svg)) {
-    failures.push(`Missing or invalid diagram: ${figureUrl(name)}`);
-  }
-}
+// An optional document that is not staged has no page, so its diagrams are not expected.
+const stagedIds = [...staged.values()].map(({ id }) => id);
+failures.push(
+  ...diagramFailures(stagedIds, (name) => {
+    const file = path.join(distDir, 'figures', `${name}.svg`);
+    return existsSync(file) ? readFileSync(file, 'utf8') : '';
+  }),
+);
 
 if (pages.get(routeFor('benchmarks'))?.wideTables === 0) {
   failures.push('Benchmark tables are missing their scrollable regions');
