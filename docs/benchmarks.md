@@ -92,7 +92,7 @@ A second run repeats three `2+2` keep-alive cells and adds a second copy of each
 - **The server is not the limit:** Fang uses 49% to 58% of its two CPUs and Axum 65% to 79%.
 - **The load generator is the probable limit:** a request to Fang costs the client process 7% to 16% more CPU time. The client load is nearly the same for both servers, so fewer requests fit into it. With 64 clients it is above 90%, which marks a [client-limited sample](#fixed-rate-matrix) in the fixed-rate matrix. With 16 and 256 clients it is 75% to 89%.
 - **Probable reason:** the workers of Fang sleep and wake more often, with 0.62 to 0.83 context switches per request against 0.22 to 0.31. Replies then reach the client one at a time, and each one can wake it. The run measures the switches and the client CPU, but does not prove that one causes the other.
-- **P99:** no clear difference. Every interval of Fang includes zero, and the second copy of Axum is 33% above the first with 64 clients. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) tracks P99 with two CPUs each.
+- **P99:** no clear difference. Every interval of Fang includes zero, and the second copy of Axum is 33% above the first with 64 clients. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) tracks P99 with two CPUs each. Hosted runs at a fixed rate [show a higher P99 of Fang from 65% of the closed-loop throughput on](#16-clients-with-two-cpus-each).
 
 ### Handlers that wait 1 ms
 
@@ -751,6 +751,45 @@ The client changed between measurements. Staggering reconnects reduced measured 
 - **Busy client:** with two CPUs each and 80% of the capacity, the timer does not clearly reduce the late sends, and 21 instead of 9 of 96 samples are client-limited.
 
 No request failed. Of all 1,728 samples, which include a 50 µs variant, 14 missed the offered rate.
+
+#### 16 clients with two CPUs each
+
+**Up to 50% of the closed-loop throughput, P99 of Fang is not clearly higher than that of Axum. At 65% and 80% it is 35% and 22% higher.** Most of that tail comes from the load generator, so it does not compare the capacity of the servers. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) stays open for this gap.
+
+These are hosted runs in a fork: [52427805069](https://github.com/yusuff84/Rattle-Fang/actions/runs/52427805069) for the two fixed rates, [52433728334](https://github.com/yusuff84/Rattle-Fang/actions/runs/52433728334) and [52438710662](https://github.com/yusuff84/Rattle-Fang/actions/runs/52438710662) for the shares. They compare Fang [`3ff181b`](https://github.com/hvckfy/Rattle-Fang/commit/3ff181b) with Axum 0.8.9. The servers, the client and its schedule are those of the fixed-rate matrix, but there are 16 clients. The server has one physical core with two threads, the client the other one. A share refers to the closed-loop throughput of the slower server on the same runner, 95,000 to 202,000 requests per second. There are 12 runners for the fixed rates, 8 at 35% and 16 at the other shares, with ten rounds each. Changes are medians over the rounds with 95% intervals over the runners. The exchange of a reused connection leaves out late sends and the wait for the previous response.
+
+| Rate | Fang / Axum P99 ms | P99 change | Exchange P99, reused connections | Server CPU per request | Runners with a higher P99 | Client-limited samples, Fang / Axum |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12,000/s | 0.16 / 0.16 | -3% (-4 to -2) | -4% (-8 to -3) | -13% (-19 to -10) | 3 of 12 | 41% / 32% |
+| 24,000/s | 0.15 / 0.15 | -1% (-2 to +1) | -4% (-6 to -4) | -10% (-16 to -7) | 4 of 12 | 46% / 28% |
+| 35% | 0.20 / 0.22 | -5% (-7 to -2) | -2% (-4 to +0.5) | -5% (-9 to +2) | 0 of 8 | 0% / 0% |
+| 50% | 0.31 / 0.32 | +2% (-2 to +7) | +2% (-1 to +10) | -8% (-9 to +7) | 7 of 16 | 0% / 0% |
+| 65% | 0.77 / 0.59 | +35% (+20 to +44) | +26% (+22 to +34) | -6% (-7 to +4) | 15 of 16 | 0% / 0% |
+| 80% | 1.66 / 1.39 | +22% (+14 to +34) | +11% (+6 to +13) | -8% (-10 to -2) | 15 of 16 | 1% / 0% |
+
+- **Low rates:** 12,000 and 24,000 requests per second are 6% to 25% of that throughput. The client often sends late there, so do not rank the servers by these two rows. With 256 clients at 16,000 requests per second, P99 changes by -4% (-5 to -3), with the same limit.
+- **P99 and CPU:** Fang needs 5% to 13% less server CPU per request at the median. The interval excludes zero at the fixed rates and at 80%, where Fang also has the higher P99.
+- **Where the time goes:** run [52438814570](https://github.com/yusuff84/Rattle-Fang/actions/runs/52438814570) traces one of 16 reused requests at 65%. In the slowest 1% of the median sample, the longest stage is always the wait in the socket of the client, with both servers. P99 of this stage is 0.36 ms with Fang and 0.32 ms with Axum. P99 of the wait until the server reads the request is 0.05 and 0.06 ms. The [client limits](#fixed-rate-matrix) do not mark this.
+- **What differs in the server:** at 65%, the workers of Fang sleep 0.86 times per request and the threads of Axum 0.39 times. The runs do not prove that this causes the longer tail.
+- **[#552](https://github.com/hvckfy/Rattle-Fang/pull/552)** at `2c93881` does not clearly change P99 in any of these rows. It targets one server CPU with 1,024 clients.
+
+**A client that never sleeps, as a diagnostic.** [A short C program](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174477777) keeps the same schedule and polls with one thread per CPU. Run [52440881613](https://github.com/yusuff84/Rattle-Fang/actions/runs/52440881613) compares it with the Go client on eight runners with eight rounds each:
+
+| Rate | Client | Fang / Axum P99 ms | P99 change | Server CPU per request |
+| ---: | --- | ---: | ---: | ---: |
+| 50% | Go | 0.34 / 0.33 | +1% (-6 to +20) | -4% (-10 to +6) |
+| 50% | Polling | 0.07 / 0.09 | -18% (-23 to -14) | -8% (-10 to -6) |
+| 65% | Go | 0.92 / 0.70 | +38% (+25 to +53) | -3% (-8 to +4) |
+| 65% | Polling | 0.11 / 0.11 | -2% (-14 to +16) | +13% (+10 to +17) |
+| 80% | Go | 1.82 / 1.44 | +14% (+8 to +36) | -7% (-11 to -2) |
+| 80% | Polling | 0.14 / 0.16 | -13% (-25 to +4) | -0.4% (-6 to +12) |
+
+- **What it shows:** P99 is 4 to 13 times lower with this client, with either server. Most of the P99 at these rates therefore belongs to the Go client on its two CPUs.
+- **What it does not show:** that both servers have the same P99. At 65% and 80% the intervals are wide and include zero, and at 65% Fang needs 13% more server CPU per request than Axum with this client. Only one of two methods confirms that the gap at 65% depends on the client.
+
+The benchmark keeps its Go client. To isolate the capacity of the server, use the [`2+6` placement](#when-the-server-is-the-limit) or a low rate. Neither proves that the P99 gap is gone at higher rates.
+
+**Limits:** no request failed. At 80%, 3 of 160 Axum samples and no sample of this Fang revision miss the offered rate. A second method, the mean over the runners with Student's t, gives +23% (+6 to +43) for P99 at 65% and +7% (-9 to +27) at 80%, which is not clear. For reused connections at 80%, both methods give +11%. The [report](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174283089) has more cells and a second copy of Fang that shows the noise. The [retained data](https://github.com/yusuff84/Rattle-Fang/actions/runs/52447491822/artifacts/18114626691) of run [52447491822](https://github.com/yusuff84/Rattle-Fang/actions/runs/52447491822) has every sample and the script that makes the tables, until 2027-03-29.
 
 ### Axum
 
