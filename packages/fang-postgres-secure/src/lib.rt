@@ -11,7 +11,8 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-const READ_AHEAD_BYTES: usize = 4096;
+// PostgreSQL sends its results in TLS records of at most 8 KiB.
+const READ_AHEAD_BYTES: usize = 8192;
 
 struct ReadAhead {
     bytes: Vec<u8>,
@@ -101,7 +102,7 @@ impl Config {
         })
     }
 
-    /// Each new session buffers up to 4096 decrypted bytes by default.
+    /// Each new session buffers up to 8192 decrypted bytes by default.
     /// Set false to use the caller's exact read size without allocating a buffer.
     pub fn with_read_ahead(mut self, enabled: bool) -> Self {
         self.read_ahead = enabled;
