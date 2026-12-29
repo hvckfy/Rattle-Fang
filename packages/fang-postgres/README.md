@@ -14,7 +14,7 @@ Transactions expose explicit begin, commit and rollback methods. ReadyForQuery r
 
 Use `query_each(sql, parameters, timeout, visit)` on a session or lease. The callback receives columns and a slice of `FieldRef` values for one validated row. Text, bytea and unknown types borrow the current frame. Use `into_owned()` only for fields you need to keep. The decoder reuses frame storage and stages borrowed fields on the stack. It uses eight slots for narrow rows and up to 128 for wider rows. It checks every field and the end of the frame before calling the visitor. The existing `query` API still owns all rows.
 
-Treat callbacks as provisional. Publish the page only after success, since an error can follow the last row. A callback error closes the transport. The timeout includes callbacks but cannot interrupt them. Success returns columns and a command tag with an empty `rows` vector. The usual 1,024-row, 128-column and 4 MiB response limits still apply.
+Treat callbacks as provisional. Publish the page only after success, since an error can follow the last row. A callback error closes the transport. The timeout includes callbacks but cannot interrupt them. Up to 16 callbacks for received rows can run after it expires. The call then fails with `Error::Timeout`. Success returns columns and a command tag with an empty `rows` vector. The usual 1,024-row, 128-column and 4 MiB response limits still apply.
 
 Binary UUID uses OID 2950 and exactly 16 bytes. Pass `Parameter::Uuid(id.into_bytes())` or `Parameter::Null(Type::Uuid)`. Convert `Field::Uuid(bytes)` or `FieldRef::Uuid(bytes)` with [`Uuid::from_bytes(bytes)`](../fang-uuid/README.md). Code matching `Type`, `Parameter` or `Field` exhaustively needs a UUID arm. UUID results previously arrived as `Raw`.
 
@@ -202,7 +202,7 @@ The [independent Fang application consumer](tests/fang-consumer/app_example.rt) 
 | Operation and checkout timeouts | greater than zero, at most 60 s |
 | Pool slots | 1–32 original constructors; 1–128 explicit extended profile |
 
-The deadline covers all partial I/O in one operation. The driver checks it at each read or write that can wait and once more before it reports success. Bytes that the transport has already received (`Transport::read_buffered`) are taken without a check. Message admission precedes the header read. Each admitted frame is charged for its tag, length word and body before allocating the body. Rejecting a frame can cost one more five-byte header. The byte cap does not bound allocator overhead. Execute requests 1,025 rows so the client can detect a result larger than 1,024 rows.
+The deadline covers all partial I/O in one operation. The driver checks it at each read or write that can wait, after every 16 rows and once more before it reports success. Bytes that the transport has already received (`Transport::read_buffered`) are taken without a check. Message admission precedes the header read. Each admitted frame is charged for its tag, length word and body before allocating the body. Rejecting a frame can cost one more five-byte header. The byte cap does not bound allocator overhead. Execute requests 1,025 rows so the client can detect a result larger than 1,024 rows.
 
 ## Build and verification
 

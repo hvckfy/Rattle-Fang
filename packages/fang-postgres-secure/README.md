@@ -10,7 +10,7 @@ An [executable integration](tests/backend.rt) constructs the configuration, runs
 
 ## TLS read-ahead
 
-Each connection allocates an 8 KiB input buffer by default, including during authentication. PostgreSQL sends results in TLS records of at most 8 KiB, so one read takes a whole record. The extended pool adds at most 1 MiB of buffer payload at 128 live connections. Use `config.with_read_ahead(false)` before `connect`, `pool` or `pool_extended` to skip this allocation and read directly into the caller's slice.
+Each connection allocates an 8 KiB input buffer by default, including during authentication. PostgreSQL collects a result in 8 KiB before it sends a TLS record, so one read usually takes a whole record. A longer row can arrive in a larger record and needs more reads. The extended pool adds at most 1 MiB of buffer payload at 128 live connections. Use `config.with_read_ahead(false)` before `connect`, `pool` or `pool_extended` to skip this allocation and read directly into the caller's slice.
 
 The transport drains any pending plaintext first, without reading the clock. With an empty buffer it makes at most one TLS read and bypasses the buffer for requests of 8 KiB or more. Partial reads retain the original session deadline. The buffer is cleansed on drop. `Transport::tls_reads` counts calls to `TlsStream::read_with_timeout` over the connection lifetime, including authentication, EOF and errors. The counter saturates at the maximum `u64` value. Empty requests and buffered hits add zero. A TLS read can involve multiple kernel operations.
 

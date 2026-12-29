@@ -11,7 +11,8 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-// PostgreSQL sends its results in TLS records of at most 8 KiB.
+// PostgreSQL collects a result in 8 KiB before it sends a TLS record. Only a
+// longer row can arrive in a larger record.
 const READ_AHEAD_BYTES: usize = 8192;
 
 struct ReadAhead {
