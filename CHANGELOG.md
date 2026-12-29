@@ -25,6 +25,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Changed
 
+- The [PostgreSQL driver](packages/fang-postgres/README.md) reads the clock only where a read can wait. Before, each result row cost four clock system calls. A transport that keeps received bytes can offer them through the new provided method `Transport::read_buffered`; the secure transport does. An operation still checks its deadline before it reports success. See [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
+
 - PostgreSQL UUID results now decode as `Field::Uuid` instead of `Field::Raw`. Update exhaustive matches on `Type`, `Parameter` and `Field`. JSON writers escape strings directly and PostgreSQL queries reuse frame storage. The [sync profile](benchmarks/sync/README.md) describes how to measure the new paths. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
 
 - HTTP/1 servers read the clock less often: an ordinary keep-alive request of `run_concurrent` needs one reading, and one more when its worker gives up the CPU, instead of about eight. The [read budget](docs/DESIGN.md#persistent-connections) of a follow-up and the write budget of a buffered response now begin at their first wait, so a message that never waits cannot be late. See [#191](https://github.com/hvckfy/Rattle-Fang/issues/191).

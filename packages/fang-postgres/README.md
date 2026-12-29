@@ -202,7 +202,7 @@ The [independent Fang application consumer](tests/fang-consumer/app_example.rt) 
 | Operation and checkout timeouts | greater than zero, at most 60 s |
 | Pool slots | 1–32 original constructors; 1–128 explicit extended profile |
 
-The deadline covers all partial I/O in one operation. Message admission precedes the header read. Each admitted frame is charged for its tag, length word and body before allocating the body. Rejecting a frame can cost one more five-byte header. The byte cap does not bound allocator overhead. Execute requests 1,025 rows so the client can detect a result larger than 1,024 rows.
+The deadline covers all partial I/O in one operation. The driver checks it at each read or write that can wait and once more before it reports success. Bytes that the transport has already received (`Transport::read_buffered`) are taken without a check. Message admission precedes the header read. Each admitted frame is charged for its tag, length word and body before allocating the body. Rejecting a frame can cost one more five-byte header. The byte cap does not bound allocator overhead. Execute requests 1,025 rows so the client can detect a result larger than 1,024 rows.
 
 ## Build and verification
 
