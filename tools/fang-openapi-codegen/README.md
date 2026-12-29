@@ -1,6 +1,6 @@
 # Fang OpenAPI generator
 
-Generate native Rattle model declarations from a bounded [OpenAPI 3.2.0](https://spec.openapis.org/oas/v3.2.0.html) JSON profile. Opt in separately to generate request and response declarations for one literal GET. Neither mode generates a handler, HTTP exchange, instance validator or JSON codec. Fang itself does not depend on the tool. [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) tracks broader generation.
+Generate native Rattle model declarations from a bounded [OpenAPI 3.2.0](https://spec.openapis.org/oas/v3.2.0.html) JSON profile. Opt in separately to generate request and response declarations for one to eight literal GET operations. Neither mode generates a handler, HTTP exchange, instance validator or JSON codec. Fang itself does not depend on the tool. [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) tracks broader generation.
 
 ## Generate types
 
@@ -46,6 +46,8 @@ It emits `Model_Item` with `pub f_id: i64`. Every schema/property identifier get
 | Named components and properties per component | 16 each |
 | ASCII identifier length | 64 bytes |
 | Decoded info string length | 256 bytes |
+| Literal GET paths | 1–8 in `--literal-get` mode, 0 otherwise |
+| Literal GET path length | 64 bytes |
 | Nested array constructors per property | 4 |
 | Named model reference depth, including its root | 8 |
 | Conservative expanded model weight | 256 |
@@ -56,7 +58,7 @@ The expansion weight starts at one per model, adds one per field and array const
 
 Run `bazel-bin/fang_openapi_codegen --literal-get < example/literal-get.json` to see the [fixed GET example](example/literal-get.json). Its [expected declarations](example/literal-get.expected.rt.txt) are separate from the model-only example.
 
-Pass `--literal-get` instead of changing the behavior of an existing model-only invocation. Supply the same component model grammar and exactly one entry under `paths`. For example, an operation with `operationId: CurrentItem`, path `/items/current` and a JSON response referencing `#/components/schemas/Item` generates:
+Pass `--literal-get` instead of changing the behavior of an existing model-only invocation. Supply the same component model grammar and one to eight entries under `paths`. For example, an operation with `operationId: CurrentItem`, path `/items/current` and a JSON response referencing `#/components/schemas/Item` generates:
 
 | Declaration | Meaning |
 | --- | --- |
@@ -64,16 +66,24 @@ Pass `--literal-get` instead of changing the behavior of an existing model-only 
 | `GetResponse_CurrentItem { body }` | The application owns the `Model_Item` value; a different model is not interchangeable. |
 | `GetResponse_CurrentItem::STATUS` and `::MEDIA_TYPE` | `200u16` and `"application/json"`. No bytes are encoded or decoded. |
 
-The operation path is `/` or slash-separated nonempty segments made of ASCII letters, digits, hyphens and underscores; the entire path, including slashes, is at most 64 bytes. Templated segments, query strings, escaped path bytes and trailing or repeated slashes (except the single root slash) are not supported. The operation ID is a literal ASCII model-style identifier. Both generated type names have fixed prefixes distinct from model names.
+The operation path is `/` or slash-separated nonempty segments made of ASCII letters, digits, hyphens and underscores; the entire path, including slashes, is at most 64 bytes. Templated segments, query strings, escaped path bytes and trailing or repeated slashes (except the single root slash) are not supported. The operation ID is a literal ASCII model-style identifier, unique across the document. The generated `GetRequest_` and `GetResponse_` prefixes keep these types distinct from each other and from `Model_` types, so an operation ID may match a model name. IDs and paths are case-sensitive; they are not normalized. Duplicate path keys are refused.
 
-Each path contains only `get`, with exactly `operationId` and `responses`. The sole response is `"200"`, with a nonempty description of at most 256 decoded UTF-8 bytes and `content`. The media type must be exactly `application/json`, containing only `schema`; this must be a sole local `$ref` to an accepted, declared component object. Description text is not emitted. Other methods or statuses, headers, parameters, security, servers, request bodies, response alternatives and media annotations are refused. Empty paths in this mode and nonempty paths in default mode are errors.
+Each path contains only `get`, with exactly `operationId` and `responses`. The sole response is `"200"`, with a nonempty description of at most 256 decoded UTF-8 bytes and `content`. The media type must be exactly `application/json`, containing only `schema`; this must be a sole local `$ref` to an accepted, declared component object. Description text is not emitted. Other methods or statuses, headers, parameters, security, servers, request bodies, response alternatives and media annotations are refused. Empty paths in this mode and nonempty paths in default mode are errors. All admitted operations, including their response references, are checked before any source is returned.
 
 Use the declarations to connect application-owned code. For example, an application that *already* uses the [optional outbound client](../../packages/fang-http-client/README.md) can pass `Method::Get` and `GetRequest_CurrentItem::PATH.as_bytes()` to its fallible `Request::new` constructor. No origin, socket, routing, serialization or network execution is supplied by the generator. The tool does not verify that a peer actually returned the declared status, media type or body.
+
+### Multiple literal GET operations
+
+The [multi-operation example](example/literal-multi-get.json) and its [expected source](example/literal-multi-get.expected.rt.txt) demonstrate separate declarations for four paths in one input.
+
+Paths are emitted in ascending ASCII byte order, with a shorter prefix before a longer path. All models still appear before the operation declarations. Each path gets its own request/response declaration pair, named with its operation ID. Distinct operations may refer to the same component. One blank line separates the pairs; documents with a single operation and default-mode documents generate the same bytes as before.
+
+This does not extend the HTTP method, request schema, response status or media-type profiles. It is not a dispatcher and assigns no authority or precedence to any route. The generated metadata is application-owned data.
 
 ## Verification
 
 The [targeted workflow](../../.github/workflows/fang-openapi-codegen.yml) builds the native generator with the pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1, then runs the independent test-only [Python fixture](example/oracle.py). It compares exact source bytes against the authored example twice and under reordered object members, exercises refusal and finite resource boundaries, and builds and executes a separate Rattle consumer from the actual generated source. Python is not a generator dependency. No application or network input is used; generated declarations from the finite fixtures are compiled only in the verification job.
 
-The [model-only run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52568723332) at `bcd6e8a` passed generation and consumer checks. This is not a result for the literal GET addition. Exact hosted verification of the new golden, refusal and constructed-body examples is pending. Proof-enabled builds and finite fixtures do not establish complete OpenAPI conformance or a formal generator-correctness theorem.
+The [model-only run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52568723332) at `bcd6e8a` and the [single-operation run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52576052267/job/162680390017) at `27464d4` passed the generator build, deterministic and refusal fixtures, and generated consumer checks. These are historical results for the earlier profiles, not for the multi-operation extension; exact hosted verification of the latter is pending. Proof-enabled builds and finite fixtures do not establish complete OpenAPI conformance or a formal generator-correctness theorem.
 
 The separate [OpenAPI description evaluation](../../docs/OPENAPI_EVALUATION.md) continues to cover application-authored descriptions and finite route/consumer evidence. This generator does not replace that evaluation.

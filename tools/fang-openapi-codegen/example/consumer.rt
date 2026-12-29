@@ -4,6 +4,10 @@ use fang_openapi_models::{Model_Address, Model_Empty, Model_Task, Model_match};
 
 use fang_literal_get::{GetRequest_CurrentItem, GetResponse_CurrentItem, Model_Item, Model_Label};
 use fang_literal_root_get::{GetRequest_summary, GetResponse_summary, Model_Summary};
+use fang_literal_multi_get::{
+    GetRequest_Label, GetRequest_label, GetRequest_Part, GetRequest_Zed,
+    GetResponse_Label, GetResponse_label, GetResponse_Part, GetResponse_Zed, Model_State,
+};
 
 fn literal_get_contracts() {
     let _item_request = GetRequest_CurrentItem {};
@@ -31,7 +35,50 @@ fn literal_get_contracts() {
     assert!(summary_response.body.f_ready);
 }
 
+fn literal_multi_get_contracts() {
+    let _upper_request = GetRequest_Label {};
+    let upper_response = GetResponse_Label {
+        body: fang_literal_multi_get::Model_Label { f_enabled: true },
+    };
+    assert_eq!(GetRequest_Label::PATH, "/A");
+    assert_eq!(GetRequest_Label::METHOD, "GET");
+    assert_eq!(GetResponse_Label::STATUS, 200);
+    assert_eq!(GetResponse_Label::MEDIA_TYPE, "application/json");
+    assert!(upper_response.body.f_enabled);
+
+    let _lower_request = GetRequest_label {};
+    let lower_response = GetResponse_label {
+        body: Model_State { f_detail: None },
+    };
+    assert_eq!(GetRequest_label::PATH, "/a");
+    assert_eq!(GetRequest_label::METHOD, "GET");
+    assert_eq!(GetResponse_label::STATUS, 200);
+    assert_eq!(GetResponse_label::MEDIA_TYPE, "application/json");
+    assert!(lower_response.body.f_detail.is_none());
+
+    let _part_request = GetRequest_Part {};
+    let part_response = GetResponse_Part {
+        body: fang_literal_multi_get::Model_Label { f_enabled: false },
+    };
+    assert_eq!(GetRequest_Part::PATH, "/a/part");
+    assert_eq!(GetRequest_Part::METHOD, "GET");
+    assert_eq!(GetResponse_Part::STATUS, 200);
+    assert_eq!(GetResponse_Part::MEDIA_TYPE, "application/json");
+    assert!(!part_response.body.f_enabled);
+
+    let _zed_request = GetRequest_Zed {};
+    let zed_response = GetResponse_Zed {
+        body: Model_State { f_detail: Some("last".to_string()) },
+    };
+    assert_eq!(GetRequest_Zed::PATH, "/z");
+    assert_eq!(GetRequest_Zed::METHOD, "GET");
+    assert_eq!(GetResponse_Zed::STATUS, 200);
+    assert_eq!(GetResponse_Zed::MEDIA_TYPE, "application/json");
+    assert_eq!(zed_response.body.f_detail.as_ref().unwrap().as_str(), "last");
+}
+
 fn main() {
+    literal_multi_get_contracts();
     literal_get_contracts();
     let _empty = Model_Empty {};
     let task = Model_Task {
