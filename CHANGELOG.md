@@ -6,7 +6,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
-- The optional [OpenAPI schema generator](tools/fang-openapi-codegen/README.md) emits plain Rattle model declarations from a small OpenAPI 3.2.0 JSON subset. The standalone source candidate validates identifiers, finite schema references and limits before output; client/server generation and instance validation are not included. Hosted qualification is pending. See [#383](https://github.com/hvckfy/Rattle-Fang/issues/383).
+- The optional [OpenAPI generator](tools/fang-openapi-codegen/README.md) emits plain Rattle model declarations from a bounded OpenAPI 3.2.0 JSON subset. Its separate `--literal-get` mode adds declarations for one fixed GET path and one typed 200 JSON response. Neither mode performs network I/O or encodes or validates instances. See [#383](https://github.com/hvckfy/Rattle-Fang/issues/383).
 
 - [PostgreSQL](packages/fang-postgres/README.md#audited-transactions) adds opt-in audited transactions, per-bind insert counts before caller commit and session counters. [Secure PostgreSQL](packages/fang-postgres-secure/README.md#measure-synchronization) buffers up to 8 KiB per session by default, the usual size of a PostgreSQL TLS record, and offers an unbuffered control. See [#652](https://github.com/hvckfy/Rattle-Fang/issues/652) and [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
 

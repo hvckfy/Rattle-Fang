@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! A bounded OpenAPI 3.2.0 schema-to-type development tool. No transport or execution.
+//! Generate model types and opt-in literal GET declarations. No transport or execution.
 use fang::{JsonTree, JsonValue};
 use std::io;
 
@@ -186,18 +186,23 @@ struct FieldType {
     arrays: usize,
 }
 
+fn reference_target(value: &JsonValue<'_>) -> Answer<String> {
+    let name = literal(value)?;
+    let Some(target) = name.strip_prefix("#/components/schemas/") else {
+        return fail("only local component schema references are supported");
+    };
+    if !identifier(target) { return fail("invalid reference name"); }
+    Ok(target.to_string())
+}
+
 fn field_type(mut value: JsonValue<'_>) -> Answer<FieldType> {
     let mut arrays = 0usize;
     loop {
         if let Some(reference) = optional(&value, "$ref")? {
             allowed(&value, &["$ref"])?;
-            let name = literal(&reference)?;
-            let Some(target) = name.strip_prefix("#/components/schemas/") else {
-                return fail("only local component schema references are supported");
-            };
-            if !identifier(target) { return fail("invalid reference name"); }
+            let target = reference_target(&reference)?;
             return Ok(FieldType {
-                base: format!("Model_{}", target), reference: Some(target.to_string()), arrays,
+                base: format!("Model_{}", target), reference: Some(target), arrays,
             });
         }
         let kind = literal(&field(&value, "type")?)?;
@@ -277,7 +282,64 @@ fn model(name: String, value: &JsonValue<'_>) -> Answer<Model> {
     Ok(Model { name, fields })
 }
 
-fn parse(bytes: &[u8]) -> Answer<Vec<Model>> {
+enum Profile { Models, LiteralGet }
+
+struct LiteralGet {
+    path: String,
+    id: String,
+    target: String,
+}
+
+// There is no URI resolution or parameter substitution in this profile. Use
+// only an origin-relative slash and unescaped, nonempty ASCII segments; this
+// grammar is also sufficient to emit the path literally in a Rattle string.
+fn literal_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_NAME || bytes[0] != b'/' { return false; }
+    if bytes.len() == 1 { return true; }
+    let mut in_segment = false;
+    for byte in &bytes[1..] {
+        let b = *byte;
+        if b == b'/' {
+            if !in_segment { return false; }
+            in_segment = false;
+        } else {
+            let letter = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+            let digit = b >= b'0' && b <= b'9';
+            if !letter && !digit && b != b'_' && b != b'-' { return false; }
+            in_segment = true;
+        }
+    }
+    in_segment
+}
+
+fn literal_get(paths: &JsonValue<'_>) -> Answer<LiteralGet> {
+    let names = object_names(paths, 1)?;
+    if names.len() != 1 || !literal_path(&names[0]) { return fail("expected one literal path"); }
+    let path = names[0].clone();
+    let item = field(paths, &path)?;
+    allowed(&item, &["get"])?;
+    let get = field(&item, "get")?;
+    allowed(&get, &["operationId", "responses"])?;
+    let id = literal(&field(&get, "operationId")?)?;
+    if !identifier(&id) { return fail("invalid operation identifier"); }
+
+    let responses = field(&get, "responses")?;
+    allowed(&responses, &["200"])?;
+    let ok = field(&responses, "200")?;
+    allowed(&ok, &["description", "content"])?;
+    info_text(&field(&ok, "description")?).map_err(|_| "invalid or over-limit response description")?;
+    let content = field(&ok, "content")?;
+    allowed(&content, &["application/json"])?;
+    let media = field(&content, "application/json")?;
+    allowed(&media, &["schema"])?;
+    let schema = field(&media, "schema")?;
+    allowed(&schema, &["$ref"])?;
+    let target = reference_target(&field(&schema, "$ref")?)?;
+    Ok(LiteralGet { path, id, target })
+}
+
+fn parse(bytes: &[u8], profile: Profile) -> Answer<(Vec<Model>, Option<LiteralGet>)> {
     if bytes.len() > MAX_INPUT { return fail("input exceeds limit"); }
     let tree = JsonTree::parse(bytes).map_err(|_| "invalid or over-limit JSON document")?;
     let root = tree.root();
@@ -287,9 +349,11 @@ fn parse(bytes: &[u8]) -> Answer<Vec<Model>> {
     allowed(&info, &["title", "version"])?;
     info_text(&field(&info, "title")?)?;
     info_text(&field(&info, "version")?)?;
-    // This tool generates types only. Do not silently ignore operations.
     let paths = field(&root, "paths")?;
-    object_names(&paths, 0)?;
+    let operation = match profile {
+        Profile::Models => { object_names(&paths, 0)?; None },
+        Profile::LiteralGet => Some(literal_get(&paths)?),
+    };
     let components = field(&root, "components")?;
     allowed(&components, &["schemas"])?;
     let schemas = field(&components, "schemas")?;
@@ -300,7 +364,7 @@ fn parse(bytes: &[u8]) -> Answer<Vec<Model>> {
         let value = field(&schemas, &name)?;
         models.push(model(name, &value)?);
     }
-    Ok(models)
+    Ok((models, operation))
 }
 
 fn model_index(models: &[Model], name: &str) -> Option<usize> {
@@ -371,10 +435,31 @@ fn render_type(field: &Field) -> String {
     if field.required { name } else { format!("Option<{}>", name) }
 }
 
-fn generate(bytes: &[u8]) -> Answer<String> {
-    let models = parse(bytes)?;
+fn append_get(out: &mut String, operation: &LiteralGet) -> Answer<()> {
+    append(out, &format!("pub struct GetRequest_{} {{}}\n\n", operation.id))?;
+    append(out, &format!("impl GetRequest_{} {{\n", operation.id))?;
+    append(out, "    pub const METHOD: &'static str = \"GET\";\n")?;
+    append(out, &format!("    pub const PATH: &'static str = \"{}\";\n}}\n\n", operation.path))?;
+    append(out, &format!("pub struct GetResponse_{} {{\n", operation.id))?;
+    append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.target))?;
+    append(out, &format!("impl GetResponse_{} {{\n", operation.id))?;
+    append(out, "    pub const STATUS: u16 = 200;\n")?;
+    append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n}\n")
+}
+
+fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
+    let (models, operation) = parse(bytes, profile)?;
     validate(&models)?;
-    let mut out = "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; schema types only.\n\n".to_string();
+    if let Some(get) = &operation {
+        if model_index(&models, &get.target).is_none() {
+            return fail("unknown operation response model");
+        }
+    }
+    let mut out = if operation.is_some() {
+        "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal GET contract.\n\n".to_string()
+    } else {
+        "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; schema types only.\n\n".to_string()
+    };
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
         for field in &model.fields {
@@ -382,6 +467,7 @@ fn generate(bytes: &[u8]) -> Answer<String> {
         }
         append(&mut out, "}\n\n")?;
     }
+    if let Some(get) = &operation { append_get(&mut out, get)?; }
     Ok(out)
 }
 
@@ -401,11 +487,21 @@ fn input() -> Option<Vec<u8>> {
 }
 
 fn main() {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let profile = match args.next_bytes() {
+        None => Profile::Models,
+        Some(flag) if flag == b"--literal-get" && args.next_bytes().is_none() => Profile::LiteralGet,
+        _ => {
+            eprintln!("usage: fang_openapi_codegen [--literal-get]");
+            std::process::exit(1);
+        },
+    };
     let Some(bytes) = input() else {
         eprintln!("OpenAPI input unreadable or exceeds the bounded input size");
         std::process::exit(1);
     };
-    match generate(&bytes) {
+    match generate(&bytes, profile) {
         Ok(source) => {
             if io::write_all(1, source.as_bytes()).is_err() {
                 eprintln!("failed to write generated source");
