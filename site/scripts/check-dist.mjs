@@ -1,10 +1,19 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SITE_BASE, routeFor } from './docs-manifest.mjs';
+import { SITE_BASE, routeFor, sidebarHrefs } from './docs-manifest.mjs';
 import { readDocuments } from './documents.mjs';
+import { figureUrl, figures, figuresOf } from './figures.mjs';
 import { rewriteLinks } from './links.mjs';
-import { contentLinkFailures, hasLink, pageFailures, readPage, titleFailures } from './pages.mjs';
+import {
+  contentLinkFailures,
+  figureFailures,
+  hasLink,
+  pageFailures,
+  readPage,
+  sidebarFailures,
+  titleFailures,
+} from './pages.mjs';
 
 const siteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(siteDir, '..');
@@ -20,7 +29,9 @@ for (const { source, id } of staged.values()) {
   else failures.push(`Missing rendered route for ${source}: ${path.relative(distDir, file)}`);
 }
 
-// The sidebar is part of the rendered pages, so its routes and anchors are checked here too.
+// The sidebar is part of the rendered pages, so pageFailures checks its routes and anchors.
+// The comparison with the manifest finds an entry that is missing. The splash page has no sidebar.
+const sidebar = sidebarHrefs({ benchmarksStaged: staged.has('docs/benchmarks.md') });
 for (const document of staged.values()) {
   const { source, body } = document;
   const route = routeFor(document.id);
@@ -30,15 +41,31 @@ for (const document of staged.values()) {
   const pageProblems = [
     ...titleFailures(page, document),
     ...pageFailures(route, pages),
+    ...sidebarFailures(page, document.splash ? [] : sidebar),
+    ...figureFailures(page, figuresOf(document.id).map(figureUrl)),
     ...contentLinkFailures(route, page, links),
   ];
   failures.push(...pageProblems.map((problem) => `${source}: ${problem}`));
 }
 
+for (const name of figures.keys()) {
+  const file = path.join(distDir, 'figures', `${name}.svg`);
+  const svg = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  if (!svg.startsWith('<svg ') || !svg.includes('<title>') || /NaN|Infinity|undefined/.test(svg)) {
+    failures.push(`Missing or invalid diagram: ${figureUrl(name)}`);
+  }
+}
+
+if (pages.get(routeFor('benchmarks'))?.wideTables === 0) {
+  failures.push('Benchmark tables are missing their scrollable regions');
+}
+
 const landing = pages.get(routeFor('index'));
 if (landing) {
-  if (!hasLink(landing, 'main', routeFor('getting-started'))) {
-    failures.push('Landing page is missing its getting started action');
+  for (const id of ['getting-started', 'docs/index']) {
+    if (!hasLink(landing, 'main', routeFor(id))) {
+      failures.push(`Landing page is missing its ${routeFor(id)} action`);
+    }
   }
   if (!hasLink(landing, 'content', routeFor('roadmap'))) {
     failures.push('Landing page is missing its roadmap link');
@@ -52,5 +79,5 @@ if (failures.length > 0) {
   console.error(failures.map((failure) => `FAIL: ${failure}`).join('\n'));
   process.exitCode = 1;
 } else {
-  console.log(`Verified ${pages.size} rendered documents: titles, ids, site links and asset base paths. Found the Pagefind bundle.`);
+  console.log(`Verified ${pages.size} rendered documents: titles, ids, navigation, site links, figures and asset base paths. Found the Pagefind bundle.`);
 }

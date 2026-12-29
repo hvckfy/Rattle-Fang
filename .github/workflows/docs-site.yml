@@ -42,12 +42,20 @@ jobs:
       - name: Install locked site dependencies
         run: npm ci --no-audit --no-fund
         working-directory: site
-      - name: Check link, anchor and page fixtures
+      - name: Check link, page and figure fixtures
         run: npm test
         working-directory: site
       - name: Build and verify the site
         run: npm run build
         working-directory: site
+      - name: Save generated figures for review
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: docs-figures
+          path: site/dist/figures/*.svg
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload Pages artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4

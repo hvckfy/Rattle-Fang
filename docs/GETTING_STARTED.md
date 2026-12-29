@@ -1,12 +1,14 @@
 # Serve a health endpoint
 
-Start with the [README application](../README.md#quick-start). Its `get` handler returns UTF-8 text with a trailing newline; `run()` listens on IPv4 loopback port 8080 until the process exits or the server loop fails. The application serves connections one at a time. An idle persistent client can occupy the server until its idle timeout. For bounded concurrent serving and cooperative shutdown, use `app.run_concurrent_on(address, &stop, limits)`. To change limits, timeouts or the number of requests per connection, call `app.configure(config)` and `app.set_requests_per_connection(count)` first. For a free port or a stop flag with serial serving, use `app.bind(address)?`: it returns the bound application with `local_addr()`, `run(&stop)` and `run_concurrent(&stop, limits)`. The [configuration example](../tests/consumer/app_config_example.rt) shows all of them.
+Register `GET /healthz` and return `ready` with a trailing newline. The [README example](../README.md#quick-start) listens on `127.0.0.1:8080` and serves one connection at a time.
 
-For a bounded opt-in deferred response in the fixed concurrent server, see [owned HTTP continuations](ASYNC_HANDLERS.md). The timer or owned readable-socket wait releases its worker; the continuation must execute synchronously when resumed and cannot be arbitrarily preempted. The serial quickstart, adaptive serving and buffered HTTPS use their existing synchronous contracts.
+1. Choose a [dependency source](#installation).
+2. Register the [serial handler](#serial-startup) or use a [fixed worker pool](#fixed-concurrent-startup).
+3. [Run the consumer test](#run-the-consumer-test) or [test a route without a socket](#test-a-route-without-a-socket).
 
 ## Serial vs. concurrent App startup
 
-Choose serial serving for a simple application or when only one connection should be processed at a time. Choose fixed concurrent serving when multiple requests can run independently. Both use the same compiled router and configured HTTP limits.
+Both modes use the same compiled router and HTTP limits. Choose serial serving for one connection at a time. Choose fixed workers when requests can run independently or the application needs bounded concurrency.
 
 ### Serial startup
 
@@ -25,7 +27,13 @@ fn main() -> io::Result<()> {
 }
 ```
 
-`app.run()` consumes the application, binds IPv4 loopback port 8080, and serves one connection at a time on the calling thread. An idle persistent connection can occupy the server until its idle timeout. To use a custom address and a cooperative stop flag, bind the App first using `app.bind(address)?` and call the bound application's `run(&stop)`. For lower-level serial serving, bind a `Server` and pass the compiled `app.into_router()?` to `run_with_router`, as described in the [server reference](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed).
+<!-- figure: health -->
+
+`app.run()` consumes the application and blocks until the process exits or the server loop fails. An idle persistent client can occupy the serial server until its idle timeout.
+
+- **Change limits** with `app.configure(config)` and `app.set_requests_per_connection(count)` before starting the server.
+- **Choose a port** with `app.bind(address)?`. Use `local_addr()` to read the bound address, then `run(&stop)` or `run_concurrent(&stop, limits)`. See the [configuration example](../tests/consumer/app_config_example.rt).
+- **Use a lower-level server** by passing `app.into_router()?` to `run_with_router` on a bound `Server`. See the [server reference](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed).
 
 ### Fixed concurrent startup
 
@@ -64,6 +72,8 @@ The call consumes the App and blocks until serving ends. It accepts:
 - `drain_timeout`: the duration from zero through 24 hours used to set a monotonic cutoff when admission stops. First requests on admitted connections and already-arrived follow-ups may start strictly before the cutoff; zero prevents any waiting request from starting after the drain transition. The listener closes during the stop transition. This is not a deadline for active exchanges or for the call to return: active requests retain their I/O deadlines, synchronous callbacks must return, and workers are joined before return.
 
 See [bounded concurrent serving](DESIGN.md#bounded-concurrent-server) for admission, deadlines, resource limits and drain semantics, and the [SIGTERM recipe](#stop-a-concurrent-application-with-sigterm) for an executable process-level shutdown example.
+
+For a deferred response in the fixed worker pool, see [owned HTTP continuations](ASYNC_HANDLERS.md). A timer or owned readable-socket wait releases its worker. On resumption, the continuation runs synchronously without arbitrary preemption. Serial, adaptive and HTTPS serving retain their synchronous contracts.
 
 ## Installation
 
@@ -266,7 +276,7 @@ The [root stream tests](../src/stream_tests.rt) and [non-reading-peer test](../s
 
 ## Run behind a reverse proxy
 
-A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. That is distinct from the separate [buffered HTTPS pilot](../packages/fang-https-openssl/README.md), which supports one HTTP/1 exchange by default or opt-in 2–100 sequential exchanges per TLS connection, not native HTTP/2 or WSS. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
+A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. That is distinct from the separate [HTTPS server](../packages/fang-https-openssl/README.md), which supports reader routes, chunked responses and SSE over HTTP/1.1. It serves one exchange by default or up to 100 with explicit reuse. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
 
 - **Connections:** Each idle upstream connection holds one connection slot and one file descriptor of a concurrent server, but no worker; it occupies a serial server. Keep the total `keepalive` count of all nginx worker processes well below `workers + queue_capacity`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
 - **Server-sent events:** With buffering on, nginx can hold small events until more data arrives or the stream ends. Set `proxy_buffering off`, or add `X-Accel-Buffering: no` to the response with `add_header`.

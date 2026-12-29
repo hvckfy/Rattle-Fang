@@ -3,8 +3,17 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { DOCS, SITE_BASE, routeFor } from './docs-manifest.mjs';
-import { contentLinkFailures, hasLink, pageFailures, readPage, titleFailures } from './pages.mjs';
+import { DOCS, REPO_URL, SITE_BASE, routeFor, sidebarHrefs } from './docs-manifest.mjs';
+import { figureUrl, figuresOf } from './figures.mjs';
+import {
+  contentLinkFailures,
+  figureFailures,
+  hasLink,
+  pageFailures,
+  readPage,
+  sidebarFailures,
+  titleFailures,
+} from './pages.mjs';
 
 const home = routeFor('index');
 const guide = routeFor('getting-started');
@@ -56,6 +65,44 @@ test('site links must lead to a rendered page and assets must use the base path'
   ]);
   assert.deepEqual(failuresOf(document('<img src="/fang.svg">')), [
     'asset outside the site base: /fang.svg',
+  ]);
+});
+
+test('the sidebar must have every configured link, in order', () => {
+  const hrefs = sidebarHrefs({ benchmarksStaged: true });
+  assert.ok(hrefs.includes(`${guide}#installation`));
+  assert.ok(hrefs.includes(`${REPO_URL}/tree/master/tests/consumer`));
+  const failures = (targets) => {
+    const items = targets.map((href) => `<li><a href="${href}">Page</a></li>`).join('');
+    const links = `<ul class="top-level">${items}</ul><a href="${REPO_URL}">GitHub</a>`;
+    return sidebarFailures(readPage(document('', links)), hrefs);
+  };
+  assert.deepEqual(failures(hrefs), []);
+  for (const index of [0, 5, hrefs.length - 1]) {
+    assert.equal(failures(hrefs.toSpliced(index, 1)).length, 1, hrefs[index]);
+  }
+  assert.equal(failures(hrefs.toReversed()).length, 1);
+});
+
+test('a page must have exactly its own figures, each with a full-size link', () => {
+  const [name] = figuresOf('getting-started');
+  const url = figureUrl(name);
+  const figure = (image, link) =>
+    `<div class="sl-markdown-content"><figure class="fang-figure"><img src="${image}">` +
+    `<a href="${link}">Open</a></figure></div>`;
+  const failures = (main) => figureFailures(readPage(document(main)), [url]);
+  assert.deepEqual(failures(figure(url, url)), []);
+  assert.deepEqual(failuresOf(document(figure(url, url))), []);
+  assert.deepEqual(contentLinkFailures(home, readPage(document(figure(url, url))), []), []);
+
+  const other = figureUrl('unknown');
+  assert.equal(failures('').length, 2);
+  assert.equal(failures(figure(url, other)).length, 1);
+  assert.equal(failures(figure(other, url)).length, 1);
+  assert.equal(failures(figure(url, url).repeat(2)).length, 2);
+  // Outside a figure, a link to the image is an ordinary site link without a page.
+  assert.deepEqual(failuresOf(document(`<a href="${url}">Open</a>`)), [
+    `no rendered page for link: ${url}`,
   ]);
 });
 

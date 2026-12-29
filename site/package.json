@@ -9,7 +9,7 @@
     "dev": "node scripts/stage-docs.mjs && astro dev",
     "build": "node scripts/stage-docs.mjs && astro build && node scripts/check-dist.mjs",
     "preview": "astro preview",
-    "test": "node --test scripts/test-links.mjs scripts/test-pages.mjs"
+    "test": "node --test scripts/test-links.mjs scripts/test-pages.mjs scripts/figures.test.mjs"
   },
   "dependencies": {
     "@astrojs/starlight": "0.43.3",

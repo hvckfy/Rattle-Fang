@@ -1,15 +1,16 @@
-// Checks links.mjs against the fixtures that it shares with scripts/check-docs.py.
+// Checks links.mjs against the fixtures that it shares with scripts/check-docs.py, and
+// the table wrappers.
 
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { createSatteriMarkdownProcessor } from '@astrojs/markdown-satteri';
-import { markdownToHtml } from 'satteri';
 import { PAGE_TITLE_ID, readDocument } from './documents.mjs';
 import { rewriteLinks } from './links.mjs';
 import { readPage, titleFailures } from './pages.mjs';
+import { createSatteriMarkdownProcessor, markdownToHtml } from './renderer.mjs';
+import { wrapTables } from './tables.mjs';
 
 const fixtures = JSON.parse(
   readFileSync(new URL('../../scripts/doc-link-fixtures.json', import.meta.url), 'utf8'),
@@ -84,4 +85,19 @@ test('images use the raw source and may be inside a link', () => {
 
 test('rattle fences use the Rust grammar', () => {
   assert.equal(stage('```rattle\nlet rattle = 1;\n```').body, '```rust\nlet rattle = 1;\n```');
+});
+
+test('only top-level tables get a wrapper, which keeps their links', () => {
+  const table = (columns) =>
+    `| ${'[Größe](Guide.md) | '.repeat(columns)}\n|${' --- |'.repeat(columns)}\n| ${'1 | '.repeat(columns)}`;
+  const { body, links } = stage(`Größe:\n\n${table(3)}\n\n${table(4)}\n\nEnd.`);
+  const wrapped = wrapTables(body);
+  assert.equal(wrapped.match(/<div class="table-region compact">/g).length, 1);
+  const page = readPage(markdownToHtml(wrapped).html);
+  assert.equal(page.wideTables, 1);
+  assert.deepEqual(page.links.map(({ href }) => href), links);
+
+  for (const text of [`- Item\n\n  ${table(4).replaceAll('\n', '\n  ')}`, `\`\`\`md\n${table(4)}\n\`\`\``]) {
+    assert.equal(wrapTables(text), text);
+  }
 });

@@ -7,9 +7,9 @@
 
 import { statSync } from 'node:fs';
 import path from 'node:path';
-import { markdownToMdast } from 'satteri';
 import { RAW_REPO_URL, REPO_BRANCH, REPO_URL, routeFor } from './docs-manifest.mjs';
 import { PAGE_TITLE_ID } from './documents.mjs';
+import { markdownToMdast } from './renderer.mjs';
 
 const EXTERNAL_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const HTML_LINK_RE = /<(?:a|img)\b[^>]*\b(?:href|src)\s*=/i;

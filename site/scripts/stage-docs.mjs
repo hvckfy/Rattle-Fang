@@ -12,6 +12,8 @@
 //   repository files map to GitHub source URLs on the default branch, and
 //   relative images map to raw.githubusercontent.com; a link that links.mjs cannot
 //   resolve stops the build
+// - replaces figure markers with the diagrams of figures.mjs and gives every table a
+//   scrollable wrapper
 // - generates frontmatter: title, description, canonical edit URL, and a splash
 //   hero derived from the README intro for the landing page
 // - injects a stable anchor for the FANG-027 roadmap task item (a list item, not
@@ -32,11 +34,14 @@ import {
   routeFor,
 } from './docs-manifest.mjs';
 import { readDocuments } from './documents.mjs';
+import { stageFigures } from './figures.mjs';
 import { rewriteLinks } from './links.mjs';
+import { wrapTables } from './tables.mjs';
 
 const siteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(siteDir, '..');
 const outDir = path.join(siteDir, 'src', 'content', 'docs');
+const figureDir = path.join(siteDir, 'public', 'figures');
 
 function toPlainText(markdown) {
   return markdown
@@ -107,6 +112,9 @@ function frontmatterFor(doc, title, description, tagline) {
       `      link: ${JSON.stringify(routeFor('getting-started'))}`,
       '      icon: right-arrow',
       '      variant: primary',
+      '    - text: Browse docs',
+      `      link: ${JSON.stringify(routeFor('docs/index'))}`,
+      '      variant: secondary',
       `    - text: ${JSON.stringify('View on GitHub')}`,
       `      link: ${JSON.stringify(REPO_URL)}`,
       '      icon: external',
@@ -120,12 +128,16 @@ function frontmatterFor(doc, title, description, tagline) {
 async function main() {
   const staged = readDocuments(repoRoot);
 
-  // The output directory is fully generated; wipe it so removed sources never linger.
+  // The output directories are fully generated; wipe them so removed sources never linger.
+  await rm(figureDir, { recursive: true, force: true });
   await rm(outDir, { recursive: true, force: true });
 
   for (const doc of staged.values()) {
     const source = doc.id === 'roadmap' ? injectRoadmapAnchor(doc.body) : doc.body;
-    const { body } = rewriteLinks(source, doc.source, { repoRoot, staged });
+    const { body: linked } = rewriteLinks(source, doc.source, { repoRoot, staged });
+    // Figures add HTML links, which rewriteLinks refuses in canonical text, and read the
+    // plain tables below their markers. So they come after the links and before the wrappers.
+    const body = wrapTables(await stageFigures(doc.id, linked, figureDir));
 
     const paragraph = firstParagraphText(body);
     const description = paragraph ? clamp(paragraph, 200) : undefined;
