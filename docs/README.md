@@ -64,6 +64,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions and explicit synchronous storage limits; conditional foreign contracts. |
 | [SQL query builder](../packages/fang-sql/README.md) | Immutable parameterized CRUD and optional PostgreSQL adapter; driver and core remain independent. |
 | [PostgreSQL migration tool](../tools/fang-migrate/README.md) | Standalone bounded additive manifest, read-only plan, explicit locked transaction apply and SHA-256 history checks. |
+| [SHA-384 integrity adapter](../packages/fang-sha384/README.md) | Bounded optional unkeyed digest for migration source bytes, exact 48-byte output, existing shared OpenSSL backend; hosted verification pending. |
 | [SQLx PostgreSQL profile](../packages/fang-sqlx-profile/README.md) | Independent pure metadata checks for SQLx 0.9.1 migrations; no database connection or SQL execution. |
 | [SQLx PostgreSQL adapter](../packages/fang-sqlx-postgres/README.md) | Separate read-only strict ledger preflight and explicitly authorized reviewed transactional apply; actual digest, held session lock, distinct acknowledged/unknown commit and timing outcomes; no startup apply. |
 
@@ -78,7 +79,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |
 | [RabbitMQ](../packages/fang-rabbitmq/README.md) and [TLS](../packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, confirms and mandatory returns, manual acknowledgements, explicit recovery; optional authenticated TLS. |
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts, HTTP/1 persistence and streaming over TLS. |
-| [Shared OpenSSL backend](../packages/fang-openssl-backend/README.md) | Optional native provider that the secure packages select: private OpenSSL 3.5.10 by default or explicit system compatibility; not a dependency of core. |
+| [Shared OpenSSL backend](../packages/fang-openssl-backend/README.md) | Optional native provider that secure and integrity packages select: private OpenSSL 3.5.10 by default or explicit system compatibility; not a dependency of core. |
 
 ### Manage identity and sessions
 
