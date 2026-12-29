@@ -312,6 +312,26 @@ export const figures = new Map([
   }],
 ]);
 
+/** Base-prefixed site URL of a generated figure. */
+export function figureUrl(name) {
+  return `${SITE_BASE}/figures/${name}.svg`;
+}
+
+/** Names of the figures that a page must show. */
+export function figuresOf(page) {
+  return [...figures].filter(([, figure]) => figure.page === page).map(([name]) => name);
+}
+
+/** Check the generated diagrams of the given pages. `readDiagram` returns '' for a missing file. */
+export function diagramFailures(pages, readDiagram) {
+  const isValid = (svg) =>
+    svg.startsWith('<svg ') && svg.includes('<title>') && !/NaN|Infinity|undefined/.test(svg);
+  return pages
+    .flatMap(figuresOf)
+    .filter((name) => !isValid(readDiagram(name)))
+    .map((name) => `Missing or invalid diagram: ${figureUrl(name)}`);
+}
+
 export async function stageFigures(page, body, directory) {
   const seen = new Set();
   const source = body;
@@ -323,7 +343,7 @@ export async function stageFigures(page, body, directory) {
     const { width, height, svg } = figure.render(source.slice(match.index + marker.length));
     await mkdir(directory, { recursive: true });
     await writeFile(path.join(directory, `${name}.svg`), svg);
-    const url = `${SITE_BASE}/figures/${name}.svg`;
+    const url = figureUrl(name);
     const html = [
       `<figure class="fang-figure" style="--figure-min:${Math.round(width * 0.9)}px">`,
       '<div class="figure-scroll" tabindex="0" role="region" aria-label="Scrollable figure">',
@@ -334,8 +354,8 @@ export async function stageFigures(page, body, directory) {
     ].join('');
     body = body.replace(marker, html);
   }
-  for (const [name, figure] of figures) {
-    if (figure.page === page && !seen.has(name)) throw new Error(`Missing figure: ${name} in ${page}`);
+  for (const name of figuresOf(page)) {
+    if (!seen.has(name)) throw new Error(`Missing figure: ${name} in ${page}`);
   }
   return body;
 }

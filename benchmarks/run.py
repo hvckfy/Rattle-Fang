@@ -829,6 +829,42 @@ def summary(report):
             )
     else:
         lines += ["", "The matrix did not complete; do not treat these rows as a comparison."]
+    if report["status"] == "passed" and report["matrix"] == "routine":
+        # Export only already-observed ordinary resource counters, not process identity.
+        processor = report["metadata"].get("cpu_model")
+        if not isinstance(processor, str) or not re.fullmatch(r"[A-Za-z0-9 ()@+_.:/-]{1,160}", processor):
+            processor = "unavailable"
+        affinity = report["metadata"].get("cpu_affinity")
+        cpu_ids = (", ".join(map(str, affinity))
+                   if isinstance(affinity, list) and affinity and
+                   all(type(cpu) is int and cpu >= 0 for cpu in affinity) else "unavailable")
+        lines += [
+            "", "### Ordinary numeric resource counters", "",
+            f"Processor: {processor} · CPU affinity: {cpu_ids}", "",
+            "| Payload | Mode | Clients | Rep | Server | CPU ticks | Tick Hz | Server CPU µs/req | Peak RSS bytes |",
+            "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+        ]
+        for row in report["samples"]:
+            measurement = row["measurement"] or {}
+            window = measurement.get("server_cpu_window") or {}
+            ticks, hz, requests = (window.get("delta_ticks"), window.get("ticks_per_second"),
+                                  measurement.get("successes"))
+            cpu_per_request = None
+            if (row["server_cpu_percent"]["status"] == "measured" and
+                type(ticks) is int and ticks > 0 and type(hz) is int and hz > 0 and
+                type(requests) is int and requests > 0):
+                cpu_per_request = 1e6 * ticks / hz / requests
+            else:
+                ticks = hz = None
+            rss = row["server_peak_rss_bytes"]["value"]
+            if type(rss) is not int or rss <= 0:
+                rss = None
+            lines.append(
+                f"| {row['workload']} | {row['mode']} | {row['clients']} | {row['repetition']} | {row['framework']} | "
+                f"{ticks if ticks is not None else 'n/a'} | {hz if hz is not None else 'n/a'} | "
+                f"{'n/a' if cpu_per_request is None else f'{cpu_per_request:.6f}'} | "
+                f"{rss if rss is not None else 'n/a'} |"
+            )
     lines += ["", "See `results.json` and the per-sample logs for metadata, raw latency, and unavailable metric reasons."]
     return "\n".join(lines) + "\n"
 

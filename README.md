@@ -8,7 +8,13 @@ These docs follow `master`. For `v0.2.0`, download the source archive and SHA-25
 
 ## Quick start
 
-To depend on published `v0.1.0`, use `bazel_dep(name = "fang", version = "0.1.0")` with the [community registry configuration](docs/GETTING_STARTED.md#installation). The entry points to the immutable source archive; the pinned Rattle module and prebuilt compiler still require the [documented toolchain override](docs/STATUS.md#rattle-baseline). For current development, use a Fang checkout through Bazel's `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). That checkout-based build, not a registry-resolved build, is the verified CI path.
+Choose one [installation channel](docs/GETTING_STARTED.md#installation):
+
+- **Source archive `v0.2.0`**, the latest release: extract the archive and use Bazel's `local_path_override`.
+- **Community registry `0.1.0`**, an older version: use `bazel_dep(name = "fang", version = "0.1.0")` with the unofficial registry.
+- **Checkout of `master`**, unreleased development: use `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). Fang CI verifies this arrangement, not a registry-resolved build.
+
+Every channel needs the pinned Rattle module and prebuilt compiler from the [toolchain override](docs/STATUS.md#rattle-baseline).
 
 The [App example](tests/consumer/app_example.rt) registers `GET /healthz` and serves it on `127.0.0.1:8080`:
 
@@ -119,7 +125,7 @@ The independent experimental modules below are available from the default-branch
 | [Opaque token primitives](packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and separate keyed CLI/API-token digests; no store, historical migration, session policy or authorization. |
 | [Session lifecycle policy](packages/fang-session/README.md) | Optional pure explicit cap, expiry, revocation/credential-epoch and nonwrapping issuance planning candidate; exact hosted verification required. No store, token, identity or authorization. |
 | [Password profile](packages/fang-password/README.md) | Optional fixed Argon2id PHC profile with bounded synchronous gate and dedicated CPU-worker owner; optional prepared credential admission; consuming coordinator wait candidate requires fresh hosted verification; no login/session or HTTP completion integration. |
-| [Shared OpenSSL backend](packages/fang-openssl-backend/README.md) | Optional native provider used only by the secure packages: source-pinned private 3.5.10 by default, explicit system compatibility; one build selection per supported process. Ordinary TLS stays classical. |
+| [Shared OpenSSL backend](packages/fang-openssl-backend/README.md) | Optional native provider used by opt-in secure and integrity packages: source-pinned private 3.5.10 by default, explicit system compatibility; one build selection per supported process. Ordinary TLS stays classical. |
 
 ### Codecs and RPC
 
@@ -139,6 +145,7 @@ The independent experimental modules below are available from the default-branch
 | [Profiler](tools/fang-prof/README.md) | Independent Linux process measurements, application-stage counters and an isolated bounded HTTP/1 timeline. |
 | [SQL query builder](packages/fang-sql/README.md) | Bounded parameterized CRUD, optional PostgreSQL session adapter; no dependency in Fang core. |
 | [PostgreSQL migration tool](tools/fang-migrate/README.md) | Explicit snapshot plan or locked, transactional apply of bounded additive DDL. No application startup migration or arbitrary SQL. |
+| [SHA-384 integrity adapter](packages/fang-sha384/README.md) | Optional bounded unkeyed digest for reviewed migration source bytes; existing OpenSSL provider, no core or default SQLite dependency. Source candidate awaiting hosted verification. |
 | [SQLx PostgreSQL migration profile](packages/fang-sqlx-profile/README.md) | Bounded SQLx advisory lock ID, digest/manifest/span admission and exact clean ledger-prefix metadata checks; caller-supplied digest provider, no database execution or startup apply. |
 | [SQLx PostgreSQL backend preflight](packages/fang-sqlx-postgres/README.md) | Explicitly owned read-only PostgreSQL session, native digest and strict existing-ledger checks under nonblocking held SQLx lock; no SQL execution or initialization. |
 | [Explicit SQLx PostgreSQL apply](packages/fang-sqlx-postgres/README.md#explicit-trusted-transactional-apply) | Separate caller-reviewed immutable DDL, required historical-schema admission, one transaction per file and strict command acknowledgement with no automatic migration or replay. |
