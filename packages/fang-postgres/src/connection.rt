@@ -76,6 +76,10 @@ fn io_error(error: io::Error) -> Error {
 pub trait Transport {
     /// Cumulative calls into the TLS reader, including startup. Zero for plaintext.
     fn tls_reads(&self) -> u64 { 0 }
+    /// Copy bytes that have already been received to the start of `buffer`,
+    /// without waiting, and return their number. The default returns 0, for a
+    /// transport that keeps no bytes of its own.
+    fn read_buffered(&mut self, _buffer: &mut [u8]) -> usize { 0 }
     fn read_with_timeout(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize>;
     fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize>;
 }
@@ -112,6 +116,10 @@ impl Authenticator for Trust {
     }
 }
 
+// Received rows need no clock reading, so a check after every few rows bounds
+// the callbacks that can still run once the deadline has passed.
+const ROWS_PER_DEADLINE_CHECK: usize = 16;
+
 /// A single deadline covers all partial reads/writes; a peer cannot extend it
 /// indefinitely by delivering one byte before each socket timeout.
 pub(crate) struct Deadline {
@@ -137,8 +145,13 @@ impl Deadline {
         Ok(Self { start: self.start, timeout: self.timeout.min(spent + limit) })
     }
 
+    // The standard library reads the clock with a system call. Received bytes
+    // need none: a read that can wait checks the deadline, and so does every
+    // operation after a few rows and before it reports success.
     fn read<T: Transport>(&self, stream: &mut T, buffer: &mut [u8]) -> Result<(), Error> {
-        let mut offset = 0;
+        let mut offset = stream.read_buffered(buffer);
+        if offset > buffer.len() { return Err(Error::Protocol); }
+        if offset == buffer.len() { return Ok(()); }
         while offset < buffer.len() {
             match stream.read_with_timeout(&mut buffer[offset..], self.remaining()?) {
                 Ok(n) => offset = accounting::advance(buffer.len(), offset, n)?,
@@ -820,6 +833,7 @@ fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
                         accounting::admit_row(rows)?;
                         rows += 1;
                         row(&body, &mut result)?;
+                        if rows % ROWS_PER_DEADLINE_CHECK == 0 { deadline.remaining()?; }
                     }
                     b'C' => {
                         let command = wire::command(&body)?;
@@ -939,6 +953,102 @@ impl Transport for DummyTransport {
         self.output.extend_from_slice(bytes);
         Ok(bytes.len())
     }
+}
+
+#[cfg(test)]
+struct BufferedTransport {
+    input: Vec<u8>,
+    pos: usize,
+    received: usize,
+    timed_reads: usize,
+    excess: usize,
+}
+
+#[cfg(test)]
+impl BufferedTransport {
+    fn session(values: &[u8], excess: usize) -> Session<Self> {
+        let stream = Self { input: response(values), pos: 0, received: 0, timed_reads: 0, excess };
+        Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream),
+            status: TransactionStatus::Idle, timeout: Duration::from_secs(5) }
+    }
+}
+
+// The first timed read receives the complete input.
+#[cfg(test)]
+impl Transport for BufferedTransport {
+    fn read_buffered(&mut self, buffer: &mut [u8]) -> usize {
+        let n = buffer.len().min(self.received - self.pos);
+        buffer[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+        self.pos += n;
+        if n > 0 { n + self.excess } else { 0 }
+    }
+    fn read_with_timeout(&mut self, buffer: &mut [u8], _: Duration) -> io::Result<usize> {
+        self.timed_reads += 1;
+        self.received = self.input.len();
+        let n = buffer.len().min(self.received - self.pos);
+        buffer[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+    fn write_with_timeout(&mut self, bytes: &[u8], _: Duration) -> io::Result<usize> { Ok(bytes.len()) }
+}
+
+#[cfg(test)]
+fn response(values: &[u8]) -> Vec<u8> {
+    let mut out = b"1\0\0\0\x042\0\0\0\x04".to_vec();
+    out.extend_from_slice(b"T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x01");
+    for value in values {
+        out.extend_from_slice(b"D\0\0\0\x0e\0\x01\0\0\0\x04\0\0\0");
+        out.push(*value);
+    }
+    let tag = format!("SELECT {}\0", values.len());
+    out.extend_from_slice(b"C\0\0\0");
+    out.push(4 + tag.len() as u8);
+    out.extend_from_slice(tag.as_bytes());
+    out.extend_from_slice(b"Z\0\0\0\x05I");
+    out
+}
+
+#[test]
+fn received_bytes_need_no_timed_read() {
+    let mut session = BufferedTransport::session(&[7, 8], 0);
+    let answer = session.query("SELECT n FROM t", &[]).unwrap();
+    assert_eq!(answer.rows, vec![vec![crate::Field::I32(7)], vec![crate::Field::I32(8)]]);
+    let stream = session.stream.take().unwrap();
+    assert_eq!(stream.timed_reads, 1);
+    assert_eq!(stream.pos, stream.input.len());
+}
+
+#[test]
+fn received_bytes_cannot_outlive_the_deadline() {
+    let mut session = BufferedTransport::session(&[7], 0);
+    let result = session.query_each("SELECT n FROM t", &[], Duration::from_millis(200), |_, _| {
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Timeout));
+    assert!(session.stream.is_none());
+}
+
+#[test]
+fn callbacks_stop_soon_after_the_deadline() {
+    let mut session = BufferedTransport::session(&[7; 3 * ROWS_PER_DEADLINE_CHECK], 0);
+    let mut rows = 0;
+    let result = session.query_each("SELECT n FROM t", &[], Duration::from_millis(200), |_, _| {
+        rows += 1;
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Timeout));
+    assert_eq!(rows, ROWS_PER_DEADLINE_CHECK);
+    assert!(session.stream.is_none());
+}
+
+#[test]
+fn an_excessive_buffered_count_closes_the_session() {
+    let mut session = BufferedTransport::session(&[7, 8], 1);
+    assert_eq!(session.query("SELECT n FROM t", &[]).err(), Some(Error::Protocol));
+    assert!(session.stream.is_none());
 }
 
 #[cfg(test)]
