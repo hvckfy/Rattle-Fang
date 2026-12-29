@@ -1,6 +1,6 @@
 # Fang documentation
 
-Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). To compare servers under load, read the [benchmark results](benchmarks.md).
+Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). To compare servers under load, read the [benchmark results](benchmarks.md), starting with the [comparison with Axum](benchmarks.md#comparison-with-axum-on-a-separate-machine).
 
 The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The [v0.2.0 source release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0) and the [v0.1.0 community registry example](GETTING_STARTED.md#installation) cover different versions.
 
@@ -23,6 +23,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
+| [Built with Fang](BUILT_WITH_FANG.md) | Matched application workloads for RattleForge and Fang-Atuin, with exact inputs and measurement limits. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
 | [Sync operations](../benchmarks/sync/README.md) | Compare JSON writers, HTTP completion bodies and four PostgreSQL operations. |
 | [JSON codec diagnostics](../benchmarks/json-codec/README.md) | Matched default codec and candidate-only large buffered HTTP/1 profiles; exact hosted evidence pending. |
@@ -56,7 +57,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
-| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed query, strict command/count acknowledgement and pool; optional TLS and SCRAM. |
+| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed queries, [audited write leases](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes), exchange timing and optional TLS with SCRAM. |
 | [MySQL / MariaDB](../packages/fang-mysql/README.md) | Experimental native prepared statements, typed values, transactions and bounded pool over mandatory verified TLS. |
 | [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions and explicit synchronous storage limits; conditional foreign contracts. |
 | [SQL query builder](../packages/fang-sql/README.md) | Immutable parameterized CRUD and optional PostgreSQL adapter; driver and core remain independent. |
@@ -69,6 +70,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | --- | --- |
 | [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool and cooperative cancellation; separate HTTPS/HTTP/2 work remains open. |
 | [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoint registration, circuit and bulkhead admission, deadlines, retry budget and health metrics. |
+| [Application job queue](../packages/fang-workers/README.md) | Owned bounded FIFO admission, logical queued-cost accounting, ownership-preserving refusal and closing/draining; separate single-owner running-accounting candidate. |
 | [Static endpoint selection](../packages/fang-discovery/README.md) | Optional numerical endpoint validation, bounded unique static membership and Ready-only round robin; no DNS, identity verification or network operation. Candidate pending exact hosted checks. |
 | [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |
 | [RabbitMQ](../packages/fang-rabbitmq/README.md) and [TLS](../packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, confirms and mandatory returns, manual acknowledgements, explicit recovery; optional authenticated TLS. |

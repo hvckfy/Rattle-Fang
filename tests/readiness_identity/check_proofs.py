@@ -240,6 +240,8 @@ NATIVE_NAMES = (
     "fang::mime::documented_extensions_ignore_ascii_case",
     "fang::mime::only_the_last_extension_is_considered",
     "fang::mime::unmatched_names_use_the_binary_fallback",
+    "fang::only_a_followup_that_waits_spends_its_read_budget",
+    "fang::only_a_response_that_waits_spends_its_write_budget",
     "fang::only_a_silent_client_that_announced_its_last_request_is_closed_at_once",
     "fang::pool::a_close_that_comes_with_a_request_frees_the_slot",
     "fang::pool::a_drain_waits_for_a_connection_that_returns_to_its_slot",

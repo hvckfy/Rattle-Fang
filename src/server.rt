@@ -581,7 +581,7 @@ fn idle_admission_rechecks_accept_and_stop() {
         let config = ServerConfig::default();
         let stop = AtomicBool::new(false);
         let pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
-        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
         let mut second = Some(second);
         let mut accepts = 0;
         let mut polls = 0;
@@ -635,7 +635,7 @@ fn accept_reports_invalid_descriptor_after_poll_hint() {
     }, || poll_hint(1), &pool, &stop, Duration::from_secs(60));
     assert_eq!(accepts, 2);
     assert_eq!(result.unwrap_err().raw_os_error(), Some(EBADF));
-    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
     assert_unanswered(&mut client);
 }
 

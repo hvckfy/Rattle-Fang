@@ -83,6 +83,13 @@ impl<'a> Wire<'a> {
     }
 }
 
+// A refill already checks the total budget. A fresh read which starts with
+// buffered input instead needs one admission observation before consuming it.
+fn check_buffered_read_admission<F: Fn() -> Result<Duration, BodyError>>(buffered: bool, check: F)
+    -> Result<(), BodyError> {
+    if buffered { check().map(|_| ()) } else { Ok(()) }
+}
+
 // A caller-owned transport can report valid progress just as the total body
 // budget expires. Sample that same budget after a successful external read,
 // before either caller publishes the count or consumes the refilled input.
@@ -97,7 +104,7 @@ fn read_with_completion_budget<F: Fn() -> Option<Duration>>(stream: &mut StreamT
 }
 
 enum Source<'a> {
-    /// The rest of a body that is already complete.
+    /// The unread part of a body already received in memory.
     Memory(&'a [u8]),
     /// The bytes that are still missing.
     Length(Wire<'a>, usize),
@@ -159,6 +166,7 @@ impl<'a> BodyReader<'a> {
                 Ok(count)
             }
             Source::Chunked(wire, chunks, left) => {
+                check_buffered_read_admission(wire.input.next < wire.input.end, || wire.wait())?;
                 let mut count = 0;
                 let mut data = Vec::new();
                 while count < buffer.len() {
@@ -204,7 +212,7 @@ fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize)
     let (mut stream, _) = listener.accept().unwrap();
     client.write_all(&wire[split..]).unwrap();
     drop(client);
-    let mut input = Input { bytes: [0; 1024], next: 0, end: split };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: split, seen: None };
     for i in 0..split { input.bytes[i] = wire[i]; }
     let limits = BodyLimits { bytes: limit, time: Duration::from_secs(5) };
     let mut body = Vec::new();
@@ -230,8 +238,34 @@ fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize)
     (body, failure, rest)
 }
 
+// The admission decision is tested with a finite scripted budget, without
+// a transport, socket or clock. An unavailable budget ends only a buffered
+// admission; an unbuffered read still uses its existing refill check.
+#[cfg(test)]
+fn check_buffered_read_admission_budget() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let total = Duration::from_secs(1);
+    for buffered in [false, true] {
+        for elapsed in [Duration::from_millis(999), total, Duration::from_millis(1001)] {
+            let checked = AtomicBool::new(false);
+            let result = check_buffered_read_admission(buffered, || {
+                assert!(!checked.swap(true, Ordering::AcqRel));
+                crate::budget_left(elapsed, total, total).ok_or(BodyError::Interrupted)
+            });
+            assert_eq!(checked.load(Ordering::Acquire), buffered);
+            if buffered && elapsed >= total {
+                assert!(matches!(result, Err(BodyError::Interrupted)));
+            } else {
+                assert!(matches!(result, Ok(())));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_reader_returns_the_body_and_leaves_the_next_message() {
+    check_buffered_read_admission_budget();
     let fixed = b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 6\r\n\r\n";
     let chunked = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n";
     let wire = b"4\r\nab\r\n\r\n2\r\ncd\r\n0\r\n\r\nGET";
