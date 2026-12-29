@@ -1,10 +1,13 @@
 #![dialect(Rust)]
 
-//! Single-owner bounded FIFO admission for application-owned jobs.
-//! This is an optional queue, not a worker pool or scheduler.
+//! Single-owner bounded FIFO admission and running charges for application-owned jobs.
+//! This is an optional local accounting package, not a worker pool or scheduler.
 mod math;
+mod running;
 #[cfg(test)]
 mod tests;
+
+pub use self::running::{RunningBudget, RunningPermit, RunningSnapshot, MAX_RUNNING};
 
 use std::collections::VecDeque;
 
@@ -95,6 +98,17 @@ impl<J> Queue<J> {
         // Only this owner mutates the queue, and each accepted item holds its charge.
         self.queued_cost = math::release_cost(self.queued_cost, item.cost).unwrap();
         Some(item)
+    }
+
+    /// Move the oldest job into a separate running budget if it has room.
+    /// On a running refusal, leave the FIFO and its queued charge unchanged.
+    /// A closed queue can still drain accepted jobs. An empty queue needs no permit.
+    pub fn try_start<'run>(&mut self, running: &'run RunningBudget)
+        -> Result<Option<(QueuedJob<J>, RunningPermit<'run>)>, Refusal> {
+        let Some(cost) = self.jobs.front().map(|item| item.cost) else { return Ok(None); };
+        let permit = running.try_reserve(cost)?;
+        let item = self.pop().unwrap();
+        Ok(Some((item, permit)))
     }
 
     /// Permanently refuse new admissions. Already accepted jobs remain available
