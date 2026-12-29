@@ -1,0 +1,188 @@
+{
+  "schema": 1,
+  "upstream": {
+    "repository": "atuinsh/atuin",
+    "tag": "v18.29.0",
+    "revision": "d57805f70157da858c3d7fb6644315cc7720f1dc",
+    "directory": "crates/atuin-server/src/db/sqlite/migrations",
+    "licenseGit": "d3c903dd6dd194bee0250fad5272c4651659e15f",
+    "sqlx": "0.9.1"
+  },
+  "scope": "Fixed forward-only transactional SQLite migration source. Raw ASCII bytes including whitespace and final newlines, 9 exact source blobs, 15 contiguous manually reviewed one-statement spans, no no-transaction marker. Expected digests independently computed by Python standard hashlib over exact public bytes; actual stock SQLx checksum association and native runtime provider verification remain required. No runtime source, file, SQL, manifest or provider input.",
+  "files": [
+    {
+      "filename": "20231203124112_create-store.sql",
+      "bytes": 969,
+      "git": "ca19ed62427708754cdee6882d230a9417ca6c7f",
+      "sha384": "cd534700e55a75fd2f74284175b322727ea83acec3a32e3d03f7b2b77e946bcd6edc55b99b677edb37aa838e95004d96",
+      "spans": [
+        {
+          "start": 0,
+          "end": 899,
+          "sha384": "9f8fbcaf7d4de011138c01f7f476b67812a5580cfc3b8203ef8df104dfbc4603fb05ffba26d29c8001a1876cfd539de7"
+        },
+        {
+          "start": 899,
+          "end": 969,
+          "sha384": "dc5a30120530a17d00d1d02c1622cf183e084ebd74c4fa78195563f95330a0c07354029921fa4602192ebfd2dfa96592"
+        }
+      ],
+      "version": 20231203124112,
+      "description": "create-store",
+      "nativeConstant": "SOURCE_1"
+    },
+    {
+      "filename": "20240108124830_create-history.sql",
+      "bytes": 623,
+      "git": "7bd653ba4156bc0ed413b27267b0be84a69fc43b",
+      "sha384": "140b3cd8da7a67b7d254c2b04449008bd3355f172e60fe174fdd15d75ff06c213a7791ad71eca96838463c33e6b7db23",
+      "spans": [
+        {
+          "start": 0,
+          "end": 534,
+          "sha384": "426ff6097e2ec2729aa97b17e3a3e202ba7681d74f20a653d77864e05f3b7f3b877895c08dffa02b283a76b38dd5d0ea"
+        },
+        {
+          "start": 534,
+          "end": 623,
+          "sha384": "108437201c234c9fc7822acf9c135e04abf9033ea2c654b3bccfcb7547ec7eeb19ee6608cd4ede476292ecad8de6fa2b"
+        }
+      ],
+      "version": 20240108124830,
+      "description": "create-history",
+      "nativeConstant": "SOURCE_2"
+    },
+    {
+      "filename": "20240108124831_create-sessions.sql",
+      "bytes": 113,
+      "git": "3120c35d209ca0199a8d458b58017e9f711531c1",
+      "sha384": "fa5c45dc2dc1ae87e2d4bcf50f60f0a94b879abe0064150398a83df8b5f79819208aa13aef3e807e71cb1e1df8f74a5c",
+      "spans": [
+        {
+          "start": 0,
+          "end": 113,
+          "sha384": "fa5c45dc2dc1ae87e2d4bcf50f60f0a94b879abe0064150398a83df8b5f79819208aa13aef3e807e71cb1e1df8f74a5c"
+        }
+      ],
+      "version": 20240108124831,
+      "description": "create-sessions",
+      "nativeConstant": "SOURCE_3"
+    },
+    {
+      "filename": "20240621110730_create-users.sql",
+      "bytes": 577,
+      "git": "852c159d852a517cc6088b7e3019e8a39fe93192",
+      "sha384": "3f3ea96c5559887e5df87d749e689674fdcfdeb03e96c8990a1530926ccbcd730820786d228e8802fa3a9bb684b4d9ac",
+      "spans": [
+        {
+          "start": 0,
+          "end": 405,
+          "sha384": "6ba87c6c221af6fe845a93811545b72a47c3d93b8b1189ba629c553229bb05ab180206d75380e3e86f438b9aafc23952"
+        },
+        {
+          "start": 405,
+          "end": 508,
+          "sha384": "a92419bbed92b4c969166ee2e2d0ebd32b87ceeb6ec2dd2f8e321479a39775417ca7e213d67aed10d4005790f002d7fd"
+        },
+        {
+          "start": 508,
+          "end": 577,
+          "sha384": "47057ef72e46ccd57446d00ac98c0762de6fb87914df37a174be3d3488ec00ff7a42cdffb78945067aa4a93da117cb01"
+        }
+      ],
+      "version": 20240621110730,
+      "description": "create-users",
+      "nativeConstant": "SOURCE_4"
+    },
+    {
+      "filename": "20240621110731_create-user-verification-token.sql",
+      "bytes": 183,
+      "git": "36eb14dea14fe87633daf385c859ba5892cd7811",
+      "sha384": "0403e9a48bc7a44baed23866749739bd4d324dd167240b56e479bdb2b124e3bd7c31b5c196b9ec5520672fe829b62a8a",
+      "spans": [
+        {
+          "start": 0,
+          "end": 183,
+          "sha384": "0403e9a48bc7a44baed23866749739bd4d324dd167240b56e479bdb2b124e3bd7c31b5c196b9ec5520672fe829b62a8a"
+        }
+      ],
+      "version": 20240621110731,
+      "description": "create-user-verification-token",
+      "nativeConstant": "SOURCE_5"
+    },
+    {
+      "filename": "20240702094825_create-store-idx-cache.sql",
+      "bytes": 213,
+      "git": "cd54cb18920bf37fed2bf06ec04a20a95c76151c",
+      "sha384": "99ac2c25f3bbfa92695f415279c881675aab01630452b5f45824afd4f8eee14b0e020637657f31354b1a779db02b1581",
+      "spans": [
+        {
+          "start": 0,
+          "end": 130,
+          "sha384": "02dd9418157f2fb09d5e189fce559b1be20f9a363ac5a7a9568166ec667649f4b599514009ca224d6cd74ea84be7f676"
+        },
+        {
+          "start": 130,
+          "end": 213,
+          "sha384": "50e6b2d8d111b5c25df556cbf0681d364ab76ea6149b5b796a459f12b4e31648297f02c4a18e02f1d2c6f3a6197d0e47"
+        }
+      ],
+      "version": 20240702094825,
+      "description": "create-store-idx-cache",
+      "nativeConstant": "SOURCE_6"
+    },
+    {
+      "filename": "20260127000000_remove-email-verification.sql",
+      "bytes": 89,
+      "git": "0bde89d7849a85a9c8cdfd5f220d4761518a8c1b",
+      "sha384": "2fd0e046eabcd3d16dff0692a282300670668b2ff697e48f90371c1e7b1b665ac468db7a916f87ddaf87ac09d01003b8",
+      "spans": [
+        {
+          "start": 0,
+          "end": 45,
+          "sha384": "992eeb482ac448d2322f43ceadc552ce8cea14789fbbec2ba02c58eddd16c225b0b40c6964e4e6f9265c5fa7c28579d8"
+        },
+        {
+          "start": 45,
+          "end": 89,
+          "sha384": "9c1bfea8763a6471094a8d0d42cfe1c9561b1213f5bfc6d268b271ec576609fd33b54fc05d5b84dc2c6ca03bfe4c6fa4"
+        }
+      ],
+      "version": 20260127000000,
+      "description": "remove-email-verification",
+      "nativeConstant": "SOURCE_7"
+    },
+    {
+      "filename": "20260827000000_drop-store-idx-cache.sql",
+      "bytes": 38,
+      "git": "b0ddaca4e1b20a3b81708457f0bf38d989c21908",
+      "sha384": "dd1111eec82d30239c2b6698e75d8abdc75db0ad8c03b364da22a03cd26bc74635c7f35d83eb756c22e0910934f4b834",
+      "spans": [
+        {
+          "start": 0,
+          "end": 38,
+          "sha384": "dd1111eec82d30239c2b6698e75d8abdc75db0ad8c03b364da22a03cd26bc74635c7f35d83eb756c22e0910934f4b834"
+        }
+      ],
+      "version": 20260827000000,
+      "description": "drop-store-idx-cache",
+      "nativeConstant": "SOURCE_8"
+    },
+    {
+      "filename": "20260828000000_purge-orphaned-store.sql",
+      "bytes": 181,
+      "git": "f7df015f8b57f84f26b546b469d755668df76bbd",
+      "sha384": "799618041672b0b706d48abffed003fd2bb9cb0844cae6b0b705d2497cd3c7afbfc77051d9e1fefc5172b29211925e76",
+      "spans": [
+        {
+          "start": 0,
+          "end": 181,
+          "sha384": "799618041672b0b706d48abffed003fd2bb9cb0844cae6b0b705d2497cd3c7afbfc77051d9e1fefc5172b29211925e76"
+        }
+      ],
+      "version": 20260828000000,
+      "description": "purge-orphaned-store",
+      "nativeConstant": "SOURCE_9"
+    }
+  ]
+}
