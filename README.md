@@ -8,7 +8,13 @@ These docs follow `master`. For `v0.2.0`, download the source archive and SHA-25
 
 ## Quick start
 
-To depend on published `v0.1.0`, use `bazel_dep(name = "fang", version = "0.1.0")` with the [community registry configuration](docs/GETTING_STARTED.md#installation). The entry points to the immutable source archive; the pinned Rattle module and prebuilt compiler still require the [documented toolchain override](docs/STATUS.md#rattle-baseline). For current development, use a Fang checkout through Bazel's `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). That checkout-based build, not a registry-resolved build, is the verified CI path.
+Choose one [installation channel](docs/GETTING_STARTED.md#installation):
+
+- **Source archive `v0.2.0`**, the latest release: extract the archive and use Bazel's `local_path_override`.
+- **Community registry `0.1.0`**, an older version: use `bazel_dep(name = "fang", version = "0.1.0")` with the unofficial registry.
+- **Checkout of `master`**, unreleased development: use `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). Fang CI verifies this arrangement, not a registry-resolved build.
+
+Every channel needs the pinned Rattle module and prebuilt compiler from the [toolchain override](docs/STATUS.md#rattle-baseline).
 
 The [App example](tests/consumer/app_example.rt) registers `GET /healthz` and serves it on `127.0.0.1:8080`:
 
