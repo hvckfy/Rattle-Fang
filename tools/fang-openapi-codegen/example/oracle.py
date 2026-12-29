@@ -835,7 +835,7 @@ for bad_schema in (
     {"type": "array", "items": {"type": "integer"}, "maxItems": 1},
     {"type": "array", "items": {"type": "integer", "format": "int32", "minimum": 0}, "maxItems": 1},
     {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "maxItems": 1}, "maxItems": 1},
-    {"type": "array", "items": ref("Target"), "maxItems": 1},
+    {"type": "array", "items": ref("Missing"), "maxItems": 1},
     {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": False}, "maxItems": 1},
     {"type": "array", "items": {"type": ["boolean", "null"]}, "maxItems": 1},
     {"type": "array", "items": {"type": "string"}, "maxItems": 1, "$ref": "#/components/schemas/Target"},
@@ -946,7 +946,7 @@ for schemas in (
     {"A": model({"next": {"$ref": "#/components/schemas/B", "type": "object"}}), "B": model({})},
     {"A": model({"next": {"$ref": "https://example.invalid/Other"}})},
     {"A": model({"next": {"$ref": "#/components/schemas/B/extra"}}), "B": model({})},
-    {"A": model({"next": {"type": "array", "items": ref("B"), "maxItems": 1}}), "B": model({})},
+    {"A": model({"next": {"type": "array", "items": ref("Missing"), "maxItems": 1}}), "B": model({})},
 ):
     reject_codecs(encode(document(schemas)))
 
@@ -959,6 +959,122 @@ for old, new in (
     invalid = reference_compact.replace(old, new, 1)
     if invalid == reference_compact:
         raise AssertionError("malformed reference replacement did not apply")
+    reject_codecs(invalid)
+
+# Bounded arrays of local model references retain the same nested object
+# checks. All previous scalar, scalar-array and direct-ref goldens above
+# remain byte-identical.
+reference_array_fixture = (HERE / "reference-array-codecs.json").read_bytes()
+reference_array_expected = (HERE / "reference-array-codecs.expected.rt.txt").read_bytes()
+reference_array_document = json.loads(reference_array_fixture)
+
+if accept_codecs(reference_array_fixture) != reference_array_expected or accept_codecs(reference_array_fixture) != reference_array_expected:
+    raise AssertionError("fixed reference-array codec source mismatch")
+if accept_codecs(encode(reverse_members(reference_array_document))) != reference_array_expected:
+    raise AssertionError("schema member order changed reference-array codec source")
+reject(reference_array_fixture)
+for mode in (GET_MODE, POST_MODE, MIXED_MODE):
+    reject(reference_array_fixture, mode)
+padded_reference_array = reference_array_fixture + b" " * (65536 - len(reference_array_fixture))
+if accept_codecs(padded_reference_array) != reference_array_expected:
+    raise AssertionError("exact reference-array schema cap did not retain the same source")
+reject_codecs(padded_reference_array + b" ")
+
+
+def ref_array(target, cap):
+    return {"type": "array", "items": ref(target), "maxItems": cap}
+
+
+# Each Target contributes 65 JSON values: the root object, an array and
+# 63 scalars. Root with cap126 contributes 1+1+126*65 = 8192 values.
+# cap127 produces 8257. All optional fields are conservatively present.
+def target_65():
+    return model({"bits": {"type": "array", "items": {"type": "boolean"}, "maxItems": 63}})
+
+
+def reference_array_bound(cap):
+    return {
+        "Target": target_65(),
+        "Root": model({"items": ref_array("Target", cap)}),
+    }
+
+
+accept_codecs(encode(document(reference_array_bound(126))))
+reject_codecs(encode(document(reference_array_bound(127))))
+
+# Repeated array fields each charge their own array node even when they
+# refer to the same target. 62+63 targets fit; 63+63 exceed the ceiling.
+repeated = {
+    "Target": target_65(),
+    "Root": model({"first": ref_array("Target", 62), "second": ref_array("Target", 63)}),
+}
+accept_codecs(encode(document(repeated)))
+repeated["Root"]["properties"]["first"]["maxItems"] = 63
+reject_codecs(encode(document(repeated)))
+
+# A zero-cap array contributes only its own container, but it does not
+# bypass reference lookup, cycle detection or schema-depth checks.
+zero = {
+    "Heavy": model({
+        "a" + str(i): {"type": "array", "items": {"type": "boolean"}, "maxItems": 256}
+        for i in range(16)
+    }),
+    "Root": model({"empty": ref_array("Heavy", 0), "value": ref_array("Heavy", 1)}),
+}
+zero_source = accept_codecs(encode(document(zero)))
+if b"Model_Heavy::decode_array(&value, 0)" not in zero_source or b"pub f_empty: Option<Vec<Model_Heavy>>" not in zero_source:
+    raise AssertionError("zero-cap reference array lost its declared type")
+
+
+def array_reference_chain(count, cap):
+    schemas = {}
+    for i in range(count):
+        fields = {
+            "next": ref_array("M" + str(i + 1), cap),
+        } if i + 1 < count else {
+            "bits": {"type": "array", "items": {"type": "boolean"}, "maxItems": 1},
+        }
+        schemas["M" + str(i)] = model(fields)
+    return encode(document(schemas))
+
+
+for cap in (0, 1):
+    accept_codecs(array_reference_chain(8, cap))
+    reject_codecs(array_reference_chain(9, cap))
+    for schemas in (
+        {"A": model({"value": ref_array("Missing", cap)})},
+        {"A": model({"value": ref_array("A", cap)})},
+        {"A": model({"value": ref_array("B", cap)}), "B": model({"back": ref("A")})},
+        {"A": model({"value": ref_array("B", cap)}), "B": model({"back": ref_array("A", cap)})},
+    ):
+        reject_codecs(encode(document(schemas)))
+
+for schema in (
+    {"type": "array", "items": ref("Target")},
+    ref_array("Target", -1),
+    ref_array("Target", 257),
+    ref_array("Target", False),
+    ref_array("Target", 1.0),
+    {"type": "array", "items": {"$ref": "https://example.invalid/Target"}, "maxItems": 1},
+    {"type": "array", "items": {"$ref": "#/components/schemas/Target/extra"}, "maxItems": 1},
+    {"type": "array", "items": {"$ref": "#/components/schemas/Target", "description": "extra"}, "maxItems": 1},
+    {"type": "array", "items": ref("Target"), "maxItems": 1, "uniqueItems": True},
+    {"type": "array", "items": ref_array("Target", 1), "maxItems": 1},
+    {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": False}, "maxItems": 1},
+):
+    reject_codecs(encode(document({"Sample": model({"value": schema}), "Target": model({})})))
+
+reference_array_compact = encode(reference_array_document)
+for old, new in (
+    (b'"items":{"$ref":', b'"items":{"$ref":"#/components/schemas/Entry","$ref":'),
+    (b'"items":{"$ref":', b'"items":{"\\u0024ref":'),
+    (b'"items":{"$ref":"#/components/schemas/Entry"}', b'"items":{"$ref":"#/components/schemas/\\u0045ntry"}'),
+    (b'"maxItems":256', b'"maxItems":256,"maxItems":256'),
+    (b'"maxItems":256', b'"maxItems":256e0'),
+):
+    invalid = reference_array_compact.replace(old, new, 1)
+    if invalid == reference_array_compact:
+        raise AssertionError("malformed reference-array replacement did not apply")
     reject_codecs(invalid)
 
 # Only fully accepted independent fixtures are written to fixed output
@@ -999,4 +1115,8 @@ actual = accept_codecs(reference_fixture)
 if actual != reference_expected:
     raise AssertionError("reference codec source changed after qualification")
 (generated / "reference_codecs.rt").write_bytes(actual)
+actual = accept_codecs(reference_array_fixture)
+if actual != reference_array_expected:
+    raise AssertionError("reference-array codec source changed after qualification")
+(generated / "reference_array_codecs.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")

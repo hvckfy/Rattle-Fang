@@ -521,7 +521,148 @@ fn reference_codec_contracts() {
     assert!(exact.to_json().is_err());
 }
 
+fn reference_array_codec_contracts() {
+    let Ok(batch) = fang_reference_array_codecs::Model_Batch::from_json(
+        b"{\"zero\":[],\"rows\":[{\"text\":\"first\\n\xc3\xa9\",\"flags\":[true],\"empty\":{}},{\"\\u0074ext\":\"second\",\"empty\":{}}],\"more\":[{},{}],\"direct\":{\"text\":\"direct\",\"empty\":{},\"flags\":[]}}",
+    ) else { panic!("reference array decode failed"); };
+    assert_eq!(batch.f_rows.len(), 2);
+    assert_eq!(batch.f_rows[0].f_text.as_bytes(), b"first\n\xc3\xa9");
+    assert_eq!(batch.f_rows[0].f_flags.as_ref().unwrap().as_slice(), &[true]);
+    assert_eq!(batch.f_rows[1].f_text.as_str(), "second");
+    assert!(batch.f_rows[1].f_flags.is_none());
+    assert_eq!(batch.f_more.as_ref().unwrap().len(), 2);
+    assert_eq!(batch.f_zero.as_ref().unwrap().len(), 0);
+    assert_eq!(batch.f_direct.as_ref().unwrap().f_text.as_str(), "direct");
+    assert_eq!(batch.f_direct.as_ref().unwrap().f_flags.as_ref().unwrap().len(), 0);
+
+    let Ok(wire) = batch.to_json() else { panic!("reference array encode failed"); };
+    assert_eq!(
+        wire.as_slice(),
+        b"{\"direct\":{\"empty\":{},\"flags\":[],\"text\":\"direct\"},\"more\":[{},{}],\"rows\":[{\"empty\":{},\"flags\":[true],\"text\":\"first\\u000a\xc3\xa9\"},{\"empty\":{},\"text\":\"second\"}],\"zero\":[]}",
+    );
+    let Ok(roundtrip) = fang_reference_array_codecs::Model_Batch::from_json(&wire) else {
+        panic!("encoded reference array refused");
+    };
+    let Ok(repeated) = roundtrip.to_json() else { panic!("reference array roundtrip encode failed"); };
+    assert_eq!(repeated.as_slice(), wire.as_slice());
+
+    let Ok(absent) = fang_reference_array_codecs::Model_Batch::from_json(b"{\"rows\":[]}") else {
+        panic!("empty required array refused");
+    };
+    assert_eq!(absent.f_rows.len(), 0);
+    assert!(absent.f_direct.is_none());
+    assert!(absent.f_more.is_none());
+    assert!(absent.f_zero.is_none());
+    let Ok(absent_wire) = absent.to_json() else { panic!("empty encode failed"); };
+    assert_eq!(absent_wire.as_slice(), b"{\"rows\":[]}");
+
+    let Ok(present) = fang_reference_array_codecs::Model_Batch::from_json(b"{\"rows\":[],\"more\":[],\"zero\":[]}") else {
+        panic!("present empty arrays refused");
+    };
+    assert_eq!(present.f_more.as_ref().unwrap().len(), 0);
+    assert_eq!(present.f_zero.as_ref().unwrap().len(), 0);
+    let Ok(present_wire) = present.to_json() else { panic!("present empty encode failed"); };
+    assert_eq!(present_wire.as_slice(), b"{\"more\":[],\"rows\":[],\"zero\":[]}");
+
+    let invalid_inputs: &[&[u8]] = &[
+        b"{}", b"{\"rows\":null}", b"{\"rows\":{}}", b"{\"rows\":[null]}", b"{\"rows\":[[]]}",
+        b"{\"rows\":[true]}", b"{\"rows\":[{}]}", b"{\"rows\":[{\"empty\":{},\"text\":null}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"first\"},{\"empty\":{},\"text\":\"second\",\"unknown\":true}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"first\"},{\"empty\":{},\"text\":\"second\",\"text\":\"again\"}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"first\"},{\"empty\":{},\"text\":\"second\",\"\\u0074ext\":\"again\"}]}",
+        b"{\"rows\":[{\"empty\":{\"unknown\":false},\"text\":\"\"}]}",
+        b"{\"rows\":[{\"empty\":[],\"text\":\"\"}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"\",\"flags\":[true,false]}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"\",\"flags\":null}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"\",\"flags\":[0]}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"\"},{\"empty\":{},\"text\":\"\"},{\"empty\":{},\"text\":\"\"}]}",
+        b"{\"rows\":[],\"zero\":[{\"empty\":{},\"text\":\"\"}]}",
+        b"{\"rows\":[],\"zero\":null}", b"{\"rows\":[],\"more\":null}",
+        b"{\"rows\":[],\"more\":[{}, {\"unknown\":true}]}",
+        b"{\"rows\":[],\"direct\":null}", b"{\"rows\":[],\"direct\":{\"empty\":{},\"text\":\"\",\"flags\":[true,false]}}",
+        b"{\"rows\":[],\"\\u0072ows\":[]}", b"{\"rows\":[],\"unknown\":[]}",
+    ];
+    for invalid in invalid_inputs {
+        assert!(fang_reference_array_codecs::Model_Batch::from_json(*invalid).is_err());
+    }
+
+    let mut counted_wire = b"{\"more\":[".to_vec();
+    for i in 0..256 {
+        if i != 0 { counted_wire.push(b','); }
+        counted_wire.extend_from_slice(b"{}");
+    }
+    counted_wire.extend_from_slice(b"],\"rows\":[]}");
+    let Ok(mut counted) = fang_reference_array_codecs::Model_Batch::from_json(&counted_wire) else {
+        panic!("256-element reference array refused");
+    };
+    assert_eq!(counted.f_more.as_ref().unwrap().len(), 256);
+    let Ok(counted_encoded) = counted.to_json() else { panic!("256-element reference encode refused"); };
+    assert_eq!(counted_encoded.as_slice(), counted_wire.as_slice());
+    counted.f_more.as_mut().unwrap().push(fang_reference_array_codecs::Model_Empty {});
+    assert!(counted.to_json().is_err());
+
+    let mut too_many_wire = b"{\"more\":[".to_vec();
+    for i in 0..257 {
+        if i != 0 { too_many_wire.push(b','); }
+        too_many_wire.extend_from_slice(b"{}");
+    }
+    too_many_wire.extend_from_slice(b"],\"rows\":[]}");
+    assert!(fang_reference_array_codecs::Model_Batch::from_json(&too_many_wire).is_err());
+
+    let Ok(mut large_rows) = fang_reference_array_codecs::Model_Batch::from_json(
+        b"{\"rows\":[{\"empty\":{},\"text\":\"a\"},{\"empty\":{},\"text\":\"b\"}]}",
+    ) else { panic!("two-row fixture refused"); };
+    large_rows.f_rows.push(fang_reference_array_codecs::Model_Entry {
+        f_empty: fang_reference_array_codecs::Model_Empty {}, f_flags: None, f_text: "c".to_string(),
+    });
+    assert!(large_rows.to_json().is_err());
+
+    let invalid_zero = fang_reference_array_codecs::Model_Batch {
+        f_direct: None, f_more: None, f_rows: vec![],
+        f_zero: Some(vec![fang_reference_array_codecs::Model_Entry {
+            f_empty: fang_reference_array_codecs::Model_Empty {}, f_flags: None, f_text: "".to_string(),
+        }]),
+    };
+    assert!(invalid_zero.to_json().is_err());
+    let invalid_child = fang_reference_array_codecs::Model_Batch {
+        f_direct: None, f_more: None, f_zero: None,
+        f_rows: vec![fang_reference_array_codecs::Model_Entry {
+            f_empty: fang_reference_array_codecs::Model_Empty {},
+            f_flags: Some(vec![true, false]), f_text: "".to_string(),
+        }],
+    };
+    assert!(invalid_child.to_json().is_err());
+
+    // The full object and child array/object/empty object contribute
+    // 33 framing bytes around the required child text.
+    let Ok(text) = String::from_utf8(vec![b'x'; 65_503]) else { panic!("test string invalid"); };
+    let mut exact = fang_reference_array_codecs::Model_Batch {
+        f_direct: None, f_more: None, f_zero: None,
+        f_rows: vec![fang_reference_array_codecs::Model_Entry {
+            f_empty: fang_reference_array_codecs::Model_Empty {}, f_flags: None, f_text: text,
+        }],
+    };
+    let Ok(mut exact_json) = exact.to_json() else { panic!("exact reference array output cap refused"); };
+    assert_eq!(exact_json.len(), 65_536);
+    assert_eq!(&exact_json[..29], b"{\"rows\":[{\"empty\":{},\"text\":\"");
+    assert_eq!(&exact_json[65_532..], b"\"}]}");
+    let Ok(decoded) = fang_reference_array_codecs::Model_Batch::from_json(&exact_json) else {
+        panic!("exact reference array input cap refused");
+    };
+    assert_eq!(decoded.f_rows[0].f_text.as_bytes(), exact.f_rows[0].f_text.as_bytes());
+    exact_json.push(b' ');
+    assert!(fang_reference_array_codecs::Model_Batch::from_json(&exact_json).is_err());
+
+    let Ok(big) = String::from_utf8(vec![b'x'; 65_504]) else { panic!("test string invalid"); };
+    exact.f_rows[0].f_text = big;
+    assert!(exact.to_json().is_err());
+    let Ok(escaped) = String::from_utf8(vec![0u8; 10_922]) else { panic!("test string invalid"); };
+    exact.f_rows[0].f_text = escaped;
+    assert!(exact.to_json().is_err());
+}
+
 fn main() {
+    reference_array_codec_contracts();
     reference_codec_contracts();
     bounded_array_codec_contracts();
     scalar_json_codec_contracts();
