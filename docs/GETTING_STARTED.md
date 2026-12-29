@@ -77,9 +77,44 @@ For a deferred response in the fixed worker pool, see [owned HTTP continuations]
 
 ## Installation
 
-The published [v0.1.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) provides a source archive and separate SHA-256 manifest, not a compiler or executable. It is also indexed by the [unofficial community Rattle Registry](https://rattle.onle.gs/), independently of the canonical GitHub release. This guide describes the default branch, including features added after the release.
+Fang is available through three separate channels. Each one has its own version, and none of them includes the Rattle compiler.
 
-For the published version, add the registries to your project's `.bazelrc`, in this order as documented by the [registry maintainers](https://github.com/papaonlegs/rattle-registry#use-it):
+| Channel | Version | Bazel dependency |
+| --- | --- | --- |
+| [Source archive](#source-archive) on GitHub, the canonical release | `v0.2.0` | `local_path_override` to the extracted archive |
+| [Community registry](#community-registry), unofficial | `0.1.0` only | `bazel_dep` with the registry configuration |
+| [Checkout](#checkout-of-master) of `master` | Unreleased | `local_path_override` to the checkout |
+
+This guide describes `master`, including features added after the releases. `MODULE.bazel` on `master` can declare the same version as the latest release, so the version number alone does not identify a release. Each tag has its own copy of the documentation.
+
+With every channel, supply the pinned Rattle module with its prebuilt compiler using `--override_module="rattle=$RATTLE_WORKSPACE"` and Bazel 9.3.1. Follow the [toolchain requirements](STATUS.md#rattle-baseline) and the [consumer build target](../tests/consumer/BUILD.bazel) for a Rattle application.
+
+### Source archive
+
+The [v0.2.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0) provides `fang-v0.2.0.tar.gz` and `SHA256SUMS`, not a compiler or executable. Download both files to one directory, check the digest and extract the archive:
+
+```sh
+sha256sum --check --strict SHA256SUMS
+tar -xzf fang-v0.2.0.tar.gz
+```
+
+Point your project's `MODULE.bazel` at the extracted directory:
+
+```starlark
+bazel_dep(name = "fang")
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "fang",
+    path = "third_party/fang-v0.2.0",
+)
+```
+
+The path is an example. The [release workflow](../.github/workflows/release.yml) builds and tests the consumer inside the extracted archive before publication. It does not test a separate project with this path.
+
+### Community registry
+
+The [unofficial community Rattle Registry](https://rattle.onle.gs/) is maintained independently of Fang's releases. Its [version list](https://rattle.onle.gs/modules/fang/metadata.json) contains only `0.1.0`; `v0.2.0` is not available there. Add the registries to your project's `.bazelrc`, in this order as documented by the [registry maintainers](https://github.com/papaonlegs/rattle-registry#use-it):
 
 ```text
 common --registry=https://rattle.onle.gs
@@ -93,9 +128,11 @@ bazel_dep(name = "fang", version = "0.1.0")
 bazel_dep(name = "rattle")
 ```
 
-The registry resolves Fang, not the Rattle toolchain itself. Supply the pinned Rattle module with its prebuilt compiler using `--override_module="rattle=$RATTLE_WORKSPACE"` and Bazel 9.3.1; follow the [toolchain requirements](STATUS.md#rattle-baseline) and the [consumer build target](../tests/consumer/BUILD.bazel) for a Rattle application. The published [registry source record](https://rattle.onle.gs/modules/fang/0.1.0/source.json) points to the canonical archive and its SHA-256 integrity digest. This configuration is the registry-documented resolution path, not a Fang-hosted registry-consumer test result.
+The registry resolves Fang, not the Rattle toolchain itself. The published [registry source record](https://rattle.onle.gs/modules/fang/0.1.0/source.json) points to the canonical [v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) archive and its SHA-256 integrity digest. This configuration is the registry-documented resolution path, not a Fang-hosted registry-consumer test result.
 
-For the latest development behavior or a local copy of the tagged source, use Bazel's `local_path_override` to resolve Fang instead. See the [checkout-based consumer module](../tests/consumer/MODULE.bazel), which is the tested installation arrangement in Fang CI.
+### Checkout of master
+
+For the latest development behavior, use `local_path_override` with the path of a Fang checkout. See the [checkout-based consumer module](../tests/consumer/MODULE.bazel), which is the tested installation arrangement in Fang CI.
 
 From `tests/consumer`, the hosted Linux job builds and exercises the exact README source:
 
