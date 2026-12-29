@@ -13,6 +13,11 @@ use fang_literal_post::{
     PostRequest_submit, PostResponse_submit, PostRequest_review, PostResponse_review, Model_Draft, Model_Receipt,
 };
 
+use fang_literal_operations::{
+    GetRequest_read, GetResponse_read, PostRequest_update, PostResponse_update,
+    GetRequest_history, GetResponse_history, Model_Change, Model_Snapshot, Model_UpdateResult,
+};
+
 fn literal_post_contracts() {
     let submission = PostRequest_submit {
         body: Model_Draft { f_comment: None, f_label: "draft".to_string() },
@@ -45,6 +50,42 @@ fn literal_post_contracts() {
     assert_eq!(review.body.f_id, 8);
     assert_eq!(draft.body.f_label.as_str(), "record");
     assert_eq!(draft.body.f_comment.as_ref().unwrap().as_str(), "reviewed");
+}
+
+fn literal_mixed_contracts() {
+    let _read = GetRequest_read {};
+    let snapshot = GetResponse_read {
+        body: Model_Snapshot { f_revision: 23 },
+    };
+    assert_eq!(GetRequest_read::METHOD, "GET");
+    assert_eq!(GetRequest_read::PATH, "/unit");
+    assert_eq!(GetResponse_read::STATUS, 200);
+    assert_eq!(GetResponse_read::MEDIA_TYPE, "application/json");
+    assert_eq!(snapshot.body.f_revision, 23);
+
+    let update = PostRequest_update {
+        body: Model_Change { f_label: "updated unit".to_string() },
+    };
+    let result = PostResponse_update {
+        body: Model_UpdateResult { f_accepted: true },
+    };
+    assert_eq!(PostRequest_update::METHOD, "POST");
+    assert_eq!(PostRequest_update::PATH, "/unit");
+    assert_eq!(PostRequest_update::MEDIA_TYPE, "application/json");
+    assert_eq!(PostResponse_update::STATUS, 200);
+    assert_eq!(PostResponse_update::MEDIA_TYPE, "application/json");
+    assert_eq!(update.body.f_label.as_str(), "updated unit");
+    assert!(result.body.f_accepted);
+
+    let _history = GetRequest_history {};
+    let previous = GetResponse_history {
+        body: Model_UpdateResult { f_accepted: false },
+    };
+    assert_eq!(GetRequest_history::METHOD, "GET");
+    assert_eq!(GetRequest_history::PATH, "/unit/history");
+    assert_eq!(GetResponse_history::STATUS, 200);
+    assert_eq!(GetResponse_history::MEDIA_TYPE, "application/json");
+    assert!(!previous.body.f_accepted);
 }
 
 fn literal_get_contracts() {
@@ -116,6 +157,7 @@ fn literal_multi_get_contracts() {
 }
 
 fn main() {
+    literal_mixed_contracts();
     literal_post_contracts();
     literal_multi_get_contracts();
     literal_get_contracts();

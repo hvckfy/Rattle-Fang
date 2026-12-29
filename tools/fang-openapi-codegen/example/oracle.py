@@ -562,6 +562,142 @@ for old, new in (
         raise AssertionError("malformed POST replacement did not apply")
     reject_post(earlier + invalid)
 
+# The mixed mode admits both methods on one literal path. Existing flags
+# retain their separate profiles and cannot silently omit the other method.
+MIXED_MODE = "--literal-operations"
+mixed_fixture = (HERE / "literal-operations.json").read_bytes()
+mixed_expected = (HERE / "literal-operations.expected.rt.txt").read_bytes()
+mixed_document = json.loads(mixed_fixture)
+
+
+def accept_mixed(data):
+    return accept(data, MIXED_MODE)
+
+
+def reject_mixed(data):
+    reject(data, MIXED_MODE)
+
+
+if accept_mixed(mixed_fixture) != mixed_expected or accept_mixed(mixed_fixture) != mixed_expected:
+    raise AssertionError("fixed mixed operation source mismatch")
+if accept_mixed(encode(reverse_members(mixed_document))) != mixed_expected:
+    raise AssertionError("path or method member order changed mixed source")
+reject(mixed_fixture)
+reject_get(mixed_fixture)
+reject_post(mixed_fixture)
+reject_mixed(FIXTURE)
+reject(mixed_fixture, MIXED_MODE, GET_MODE)
+reject(mixed_fixture, MIXED_MODE, POST_MODE)
+reject(mixed_fixture, MIXED_MODE, MIXED_MODE)
+reject(mixed_fixture, GET_MODE, MIXED_MODE)
+reject(mixed_fixture, POST_MODE, MIXED_MODE)
+
+# Homogeneous inputs retain the same declarations, with only the header
+# changed when the caller selects the mixed mode instead of a method flag.
+for fixture, expected, header in (
+    (get_fixture, get_expected, b"literal GET contract."),
+    (root_get_fixture, root_get_expected, b"literal GET contract."),
+    (multi_get_fixture, multi_get_expected, b"literal GET contract."),
+    (post_fixture, post_expected, b"literal POST contract."),
+):
+    mixed_homogeneous_expected = expected.replace(header, b"literal operation contracts.", 1)
+    if accept_mixed(fixture) != mixed_homogeneous_expected:
+        raise AssertionError("mixed homogeneous declarations differ")
+if accept_mixed(mixed_fixture + b" " * (65536 - len(mixed_fixture))) != mixed_expected:
+    raise AssertionError("exact mixed input cap did not retain the same source")
+reject_mixed(mixed_fixture + b" " * (65537 - len(mixed_fixture)))
+
+
+# Four shared paths produce eight operations, not four. The extra GET
+# uses a fifth path without reaching any path-count limit.
+def mixed_paths(shared_count, extra_get):
+    doc = copy.deepcopy(mixed_document)
+    doc["paths"] = {}
+    if extra_get:
+        get = copy.deepcopy(mixed_document["paths"]["/unit"]["get"])
+        get["operationId"] = "ReadExtra"
+        doc["paths"]["/extra"] = {"get": get}
+    for i in reversed(range(shared_count)):
+        item = copy.deepcopy(mixed_document["paths"]["/unit"])
+        item["post"]["operationId"] = "Write" + str(i)
+        item["get"]["operationId"] = "Read" + str(i)
+        doc["paths"]["/p" + str(i)] = item
+    return encode(doc)
+
+
+mixed_eight = accept_mixed(mixed_paths(4, False))
+offset = -1
+for i in range(4):
+    get_request = f"pub struct GetRequest_Read{i} {{}}\n".encode()
+    get_response = f"pub struct GetResponse_Read{i} {{\n    pub body: Model_Snapshot,\n}}\n".encode()
+    post_request = f"pub struct PostRequest_Write{i} {{\n    pub body: Model_Change,\n}}\n".encode()
+    post_response_type = f"pub struct PostResponse_Write{i} {{\n    pub body: Model_UpdateResult,\n}}\n".encode()
+    path = f'    pub const PATH: &\'static str = "/p{i}";\n'.encode()
+    for declaration in (get_request, get_response, post_request, post_response_type):
+        if mixed_eight.count(declaration) != 1:
+            raise AssertionError("bounded mixed set missing or duplicating declaration")
+    if mixed_eight.count(path) != 2:
+        raise AssertionError("both operations must retain the shared path")
+    get_offset = mixed_eight.index(get_request)
+    get_end = mixed_eight.index(get_response)
+    post_offset = mixed_eight.index(post_request)
+    post_end = mixed_eight.index(post_response_type)
+    if not offset < get_offset < get_end < post_offset < post_end:
+        raise AssertionError("mixed operation order did not follow path then method")
+    if path not in mixed_eight[get_offset:get_end] or path not in mixed_eight[post_offset:post_end]:
+        raise AssertionError("mixed operation path declaration mismatch")
+    offset = post_end
+reject_mixed(mixed_paths(4, True))
+reject_mixed(counted_paths(9))
+
+# Exercise validation after a valid GET on the same path or after both
+# operations on the preceding path. No earlier partial output is accepted.
+for change in (
+    lambda doc: doc["paths"].__setitem__("/unit/history", {}),
+    lambda doc: doc["paths"]["/unit"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/unit"].update({"summary": "extra"}),
+    lambda doc: doc["paths"]["/unit"].update({"delete": {}}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"requestBody": {}}),
+    lambda doc: doc["paths"]["/unit"]["post"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/unit"]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"]["/unit"]["post"]).__setitem__("required", False),
+    lambda doc: request_media(doc["paths"]["/unit"]["post"]).__setitem__("schema", ref("Missing")),
+    lambda doc: post_response_media(doc["paths"]["/unit"]["post"]).__setitem__("schema", ref("Missing")),
+    lambda doc: post_response_media(doc["paths"]["/unit/history"]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"]["/unit"]["post"].__setitem__("operationId", "read"),
+    lambda doc: doc["paths"]["/unit/history"]["get"].__setitem__("operationId", "update"),
+    lambda doc: doc["paths"]["/unit/history"]["get"].__setitem__("operationId", "read"),
+):
+    invalid = copy.deepcopy(mixed_document)
+    change(invalid)
+    reject_mixed(encode(invalid))
+
+# Case-distinct IDs remain distinct across methods as well as within a
+# method. Rename only the POST; its same-path GET keeps the lower-case ID.
+distinct = copy.deepcopy(mixed_document)
+distinct["paths"]["/unit"]["post"]["operationId"] = "Read"
+distinct_source = accept_mixed(encode(distinct))
+if b"pub struct GetRequest_read {}\n" not in distinct_source or b"pub struct PostRequest_Read {\n" not in distinct_source:
+    raise AssertionError("case-distinct mixed IDs changed")
+
+mixed_compact = encode(mixed_document)
+for old, new in (
+    (b'"/unit/history":', b'"/unit/history":{},"/unit/history":'),
+    (b'"/unit/history":', b'"/unit/\\u0068istory":{},"/unit/history":'),
+    (b'"/unit":', b'"/\\u0075nit":'),
+    (b'"post":', b'"post":{},"post":'),
+    (b'"post":', b'"\\u0070ost":'),
+    (b'"get":{"operationId":"history"', b'"get":{},"get":{"operationId":"history"'),
+    (b'"get":{"operationId":"read"', b'"\\u0067et":{"operationId":"read"'),
+    (b'"operationId":"update"', b'"operationId":"update","operationId":"update"'),
+    (b'"requestBody":', b'"requestBody":{},"requestBody":'),
+    (b'"requestBody":', b'"\\u0072equestBody":'),
+):
+    invalid = mixed_compact.replace(old, new, 1)
+    if invalid == mixed_compact:
+        raise AssertionError("malformed mixed replacement did not apply")
+    reject_mixed(invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -584,4 +720,8 @@ actual = accept_post(post_fixture)
 if actual != post_expected:
     raise AssertionError("literal POST source changed after qualification")
 (generated / "literal_post.rt").write_bytes(actual)
+actual = accept_mixed(mixed_fixture)
+if actual != mixed_expected:
+    raise AssertionError("mixed operation source changed after qualification")
+(generated / "literal_operations.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")

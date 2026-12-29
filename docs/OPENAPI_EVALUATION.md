@@ -6,7 +6,7 @@ The [independent catalogue consumer](../tests/openapi/fixture.rt) compares this 
 
 There is no new runtime API, route enumeration, request-path generator, change to default request-log behavior, generated package or documentation endpoint. Neither description is served by Fang.
 
-The independent [OpenAPI generator](../tools/fang-openapi-codegen/README.md) parses a separate [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) subset: empty `paths` for plain model generation, or one to eight literal GET or POST paths in separate opt-in request/response profiles. It does not derive a description from the router or replace this evaluation.
+The independent [OpenAPI generator](../tools/fang-openapi-codegen/README.md) parses a separate [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) subset: empty `paths` for plain model generation, or one to eight literal GET or POST operations in separate or mixed opt-in request/response profiles. It does not derive a description from the router or replace this evaluation.
 
 ## What registration can tell us
 
