@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+//! Single-owner bounded FIFO admission for application-owned jobs.
+//! This is an optional queue, not a worker pool or scheduler.
+mod math;
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+
+/// Largest supported configured number of queued jobs per queue.
+pub const MAX_QUEUED: usize = 1024;
+
+/// Why a job was not accepted. The checks run in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Closed,
+    Full,
+    CostLimit,
+}
+
+/// Ownership of a job and its declared cost returned on refused admission.
+pub struct Rejected<J> {
+    pub job: J,
+    pub cost: u64,
+    pub reason: Refusal,
+}
+
+/// A job transferred out of the queue, with its original declared cost.
+pub struct QueuedJob<J> {
+    pub job: J,
+    pub cost: u64,
+}
+
+/// Passive local queue counters. The refused count saturates at u64::MAX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub queued_jobs: usize,
+    pub queued_cost: u64,
+    pub max_jobs: usize,
+    pub max_cost: u64,
+    pub refused: u64,
+    pub closed: bool,
+}
+
+/// An owned FIFO. Only jobs still inside this queue are charged to its budget.
+pub struct Queue<J> {
+    jobs: VecDeque<QueuedJob<J>>,
+    queued_cost: u64,
+    max_jobs: usize,
+    max_cost: u64,
+    refused: u64,
+    closed: bool,
+}
+
+impl<J> Queue<J> {
+    /// Configure 1..=MAX_QUEUED queued jobs and a caller-defined cost budget.
+    /// A zero cost budget permits only zero-cost jobs; the count cap still applies.
+    /// Returns None for an invalid job cap, not for allocator exhaustion.
+    pub fn new(max_jobs: usize, max_cost: u64) -> Option<Self> {
+        if max_jobs == 0 || max_jobs > MAX_QUEUED {
+            return None;
+        }
+        Some(Self {
+            jobs: VecDeque::with_capacity(max_jobs),
+            queued_cost: 0,
+            max_jobs,
+            max_cost,
+            refused: 0,
+            closed: false,
+        })
+    }
+
+    /// Admit at the back, or return the unchanged owned job and cost.
+    /// No scheduler wait, job callback, or handler execution is initiated here.
+    pub fn try_push(&mut self, job: J, cost: u64) -> Result<(), Rejected<J>> {
+        if self.closed {
+            return Err(self.reject(job, cost, Refusal::Closed));
+        }
+        if !math::has_room(self.jobs.len(), self.max_jobs) {
+            return Err(self.reject(job, cost, Refusal::Full));
+        }
+        let Some(next) = math::reserve_cost(self.queued_cost, cost, self.max_cost) else {
+            return Err(self.reject(job, cost, Refusal::CostLimit));
+        };
+        self.jobs.push_back(QueuedJob { job, cost });
+        self.queued_cost = next;
+        Ok(())
+    }
+
+    /// Remove the oldest job, releasing its queued charge.
+    /// The caller now owns the job and is responsible for all running-work limits.
+    pub fn pop(&mut self) -> Option<QueuedJob<J>> {
+        let item = self.jobs.pop_front()?;
+        // Only this owner mutates the queue, and each accepted item holds its charge.
+        self.queued_cost = math::release_cost(self.queued_cost, item.cost).unwrap();
+        Some(item)
+    }
+
+    /// Permanently refuse new admissions. Already accepted jobs remain available
+    /// through pop; closing twice has no additional effect.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            queued_jobs: self.jobs.len(),
+            queued_cost: self.queued_cost,
+            max_jobs: self.max_jobs,
+            max_cost: self.max_cost,
+            refused: self.refused,
+            closed: self.closed,
+        }
+    }
+
+    fn reject(&mut self, job: J, cost: u64, reason: Refusal) -> Rejected<J> {
+        self.refused = self.refused.saturating_add(1);
+        Rejected { job, cost, reason }
+    }
+}

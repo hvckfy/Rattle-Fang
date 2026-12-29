@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn documented_admission_example() {
+    let mut queue = Queue::new(2, 10).unwrap();
+    assert!(queue.try_push(String::from("report"), 8).is_ok());
+    let refused = queue.try_push(String::from("summary"), 4).unwrap_err();
+    assert_eq!(refused.reason, Refusal::CostLimit);
+    assert_eq!(refused.job.as_str(), "summary");
+    queue.close();
+    let item = queue.pop().unwrap();
+    assert_eq!(item.job.as_str(), "report");
+    assert_eq!(item.cost, 8);
+    assert!(queue.pop().is_none());
+}
+
+#[test]
+fn config_and_scalar_boundaries() {
+    assert!(Queue::<u8>::new(0, 0).is_none());
+    assert!(Queue::<u8>::new(MAX_QUEUED + 1, 0).is_none());
+    assert!(Queue::<u8>::new(1, 0).is_some());
+    assert!(Queue::<u8>::new(MAX_QUEUED, u64::MAX).is_some());
+    assert!(math::has_room(0, 1));
+    assert!(!math::has_room(1, 1));
+    assert!(!math::has_room(usize::MAX, usize::MAX));
+    assert_eq!(math::reserve_cost(0, 0, 0), Some(0));
+    assert_eq!(math::reserve_cost(1, 0, 0), None);
+    assert_eq!(math::reserve_cost(8, 2, 10), Some(10));
+    assert_eq!(math::reserve_cost(8, 3, 10), None);
+    assert_eq!(math::reserve_cost(u64::MAX, 0, u64::MAX), Some(u64::MAX));
+    assert_eq!(math::reserve_cost(u64::MAX, 1, u64::MAX), None);
+    assert_eq!(math::reserve_cost(u64::MAX, u64::MAX, u64::MAX), None);
+    assert_eq!(math::release_cost(0, 0), Some(0));
+    assert_eq!(math::release_cost(0, 1), None);
+    assert_eq!(math::release_cost(u64::MAX, u64::MAX), Some(0));
+}
+
+#[test]
+fn fifo_refusal_and_owned_return() {
+    let mut queue = Queue::new(2, 7).unwrap();
+    assert!(queue.try_push(String::from("first"), 3).is_ok());
+    let refused = queue.try_push(String::from("too costly"), 5).unwrap_err();
+    assert_eq!(refused.reason, Refusal::CostLimit);
+    assert_eq!(refused.cost, 5);
+    assert_eq!(refused.job.as_str(), "too costly");
+    let costs = queue.snapshot();
+    assert_eq!(costs.queued_jobs, 1);
+    assert_eq!(costs.queued_cost, 3);
+    assert_eq!(costs.refused, 1);
+
+    assert!(queue.try_push(String::from("second"), 4).is_ok());
+    let refused = queue.try_push(String::from("full"), 9).unwrap_err();
+    assert_eq!(refused.reason, Refusal::Full);
+    assert_eq!(refused.cost, 9);
+    assert_eq!(refused.job.as_str(), "full");
+    let full = queue.snapshot();
+    assert_eq!(full.queued_jobs, 2);
+    assert_eq!(full.queued_cost, 7);
+    assert_eq!(full.max_jobs, 2);
+    assert_eq!(full.max_cost, 7);
+    assert_eq!(full.refused, 2);
+
+    let first = queue.pop().unwrap();
+    assert_eq!(first.job.as_str(), "first");
+    assert_eq!(first.cost, 3);
+    assert_eq!(queue.snapshot().queued_cost, 4);
+    assert!(queue.try_push(String::from("third"), 3).is_ok());
+    let second = queue.pop().unwrap();
+    assert_eq!(second.job.as_str(), "second");
+    assert_eq!(second.cost, 4);
+    let third = queue.pop().unwrap();
+    assert_eq!(third.job.as_str(), "third");
+    assert_eq!(third.cost, 3);
+    let empty = queue.snapshot();
+    assert_eq!(empty.queued_jobs, 0);
+    assert_eq!(empty.queued_cost, 0);
+    assert!(queue.pop().is_none());
+    assert_eq!(queue.snapshot(), empty);
+}
+
+#[test]
+fn refused_job_can_be_submitted_again_after_pop() {
+    let mut queue = Queue::new(1, 4).unwrap();
+    assert!(queue.try_push(String::from("first"), 4).is_ok());
+    let refused = queue.try_push(String::from("returned"), 3).unwrap_err();
+    assert_eq!(refused.reason, Refusal::Full);
+    assert_eq!(refused.cost, 3);
+    let first = queue.pop().unwrap();
+    assert_eq!(first.job.as_str(), "first");
+    assert_eq!(queue.snapshot().queued_cost, 0);
+    let Rejected { job, cost, reason: _ } = refused;
+    assert!(queue.try_push(job, cost).is_ok());
+    assert_eq!(queue.snapshot().queued_cost, 3);
+    let returned = queue.pop().unwrap();
+    assert_eq!(returned.job.as_str(), "returned");
+    assert_eq!(returned.cost, 3);
+    assert!(queue.pop().is_none());
+    assert_eq!(queue.snapshot().queued_cost, 0);
+    assert_eq!(queue.snapshot().refused, 1);
+}
+
+#[test]
+fn zero_cost_still_spends_count() {
+    let mut queue = Queue::new(1, 0).unwrap();
+    let refused = queue.try_push(1u8, 1).unwrap_err();
+    assert_eq!(refused.reason, Refusal::CostLimit);
+    assert_eq!(refused.job, 1);
+    assert_eq!(queue.snapshot().queued_jobs, 0);
+    assert!(queue.try_push(2u8, 0).is_ok());
+    assert_eq!(queue.snapshot().queued_jobs, 1);
+    assert_eq!(queue.snapshot().queued_cost, 0);
+    let refused = queue.try_push(3u8, 0).unwrap_err();
+    assert_eq!(refused.reason, Refusal::Full);
+    assert_eq!(refused.job, 3);
+    assert_eq!(queue.pop().unwrap().job, 2);
+    assert_eq!(queue.snapshot().queued_jobs, 0);
+    assert_eq!(queue.snapshot().queued_cost, 0);
+}
+
+#[test]
+fn largest_cost_refuses_overflow_and_refunds_on_pop() {
+    let mut queue = Queue::new(3, u64::MAX).unwrap();
+    assert!(queue.try_push(1u8, u64::MAX - 1).is_ok());
+    assert!(queue.try_push(2u8, 1).is_ok());
+    let refused = queue.try_push(3u8, 1).unwrap_err();
+    assert_eq!(refused.reason, Refusal::CostLimit);
+    assert_eq!(refused.job, 3);
+    assert_eq!(refused.cost, 1);
+    assert_eq!(queue.snapshot().queued_cost, u64::MAX);
+    assert_eq!(queue.snapshot().queued_jobs, 2);
+    assert!(queue.try_push(4u8, 0).is_ok());
+    let first = queue.pop().unwrap();
+    assert_eq!(first.job, 1);
+    assert_eq!(first.cost, u64::MAX - 1);
+    assert_eq!(queue.snapshot().queued_cost, 1);
+    // The returned job is still owned by this test; its cost no longer belongs to the queue.
+    assert!(queue.try_push(5u8, u64::MAX - 1).is_ok());
+    assert_eq!(queue.snapshot().queued_cost, u64::MAX);
+    assert_eq!(queue.pop().unwrap().job, 2);
+    assert_eq!(queue.pop().unwrap().job, 4);
+    assert_eq!(queue.pop().unwrap().job, 5);
+    assert_eq!(queue.snapshot().queued_cost, 0);
+    assert_eq!(queue.snapshot().queued_jobs, 0);
+}
+
+#[test]
+fn closed_queue_keeps_fifo_drain_and_ownership() {
+    let mut queue = Queue::new(2, 2).unwrap();
+    assert!(queue.try_push(String::from("first accepted"), 1).is_ok());
+    assert!(queue.try_push(String::from("second accepted"), 1).is_ok());
+    queue.close();
+    let closed = queue.snapshot();
+    queue.close();
+    assert_eq!(queue.snapshot(), closed);
+    assert!(closed.closed);
+    let refused = queue.try_push(String::from("closed"), 2).unwrap_err();
+    assert_eq!(refused.reason, Refusal::Closed);
+    assert_eq!(refused.job.as_str(), "closed");
+    assert_eq!(refused.cost, 2);
+    assert_eq!(queue.snapshot().queued_jobs, 2);
+    assert_eq!(queue.snapshot().queued_cost, 2);
+    let first = queue.pop().unwrap();
+    assert_eq!(first.job.as_str(), "first accepted");
+    assert_eq!(first.cost, 1);
+    assert_eq!(queue.snapshot().queued_jobs, 1);
+    assert_eq!(queue.snapshot().queued_cost, 1);
+    let second = queue.pop().unwrap();
+    assert_eq!(second.job.as_str(), "second accepted");
+    assert_eq!(second.cost, 1);
+    let empty = queue.snapshot();
+    assert!(empty.closed);
+    assert!(queue.pop().is_none());
+    assert_eq!(queue.snapshot(), empty);
+    let refused = queue.try_push(String::from("still closed"), 0).unwrap_err();
+    assert_eq!(refused.reason, Refusal::Closed);
+    assert_eq!(refused.job.as_str(), "still closed");
+    assert_eq!(queue.snapshot().queued_jobs, 0);
+    assert_eq!(queue.snapshot().queued_cost, 0);
+    assert_eq!(queue.snapshot().refused, 2);
+}
+
+#[test]
+fn maximum_count_and_repeated_fifo_reuse() {
+    let mut queue = Queue::new(MAX_QUEUED, 1).unwrap();
+    for round in 0..2 {
+        for i in 0..MAX_QUEUED {
+            assert!(queue.try_push(round * MAX_QUEUED + i, 0).is_ok());
+        }
+        assert_eq!(queue.snapshot().queued_jobs, MAX_QUEUED);
+        assert_eq!(queue.snapshot().queued_cost, 0);
+        let refused = queue.try_push(usize::MAX, 0).unwrap_err();
+        assert_eq!(refused.reason, Refusal::Full);
+        assert_eq!(refused.job, usize::MAX);
+        for i in 0..MAX_QUEUED {
+            let item = queue.pop().unwrap();
+            assert_eq!(item.job, round * MAX_QUEUED + i);
+            assert_eq!(item.cost, 0);
+        }
+        assert!(queue.pop().is_none());
+        assert_eq!(queue.snapshot().queued_jobs, 0);
+        assert_eq!(queue.snapshot().queued_cost, 0);
+    }
+    assert_eq!(queue.snapshot().refused, 2);
+}

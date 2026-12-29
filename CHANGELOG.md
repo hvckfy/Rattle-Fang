@@ -46,6 +46,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- The optional `fang_workers` 0.1.0 [application queue candidate](packages/fang-workers/README.md) adds owned FIFO admission by queued count and caller-declared cost, ownership-preserving refusal, closing/draining and passive counters. Worker execution and exact hosted verification remain open. See [#669](https://github.com/hvckfy/Rattle-Fang/issues/669).
+
 - [PostgreSQL](packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes) adds opt-in typed write leases, final counters on release and stack-backed borrowed rows. Add `exchange_ns` to exhaustive `SessionStats` literals or patterns. The [TLS probe](packages/fang-postgres-secure/README.md#measure-synchronization) compares direct and buffered reads. See [#657](https://github.com/hvckfy/Rattle-Fang/issues/657).
 
 - The unversioned optional [Fang profiler ELF layout inventory](tools/fang-prof/README.md#inspect-an-offline-compiled-fixture) reports bounded static executable segment, section and symbol-range coverage and the exact selected fixture's SHA-256 without executing it or inspecting a running process. The existing hosted profiler exercise can retain an optional same-file static table comparison receipt for its canonical O3 fixture without another build or changing ordinary acceptance. A fresh actual matched receipt and live residency remain open under [#566](https://github.com/hvckfy/Rattle-Fang/issues/566).
