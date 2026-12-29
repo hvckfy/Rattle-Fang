@@ -2,7 +2,37 @@
 
 use fang_openapi_models::{Model_Address, Model_Empty, Model_Task, Model_match};
 
+use fang_literal_get::{GetRequest_CurrentItem, GetResponse_CurrentItem, Model_Item, Model_Label};
+use fang_literal_root_get::{GetRequest_summary, GetResponse_summary, Model_Summary};
+
+fn literal_get_contracts() {
+    let _item_request = GetRequest_CurrentItem {};
+    let item_response = GetResponse_CurrentItem {
+        body: Model_Item {
+            f_id: 7,
+            f_label: Model_Label { f_text: "fixed item".to_string() },
+        },
+    };
+    assert_eq!(GetRequest_CurrentItem::METHOD, "GET");
+    assert_eq!(GetRequest_CurrentItem::PATH, "/items/current");
+    assert_eq!(GetResponse_CurrentItem::STATUS, 200);
+    assert_eq!(GetResponse_CurrentItem::MEDIA_TYPE, "application/json");
+    assert_eq!(item_response.body.f_id, 7);
+    assert_eq!(item_response.body.f_label.f_text.as_str(), "fixed item");
+
+    let _summary_request = GetRequest_summary {};
+    let summary_response = GetResponse_summary {
+        body: Model_Summary { f_ready: true },
+    };
+    assert_eq!(GetRequest_summary::METHOD, "GET");
+    assert_eq!(GetRequest_summary::PATH, "/");
+    assert_eq!(GetResponse_summary::STATUS, 200);
+    assert_eq!(GetResponse_summary::MEDIA_TYPE, "application/json");
+    assert!(summary_response.body.f_ready);
+}
+
 fn main() {
+    literal_get_contracts();
     let _empty = Model_Empty {};
     let task = Model_Task {
         f_active: true,

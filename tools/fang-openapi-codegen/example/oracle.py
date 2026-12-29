@@ -15,15 +15,15 @@ def encode(document):
     return json.dumps(document, ensure_ascii=True, separators=(",", ":")).encode("ascii")
 
 
-def invoke(data):
+def invoke(data, *arguments):
     return subprocess.run(
-        [str(GENERATOR)], input=data, stdout=subprocess.PIPE,
+        [str(GENERATOR), *arguments], input=data, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, timeout=20, check=False,
     )
 
 
-def accept(data):
-    result = invoke(data)
+def accept(data, *arguments):
+    result = invoke(data, *arguments)
     if result.returncode != 0 or result.stderr:
         raise AssertionError("positive fixture refused")
     if not result.stdout.startswith(b"#![dialect(Rust)]\n") or len(result.stdout) > 65536:
@@ -31,8 +31,8 @@ def accept(data):
     return result.stdout
 
 
-def reject(data):
-    result = invoke(data)
+def reject(data, *arguments):
+    result = invoke(data, *arguments)
     if result.returncode != 1 or result.stdout != b"" or not result.stderr:
         raise AssertionError("negative fixture accepted, crashed, or emitted output")
 
@@ -186,8 +186,148 @@ reject(compact.replace(b'"active":', b'"active":{},"active":', 1))
 reject(compact.replace(b'"#/components/schemas/Address"', b'"#/components/schemas/\\u0041ddress"', 1))
 reject(json.dumps(document({"é": model({})}), ensure_ascii=False).encode("utf-8"))
 
-# Only a fully accepted independent fixture is written to a fixed output
-# location for the separate compiled consumer. No path is taken from schema.
+# Independently authored operation contracts. The old invocation remains
+# model-only; the literal GET mode must be explicit, not inferred.
+GET_MODE = "--literal-get"
+get_fixture = (HERE / "literal-get.json").read_bytes()
+get_expected = (HERE / "literal-get.expected.rt.txt").read_bytes()
+root_get_fixture = (HERE / "literal-root-get.json").read_bytes()
+root_get_expected = (HERE / "literal-root-get.expected.rt.txt").read_bytes()
+get_document = json.loads(get_fixture)
+sample_path = "/items/current"
+
+
+def accept_get(data):
+    return accept(data, GET_MODE)
+
+
+def reject_get(data):
+    reject(data, GET_MODE)
+
+
+def operation(doc):
+    return doc["paths"][sample_path]["get"]
+
+
+def response(doc):
+    return operation(doc)["responses"]["200"]
+
+
+def media(doc):
+    return response(doc)["content"]["application/json"]
+
+
+def changed_get(edit):
+    doc = copy.deepcopy(get_document)
+    edit(doc)
+    return encode(doc)
+
+
+def with_path(path):
+    doc = copy.deepcopy(get_document)
+    doc["paths"] = {path: doc["paths"][sample_path]}
+    return encode(doc)
+
+
+for fixture, expected in ((get_fixture, get_expected), (root_get_fixture, root_get_expected)):
+    reject(fixture)
+    if accept_get(fixture) != expected or accept_get(fixture) != expected:
+        raise AssertionError("fixed literal GET source mismatch")
+    if accept_get(encode(reverse_members(json.loads(fixture)))) != expected:
+        raise AssertionError("member order changed literal GET source")
+
+reject_get(FIXTURE)
+reject(get_fixture, "--unsupported-mode")
+reject(get_fixture, GET_MODE, GET_MODE)
+reject(FIXTURE, "")
+if accept_get(get_fixture + b" " * (65536 - len(get_fixture))) != get_expected:
+    raise AssertionError("exact GET input cap did not retain the same source")
+reject_get(get_fixture + b" " * (65537 - len(get_fixture)))
+
+for path in ("/" + "A" * 63, "/a-B_9/z"):
+    if f'    pub const PATH: &\'static str = "{path}";\n'.encode() not in accept_get(with_path(path)):
+        raise AssertionError("valid literal path changed")
+for path in (
+    "", "items/current", "/items/", "/items//current", "//", "/{item}",
+    "/a.b", "/a?b", "/a#b", "/a%20b", "/a b", "/a\"b", "/a\nb",
+    "/café", "/" + "A" * 64,
+):
+    reject_get(with_path(path))
+
+for value in ("_" + "X" * 63, "match"):
+    source = accept_get(changed_get(lambda doc: operation(doc).__setitem__("operationId", value)))
+    if f"pub struct GetRequest_{value} {{}}\n".encode() not in source:
+        raise AssertionError("valid operation identifier changed")
+for value in ("", "9Item", "item-name", "a" * 65, "a b", "a\nb", "café", None, 1):
+    reject_get(changed_get(lambda doc: operation(doc).__setitem__("operationId", value)))
+
+for description in ("a" * 256, 'Quotes " and backslash \\ and Unicode Ä'):
+    if accept_get(changed_get(lambda doc: response(doc).__setitem__("description", description))) != get_expected:
+        raise AssertionError("description leaked into generated source")
+for description in ("", "a" * 257, "é" * 129, None, False):
+    reject_get(changed_get(lambda doc: response(doc).__setitem__("description", description)))
+
+# Refuse unsupported path, operation, response, media and schema members.
+# A valid-looking partial operation must never silently discard the rest.
+for change in (
+    lambda doc: doc["paths"].update({"/other": doc["paths"][sample_path]}),
+    lambda doc: doc["paths"][sample_path].update({"post": operation(doc)}),
+    lambda doc: doc["paths"][sample_path].update({"parameters": []}),
+    lambda doc: doc["paths"][sample_path].pop("get"),
+    lambda doc: doc["paths"].__setitem__(sample_path, []),
+    lambda doc: operation(doc).update({"parameters": []}),
+    lambda doc: operation(doc).update({"requestBody": {}}),
+    lambda doc: operation(doc).update({"summary": "extra"}),
+    lambda doc: operation(doc).update({"security": []}),
+    lambda doc: operation(doc).pop("operationId"),
+    lambda doc: operation(doc).pop("responses"),
+    lambda doc: operation(doc)["responses"].update({"204": response(doc)}),
+    lambda doc: operation(doc)["responses"].update({"default": response(doc)}),
+    lambda doc: operation(doc)["responses"].pop("200"),
+    lambda doc: operation(doc).__setitem__("responses", []),
+    lambda doc: response(doc).update({"headers": {}}),
+    lambda doc: response(doc).pop("description"),
+    lambda doc: response(doc).pop("content"),
+    lambda doc: response(doc)["content"].update({"text/plain": media(doc)}),
+    lambda doc: response(doc)["content"].pop("application/json"),
+    lambda doc: media(doc).update({"example": {}}),
+    lambda doc: media(doc).pop("schema"),
+    lambda doc: media(doc).__setitem__("schema", {"type": "string"}),
+    lambda doc: media(doc).__setitem__("schema", ref("Missing")),
+    lambda doc: media(doc).__setitem__("schema", {"$ref": "#/components/schemas/Item", "type": "object"}),
+    lambda doc: doc.update({"servers": []}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["components"]["schemas"]["Item"].update({"additionalProperties": True}),
+    lambda doc: doc["components"]["schemas"]["Label"]["properties"].update({"nested": ref("Item")}),
+):
+    reject_get(changed_get(change))
+
+# A reference to another existing object changes the declared response
+# type, not just its method, path or operation identifier.
+retargeted = accept_get(changed_get(lambda doc: media(doc).__setitem__("schema", ref("Label"))))
+if b"    pub body: Model_Label,\n" not in retargeted:
+    raise AssertionError("response schema reference did not select its model")
+
+get_compact = encode(get_document)
+for old, new in (
+    (b'"/items/current":', b'"/items/current":{},"/items/current":'),
+    (b'"/items/current":', b'"/\\u0069tems/current":'),
+    (b'"get":', b'"\\u0067et":'),
+    (b'"operationId":', b'"operationId":"CurrentItem","operationId":'),
+    (b'"CurrentItem"', b'"\\u0043urrentItem"'),
+    (b'"responses":', b'"responses":{},"responses":'),
+    (b'"200":', b'"200":{},"200":'),
+    (b'"application/json":', b'"application/json":{},"application/json":'),
+    (b'"schema":', b'"schema":{},"schema":'),
+    (b'"#/components/schemas/Item"', b'"#/components/schemas/\\u0049tem"'),
+):
+    invalid = get_compact.replace(old, new, 1)
+    if invalid == get_compact:
+        raise AssertionError("malformed fixture replacement did not apply")
+    reject_get(invalid)
+
+# Only fully accepted independent fixtures are written to fixed output
+# locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
 generated.mkdir(exist_ok=True)
 # Compile the actual generator output, not merely the independent fixture.
@@ -195,4 +335,12 @@ actual = accept(FIXTURE)
 if actual != EXPECTED:
     raise AssertionError("source changed after qualification")
 (generated / "models.rt").write_bytes(actual)
+for fixture, expected, filename in (
+    (get_fixture, get_expected, "literal_get.rt"),
+    (root_get_fixture, root_get_expected, "literal_root_get.rt"),
+):
+    actual = accept_get(fixture)
+    if actual != expected:
+        raise AssertionError("literal GET source changed after qualification")
+    (generated / filename).write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")

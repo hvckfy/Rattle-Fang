@@ -203,6 +203,8 @@ The [sync changes](https://github.com/hvckfy/Rattle-Fang/issues/638) need separa
 
 ## Independent packages and tools
 
+**OpenAPI generator.** The standalone [tool](../tools/fang-openapi-codegen/README.md) checks model names, reference shape/limits and the opt-in GET operation before emitting declarations. The [model-only run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52568723332) at `bcd6e8a` covered the original model fixtures and generated consumer, not the GET extension. Its `literal_get` and `generate` paths have separate finite fixtures for a single fixed operation; the operation consumer only constructs data. Exact hosted results for the extension are pending. Neither rendering nor compiling declarations establishes complete schema conformance, correctness of application codecs or behavior of a running endpoint.
+
 These have their own bounded implementation, version, builds and tests. The native Rust-dialect code is proof-enabled safety/typing and **tested** functionality unless a narrower contract is explicitly documented. Conditional foreign verdicts assume the stated imported contracts; they are not proofs of the foreign implementation. Follow the linked package documents for the exact supported limits, executable targets and fixture pins.
 
 | Package/tool | Evidence and scope | Assumptions and unproved behavior |

@@ -1,6 +1,6 @@
-# Fang OpenAPI schema generator
+# Fang OpenAPI generator
 
-An independent, opt-in native Rattle development tool for a small [OpenAPI 3.2.0](https://spec.openapis.org/oas/v3.2.0.html) JSON schema profile. It emits Rattle type declarations, not handlers, HTTP clients, request validation, JSON codecs or a full OpenAPI validator. Fang itself does not depend on the generator. [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) remains open for broader schemas, typed request/response codecs, operations and client/server generation.
+Generate native Rattle model declarations from a bounded [OpenAPI 3.2.0](https://spec.openapis.org/oas/v3.2.0.html) JSON profile. Opt in separately to generate request and response declarations for one literal GET. Neither mode generates a handler, HTTP exchange, instance validator or JSON codec. Fang itself does not depend on the tool. [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) tracks broader generation.
 
 ## Generate types
 
@@ -29,11 +29,11 @@ The [sample schema](example/schema.json) generates the separately authored [expe
 }
 ```
 
-It emits `Model_Item` with `pub f_id: i64`. Every schema/property identifier gets a fixed `Model_`/`f_` prefix, retaining case and original ASCII identifier spelling. Top-level models and their fields are emitted in ascending ASCII byte order, independently of object member order. No paths, timestamps or descriptions enter the source.
+It emits `Model_Item` with `pub f_id: i64`. Every schema/property identifier gets a fixed `Model_`/`f_` prefix, retaining case and original ASCII identifier spelling. Top-level models and their fields are emitted in ascending ASCII byte order, independently of object member order. In the default mode, no paths, timestamps or descriptions enter the source.
 
 ## Supported schema profile
 
-- The root contains exactly `openapi`, `info`, `paths` and `components`. Only version `3.2.0` is accepted. `info` contains its nonempty `title` and `version`; `paths` is an empty object, and `components` contains only a nonempty `schemas` map. Other fields, including security and operation declarations, are refused rather than ignored.
+- The root contains exactly `openapi`, `info`, `paths` and `components`. Only version `3.2.0` is accepted. `info` contains its nonempty `title` and `version`; `components` contains only a nonempty `schemas` map. By default `paths` must be empty. Only `--literal-get` admits the operation profile below. In either mode, unsupported members at every level are refused rather than ignored.
 - Each named component is a closed object schema: `type: object`, `properties`, explicit `additionalProperties: false`, and an optional `required` array. The repeated names in `required` must be distinct declared properties. Unlisted properties become `Option<T>`; required properties become `T`. An empty property map is allowed.
 - A property schema has one supported scalar type, a homogeneous array with `items`, or a sole `$ref` with the exact literal `#/components/schemas/Name` syntax. All referenced models must exist; cycles, escaped pointer names, external references, reference siblings, inline object types and other schema features are refused. Arrays may hold other arrays, scalar values or named models.
 - Literal `type: string` maps to `String`, `type: boolean` to `bool`, and `type: integer` with explicit `format: int32` or `format: int64` to `i32` or `i64`. This is a declared representation choice, not a validation claim about JSON Schema's unbounded integer domain or format annotations. Arrays map to `Vec<T>`. There is no null-union, numeric rounding, polymorphism, enum or default-value implementation. Unknown keywords and unsupported types are refused.
@@ -52,10 +52,28 @@ It emits `Model_Item` with `pub f_id: i64`. Every schema/property identifier get
 
 The expansion weight starts at one per model, adds one per field and array constructor, and adds the referenced model's weight for each occurrence, including optional and array-contained references. This bounds the accepted schema graph conservatively, not an allocator's memory use. Generated `String` and `Vec` values remain caller-owned; the tool limits schema generation, not application object sizes. There is no full schema or instance validation guarantee.
 
+## Declare one literal GET
+
+Run `bazel-bin/fang_openapi_codegen --literal-get < example/literal-get.json` to see the [fixed GET example](example/literal-get.json). Its [expected declarations](example/literal-get.expected.rt.txt) are separate from the model-only example.
+
+Pass `--literal-get` instead of changing the behavior of an existing model-only invocation. Supply the same component model grammar and exactly one entry under `paths`. For example, an operation with `operationId: CurrentItem`, path `/items/current` and a JSON response referencing `#/components/schemas/Item` generates:
+
+| Declaration | Meaning |
+| --- | --- |
+| `GetRequest_CurrentItem::METHOD` and `::PATH` | `"GET"` and the origin-relative `"/items/current"`. No host or credentials. |
+| `GetResponse_CurrentItem { body }` | The application owns the `Model_Item` value; a different model is not interchangeable. |
+| `GetResponse_CurrentItem::STATUS` and `::MEDIA_TYPE` | `200u16` and `"application/json"`. No bytes are encoded or decoded. |
+
+The operation path is `/` or slash-separated nonempty segments made of ASCII letters, digits, hyphens and underscores; the entire path, including slashes, is at most 64 bytes. Templated segments, query strings, escaped path bytes and trailing or repeated slashes (except the single root slash) are not supported. The operation ID is a literal ASCII model-style identifier. Both generated type names have fixed prefixes distinct from model names.
+
+Each path contains only `get`, with exactly `operationId` and `responses`. The sole response is `"200"`, with a nonempty description of at most 256 decoded UTF-8 bytes and `content`. The media type must be exactly `application/json`, containing only `schema`; this must be a sole local `$ref` to an accepted, declared component object. Description text is not emitted. Other methods or statuses, headers, parameters, security, servers, request bodies, response alternatives and media annotations are refused. Empty paths in this mode and nonempty paths in default mode are errors.
+
+Use the declarations to connect application-owned code. For example, an application that *already* uses the [optional outbound client](../../packages/fang-http-client/README.md) can pass `Method::Get` and `GetRequest_CurrentItem::PATH.as_bytes()` to its fallible `Request::new` constructor. No origin, socket, routing, serialization or network execution is supplied by the generator. The tool does not verify that a peer actually returned the declared status, media type or body.
+
 ## Verification
 
 The [targeted workflow](../../.github/workflows/fang-openapi-codegen.yml) builds the native generator with the pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1, then runs the independent test-only [Python fixture](example/oracle.py). It compares exact source bytes against the authored example twice and under reordered object members, exercises refusal and finite resource boundaries, and builds and executes a separate Rattle consumer from the actual generated source. Python is not a generator dependency. No application or network input is used; generated declarations from the finite fixtures are compiled only in the verification job.
 
-This is a source candidate; hosted verification on the exact revision is required. Proof-enabled builds, finite fixtures and bounded validation logic do not establish complete OpenAPI conformance or a formal generator-correctness theorem.
+The [model-only run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52568723332) at `bcd6e8a` passed generation and consumer checks. This is not a result for the literal GET addition. Exact hosted verification of the new golden, refusal and constructed-body examples is pending. Proof-enabled builds and finite fixtures do not establish complete OpenAPI conformance or a formal generator-correctness theorem.
 
-The separate [OpenAPI description evaluation](../../docs/OPENAPI_EVALUATION.md) continues to cover application-authored descriptions and finite route/consumer evidence. This schema-only generator does not replace that evaluation.
+The separate [OpenAPI description evaluation](../../docs/OPENAPI_EVALUATION.md) continues to cover application-authored descriptions and finite route/consumer evidence. This generator does not replace that evaluation.

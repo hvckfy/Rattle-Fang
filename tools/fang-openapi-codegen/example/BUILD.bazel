@@ -6,11 +6,25 @@ rattle_library(
     proofs = [],
     deps = ["@rattle//library/std"],
 )
+rattle_library(
+    name = "fang_literal_get",
+    root = "generated/literal_get.rt",
+    srcs = ["generated/literal_get.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_root_get",
+    root = "generated/literal_root_get.rt",
+    srcs = ["generated/literal_root_get.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
 rattle_binary(
     name = "consumer",
     root = "consumer.rt",
     srcs = ["consumer.rt"],
     proofs = [],
-    deps = [":fang_openapi_models", "@rattle//library/std"],
+    deps = [":fang_openapi_models", ":fang_literal_get", ":fang_literal_root_get", "@rattle//library/std"],
     fallback = False,
 )
