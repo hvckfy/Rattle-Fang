@@ -272,6 +272,15 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
             if !held.grow(request.body.len(), config.request_body_limit) {
                 return Some(Progress::Busy(request.method() == b"HEAD"));
             }
+            // Stop at the next reservation boundary, even in the middle of a fill.
+            // The next byte (including framing) still goes through grow first.
+            let available = (input.end - input.next).min(held.room(request.body.len()));
+            let count = chunks.take_payload(available);
+            if count != 0 {
+                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);
+                input.next += count;
+                continue;
+            }
             let byte = input.bytes[input.next];
             input.next += 1;
             match chunks.push(byte, &mut request.body, config.request_body_limit) {

@@ -36,6 +36,69 @@ fn run(router: &crate::Router, input: &[u8], config: &ServerConfig) -> io::Resul
 }
 
 #[test]
+fn chunked_fills_preserve_the_body_and_following_request_at_the_limit() {
+    use crate::{read_body, read_head, BodyBudget, Input, Progress, Reservation};
+
+    let mut payload = Vec::new();
+    for i in 0..2048 { payload.push((i % 251) as u8); }
+    let mut wire = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3ff\r\n".to_vec();
+    wire.extend_from_slice(&payload[..1023]);
+    wire.extend_from_slice(b"\r\n401\r\n");
+    wire.extend_from_slice(&payload[1023..]);
+    wire.extend_from_slice(b"\r\n0\r\n\r\nGET /next HTTP/1.0\r\n\r\n");
+    let mut stream = Fragmented { input: &wire, offset: 0, output: Vec::new() };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
+    let mut start = None;
+    let config = ServerConfig { request_body_limit: payload.len(), ..ServerConfig::default() };
+    let budget = BodyBudget::new(payload.len());
+    let mut held = Reservation::new(Some(&budget));
+    let (head, decision) = read_head(&mut stream, &mut input, &mut start, true, &config, || true, false).unwrap();
+    let Some(Progress::Complete(_, request)) =
+        read_body(&mut stream, &mut input, &mut start, &config, &mut held, || true, &head, decision)
+        else { panic!("missing chunked request") };
+    assert_eq!(request.body(), payload.as_slice());
+    assert_eq!(budget.left(), 0);
+    drop(held);
+    assert_eq!(budget.left(), payload.len());
+    let (_, next) = read_head(&mut stream, &mut input, &mut start, true, &config, || true, false).unwrap();
+    assert!(matches!(next, Progress::Complete(_, request) if request.target() == b"/next"));
+}
+
+#[test]
+fn chunked_reservation_stops_before_the_first_unfunded_byte() {
+    use crate::{read_body, read_head, BodyBudget, Input, Progress, Reservation};
+
+    // The second reservation is refused inside a fill, both for a payload byte
+    // and for an invalid delimiter that would otherwise yield 400.
+    for (size, next) in [(b"401", b'y'), (b"400", b'!')] {
+        let mut wire = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        wire.extend_from_slice(size);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(&[b'x'; 1024]);
+        let boundary = wire.len();
+        wire.push(next);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut stream = Fragmented { input: &wire, offset: 0, output: Vec::new() };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
+        let mut start = None;
+        let config = ServerConfig { request_body_limit: 2048, ..ServerConfig::default() };
+        let budget = BodyBudget::new(2048);
+        let mut other = Reservation::new(Some(&budget));
+        assert!(other.hold(1));
+        let mut held = Reservation::new(Some(&budget));
+        let (head, decision) = read_head(&mut stream, &mut input, &mut start, true, &config, || true, false).unwrap();
+        let result = read_body(&mut stream, &mut input, &mut start, &config, &mut held, || true, &head, decision);
+        assert!(matches!(result, Some(Progress::Busy(false))));
+        assert_eq!(stream.offset - (input.end - input.next), boundary);
+        assert!(input.next < input.end);
+        assert_eq!(input.bytes[input.next], next);
+        assert_eq!(budget.left(), 1023);
+        drop(held);
+        assert_eq!(budget.left(), 2047);
+    }
+}
+
+#[test]
 fn buffered_transport_preserves_router_body_and_head_semantics() {
     let mut app = App::new();
     app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
