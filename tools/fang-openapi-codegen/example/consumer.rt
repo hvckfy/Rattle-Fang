@@ -1,5 +1,8 @@
 #![dialect(Rust)]
 
+use fang::{Request, RequestError, Response, RouterBuilder, Status};
+use fang_literal_buffered_adapters::OpenApiBufferedAdapterError;
+
 use fang_openapi_models::{Model_Address, Model_Empty, Model_Task, Model_match};
 
 use fang_literal_get::{GetRequest_CurrentItem, GetResponse_CurrentItem, Model_Item, Model_Label};
@@ -721,7 +724,197 @@ fn literal_json_codec_contracts() {
     ).is_err());
 }
 
+// These handlers exist only in the synthetic in-memory fixture. Cookie,
+// authentication, connection and error response policy are not generated.
+fn buffered_fixture_error(error: OpenApiBufferedAdapterError) -> Response {
+    let label = match error {
+        OpenApiBufferedAdapterError::Method => "method",
+        OpenApiBufferedAdapterError::Target => "target",
+        OpenApiBufferedAdapterError::UnexpectedBody => "body",
+        OpenApiBufferedAdapterError::RequestDocument(_) => "document",
+        OpenApiBufferedAdapterError::Codec(_) => "codec",
+        OpenApiBufferedAdapterError::ResponseDocument(_) => "response",
+    };
+    Response::new(Status::BadRequest, label.as_bytes().to_vec()).unwrap()
+}
+
+fn buffered_fixture_get(request: &Request) -> Result<Response, RequestError> {
+    if let Err(error) = fang_literal_buffered_adapters::GetRequest_readBatch::from_request(request) {
+        return Ok(buffered_fixture_error(error));
+    }
+    let body = fang_literal_buffered_adapters::Model_Batch::from_json(b"{\"rows\":[]}").unwrap();
+    let result = fang_literal_buffered_adapters::GetResponse_readBatch { body };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => buffered_fixture_error(error),
+    })
+}
+
+fn buffered_fixture_post(request: &Request) -> Result<Response, RequestError> {
+    let decoded = match fang_literal_buffered_adapters::PostRequest_writeBatch::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(buffered_fixture_error(error)),
+    };
+    let mut rows = decoded.body.f_rows;
+    let Some(body) = rows.pop() else {
+        return Ok(Response::new(Status::BadRequest, b"fixture expects one row".to_vec()).unwrap());
+    };
+    let result = fang_literal_buffered_adapters::PostResponse_writeBatch { body };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => buffered_fixture_error(error),
+    })
+}
+
+fn buffered_fixture_history(request: &Request) -> Result<Response, RequestError> {
+    if let Err(error) = fang_literal_buffered_adapters::GetRequest_historyBatch::from_request(request) {
+        return Ok(buffered_fixture_error(error));
+    }
+    let body = fang_literal_buffered_adapters::Model_Entry::from_json(b"{\"empty\":{},\"text\":\"history\"}").unwrap();
+    let result = fang_literal_buffered_adapters::GetResponse_historyBatch { body };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => buffered_fixture_error(error),
+    })
+}
+
+fn expect_buffered_fixture_error(router: &fang::Router, request: &[u8], label: &str) {
+    // The response body is the test's own fixed error category. The exact
+    // status, framing and bytes must come from the adapter branch, not a miss.
+    let mut expected = format!("HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", label.len()).into_bytes();
+    expected.extend_from_slice(label.as_bytes());
+    assert_eq!(fang::testing::exchange(router, request).unwrap().as_slice(), expected.as_slice());
+}
+
+fn buffered_post_fixture_input(headers: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = format!("POST /batch HTTP/1.0\r\nContent-Length: {}\r\n", body.len()).into_bytes();
+    wire.extend_from_slice(headers);
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn literal_buffered_adapter_contracts() {
+    // Deliberately register the same handler for another method and another
+    // literal path, so that the generated guards, rather than a router miss,
+    // decide the rejection. No listener or networking is involved.
+    let mut get_routes = RouterBuilder::new(&[]);
+    get_routes.add_pattern(b"GET", b"/batch", buffered_fixture_get, &[]).unwrap();
+    get_routes.add_pattern(b"POST", b"/batch", buffered_fixture_get, &[]).unwrap();
+    get_routes.add_pattern(b"GET", b"/other", buffered_fixture_get, &[]).unwrap();
+    get_routes.add_pattern(b"GET", b"/batch/history", buffered_fixture_history, &[]).unwrap();
+    let get_router = get_routes.build().unwrap();
+
+    assert_eq!(
+        fang::testing::exchange(&get_router, b"GET /batch HTTP/1.0\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"rows\":[]}",
+    );
+    assert_eq!(
+        fang::testing::exchange(&get_router, b"GET /batch/history HTTP/1.0\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{\"empty\":{},\"text\":\"history\"}",
+    );
+    expect_buffered_fixture_error(&get_router, b"POST /batch HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "method");
+    expect_buffered_fixture_error(&get_router, b"GET /other HTTP/1.0\r\n\r\n", "target");
+    expect_buffered_fixture_error(&get_router, b"GET /batch?x=1 HTTP/1.0\r\n\r\n", "target");
+    expect_buffered_fixture_error(&get_router, b"GET /batch? HTTP/1.0\r\n\r\n", "target");
+    expect_buffered_fixture_error(&get_router, b"GET /batch HTTP/1.0\r\nContent-Length: 1\r\n\r\nx", "body");
+    expect_buffered_fixture_error(&get_router, b"GET /batch/history?x=1 HTTP/1.0\r\n\r\n", "target");
+
+    let mut post_routes = RouterBuilder::new(&[]);
+    post_routes.add_pattern(b"POST", b"/batch", buffered_fixture_post, &[]).unwrap();
+    post_routes.add_pattern(b"GET", b"/batch", buffered_fixture_post, &[]).unwrap();
+    post_routes.add_pattern(b"POST", b"/other", buffered_fixture_post, &[]).unwrap();
+    let post_router = post_routes.build().unwrap();
+    let body = b"{\"rows\":[{\"text\":\"\\u00e9\\n\",\"empty\":{}}]}";
+    let success = buffered_post_fixture_input(b"Content-Type: application/json\r\n", body);
+    assert_eq!(
+        fang::testing::exchange(&post_router, &success).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{\"empty\":{},\"text\":\"\xc3\xa9\\u000a\"}",
+    );
+    let utf8_type = buffered_post_fixture_input(b"Content-Type: application/json; charset=utf-8\r\n", body);
+    assert_eq!(
+        fang::testing::exchange(&post_router, &utf8_type).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{\"empty\":{},\"text\":\"\xc3\xa9\\u000a\"}",
+    );
+    expect_buffered_fixture_error(&post_router, b"GET /batch HTTP/1.0\r\n\r\n", "method");
+    expect_buffered_fixture_error(&post_router, b"POST /other HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "target");
+    expect_buffered_fixture_error(&post_router, b"POST /batch?x=1 HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "target");
+    expect_buffered_fixture_error(&post_router, b"POST /batch? HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "target");
+
+    let bad_headers: &[&[u8]] = &[
+        b"",
+        b"Content-Type: text/plain\r\n",
+        b"Content-Type: application/json\r\nContent-Type: application/json\r\n",
+    ];
+    for headers in bad_headers {
+        let wire = buffered_post_fixture_input(*headers, body);
+        expect_buffered_fixture_error(&post_router, &wire, "document");
+    }
+    let malformed = buffered_post_fixture_input(b"Content-Type: application/json\r\n", b"{");
+    expect_buffered_fixture_error(&post_router, &malformed, "document");
+    let empty_document = buffered_post_fixture_input(b"Content-Type: application/json\r\n", b"");
+    expect_buffered_fixture_error(&post_router, &empty_document, "document");
+    let invalid_models: &[&[u8]] = &[
+        b"[]", b"{}", b"{\"rows\":null}",
+        b"{\"rows\":[{\"empty\":{},\"text\":null}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"x\",\"\\u0074ext\":\"again\"}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"x\",\"unknown\":true}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"a\"},{\"empty\":{},\"text\":\"b\"},{\"empty\":{},\"text\":\"c\"}]}",
+    ];
+    for model in invalid_models {
+        let wire = buffered_post_fixture_input(b"Content-Type: application/json\r\n", *model);
+        expect_buffered_fixture_error(&post_router, &wire, "codec");
+    }
+
+    // A buffered JSON request exactly at the existing 64 KiB document
+    // ceiling is admitted. Removing the outer batch yields a 65,525-byte
+    // response body (the fixed row framing is 22 bytes).
+    let exact_payload = vec![b'x'; 65_503];
+    let mut exact_body = b"{\"rows\":[{\"empty\":{},\"text\":\"".to_vec();
+    exact_body.extend_from_slice(&exact_payload);
+    exact_body.extend_from_slice(b"\"}]}");
+    assert_eq!(exact_body.len(), 65_536);
+    let exact_request = buffered_post_fixture_input(b"Content-Type: application/json\r\n", &exact_body);
+    let mut exact_response = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 65525\r\n\r\n{\"empty\":{},\"text\":\"".to_vec();
+    exact_response.extend_from_slice(&exact_payload);
+    exact_response.extend_from_slice(b"\"}");
+    assert_eq!(fang::testing::exchange(&post_router, &exact_request).unwrap().as_slice(), exact_response.as_slice());
+
+    // Reject oversized typed output before constructing a Response.
+    let large_text = String::from_utf8(vec![b'x'; 65_536]).unwrap();
+    let oversized = fang_literal_buffered_adapters::PostResponse_writeBatch {
+        body: fang_literal_buffered_adapters::Model_Entry {
+            f_empty: fang_literal_buffered_adapters::Model_Empty {},
+            f_flags: None,
+            f_text: large_text,
+        },
+    };
+    assert!(matches!(oversized.to_response(), Err(OpenApiBufferedAdapterError::Codec(_))));
+}
+
+fn buffered_scalar_fixture_post(request: &Request) -> Result<Response, RequestError> {
+    let decoded = fang_literal_buffered_scalar::PostRequest_update::from_request(request).unwrap();
+    let result = fang_literal_buffered_scalar::PostResponse_update {
+        body: fang_literal_buffered_scalar::Model_UpdateResult { f_accepted: decoded.body.f_label.as_str() == "ok" },
+    };
+    Ok(result.to_response().unwrap())
+}
+
+fn literal_buffered_scalar_contracts() {
+    let mut routes = RouterBuilder::new(&[]);
+    routes.add_pattern(b"POST", b"/unit", buffered_scalar_fixture_post, &[]).unwrap();
+    let router = routes.build().unwrap();
+    assert_eq!(
+        fang::testing::exchange(
+            &router, b"POST /unit HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"label\":\"ok\"}",
+        ).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+    );
+}
+
 fn main() {
+    literal_buffered_scalar_contracts();
+    literal_buffered_adapter_contracts();
     literal_json_codec_contracts();
     reference_array_codec_contracts();
     reference_codec_contracts();
