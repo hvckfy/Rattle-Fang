@@ -84,7 +84,7 @@
     {
       "path": "packages/fang-postgres-secure/src/lib.rt",
       "mode": "100644",
-      "sha": "a289f7be31a666943b5b2555f57ed1c37c527d8e"
+      "sha": "ffb6553f330e416092a3abd5d59b79a24b36b02d"
     },
     {
       "path": "packages/fang-postgres-secure/src/scram.rt",
@@ -129,7 +129,7 @@
     {
       "path": "packages/fang-postgres/src/connection.rt",
       "mode": "100644",
-      "sha": "9d4a2ab1d0856959d091df938fa48d4de86c4762"
+      "sha": "bcac0345616e020e0d9617baf63ca125719f89eb"
     },
     {
       "path": "packages/fang-postgres/src/dml.rt",
