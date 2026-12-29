@@ -34,6 +34,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Fixed
 
+- [`fang-password`](packages/fang-password/README.md#memory-between-operations) returns the 19 MiB Argon2 work area to the kernel after each operation when it runs with glibc. Before, every thread that hashed or verified a password could keep one work area resident. The package now sets the `malloc` mapping and trim thresholds of the process. See [#662](https://github.com/hvckfy/Rattle-Fang/issues/662).
+
 - Reader routes on a caller-owned HTTP/1 streaming transport now check the total body deadline when a receive completes with valid progress. Late completion follows the existing latched `BodyError::Interrupted` outcome. Native sockets and the public API are unchanged. See [#574](https://github.com/hvckfy/Rattle-Fang/issues/574).
 
 - `Http2Server` no longer sends a flow-control update for a request stream that the client has already ended, unless part of that update is already on the wire. Credit for the connection is returned as before. An inconsistent stream ledger now ends the connection with INTERNAL_ERROR.
