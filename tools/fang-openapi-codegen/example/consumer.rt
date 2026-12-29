@@ -661,7 +661,68 @@ fn reference_array_codec_contracts() {
     assert!(exact.to_json().is_err());
 }
 
+fn literal_json_codec_contracts() {
+    let _read = fang_literal_json_codecs::GetRequest_readBatch {};
+    let Ok(batch) = fang_literal_json_codecs::Model_Batch::from_json(
+        b"{\"rows\":[{\"text\":\"first\\n\xc3\xa9\",\"flags\":[true],\"empty\":{}}],\"more\":[],\"zero\":[]}",
+    ) else { panic!("GET response model decode failed"); };
+    let get_response = fang_literal_json_codecs::GetResponse_readBatch { body: batch };
+    assert_eq!(fang_literal_json_codecs::GetRequest_readBatch::METHOD, "GET");
+    assert_eq!(fang_literal_json_codecs::GetRequest_readBatch::PATH, "/batch");
+    assert_eq!(fang_literal_json_codecs::GetResponse_readBatch::STATUS, 200);
+    assert_eq!(fang_literal_json_codecs::GetResponse_readBatch::MEDIA_TYPE, "application/json");
+    assert_eq!(get_response.body.f_rows[0].f_text.as_bytes(), b"first\n\xc3\xa9");
+    let Ok(get_wire) = get_response.body.to_json() else { panic!("GET response body encode failed"); };
+    assert_eq!(
+        get_wire.as_slice(),
+        b"{\"more\":[],\"rows\":[{\"empty\":{},\"flags\":[true],\"text\":\"first\\u000a\xc3\xa9\"}],\"zero\":[]}",
+    );
+
+    let Ok(post_body) = fang_literal_json_codecs::Model_Batch::from_json(&get_wire) else {
+        panic!("POST request model decode failed");
+    };
+    let post_request = fang_literal_json_codecs::PostRequest_writeBatch { body: post_body };
+    assert_eq!(fang_literal_json_codecs::PostRequest_writeBatch::METHOD, "POST");
+    assert_eq!(fang_literal_json_codecs::PostRequest_writeBatch::PATH, "/batch");
+    assert_eq!(fang_literal_json_codecs::PostRequest_writeBatch::MEDIA_TYPE, "application/json");
+    let Ok(request_wire) = post_request.body.to_json() else { panic!("POST request body encode failed"); };
+    assert_eq!(request_wire.as_slice(), get_wire.as_slice());
+
+    let Ok(entry) = fang_literal_json_codecs::Model_Entry::from_json(b"{\"text\":\"written\",\"empty\":{}}") else {
+        panic!("POST response model decode failed");
+    };
+    let post_response = fang_literal_json_codecs::PostResponse_writeBatch { body: entry };
+    assert_eq!(fang_literal_json_codecs::PostResponse_writeBatch::STATUS, 200);
+    assert_eq!(fang_literal_json_codecs::PostResponse_writeBatch::MEDIA_TYPE, "application/json");
+    assert_eq!(post_response.body.f_text.as_str(), "written");
+    let Ok(post_wire) = post_response.body.to_json() else { panic!("POST response body encode failed"); };
+    assert_eq!(post_wire.as_slice(), b"{\"empty\":{},\"text\":\"written\"}");
+
+    let _history = fang_literal_json_codecs::GetRequest_historyBatch {};
+    let Ok(history_body) = fang_literal_json_codecs::Model_Entry::from_json(&post_wire) else {
+        panic!("history response model decode failed");
+    };
+    let history = fang_literal_json_codecs::GetResponse_historyBatch { body: history_body };
+    assert_eq!(fang_literal_json_codecs::GetRequest_historyBatch::METHOD, "GET");
+    assert_eq!(fang_literal_json_codecs::GetRequest_historyBatch::PATH, "/batch/history");
+    assert_eq!(fang_literal_json_codecs::GetResponse_historyBatch::STATUS, 200);
+    assert_eq!(fang_literal_json_codecs::GetResponse_historyBatch::MEDIA_TYPE, "application/json");
+    let Ok(history_wire) = history.body.to_json() else { panic!("history encode failed"); };
+    assert_eq!(history_wire.as_slice(), post_wire.as_slice());
+
+    assert!(fang_literal_json_codecs::Model_Batch::from_json(
+        b"{\"rows\":[{\"empty\":{},\"text\":\"first\"},{\"empty\":{},\"text\":\"second\",\"\\u0074ext\":\"again\"}]}",
+    ).is_err());
+    assert!(fang_literal_json_codecs::Model_Batch::from_json(
+        b"{\"rows\":[{\"empty\":{},\"text\":\"first\"},{\"empty\":{},\"text\":\"second\"},{\"empty\":{},\"text\":\"third\"}]}",
+    ).is_err());
+    assert!(fang_literal_json_codecs::Model_Entry::from_json(
+        b"{\"empty\":{},\"text\":null}",
+    ).is_err());
+}
+
 fn main() {
+    literal_json_codec_contracts();
     reference_array_codec_contracts();
     reference_codec_contracts();
     bounded_array_codec_contracts();
