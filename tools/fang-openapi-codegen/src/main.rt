@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! Generate model types and opt-in literal GET declarations. No transport or execution.
+//! Generate model types and opt-in literal GET or POST declarations. No transport or execution.
 use fang::{JsonTree, JsonValue};
 use std::io;
 
@@ -283,12 +283,15 @@ fn model(name: String, value: &JsonValue<'_>) -> Answer<Model> {
     Ok(Model { name, fields })
 }
 
-enum Profile { Models, LiteralGet }
+enum Profile { Models, LiteralGet, LiteralPost }
 
-struct LiteralGet {
+enum LiteralMethod { Get, Post }
+
+struct LiteralOperation {
     path: String,
     id: String,
-    target: String,
+    request_target: Option<String>,
+    response_target: String,
 }
 
 // There is no URI resolution or parameter substitution in this profile. Use
@@ -314,47 +317,81 @@ fn literal_path(text: &str) -> bool {
     in_segment
 }
 
-fn literal_get(path: String, item: &JsonValue<'_>) -> Answer<LiteralGet> {
-    if !literal_path(&path) { return fail("invalid literal path"); }
-    allowed(item, &["get"])?;
-    let get = field(item, "get")?;
-    allowed(&get, &["operationId", "responses"])?;
-    let id = literal(&field(&get, "operationId")?)?;
-    if !identifier(&id) { return fail("invalid operation identifier"); }
-
-    let responses = field(&get, "responses")?;
-    allowed(&responses, &["200"])?;
-    let ok = field(&responses, "200")?;
-    allowed(&ok, &["description", "content"])?;
-    info_text(&field(&ok, "description")?).map_err(|_| "invalid or over-limit response description")?;
-    let content = field(&ok, "content")?;
+fn json_model_reference(value: &JsonValue<'_>) -> Answer<String> {
+    let content = field(value, "content")?;
     allowed(&content, &["application/json"])?;
     let media = field(&content, "application/json")?;
     allowed(&media, &["schema"])?;
     let schema = field(&media, "schema")?;
     allowed(&schema, &["$ref"])?;
-    let target = reference_target(&field(&schema, "$ref")?)?;
-    Ok(LiteralGet { path, id, target })
+    reference_target(&field(&schema, "$ref")?)
 }
 
-fn literal_gets(paths: &JsonValue<'_>) -> Answer<Vec<LiteralGet>> {
+fn post_request(operation: &JsonValue<'_>) -> Answer<String> {
+    let body = field(operation, "requestBody")?;
+    allowed(&body, &["required", "content"])?;
+    if !field(&body, "required")?.boolean().map_err(|_| "expected requestBody required true")? {
+        return fail("requestBody must be required");
+    }
+    json_model_reference(&body)
+}
+
+fn response_model(operation: &JsonValue<'_>) -> Answer<String> {
+    let responses = field(operation, "responses")?;
+    allowed(&responses, &["200"])?;
+    let ok = field(&responses, "200")?;
+    allowed(&ok, &["description", "content"])?;
+    info_text(&field(&ok, "description")?).map_err(|_| "invalid or over-limit response description")?;
+    json_model_reference(&ok)
+}
+
+fn literal_operation(path: String, item: &JsonValue<'_>, method: &LiteralMethod) -> Answer<LiteralOperation> {
+    if !literal_path(&path) { return fail("invalid literal path"); }
+    let method_name = match method {
+        LiteralMethod::Get => "get",
+        LiteralMethod::Post => "post",
+    };
+    allowed(item, &[method_name])?;
+    let operation = field(item, method_name)?;
+    let request_target = match method {
+        LiteralMethod::Get => {
+            allowed(&operation, &["operationId", "responses"])?;
+            None
+        },
+        LiteralMethod::Post => {
+            allowed(&operation, &["operationId", "requestBody", "responses"])?;
+            Some(post_request(&operation)?)
+        },
+    };
+    let id = literal(&field(&operation, "operationId")?)?;
+    if !identifier(&id) { return fail("invalid operation identifier"); }
+    let response_target = response_model(&operation)?;
+    Ok(LiteralOperation { path, id, request_target, response_target })
+}
+
+fn literal_operations(paths: &JsonValue<'_>, method: LiteralMethod) -> Answer<Vec<LiteralOperation>> {
     // object_names rejects duplicate literal keys and returns ascending ASCII
     // order. Keep that order for emission, independent of operation identifiers.
     let names = object_names(paths, MAX_OPERATIONS)?;
-    if names.is_empty() { return fail("at least one literal GET path is required"); }
-    let mut operations: Vec<LiteralGet> = Vec::new();
+    if names.is_empty() {
+        return fail(match &method {
+            LiteralMethod::Get => "at least one literal GET path is required",
+            LiteralMethod::Post => "at least one literal POST path is required",
+        });
+    }
+    let mut operations: Vec<LiteralOperation> = Vec::new();
     for path in names {
         let item = field(paths, &path)?;
-        let get = literal_get(path, &item)?;
-        if operations.iter().any(|other| other.id.as_str() == get.id.as_str()) {
+        let operation = literal_operation(path, &item, &method)?;
+        if operations.iter().any(|other| other.id.as_str() == operation.id.as_str()) {
             return fail("duplicate operation identifier");
         }
-        operations.push(get);
+        operations.push(operation);
     }
     Ok(operations)
 }
 
-fn parse(bytes: &[u8], profile: Profile) -> Answer<(Vec<Model>, Vec<LiteralGet>)> {
+fn parse(bytes: &[u8], profile: &Profile) -> Answer<(Vec<Model>, Vec<LiteralOperation>)> {
     if bytes.len() > MAX_INPUT { return fail("input exceeds limit"); }
     let tree = JsonTree::parse(bytes).map_err(|_| "invalid or over-limit JSON document")?;
     let root = tree.root();
@@ -367,7 +404,8 @@ fn parse(bytes: &[u8], profile: Profile) -> Answer<(Vec<Model>, Vec<LiteralGet>)
     let paths = field(&root, "paths")?;
     let operations = match profile {
         Profile::Models => { object_names(&paths, 0)?; Vec::new() },
-        Profile::LiteralGet => literal_gets(&paths)?,
+        Profile::LiteralGet => literal_operations(&paths, LiteralMethod::Get)?,
+        Profile::LiteralPost => literal_operations(&paths, LiteralMethod::Post)?,
     };
     let components = field(&root, "components")?;
     allowed(&components, &["schemas"])?;
@@ -450,30 +488,49 @@ fn render_type(field: &Field) -> String {
     if field.required { name } else { format!("Option<{}>", name) }
 }
 
-fn append_get(out: &mut String, operation: &LiteralGet) -> Answer<()> {
+fn append_get(out: &mut String, operation: &LiteralOperation) -> Answer<()> {
     append(out, &format!("pub struct GetRequest_{} {{}}\n\n", operation.id))?;
     append(out, &format!("impl GetRequest_{} {{\n", operation.id))?;
     append(out, "    pub const METHOD: &'static str = \"GET\";\n")?;
     append(out, &format!("    pub const PATH: &'static str = \"{}\";\n}}\n\n", operation.path))?;
     append(out, &format!("pub struct GetResponse_{} {{\n", operation.id))?;
-    append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.target))?;
+    append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.response_target))?;
     append(out, &format!("impl GetResponse_{} {{\n", operation.id))?;
     append(out, "    pub const STATUS: u16 = 200;\n")?;
     append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n}\n")
 }
 
+fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &str) -> Answer<()> {
+    append(out, &format!("pub struct PostRequest_{} {{\n", operation.id))?;
+    append(out, &format!("    pub body: Model_{},\n}}\n\n", request_target))?;
+    append(out, &format!("impl PostRequest_{} {{\n", operation.id))?;
+    append(out, "    pub const METHOD: &'static str = \"POST\";\n")?;
+    append(out, &format!("    pub const PATH: &'static str = \"{}\";\n", operation.path))?;
+    append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n}\n\n")?;
+    append(out, &format!("pub struct PostResponse_{} {{\n", operation.id))?;
+    append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.response_target))?;
+    append(out, &format!("impl PostResponse_{} {{\n", operation.id))?;
+    append(out, "    pub const STATUS: u16 = 200;\n")?;
+    append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n}\n")
+}
+
 fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
-    let (models, operations) = parse(bytes, profile)?;
+    let (models, operations) = parse(bytes, &profile)?;
     validate(&models)?;
-    for get in &operations {
-        if model_index(&models, &get.target).is_none() {
+    for operation in &operations {
+        if let Some(target) = &operation.request_target {
+            if model_index(&models, target).is_none() {
+                return fail("unknown operation request model");
+            }
+        }
+        if model_index(&models, &operation.response_target).is_none() {
             return fail("unknown operation response model");
         }
     }
-    let mut out = if !operations.is_empty() {
-        "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal GET contract.\n\n".to_string()
-    } else {
-        "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; schema types only.\n\n".to_string()
+    let mut out = match profile {
+        Profile::Models => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; schema types only.\n\n".to_string(),
+        Profile::LiteralGet => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal GET contract.\n\n".to_string(),
+        Profile::LiteralPost => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal POST contract.\n\n".to_string(),
     };
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
@@ -482,9 +539,12 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         }
         append(&mut out, "}\n\n")?;
     }
-    for (i, get) in operations.iter().enumerate() {
+    for (i, operation) in operations.iter().enumerate() {
         if i != 0 { append(&mut out, "\n")?; }
-        append_get(&mut out, get)?;
+        match &operation.request_target {
+            Some(target) => append_post(&mut out, operation, target)?,
+            None => append_get(&mut out, operation)?,
+        }
     }
     Ok(out)
 }
@@ -510,8 +570,9 @@ fn main() {
     let profile = match args.next_bytes() {
         None => Profile::Models,
         Some(flag) if flag == b"--literal-get" && args.next_bytes().is_none() => Profile::LiteralGet,
+        Some(flag) if flag == b"--literal-post" && args.next_bytes().is_none() => Profile::LiteralPost,
         _ => {
-            eprintln!("usage: fang_openapi_codegen [--literal-get]");
+            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post]");
             std::process::exit(1);
         },
     };

@@ -9,6 +9,44 @@ use fang_literal_multi_get::{
     GetResponse_Label, GetResponse_label, GetResponse_Part, GetResponse_Zed, Model_State,
 };
 
+use fang_literal_post::{
+    PostRequest_submit, PostResponse_submit, PostRequest_review, PostResponse_review, Model_Draft, Model_Receipt,
+};
+
+fn literal_post_contracts() {
+    let submission = PostRequest_submit {
+        body: Model_Draft { f_comment: None, f_label: "draft".to_string() },
+    };
+    let receipt = PostResponse_submit {
+        body: Model_Receipt { f_accepted: true, f_id: 7 },
+    };
+    assert_eq!(PostRequest_submit::METHOD, "POST");
+    assert_eq!(PostRequest_submit::PATH, "/record");
+    assert_eq!(PostRequest_submit::MEDIA_TYPE, "application/json");
+    assert_eq!(PostResponse_submit::STATUS, 200);
+    assert_eq!(PostResponse_submit::MEDIA_TYPE, "application/json");
+    assert_eq!(submission.body.f_label.as_str(), "draft");
+    assert!(submission.body.f_comment.is_none());
+    assert!(receipt.body.f_accepted);
+    assert_eq!(receipt.body.f_id, 7);
+
+    let review = PostRequest_review {
+        body: Model_Receipt { f_accepted: false, f_id: 8 },
+    };
+    let draft = PostResponse_review {
+        body: Model_Draft { f_comment: Some("reviewed".to_string()), f_label: "record".to_string() },
+    };
+    assert_eq!(PostRequest_review::METHOD, "POST");
+    assert_eq!(PostRequest_review::PATH, "/record/review");
+    assert_eq!(PostRequest_review::MEDIA_TYPE, "application/json");
+    assert_eq!(PostResponse_review::STATUS, 200);
+    assert_eq!(PostResponse_review::MEDIA_TYPE, "application/json");
+    assert!(!review.body.f_accepted);
+    assert_eq!(review.body.f_id, 8);
+    assert_eq!(draft.body.f_label.as_str(), "record");
+    assert_eq!(draft.body.f_comment.as_ref().unwrap().as_str(), "reviewed");
+}
+
 fn literal_get_contracts() {
     let _item_request = GetRequest_CurrentItem {};
     let item_response = GetResponse_CurrentItem {
@@ -78,6 +116,7 @@ fn literal_multi_get_contracts() {
 }
 
 fn main() {
+    literal_post_contracts();
     literal_multi_get_contracts();
     literal_get_contracts();
     let _empty = Model_Empty {};

@@ -1,6 +1,6 @@
 # Fang OpenAPI generator
 
-Generate native Rattle model declarations from a bounded [OpenAPI 3.2.0](https://spec.openapis.org/oas/v3.2.0.html) JSON profile. Opt in separately to generate request and response declarations for one to eight literal GET operations. Neither mode generates a handler, HTTP exchange, instance validator or JSON codec. Fang itself does not depend on the tool. [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) tracks broader generation.
+Generate native Rattle model declarations from a bounded [OpenAPI 3.2.0](https://spec.openapis.org/oas/v3.2.0.html) JSON profile. Opt in separately to generate request and response declarations for one to eight literal GET or POST operations in a single-method profile. No mode generates a handler, HTTP exchange, instance validator or JSON codec. Fang itself does not depend on the tool. [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) tracks broader generation.
 
 ## Generate types
 
@@ -33,7 +33,7 @@ It emits `Model_Item` with `pub f_id: i64`. Every schema/property identifier get
 
 ## Supported schema profile
 
-- The root contains exactly `openapi`, `info`, `paths` and `components`. Only version `3.2.0` is accepted. `info` contains its nonempty `title` and `version`; `components` contains only a nonempty `schemas` map. By default `paths` must be empty. Only `--literal-get` admits the operation profile below. In either mode, unsupported members at every level are refused rather than ignored.
+- The root contains exactly `openapi`, `info`, `paths` and `components`. Only version `3.2.0` is accepted. `info` contains its nonempty `title` and `version`; `components` contains only a nonempty `schemas` map. By default `paths` must be empty. Use `--literal-get` or `--literal-post` to admit the respective operation profile below. In every mode, unsupported members at every level are refused rather than ignored.
 - Each named component is a closed object schema: `type: object`, `properties`, explicit `additionalProperties: false`, and an optional `required` array. The repeated names in `required` must be distinct declared properties. Unlisted properties become `Option<T>`; required properties become `T`. An empty property map is allowed.
 - A property schema has one supported scalar type, a homogeneous array with `items`, or a sole `$ref` with the exact literal `#/components/schemas/Name` syntax. All referenced models must exist; cycles, escaped pointer names, external references, reference siblings, inline object types and other schema features are refused. Arrays may hold other arrays, scalar values or named models.
 - Literal `type: string` maps to `String`, `type: boolean` to `bool`, and `type: integer` with explicit `format: int32` or `format: int64` to `i32` or `i64`. This is a declared representation choice, not a validation claim about JSON Schema's unbounded integer domain or format annotations. Arrays map to `Vec<T>`. There is no null-union, numeric rounding, polymorphism, enum or default-value implementation. Unknown keywords and unsupported types are refused.
@@ -46,8 +46,8 @@ It emits `Model_Item` with `pub f_id: i64`. Every schema/property identifier get
 | Named components and properties per component | 16 each |
 | ASCII identifier length | 64 bytes |
 | Decoded info string length | 256 bytes |
-| Literal GET paths | 1–8 in `--literal-get` mode, 0 otherwise |
-| Literal GET path length | 64 bytes |
+| Literal operation paths | 1–8 in either operation mode, 0 in model-only mode |
+| Literal operation path length | 64 bytes |
 | Nested array constructors per property | 4 |
 | Named model reference depth, including its root | 8 |
 | Conservative expanded model weight | 256 |
@@ -78,12 +78,22 @@ The [multi-operation example](example/literal-multi-get.json) and its [expected 
 
 Paths are emitted in ascending ASCII byte order, with a shorter prefix before a longer path. All models still appear before the operation declarations. Each path gets its own request/response declaration pair, named with its operation ID. Distinct operations may refer to the same component. One blank line separates the pairs; documents with a single operation and default-mode documents generate the same bytes as before.
 
-This does not extend the HTTP method, request schema, response status or media-type profiles. It is not a dispatcher and assigns no authority or precedence to any route. The generated metadata is application-owned data.
+Within GET mode, multiple paths do not change the method, request schema, response status or media-type profile. It is not a dispatcher and assigns no authority or precedence to any route. The generated metadata is application-owned data.
+
+## Declare literal POST operations
+
+Pass `--literal-post` for one to eight fixed POST paths. This is a separate profile: a document with GET and POST mixed together, even across different paths, is not admitted. Path spelling, ascending ASCII byte order, case-sensitive unique path keys and operation identifiers, model grammar, required 200 response description and response content rules are identical to the GET profile.
+
+Each path item must contain only `post`, with exactly `operationId`, `requestBody` and `responses`. The request body must contain exactly `required: true` and `content`. The only accepted content key is `application/json` and its only member is `schema`; the schema is a sole literal local `$ref` to an accepted component object. Omitting `required`, setting it false, optional request bodies, request-body annotations, alternate media types, inline schemas, reference siblings, parameters, headers, security and other operation members are refused rather than ignored. The request and response component models can differ or refer to the same component. Both references and every admitted path are checked before any source is returned.
+
+For each operation ID `Name`, the generated `PostRequest_Name` owns its request model in the mandatory `body` field. Associated constants are `METHOD` (`"POST"`), `PATH` (the fixed literal path) and `MEDIA_TYPE` (`"application/json"`). The independent `PostResponse_Name` owns its response model in its own mandatory `body` field and declares `STATUS: u16 = 200` and `MEDIA_TYPE`. Model and field prefixes and all existing size limits are unchanged.
+
+Run `bazel-bin/fang_openapi_codegen --literal-post < example/literal-post.json` for the [POST fixture](example/literal-post.json) and compare the declarations with its [separate expected source](example/literal-post.expected.rt.txt). The generated structs carry data, not a byte-level JSON encoder, HTTP request or response, route binding or side-effecting operation.
 
 ## Verification
 
 The [targeted workflow](../../.github/workflows/fang-openapi-codegen.yml) builds the native generator with the pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1, then runs the independent test-only [Python fixture](example/oracle.py). It compares exact source bytes against the authored example twice and under reordered object members, exercises refusal and finite resource boundaries, and builds and executes a separate Rattle consumer from the actual generated source. Python is not a generator dependency. No application or network input is used; generated declarations from the finite fixtures are compiled only in the verification job.
 
-The [model-only run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52568723332) at `bcd6e8a` and the [single-operation run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52576052267/job/162680390017) at `27464d4` passed the generator build, deterministic and refusal fixtures, and generated consumer checks. These are historical results for the earlier profiles, not for the multi-operation extension; exact hosted verification of the latter is pending. Proof-enabled builds and finite fixtures do not establish complete OpenAPI conformance or a formal generator-correctness theorem.
+The [model-only run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52568723332) at `bcd6e8a` and the [single-operation run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52576052267/job/162680390017) at `27464d4` passed the generator build, deterministic and refusal fixtures, and generated consumer checks. The [multi-operation GET run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52583939642/job/162707772431) at `0594fef9` also passed the proof-enabled native generator build, deterministic and bounded refusal fixtures, and the compiled/executed generated consumer. These are historical results for the prior profiles; exact hosted verification of the POST extension is pending. Proof-enabled builds and finite fixtures do not establish complete OpenAPI conformance or a formal generator-correctness theorem.
 
 The separate [OpenAPI description evaluation](../../docs/OPENAPI_EVALUATION.md) continues to cover application-authored descriptions and finite route/consumer evidence. This generator does not replace that evaluation.
