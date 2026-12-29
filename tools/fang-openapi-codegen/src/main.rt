@@ -1,0 +1,420 @@
+#![dialect(Rust)]
+
+//! A bounded OpenAPI 3.2.0 schema-to-type development tool. No transport or execution.
+use fang::{JsonTree, JsonValue};
+use std::io;
+
+type Answer<T> = Result<T, &'static str>;
+
+const MAX_INPUT: usize = 65_536;
+const MAX_OUTPUT: usize = 65_536;
+const MAX_MODELS: usize = 16;
+const MAX_FIELDS: usize = 16;
+const MAX_NAME: usize = 64;
+const MAX_INFO_TEXT: usize = 256;
+const MAX_ARRAY_DEPTH: usize = 4;
+const MAX_REFERENCE_DEPTH: usize = 8;
+const MAX_EXPANDED_FIELDS: usize = 256;
+
+fn fail<T>(reason: &'static str) -> Answer<T> { Err(reason) }
+
+fn identifier(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME { return false; }
+    let mut first = true;
+    for byte in name.as_bytes() {
+        let b = *byte;
+        let alpha = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+        if !alpha && (first || b < b'0' || b > b'9') { return false; }
+        first = false;
+    }
+    true
+}
+
+fn space(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn name_before(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+// The bounded lists are small. Select the least remaining name explicitly to
+// avoid relying on an input map's member order or a library sorting algorithm.
+fn ordered(names: Vec<String>) -> Answer<Vec<String>> {
+    let mut used = vec![false; names.len()];
+    let mut result = Vec::new();
+    for _ in 0..names.len() {
+        let mut least: Option<usize> = None;
+        for i in 0..names.len() {
+            if used[i] { continue; }
+            match least {
+                Some(j) => if name_before(&names[i], &names[j]) { least = Some(i); },
+                None => least = Some(i),
+            }
+        }
+        let Some(i) = least else { return fail("invalid member ordering"); };
+        used[i] = true;
+        result.push(names[i].clone());
+    }
+    Ok(result)
+}
+
+// JsonTree has already validated the complete JSON document. The public
+// JsonValue API permits looking up a member, but not enumerating member names.
+// Enumerate just the keys of this validated object span. This is not a second
+// JSON value parser: field values always come from JsonValue::field.
+// The selected profile requires literal ASCII object keys, so there is no
+// alternate escape spelling of a duplicate member.
+fn object_names(value: &JsonValue<'_>, limit: usize) -> Answer<Vec<String>> {
+    let raw = value.text().as_bytes();
+    if raw.len() < 2 || raw[0] != b'{' || raw[raw.len() - 1] != b'}' {
+        return fail("expected an object");
+    }
+    let end = raw.len() - 1;
+    let mut pos = 1;
+    let mut names: Vec<String> = Vec::new();
+    space(raw, &mut pos);
+    if pos == end { return Ok(names); }
+    while pos < end {
+        if raw[pos] != b'"' { return fail("invalid object member"); }
+        pos += 1;
+        let start = pos;
+        while pos < end && raw[pos] != b'"' {
+            let b = raw[pos];
+            if b < 0x20 || b > 0x7e || b == b'\\' {
+                return fail("object keys must have literal ASCII spelling");
+            }
+            pos += 1;
+        }
+        if pos >= end || pos == start || pos - start > MAX_NAME {
+            return fail("invalid or over-limit object key");
+        }
+        let name = std::str::from_utf8(&raw[start..pos]).map_err(|_| "invalid object key")?;
+        if names.len() >= limit { return fail("object has too many members"); }
+        if names.iter().any(|other| other.as_str() == name) { return fail("duplicate object member"); }
+        names.push(name.to_string());
+        pos += 1;
+        space(raw, &mut pos);
+        if pos >= end || raw[pos] != b':' { return fail("invalid object member"); }
+        pos += 1;
+        space(raw, &mut pos);
+
+        // Skip a complete validated value to the next top-level comma or the
+        // object's closing brace. Inside strings, escaped characters cannot
+        // delimit a value. Array and object depth are bounded by JsonTree.
+        let mut depth = 0usize;
+        let mut quoted = false;
+        while pos < end {
+            let b = raw[pos];
+            if quoted {
+                if b == b'\\' {
+                    if pos + 1 >= end { return fail("invalid object value"); }
+                    pos += 2;
+                    continue;
+                }
+                if b == b'"' { quoted = false; }
+            } else {
+                match b {
+                    b'"' => quoted = true,
+                    b'[' | b'{' => depth += 1,
+                    b']' | b'}' => {
+                        if depth == 0 { return fail("invalid object value"); }
+                        depth -= 1;
+                    },
+                    b',' => if depth == 0 { break; },
+                    _ => (),
+                }
+            }
+            pos += 1;
+        }
+        if quoted || depth != 0 { return fail("invalid object value"); }
+        if pos == end { return ordered(names); }
+        pos += 1;
+        space(raw, &mut pos);
+    }
+    fail("invalid object member")
+}
+
+fn allowed(value: &JsonValue<'_>, keys: &[&str]) -> Answer<()> {
+    for name in object_names(value, keys.len())? {
+        if !keys.iter().any(|key| *key == name.as_str()) {
+            return fail("unsupported object member");
+        }
+    }
+    Ok(())
+}
+
+fn field<'a>(value: &JsonValue<'a>, name: &str) -> Answer<JsonValue<'a>> {
+    value.field(name).map_err(|_| "required member missing or invalid")
+}
+
+fn optional<'a>(value: &JsonValue<'a>, name: &str) -> Answer<Option<JsonValue<'a>>> {
+    value.optional(name).map_err(|_| "invalid optional member")
+}
+
+// Schema words and references must also use their literal JSON spelling.
+// Names in info values are never emitted, and may use ordinary JSON escapes.
+fn literal(value: &JsonValue<'_>) -> Answer<String> {
+    let bytes = value.string().map_err(|_| "expected a string")?;
+    let raw = value.text().as_bytes();
+    if raw.len() < 2 || raw.len() - 2 != bytes.len() || &raw[1..raw.len() - 1] != bytes.as_slice() {
+        return fail("expected literal string spelling");
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "invalid string")?;
+    Ok(text.to_string())
+}
+
+fn info_text(value: &JsonValue<'_>) -> Answer<()> {
+    let bytes = value.string().map_err(|_| "expected info string")?;
+    if bytes.is_empty() || bytes.len() > MAX_INFO_TEXT { return fail("invalid or over-limit info string"); }
+    Ok(())
+}
+
+struct FieldType {
+    // All emitted terminal names are fixed primitives or validated Model_ names.
+    base: String,
+    reference: Option<String>,
+    arrays: usize,
+}
+
+fn field_type(mut value: JsonValue<'_>) -> Answer<FieldType> {
+    let mut arrays = 0usize;
+    loop {
+        if let Some(reference) = optional(&value, "$ref")? {
+            allowed(&value, &["$ref"])?;
+            let name = literal(&reference)?;
+            let Some(target) = name.strip_prefix("#/components/schemas/") else {
+                return fail("only local component schema references are supported");
+            };
+            if !identifier(target) { return fail("invalid reference name"); }
+            return Ok(FieldType {
+                base: format!("Model_{}", target), reference: Some(target.to_string()), arrays,
+            });
+        }
+        let kind = literal(&field(&value, "type")?)?;
+        let base = match kind.as_str() {
+            "array" => {
+                allowed(&value, &["type", "items"])?;
+                if arrays == MAX_ARRAY_DEPTH { return fail("array nesting exceeds limit"); }
+                arrays += 1;
+                value = field(&value, "items")?;
+                continue;
+            },
+            "string" => {
+                allowed(&value, &["type"])?;
+                "String"
+            },
+            "boolean" => {
+                allowed(&value, &["type"])?;
+                "bool"
+            },
+            "integer" => {
+                allowed(&value, &["type", "format"])?;
+                let width = literal(&field(&value, "format")?)?;
+                match width.as_str() {
+                    "int32" => "i32",
+                    "int64" => "i64",
+                    _ => return fail("only int32 and int64 formats are supported"),
+                }
+            },
+            _ => return fail("unsupported field schema type"),
+        };
+        return Ok(FieldType { base: base.to_string(), reference: None, arrays });
+    }
+}
+
+struct Field {
+    name: String,
+    kind: FieldType,
+    required: bool,
+}
+
+struct Model {
+    name: String,
+    fields: Vec<Field>,
+}
+
+fn model(name: String, value: &JsonValue<'_>) -> Answer<Model> {
+    if !identifier(&name) { return fail("invalid component identifier"); }
+    allowed(value, &["type", "properties", "required", "additionalProperties"])?;
+    if literal(&field(value, "type")?)? != "object" {
+        return fail("components must be named object schemas");
+    }
+    if field(value, "additionalProperties")?.boolean().map_err(|_| "expected additionalProperties false")? {
+        return fail("additionalProperties must be false");
+    }
+    let properties = field(value, "properties")?;
+    let names = object_names(&properties, MAX_FIELDS)?;
+    let mut required: Vec<String> = Vec::new();
+    if let Some(required_field) = optional(value, "required")? {
+        let items = required_field.items().map_err(|_| "required must be an array")?;
+        if items.len() > MAX_FIELDS { return fail("too many required names"); }
+        for item in items {
+            let key = literal(&item)?;
+            if !identifier(&key) || !names.iter().any(|n| n == &key) {
+                return fail("required name must refer to a declared property");
+            }
+            if required.iter().any(|n| n == &key) { return fail("duplicate required name"); }
+            required.push(key);
+        }
+    }
+    let mut fields = Vec::new();
+    for key in names {
+        if !identifier(&key) { return fail("invalid property identifier"); }
+        let kind = field_type(field(&properties, &key)?)?;
+        let mandatory = required.iter().any(|n| n == &key);
+        fields.push(Field { name: key, kind, required: mandatory });
+    }
+    Ok(Model { name, fields })
+}
+
+fn parse(bytes: &[u8]) -> Answer<Vec<Model>> {
+    if bytes.len() > MAX_INPUT { return fail("input exceeds limit"); }
+    let tree = JsonTree::parse(bytes).map_err(|_| "invalid or over-limit JSON document")?;
+    let root = tree.root();
+    allowed(&root, &["openapi", "info", "paths", "components"])?;
+    if literal(&field(&root, "openapi")?)? != "3.2.0" { return fail("only OpenAPI 3.2.0 is supported"); }
+    let info = field(&root, "info")?;
+    allowed(&info, &["title", "version"])?;
+    info_text(&field(&info, "title")?)?;
+    info_text(&field(&info, "version")?)?;
+    // This tool generates types only. Do not silently ignore operations.
+    let paths = field(&root, "paths")?;
+    object_names(&paths, 0)?;
+    let components = field(&root, "components")?;
+    allowed(&components, &["schemas"])?;
+    let schemas = field(&components, "schemas")?;
+    let names = object_names(&schemas, MAX_MODELS)?;
+    if names.is_empty() { return fail("at least one named component is required"); }
+    let mut models = Vec::new();
+    for name in names {
+        let value = field(&schemas, &name)?;
+        models.push(model(name, &value)?);
+    }
+    Ok(models)
+}
+
+fn model_index(models: &[Model], name: &str) -> Option<usize> {
+    for (i, model) in models.iter().enumerate() {
+        if model.name.as_str() == name { return Some(i); }
+    }
+    None
+}
+
+// Resolve the finite graph before source emission. Include references inside
+// arrays and optional values in the conservative expansion/depth count.
+fn validate(models: &[Model]) -> Answer<()> {
+    let mut weight = vec![0usize; models.len()];
+    let mut levels = vec![0usize; models.len()];
+    for model in models {
+        for field in &model.fields {
+            if let Some(target) = &field.kind.reference {
+                if model_index(models, target).is_none() { return fail("unknown component reference"); }
+            }
+        }
+    }
+    for _ in 0..models.len() {
+        let mut changed = false;
+        for (i, model) in models.iter().enumerate() {
+            if weight[i] != 0 { continue; }
+            let mut ready = true;
+            let mut size = 1usize;
+            let mut level = 1usize;
+            for field in &model.fields {
+                // A field and all its array constructors contribute to the
+                // conservative expansion count, even when Vec stores indirectly.
+                let extra = 1 + field.kind.arrays;
+                if extra > MAX_EXPANDED_FIELDS - size { return fail("expanded type exceeds limit"); }
+                size += extra;
+                if let Some(target) = &field.kind.reference {
+                    let Some(j) = model_index(models, target) else { return fail("unknown component reference"); };
+                    if weight[j] == 0 {
+                        ready = false;
+                        break;
+                    }
+                    if weight[j] > MAX_EXPANDED_FIELDS - size { return fail("expanded type exceeds limit"); }
+                    size += weight[j];
+                    if levels[j] + 1 > level { level = levels[j] + 1; }
+                }
+            }
+            if ready {
+                if level > MAX_REFERENCE_DEPTH { return fail("reference depth exceeds limit"); }
+                weight[i] = size;
+                levels[i] = level;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    if weight.iter().any(|w| *w == 0) { return fail("cyclic component references are unsupported"); }
+    Ok(())
+}
+
+fn append(out: &mut String, text: &str) -> Answer<()> {
+    if text.len() > MAX_OUTPUT - out.len() { return fail("generated source exceeds limit"); }
+    out.push_str(text);
+    Ok(())
+}
+
+fn render_type(field: &Field) -> String {
+    let mut name = field.kind.base.clone();
+    for _ in 0..field.kind.arrays { name = format!("Vec<{}>", name); }
+    if field.required { name } else { format!("Option<{}>", name) }
+}
+
+fn generate(bytes: &[u8]) -> Answer<String> {
+    let models = parse(bytes)?;
+    validate(&models)?;
+    let mut out = "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; schema types only.\n\n".to_string();
+    for model in &models {
+        append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
+        for field in &model.fields {
+            append(&mut out, &format!("    pub f_{}: {},\n", field.name, render_type(field)))?;
+        }
+        append(&mut out, "}\n\n")?;
+    }
+    Ok(out)
+}
+
+fn input() -> Option<Vec<u8>> {
+    let mut result = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match io::read(0, &mut chunk) {
+            Ok(0) => return Some(result),
+            Ok(count) => {
+                if count > chunk.len() || count > MAX_INPUT - result.len() { return None; }
+                result.extend_from_slice(&chunk[..count]);
+            },
+            Err(errno) => if errno.0 != 4 { return None; },
+        }
+    }
+}
+
+fn main() {
+    let Some(bytes) = input() else {
+        eprintln!("OpenAPI input unreadable or exceeds the bounded input size");
+        std::process::exit(1);
+    };
+    match generate(&bytes) {
+        Ok(source) => {
+            if io::write_all(1, source.as_bytes()).is_err() {
+                eprintln!("failed to write generated source");
+                std::process::exit(1);
+            }
+        },
+        Err(reason) => {
+            eprintln!("{}", reason);
+            std::process::exit(1);
+        },
+    }
+}

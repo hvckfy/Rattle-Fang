@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+use fang_openapi_models::{Model_Address, Model_Empty, Model_Task, Model_match};
+
+fn main() {
+    let _empty = Model_Empty {};
+    let task = Model_Task {
+        f_active: true,
+        f_address: Model_Address { f_city: "Paris".to_string(), f_postal_code: None },
+        f_id: i64::MAX,
+        f_labels: None,
+        f_matrix: Some(vec![vec![1, -2]]),
+        f_neighbors: Some(vec![Model_Address {
+            f_city: "Lyon".to_string(), f_postal_code: Some("69001".to_string()),
+        }]),
+        f_type: i32::MIN,
+    };
+    let keyword = Model_match { f_value: "ordinary".to_string() };
+    assert!(task.f_active);
+    assert_eq!(task.f_id, i64::MAX);
+    assert_eq!(task.f_type, i32::MIN);
+    assert_eq!(task.f_address.f_city.as_str(), "Paris");
+    assert!(task.f_address.f_postal_code.is_none());
+    assert!(task.f_labels.is_none());
+    let Some(matrix) = task.f_matrix else { panic!("missing matrix"); };
+    assert_eq!(matrix[0][1], -2);
+    let Some(neighbors) = task.f_neighbors else { panic!("missing neighbors"); };
+    assert_eq!(neighbors[0].f_city.as_str(), "Lyon");
+    assert_eq!(neighbors[0].f_postal_code.as_ref().unwrap().as_str(), "69001");
+    assert_eq!(keyword.f_value.as_str(), "ordinary");
+    println!("generated OpenAPI types compiled and instantiated");
+}
