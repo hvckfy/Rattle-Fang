@@ -22,6 +22,8 @@ rattle_binary(
     name = "tls_probe",
     root = "tests/probe.rt",
     srcs = ["tests/probe.rt"],
+    # Library contracts are checked in the dependency, not this consumer.
+    proofs = [],
     deps = [":fang_tls_openssl", "@rattle//library/std"],
     cc_deps = [],
     axioms = ["fang_tls_openssl::ffi::*"],
