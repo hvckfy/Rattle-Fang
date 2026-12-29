@@ -29,6 +29,7 @@ directory before every dev/build run, using known route IDs:
 | `PLAN.md` | `/roadmap/` |
 | `CONTRIBUTING.md` | `/contributing/` |
 | `docs/benchmarks.md` (only when tracked) | `/benchmarks/` |
+| `docs/BUILT_WITH_FANG.md` | `/built-with-fang/` |
 
 Edit the canonical documents, never the staged output. `scripts/docs-manifest.mjs`
 is the shared route map and sidebar definition used by both the staging script and

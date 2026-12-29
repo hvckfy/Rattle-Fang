@@ -11,7 +11,9 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-const READ_AHEAD_BYTES: usize = 4096;
+// PostgreSQL collects a result in 8 KiB before it sends a TLS record. Only a
+// longer row can arrive in a larger record.
+const READ_AHEAD_BYTES: usize = 8192;
 
 struct ReadAhead {
     bytes: Vec<u8>,
@@ -39,10 +41,15 @@ impl ReadAhead {
             self.start = 0;
             self.end = n;
         }
+        Ok(self.take(out))
+    }
+
+    // Copy bytes that are already decrypted.
+    fn take(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.end - self.start);
         out[..n].copy_from_slice(&self.bytes[self.start..self.start + n]);
         self.start += n;
-        Ok(n)
+        n
     }
 }
 
@@ -64,6 +71,8 @@ impl Transport for SecureTransport {
     }
 
     fn tls_reads(&self) -> u64 { self.input.tls_reads }
+
+    fn read_buffered(&mut self, buffer: &mut [u8]) -> usize { self.input.take(buffer) }
 
     fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize> {
         self.stream.write_with_timeout(bytes, timeout)
@@ -101,7 +110,7 @@ impl Config {
         })
     }
 
-    /// Each new session buffers up to 4096 decrypted bytes by default.
+    /// Each new session buffers up to 8192 decrypted bytes by default.
     /// Set false to use the caller's exact read size without allocating a buffer.
     pub fn with_read_ahead(mut self, enabled: bool) -> Self {
         self.read_ahead = enabled;
@@ -202,6 +211,7 @@ fn read_ahead_preserves_partial_frames_and_counts_tls_calls() {
     assert_eq!(input.read(&mut header, |_| Ok(0)).unwrap(), 5);
     assert_eq!(header, *b"Z\0\0\0\x05");
     assert_eq!(input.tls_reads, 2);
+    assert_eq!(input.take(&mut body), 0);
     let failed = input.read(&mut body, |_| Err(io::ErrorKind::TimedOut.into()));
     assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert_eq!(input.read(&mut body, |_| Ok(0)).unwrap(), 0);
