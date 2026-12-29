@@ -774,7 +774,7 @@ reject_codecs(wide_codec)
 for properties in (
     {"value": arrays(1)},
     {"value": arrays(4)},
-    {"value": ref("Target")},
+    {"value": ref("Missing")},
     {"value": {"type": "string", "format": "email"}},
     {"value": {"type": "string", "default": "value"}},
     {"value": {"type": "integer", "format": "int32", "minimum": 0}},
@@ -873,6 +873,94 @@ max_fields["components"]["schemas"]["Bounded"]["properties"]["a16"] = {
 }
 reject_codecs(encode(max_fields))
 
+# Closed model references compose codecs through the same bounded input
+# tree and output builder. Scalar/array-only goldens above remain exact.
+reference_fixture = (HERE / "reference-codecs.json").read_bytes()
+reference_expected = (HERE / "reference-codecs.expected.rt.txt").read_bytes()
+reference_document = json.loads(reference_fixture)
+
+if accept_codecs(reference_fixture) != reference_expected or accept_codecs(reference_fixture) != reference_expected:
+    raise AssertionError("fixed reference codec source mismatch")
+if accept_codecs(encode(reverse_members(reference_document))) != reference_expected:
+    raise AssertionError("schema member order changed reference codec source")
+# The fixture also contains maxItems, which other modes may not strip.
+reject(reference_fixture)
+for mode in (GET_MODE, POST_MODE, MIXED_MODE):
+    reject(reference_fixture, mode)
+padded_reference = reference_fixture + b" " * (65536 - len(reference_fixture))
+if accept_codecs(padded_reference) != reference_expected:
+    raise AssertionError("exact reference codec input cap did not retain the same source")
+reject_codecs(padded_reference + b" ")
+
+# Local required/optional refs to an existing empty named model are now
+# supported without changing the model-only mode's declaration layout.
+known_ref = encode(document({
+    "Sample": model({"value": ref("Target"), "required": ref("Target")}, ["required"]),
+    "Target": model({}),
+}))
+known_source = accept_codecs(known_ref)
+if b"    pub f_value: Option<Model_Target>,\n" not in known_source:
+    raise AssertionError("known optional reference changed layout")
+if b"    pub f_required: Model_Target,\n" not in known_source:
+    raise AssertionError("known required reference changed layout")
+if b"Model_Target::decode_value(&value)?" not in known_source:
+    raise AssertionError("known reference did not compose nested decoding")
+accept(known_ref)
+accept_codecs(chain(8))
+reject_codecs(chain(9))
+
+# The total value budget is static and includes every optional field.
+# One array contributes its own node plus maxItems, and a referenced
+# object contributes its complete indexed-value bound. An empty object
+# contributes one. Here: A=4113, B=4078, Root=8192; next step is 8193.
+def bounded_reference_values(tail):
+    def arrays_with_last_cap(last):
+        return {
+            "a" + str(i): {
+                "type": "array", "items": {"type": "boolean"},
+                "maxItems": 256 if i != 15 else last,
+            }
+            for i in range(16)
+        }
+
+    return encode(document({
+        "A": model(arrays_with_last_cap(256)),
+        "B": model(arrays_with_last_cap(tail)),
+        "Root": model({"a": ref("A"), "b": ref("B")}),
+    }))
+
+
+accept_codecs(bounded_reference_values(221))
+reject_codecs(bounded_reference_values(222))
+
+# A shared schema target still contributes its complete weight each time
+# a field refers to it, even when both references are optional.
+repeated_bound = json.loads(bounded_reference_values(221))
+repeated_bound["components"]["schemas"]["Root"]["properties"]["b"] = ref("A")
+reject_codecs(encode(repeated_bound))
+
+for schemas in (
+    {"Self": model({"next": ref("Self")})},
+    {"A": model({"next": ref("B")}), "B": model({"back": ref("A")})},
+    {"A": model({"next": ref("Missing")})},
+    {"A": model({"next": {"$ref": "#/components/schemas/B", "type": "object"}}), "B": model({})},
+    {"A": model({"next": {"$ref": "https://example.invalid/Other"}})},
+    {"A": model({"next": {"$ref": "#/components/schemas/B/extra"}}), "B": model({})},
+    {"A": model({"next": {"type": "array", "items": ref("B"), "maxItems": 1}}), "B": model({})},
+):
+    reject_codecs(encode(document(schemas)))
+
+reference_compact = encode(reference_document)
+for old, new in (
+    (b'"$ref":', b'"$ref":"#/components/schemas/Body","$ref":'),
+    (b'"$ref":', b'"\\u0024ref":'),
+    (b'"#/components/schemas/Body"', b'"#/components/schemas/\\u0042ody"'),
+):
+    invalid = reference_compact.replace(old, new, 1)
+    if invalid == reference_compact:
+        raise AssertionError("malformed reference replacement did not apply")
+    reject_codecs(invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -907,4 +995,8 @@ actual = accept_codecs(array_fixture)
 if actual != array_expected:
     raise AssertionError("bounded array codec source changed after qualification")
 (generated / "array_codecs.rt").write_bytes(actual)
+actual = accept_codecs(reference_fixture)
+if actual != reference_expected:
+    raise AssertionError("reference codec source changed after qualification")
+(generated / "reference_codecs.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")

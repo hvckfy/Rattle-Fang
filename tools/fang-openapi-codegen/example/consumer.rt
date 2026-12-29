@@ -402,7 +402,127 @@ fn bounded_array_codec_contracts() {
     assert!(expanded.to_json().is_err());
 }
 
+fn reference_codec_contracts() {
+    let Ok(envelope) = fang_reference_codecs::Model_Envelope::from_json(
+        b"{\"optional\":{\"text\":\"optional\",\"flags\":[],\"empty\":{}},\"\\u0065xtra\":{},\"body\":{\"flags\":[true,false],\"text\":\"{,[]}\\n\xc3\xa9\",\"empty\":{}}}",
+    ) else { panic!("nested record decode failed"); };
+    assert_eq!(envelope.f_body.f_text.as_bytes(), b"{,[]}\n\xc3\xa9");
+    assert_eq!(envelope.f_body.f_flags.as_ref().unwrap().as_slice(), &[true, false]);
+    let Ok(empty) = envelope.f_body.f_empty.to_json() else { panic!("empty nested encode failed"); };
+    assert_eq!(empty.as_slice(), b"{}");
+    let Ok(extra) = envelope.f_extra.as_ref().unwrap().to_json() else { panic!("optional empty encode failed"); };
+    assert_eq!(extra.as_slice(), b"{}");
+    let optional = envelope.f_optional.as_ref().unwrap();
+    assert_eq!(optional.f_text.as_str(), "optional");
+    assert_eq!(optional.f_flags.as_ref().unwrap().len(), 0);
+
+    let Ok(wire) = envelope.to_json() else { panic!("nested encode failed"); };
+    assert_eq!(
+        wire.as_slice(),
+        b"{\"body\":{\"empty\":{},\"flags\":[true,false],\"text\":\"{,[]}\\u000a\xc3\xa9\"},\"extra\":{},\"optional\":{\"empty\":{},\"flags\":[],\"text\":\"optional\"}}",
+    );
+    let Ok(roundtrip) = fang_reference_codecs::Model_Envelope::from_json(&wire) else {
+        panic!("nested encoded output refused");
+    };
+    let Ok(repeated) = roundtrip.to_json() else { panic!("nested roundtrip encode failed"); };
+    assert_eq!(repeated.as_slice(), wire.as_slice());
+
+    let Ok(minimal) = fang_reference_codecs::Model_Envelope::from_json(b"{\"body\":{\"empty\":{},\"text\":\"\"}}") else {
+        panic!("minimal nested input refused");
+    };
+    assert!(minimal.f_body.f_flags.is_none());
+    assert!(minimal.f_extra.is_none());
+    assert!(minimal.f_optional.is_none());
+    let Ok(minimal_wire) = minimal.to_json() else { panic!("minimal nested encode failed"); };
+    assert_eq!(minimal_wire.as_slice(), b"{\"body\":{\"empty\":{},\"text\":\"\"}}");
+
+    // Every generated model, including referenced children, retains its
+    // own public entry point and the same closed-object semantics.
+    let Ok(body) = fang_reference_codecs::Model_Body::from_json(b"{\"text\":\"alone\",\"empty\":{},\"flags\":[]}") else {
+        panic!("standalone child refused");
+    };
+    let Ok(body_wire) = body.to_json() else { panic!("standalone child encode failed"); };
+    assert_eq!(body_wire.as_slice(), b"{\"empty\":{},\"flags\":[],\"text\":\"alone\"}");
+    let Ok(standalone_empty) = fang_reference_codecs::Model_Empty::from_json(b" {} ") else {
+        panic!("standalone empty child refused");
+    };
+    let Ok(empty_wire) = standalone_empty.to_json() else { panic!("standalone empty encode failed"); };
+    assert_eq!(empty_wire.as_slice(), b"{}");
+    assert!(fang_reference_codecs::Model_Empty::from_json(b"{\"unknown\":0}").is_err());
+
+    let invalid_nested: &[&[u8]] = &[
+        b"{}", b"[]", b"{\"body\":null}", b"{\"body\":[]}", b"{\"body\":\"text\"}", b"{\"body\":{}}",
+        b"{\"body\":{\"text\":\"\"}}", b"{\"body\":{\"empty\":{}}}",
+        b"{\"body\":{\"empty\":null,\"text\":\"\"}}", b"{\"body\":{\"empty\":[],\"text\":\"\"}}",
+        b"{\"body\":{\"empty\":{\"unexpected\":[]},\"text\":\"\"}}",
+        b"{\"body\":{\"empty\":{},\"text\":null}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\",\"unknown\":true}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\",\"text\":\"again\"}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\",\"\\u0074ext\":\"again\"}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\",\"flags\":null}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\",\"flags\":[true,false,true]}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\",\"flags\":[0]}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\",\"flags\":[null]}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\"},\"extra\":null}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\"},\"extra\":{\"unknown\":false}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\"},\"optional\":null}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\"},\"optional\":{}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\"},\"optional\":{\"empty\":{},\"text\":\"\",\"flags\":[true,false,true]}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\"},\"extra\":{},\"\\u0065xtra\":{}}",
+        b"{\"body\":{\"empty\":{},\"text\":\"\"},\"unknown\":{}}",
+    ];
+    for invalid in invalid_nested {
+        assert!(fang_reference_codecs::Model_Envelope::from_json(*invalid).is_err());
+    }
+
+    let invalid_child = fang_reference_codecs::Model_Envelope {
+        f_body: fang_reference_codecs::Model_Body {
+            f_empty: fang_reference_codecs::Model_Empty {},
+            f_flags: None,
+            f_text: "".to_string(),
+        },
+        f_extra: None,
+        f_optional: Some(fang_reference_codecs::Model_Body {
+            f_empty: fang_reference_codecs::Model_Empty {},
+            f_flags: Some(vec![true, false, true]),
+            f_text: "".to_string(),
+        }),
+    };
+    assert!(invalid_child.to_json().is_err());
+
+    // The full outer object has 31 bytes of framing around this string,
+    // including the required empty child and both outer closing braces.
+    let Ok(text) = String::from_utf8(vec![b'x'; 65_505]) else { panic!("test string invalid"); };
+    let mut exact = fang_reference_codecs::Model_Envelope {
+        f_body: fang_reference_codecs::Model_Body {
+            f_empty: fang_reference_codecs::Model_Empty {},
+            f_flags: None,
+            f_text: text,
+        },
+        f_extra: None,
+        f_optional: None,
+    };
+    let Ok(mut exact_json) = exact.to_json() else { panic!("exact nested output cap refused"); };
+    assert_eq!(exact_json.len(), 65_536);
+    assert_eq!(&exact_json[..28], b"{\"body\":{\"empty\":{},\"text\":\"");
+    assert_eq!(&exact_json[65_533..], b"\"}}");
+    let Ok(decoded) = fang_reference_codecs::Model_Envelope::from_json(&exact_json) else {
+        panic!("exact nested input cap refused");
+    };
+    assert_eq!(decoded.f_body.f_text.as_bytes(), exact.f_body.f_text.as_bytes());
+    exact_json.push(b' ');
+    assert!(fang_reference_codecs::Model_Envelope::from_json(&exact_json).is_err());
+
+    let Ok(big) = String::from_utf8(vec![b'x'; 65_506]) else { panic!("test string invalid"); };
+    exact.f_body.f_text = big;
+    assert!(exact.to_json().is_err());
+    let Ok(escaped) = String::from_utf8(vec![0u8; 10_922]) else { panic!("test string invalid"); };
+    exact.f_body.f_text = escaped;
+    assert!(exact.to_json().is_err());
+}
+
 fn main() {
+    reference_codec_contracts();
     bounded_array_codec_contracts();
     scalar_json_codec_contracts();
     literal_mixed_contracts();

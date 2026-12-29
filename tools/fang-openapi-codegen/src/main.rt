@@ -16,6 +16,8 @@ const MAX_INFO_TEXT: usize = 256;
 const MAX_ARRAY_DEPTH: usize = 4;
 // One object plus 16 arrays of 256 scalar items is at most 4,113 indexed values.
 const MAX_CODEC_ARRAY_ITEMS: usize = 256;
+// JsonTree counts every object, array and scalar value (not object keys).
+const MAX_CODEC_VALUES: usize = 8192;
 const MAX_REFERENCE_DEPTH: usize = 8;
 const MAX_EXPANDED_FIELDS: usize = 256;
 
@@ -539,8 +541,8 @@ fn render_type(field: &Field) -> String {
 fn validate_codec_fields(models: &[Model]) -> Answer<()> {
     for model in models {
         for field in &model.fields {
-            if field.kind.reference.is_some() {
-                return fail("model references in codec fields are unsupported");
+            if field.kind.reference.is_some() && field.kind.arrays != 0 {
+                return fail("model references inside codec arrays are unsupported");
             }
             match field.kind.codec_array_max {
                 Some(maximum) if field.kind.arrays == 1 && maximum <= MAX_CODEC_ARRAY_ITEMS => (),
@@ -550,6 +552,49 @@ fn validate_codec_fields(models: &[Model]) -> Answer<()> {
         }
     }
     Ok(())
+}
+
+// validate has already checked the model graph and its eight-model depth.
+// A direct reference contributes all values of the child, while an array
+// contributes its container and at most maxItems scalar values. Count every
+// optional field as if present. This bounds even the largest encoded model.
+fn validate_codec_values(models: &[Model]) -> Answer<()> {
+    let mut counts = vec![0usize; models.len()];
+    for _ in 0..models.len() {
+        let mut changed = false;
+        for (i, model) in models.iter().enumerate() {
+            if counts[i] != 0 { continue; }
+            let mut ready = true;
+            let mut total = 1usize;
+            for field in &model.fields {
+                let count = if let Some(target) = &field.kind.reference {
+                    let Some(j) = model_index(models, target) else { return fail("unknown component reference"); };
+                    if counts[j] == 0 {
+                        ready = false;
+                        break;
+                    }
+                    counts[j]
+                } else if let Some(maximum) = field.kind.codec_array_max {
+                    1 + maximum
+                } else {
+                    1
+                };
+                if count > MAX_CODEC_VALUES - total { return fail("codec model exceeds indexed value limit"); }
+                total += count;
+            }
+            if ready {
+                counts[i] = total;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    if counts.iter().any(|count| *count == 0) { return fail("unresolved codec model bounds"); }
+    Ok(())
+}
+
+fn has_codec_references(models: &[Model]) -> bool {
+    models.iter().any(|model| model.fields.iter().any(|field| field.kind.reference.is_some()))
 }
 
 fn has_codec_type(models: &[Model], name: &str) -> bool {
@@ -674,7 +719,20 @@ fn decoder_suffix(field: &Field) -> Answer<&'static str> {
     }
 }
 
+fn append_decode_reference(out: &mut String, field: &Field, target: &str) -> Answer<()> {
+    let name = &field.name;
+    if field.required {
+        append(out, &format!("        let f_{} = Model_{}::decode_value(&root.field(\"{}\").map_err(|error| OpenApiCodecError::Input(error))?)?;\n", name, target, name))?;
+    } else {
+        append(out, &format!("        let f_{} = match root.optional(\"{}\").map_err(|error| OpenApiCodecError::Input(error))? {{\n", name, name))?;
+        append(out, &format!("            Some(value) => {{ seen += 1; Some(Model_{}::decode_value(&value)?) }},\n", target))?;
+        append(out, "            None => None,\n        };\n")?;
+    }
+    Ok(())
+}
+
 fn append_decode_field(out: &mut String, field: &Field) -> Answer<()> {
+    if let Some(target) = &field.kind.reference { return append_decode_reference(out, field, target); }
     let name = &field.name;
     let decoder = decoder_suffix(field)?;
     if field.required {
@@ -727,7 +785,19 @@ fn append_encode_array(out: &mut String, field: &Field, maximum: usize) -> Answe
     Ok(())
 }
 
+fn append_encode_reference(out: &mut String, field: &Field) -> Answer<()> {
+    if field.required {
+        append(out, &format!("        out = self.f_{}.write_value(out, Some(\"{}\"))?;\n", field.name, field.name))?;
+    } else {
+        append(out, &format!("        if let Some(value) = &self.f_{} {{\n", field.name))?;
+        append(out, &format!("            out = value.write_value(out, Some(\"{}\"))?;\n", field.name))?;
+        append(out, "        }\n")?;
+    }
+    Ok(())
+}
+
 fn append_encode_field(out: &mut String, field: &Field) -> Answer<()> {
+    if field.kind.reference.is_some() { return append_encode_reference(out, field); }
     if let Some(maximum) = field.kind.codec_array_max { return append_encode_array(out, field, maximum); }
     let (writer, expression) = encode_expression(field)?;
     if field.required {
@@ -740,11 +810,18 @@ fn append_encode_field(out: &mut String, field: &Field) -> Answer<()> {
     Ok(())
 }
 
-fn append_model_codec(out: &mut String, model: &Model) -> Answer<()> {
+fn append_model_codec(out: &mut String, model: &Model, references: bool) -> Answer<()> {
     append(out, &format!("impl Model_{} {{\n", model.name))?;
     append(out, "    pub fn from_json(bytes: &[u8]) -> Result<Self, OpenApiCodecError> {\n")?;
     append(out, "        let tree = JsonTree::parse(bytes).map_err(|error| OpenApiCodecError::Document(error))?;\n")?;
-    append(out, "        let root = tree.root();\n        let count = object_member_count(&root)?;\n")?;
+    append(out, "        let root = tree.root();\n")?;
+    if references {
+        append(out, "        Self::decode_value(&root)\n    }\n\n")?;
+        append(out, "    fn decode_value(root: &JsonValue<'_>) -> Result<Self, OpenApiCodecError> {\n")?;
+        append(out, "        let count = object_member_count(root)?;\n")?;
+    } else {
+        append(out, "        let count = object_member_count(&root)?;\n")?;
+    }
     let mut required = 0usize;
     for field in &model.fields {
         if field.required { required += 1; }
@@ -756,9 +833,19 @@ fn append_model_codec(out: &mut String, model: &Model) -> Answer<()> {
     for field in &model.fields { append(out, &format!("            f_{},\n", field.name))?; }
     append(out, "        })\n    }\n\n    pub fn to_json(&self) -> Result<Vec<u8>, OpenApiCodecError> {\n")?;
     let out_binding = if model.fields.is_empty() { "let" } else { "let mut" };
-    append(out, &format!("        {} out = JsonBuffer::with_capacity(JsonLimits::standard(), 256).object(None).map_err(|error| OpenApiCodecError::Encode(error))?;\n", out_binding))?;
+    if references {
+        append(out, "        self.write_value(JsonBuffer::with_capacity(JsonLimits::standard(), 256), None)?.finish().map_err(|error| OpenApiCodecError::Encode(error))\n    }\n\n")?;
+        append(out, "    fn write_value(&self, out: JsonBuffer, key: Option<&str>) -> Result<JsonBuffer, OpenApiCodecError> {\n")?;
+        append(out, &format!("        {} out = out.object(key).map_err(|error| OpenApiCodecError::Encode(error))?;\n", out_binding))?;
+    } else {
+        append(out, &format!("        {} out = JsonBuffer::with_capacity(JsonLimits::standard(), 256).object(None).map_err(|error| OpenApiCodecError::Encode(error))?;\n", out_binding))?;
+    }
     for field in &model.fields { append_encode_field(out, field)?; }
-    append(out, "        out.end().map_err(|error| OpenApiCodecError::Encode(error))?.finish().map_err(|error| OpenApiCodecError::Encode(error))\n    }\n}\n\n")
+    if references {
+        append(out, "        out.end().map_err(|error| OpenApiCodecError::Encode(error))\n    }\n}\n\n")
+    } else {
+        append(out, "        out.end().map_err(|error| OpenApiCodecError::Encode(error))?.finish().map_err(|error| OpenApiCodecError::Encode(error))\n    }\n}\n\n")
+    }
 }
 
 fn append_get(out: &mut String, operation: &LiteralOperation) -> Answer<()> {
@@ -791,7 +878,11 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     let (models, operations) = parse(bytes, &profile)?;
     validate(&models)?;
     let codecs = matches!(&profile, Profile::JsonCodecs);
-    if codecs { validate_codec_fields(&models)?; }
+    if codecs {
+        validate_codec_fields(&models)?;
+        validate_codec_values(&models)?;
+    }
+    let references = codecs && has_codec_references(&models);
     for operation in &operations {
         if let Some(target) = &operation.request_target {
             if model_index(&models, target).is_none() {
@@ -808,7 +899,9 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         Profile::LiteralPost => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal POST contract.\n\n".to_string(),
         Profile::LiteralOperations => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal operation contracts.\n\n".to_string(),
         Profile::JsonCodecs => {
-            if has_codec_arrays(&models) {
+            if references {
+                "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; closed model reference JSON codecs.\n\n".to_string()
+            } else if has_codec_arrays(&models) {
                 "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; closed scalar and bounded array JSON codecs.\n\n".to_string()
             } else {
                 "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; closed scalar JSON codecs.\n\n".to_string()
@@ -824,7 +917,7 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         append(&mut out, "}\n\n")?;
     }
     if codecs {
-        for model in &models { append_model_codec(&mut out, model)?; }
+        for model in &models { append_model_codec(&mut out, model, references)?; }
     }
     for (i, operation) in operations.iter().enumerate() {
         if i != 0 { append(&mut out, "\n")?; }
