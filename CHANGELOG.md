@@ -6,7 +6,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
-- [PostgreSQL](packages/fang-postgres/README.md#audited-transactions) adds opt-in audited transactions, per-bind insert counts before caller commit and session counters. [Secure PostgreSQL](packages/fang-postgres-secure/README.md#measure-synchronization) buffers up to 4 KiB per session by default and offers an unbuffered control. See [#652](https://github.com/hvckfy/Rattle-Fang/issues/652).
+- [PostgreSQL](packages/fang-postgres/README.md#audited-transactions) adds opt-in audited transactions, per-bind insert counts before caller commit and session counters. [Secure PostgreSQL](packages/fang-postgres-secure/README.md#measure-synchronization) buffers up to 8 KiB per session by default, the usual size of a PostgreSQL TLS record, and offers an unbuffered control. See [#652](https://github.com/hvckfy/Rattle-Fang/issues/652) and [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
 
 - [`JsonBuffer`](docs/DESIGN.md#write-nested-json-in-one-buffer) writes nested documents in one reusable vector. `JsonWriter` and `JsonArray` accept capacity hints. [`CompletionSender::set_body_owned`](docs/ASYNC_HANDLERS.md#owned-result-completion) accepts ownership of a bounded response body. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
 - [PostgreSQL](packages/fang-postgres/README.md) adds `query_each`, `FieldRef`, binary UUID, bounded `execute_many` and opt-in controlled reads with an optional per-session prepared statement cache. The default pool still resets idle sessions. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
@@ -25,6 +25,9 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Changed
 
+- The [PostgreSQL driver](packages/fang-postgres/README.md) reads the clock only where a read can wait and after every 16 rows. Before, each result row cost four clock system calls. A transport that keeps received bytes can offer them through the new provided method `Transport::read_buffered`; the secure transport does. An operation still checks its deadline before it reports success. Up to 16 `query_each` callbacks can run after the deadline. See [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
+- The [TLS client](packages/fang-tls-openssl/README.md) lets OpenSSL read ahead, so a record needs one system call instead of two. This also applies to the MySQL, Redis, NATS and RabbitMQ clients. See [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
+
 - PostgreSQL UUID results now decode as `Field::Uuid` instead of `Field::Raw`. Update exhaustive matches on `Type`, `Parameter` and `Field`. JSON writers escape strings directly and PostgreSQL queries reuse frame storage. The [sync profile](benchmarks/sync/README.md) describes how to measure the new paths. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
 
 - HTTP/1 servers read the clock less often: an ordinary keep-alive request of `run_concurrent` needs one reading, and one more when its worker gives up the CPU, instead of about eight. The [read budget](docs/DESIGN.md#persistent-connections) of a follow-up and the write budget of a buffered response now begin at their first wait, so a message that never waits cannot be late. See [#191](https://github.com/hvckfy/Rattle-Fang/issues/191).
@@ -34,6 +37,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - Concurrent HTTP/1 servers that stop by a flag visit the connection slots to find expired connections only once the earliest known deadline has passed, instead of about every 10 ms. They still visit them every time while a deferred response, an owned-result completion or a WebSocket session waits, and after a stop. Timeouts, limits, stop behavior and `run_concurrent_with_shutdown` do not change. [#551](https://github.com/hvckfy/Rattle-Fang/issues/551)
 
 ### Fixed
+
+- [`fang-password`](packages/fang-password/README.md#memory-between-operations) returns the 19 MiB Argon2 work area to the kernel after each operation when it runs with glibc. Before, every thread that hashed or verified a password could keep one work area resident. The package now sets the `malloc` mapping and trim thresholds of the process. See [#662](https://github.com/hvckfy/Rattle-Fang/issues/662).
 
 - Reader routes on a caller-owned HTTP/1 streaming transport now check the total body deadline when a receive completes with valid progress. Late completion follows the existing latched `BodyError::Interrupted` outcome. Native sockets and the public API are unchanged. See [#574](https://github.com/hvckfy/Rattle-Fang/issues/574).
 
