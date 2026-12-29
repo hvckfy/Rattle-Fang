@@ -156,7 +156,124 @@ fn literal_multi_get_contracts() {
     assert_eq!(zed_response.body.f_detail.as_ref().unwrap().as_str(), "last");
 }
 
+fn scalar_json_codec_contracts() {
+    let Ok(empty) = fang_json_codecs::Model_Empty::from_json(b" \n{ }\t") else {
+        panic!("closed empty model refused");
+    };
+    let Ok(empty_json) = empty.to_json() else { panic!("empty model encode failed"); };
+    assert_eq!(empty_json.as_slice(), b"{}");
+
+    let Ok(record) = fang_json_codecs::Model_Required::from_json(
+        b"{ \"text\":\"\xc3\xa9\\n\\u0000\\\"\\\\\\ud83d\\ude00\",\"n64\":9223372036854775807,\"flag\":true,\"n32\":-2147483648 }",
+    ) else { panic!("required record decode failed"); };
+    assert!(record.f_flag);
+    assert_eq!(record.f_n32, i32::MIN);
+    assert_eq!(record.f_n64, i64::MAX);
+    assert_eq!(record.f_text.as_bytes(), b"\xc3\xa9\n\x00\"\\\xf0\x9f\x98\x80");
+    let Ok(record_json) = record.to_json() else { panic!("required record encode failed"); };
+    assert_eq!(
+        record_json.as_slice(),
+        b"{\"flag\":true,\"n32\":-2147483648,\"n64\":9223372036854775807,\"text\":\"\xc3\xa9\\u000a\\u0000\\\"\\\\\xf0\x9f\x98\x80\"}",
+    );
+    let Ok(repeated) = fang_json_codecs::Model_Required::from_json(&record_json) else {
+        panic!("encoded record refused by decoder");
+    };
+    assert_eq!(repeated.f_flag, record.f_flag);
+    assert_eq!(repeated.f_n32, record.f_n32);
+    assert_eq!(repeated.f_n64, record.f_n64);
+    assert_eq!(repeated.f_text.as_bytes(), record.f_text.as_bytes());
+
+    let Ok(absent) = fang_json_codecs::Model_Optional::from_json(b"{}") else {
+        panic!("optional record refused");
+    };
+    assert!(absent.f_flag.is_none());
+    assert!(absent.f_n32.is_none());
+    assert!(absent.f_n64.is_none());
+    assert!(absent.f_text.is_none());
+    let Ok(absent_json) = absent.to_json() else { panic!("optional encode failed"); };
+    assert_eq!(absent_json.as_slice(), b"{}");
+
+    let Ok(present) = fang_json_codecs::Model_Optional::from_json(
+        b"{\"n64\":-9223372036854775808,\"\\u0066lag\":false,\"text\":\"\",\"n32\":2147483647}",
+    ) else { panic!("optional present record refused"); };
+    assert_eq!(present.f_flag, Some(false));
+    assert_eq!(present.f_n32, Some(i32::MAX));
+    assert_eq!(present.f_n64, Some(i64::MIN));
+    assert_eq!(present.f_text.as_ref().unwrap().as_str(), "");
+    let Ok(present_json) = present.to_json() else { panic!("present encode failed"); };
+    assert_eq!(
+        present_json.as_slice(),
+        b"{\"flag\":false,\"n32\":2147483647,\"n64\":-9223372036854775808,\"text\":\"\"}",
+    );
+
+    let mixed = fang_json_codecs::Model_Optional {
+        f_flag: None, f_n32: Some(0), f_n64: None, f_text: Some("partial".to_string()),
+    };
+    let Ok(mixed_json) = mixed.to_json() else { panic!("mixed encode failed"); };
+    assert_eq!(mixed_json.as_slice(), b"{\"n32\":0,\"text\":\"partial\"}");
+
+    let Ok(delimiters) = fang_json_codecs::Model_Text::from_json(b"{\"x\":\"{,[]}\"}") else {
+        panic!("string delimiters changed member count");
+    };
+    assert_eq!(delimiters.f_x.as_str(), "{,[]}");
+
+    let invalid_empty: &[&[u8]] = &[b"", b"[]", b"null", b"true", b"0", b"\"text\"", b"{", b"{}{}", b"{\"x\":0}"];
+    for invalid in invalid_empty {
+        assert!(fang_json_codecs::Model_Empty::from_json(*invalid).is_err());
+    }
+    let invalid_required: &[&[u8]] = &[
+        b"{}", b"{\"flag\":true,\"n32\":0,\"n64\":0}",
+        b"{\"flag\":null,\"n32\":0,\"n64\":0,\"text\":\"\"}",
+        b"{\"flag\":true,\"n32\":0,\"n64\":0,\"text\":null}",
+    ];
+    for invalid in invalid_required {
+        assert!(fang_json_codecs::Model_Required::from_json(*invalid).is_err());
+    }
+    let invalid_optional: &[&[u8]] = &[
+        b"[]", b"{\"unknown\":true}", b"{\"unknown\":{\"flag\":true}}",
+        b"{\"flag\":true,\"unknown\":{\"items\":[{\"text\":\"{,[]}\"}]}}",
+        b"{\"unknown\":true,\"\\u0075nknown\":false}",
+        b"{\"flag\":true,\"flag\":false}", b"{\"flag\":true,\"\\u0066lag\":false}",
+        b"{\"flag\":null}", b"{\"text\":null}", b"{\"n32\":null}", b"{\"n64\":null}",
+        b"{\"flag\":0}", b"{\"text\":false}", b"{\"n32\":\"1\"}", b"{\"n64\":true}",
+        b"{\"text\":[]}", b"{\"text\":{}}",
+        b"{\"n32\":2147483648}", b"{\"n32\":-2147483649}",
+        b"{\"n64\":9223372036854775808}", b"{\"n64\":-9223372036854775809}",
+        b"{\"n32\":1.0}", b"{\"n32\":1e0}", b"{\"n64\":1.0}", b"{\"n64\":1E+0}",
+        b"{\"text\":\"\xff\"}", b"{\"text\":\"\\ud800\"}", b"{\"text\":\"\x00\"}",
+    ];
+    for invalid in invalid_optional {
+        assert!(fang_json_codecs::Model_Optional::from_json(*invalid).is_err());
+    }
+
+    let mut overwide = b"{\"unknown0\":0".to_vec();
+    for _ in 1..17 { overwide.extend_from_slice(b",\"other\":0"); }
+    overwide.push(b'}');
+    assert!(fang_json_codecs::Model_Optional::from_json(&overwide).is_err());
+
+    let Ok(exact_text) = String::from_utf8(vec![b'x'; 65_528]) else { panic!("test string invalid"); };
+    let exact = fang_json_codecs::Model_Text { f_x: exact_text };
+    let Ok(mut exact_json) = exact.to_json() else { panic!("exact output limit refused"); };
+    assert_eq!(exact_json.len(), 65_536);
+    assert_eq!(&exact_json[..6], b"{\"x\":\"");
+    assert_eq!(&exact_json[65_534..], b"\"}");
+    let Ok(exact_decoded) = fang_json_codecs::Model_Text::from_json(&exact_json) else {
+        panic!("exact input limit refused");
+    };
+    assert_eq!(exact_decoded.f_x.as_bytes(), exact.f_x.as_bytes());
+    exact_json.push(b' ');
+    assert!(fang_json_codecs::Model_Text::from_json(&exact_json).is_err());
+
+    let Ok(large_text) = String::from_utf8(vec![b'x'; 65_529]) else { panic!("test string invalid"); };
+    let large = fang_json_codecs::Model_Text { f_x: large_text };
+    assert!(large.to_json().is_err());
+    let Ok(escaped_text) = String::from_utf8(vec![0u8; 10_922]) else { panic!("test string invalid"); };
+    let escaped = fang_json_codecs::Model_Text { f_x: escaped_text };
+    assert!(escaped.to_json().is_err());
+}
+
 fn main() {
+    scalar_json_codec_contracts();
     literal_mixed_contracts();
     literal_post_contracts();
     literal_multi_get_contracts();
