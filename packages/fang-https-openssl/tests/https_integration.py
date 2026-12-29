@@ -1,5 +1,6 @@
 """Independent HTTPS clients for the hosted optional server fixture."""
 import base64
+import contextlib
 import hashlib
 import io
 import pathlib
@@ -9,6 +10,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
 
@@ -394,6 +396,42 @@ def check_chunk_decoder():
         raise AssertionError("incorrect terminal framing admitted by fixture decoder")
 
 
+def read_checkpoint(process, marker, seconds):
+    # Pass on the ordinary output before the marker. At the deadline the fixture is
+    # killed, which ends its output, so a missing marker always fails in bounded time.
+    timer = threading.Timer(seconds, process.kill)
+    timer.start()
+    try:
+        for line in process.stdout:
+            if line == marker:
+                return
+            print(line, end="")
+    finally:
+        timer.cancel()
+    raise AssertionError(f"missing FD checkpoint, fixture exit code {process.wait(timeout=5)}")
+
+
+def check_checkpoint_reader():
+    # Marker present, fixture alive without a marker, fixture exited without a marker.
+    for source, seconds, code in (("print('served\\nREADY', flush=True); input()", 10, None),
+                                  ("print('served', flush=True); input()", 3, -9),
+                                  ("print('served')", 10, 0)):
+        with subprocess.Popen([sys.executable, "-I", "-c", source], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as process:
+            output, failure = io.StringIO(), None
+            try:
+                with contextlib.redirect_stdout(output):
+                    read_checkpoint(process, "READY\n", seconds)
+                assert process.poll() is None, "checkpoint reader stopped a ready fixture"
+            except AssertionError as error:
+                failure = str(error)
+            finally:
+                process.kill()
+        expected = None if code is None else f"missing FD checkpoint, fixture exit code {code}"
+        assert failure == expected, (failure, expected)
+        assert output.getvalue() == "served\n", output.getvalue()
+
+
 def check_final_fds(f, baseline):
     # The fixture has served its last connection and waits for one byte, so this
     # check does not race with its exit. Do not retry or waive a failed observation.
@@ -541,14 +579,8 @@ def exercise_streams(f):
         delay = time.monotonic() - started
         assert 0.65 <= delay < 2, f"unexpected streaming idle deadline {delay:.3f}s"
     assert f.request(CLOSE_GET)[0] == HEALTH
-    # Both workers print their outcomes and finish before the checkpoint. If the
-    # fixture exits instead, its output ends here without the marker.
-    for line in f.process.stdout:
-        if line == "STREAMS_FDS_READY\n":
-            break
-        print(line, end="")
-    else:
-        raise AssertionError("missing stream FD checkpoint")
+    # Both workers print their outcomes and finish before the checkpoint.
+    read_checkpoint(f.process, "STREAMS_FDS_READY\n", 10)
     check_final_fds(f, baseline)
 
 
@@ -568,6 +600,7 @@ def exercise_cancel(f):
 
 def main(executable):
     check_chunk_decoder()
+    check_checkpoint_reader()
     with tempfile.TemporaryDirectory() as temporary:
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
