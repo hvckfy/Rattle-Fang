@@ -47,7 +47,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
-- The optional `fang_workers` 0.1.0 [application queue candidate](packages/fang-workers/README.md) adds owned FIFO admission by queued count and caller-declared cost, ownership-preserving refusal, closing/draining and passive counters. Worker execution and exact hosted verification remain open. See [#669](https://github.com/hvckfy/Rattle-Fang/issues/669).
+- The optional `fang_workers` 0.1.0 [application queue](packages/fang-workers/README.md) adds owned FIFO admission by queued count and caller-declared cost, ownership-preserving refusal, closing/draining and passive counters. Its new `RunningBudget`, `RunningPermit` and `Queue::try_start` source candidate separates local running count/cost accounting from queued charges; a running refusal preserves the queue. Worker execution and exact hosted verification of the running extension remain open. See [#669](https://github.com/hvckfy/Rattle-Fang/issues/669).
 
 - [PostgreSQL](packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes) adds opt-in typed write leases, final counters on release and stack-backed borrowed rows. Add `exchange_ns` to exhaustive `SessionStats` literals or patterns. The [TLS probe](packages/fang-postgres-secure/README.md#measure-synchronization) compares direct and buffered reads. See [#657](https://github.com/hvckfy/Rattle-Fang/issues/657).
 
