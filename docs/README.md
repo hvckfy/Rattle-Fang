@@ -1,6 +1,6 @@
 # Fang documentation
 
-Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). To compare servers under load, read the [benchmark results](benchmarks.md).
+Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). To compare servers under load, read the [benchmark results](benchmarks.md), starting with the [comparison with Axum](benchmarks.md#comparison-with-axum-on-a-separate-machine).
 
 The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The [v0.2.0 source release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0) and the [v0.1.0 community registry example](GETTING_STARTED.md#installation) cover different versions.
 
