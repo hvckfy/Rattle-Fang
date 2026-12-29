@@ -49,3 +49,55 @@ test('sync comparison keeps throughput and tail latency in separate columns', ()
   assert.equal(render(withDiagnostic).svg, svg);
   assert.throws(() => render(source.replace('Base P99 ms', 'Base P99 µs')), /Expected a benchmark table/);
 });
+
+const showcaseData = `| Metric | Unit | RattleForge | Forgejo |
+| --- | --- | ---: | ---: |
+| Operations/s | ops/s | 8 | 1 |
+| P99 latency | ms | 1.00 | 8.00 |
+| CPU time per operation | µs/op | 2 | 4 |
+| Idle process-tree RSS | MiB | 1 | 8 |
+| Peak process-tree RSS | MiB | 5 | 10 |
+| Executable size | MiB | 9 | 8 |`;
+
+test('showcase metrics preserve units, exact labels and separate zero-based row scales', () => {
+  const { render } = figures.get('rattleforge-showcase');
+  const { svg } = render(showcaseData);
+  assert.match(svg, />Operations\/s</);
+  assert.match(svg, />P99 latency</);
+  assert.match(svg, />1\.00</);
+  assert.match(svg, />8\.00</);
+  const widths = Array.from(svg.matchAll(/width="([\d.]+)" height="11"/g), (m) => Number(m[1]));
+  assert.equal(widths.length, 12);
+  assert.equal(widths[0], widths[3]);
+  assert.equal(widths[3], 8 * widths[2]);
+  assert.ok(widths[10] > widths[11]); // preserve a larger compared value
+  assert.equal(render(`${showcaseData}\n\n${showcaseData.replace(' | 9 | 8 |', ' | 100 | 8 |')}`).svg, svg);
+  assert.throws(() => render(showcaseData.replace('P99 latency | ms', 'P99 latency | s')), /Unexpected metric rows/);
+  assert.throws(() => render(showcaseData.replace(' | 9 | 8 |', ' | 0 | 8 |')), /Unexpected metric values/);
+  assert.throws(() => render(showcaseData.replace(' | 9 | 8 |', ' | unavailable | 8 |')), /Invalid chart value/);
+  assert.throws(() => render(showcaseData.replace(/\n\| Peak process-tree RSS[^\n]+/, '')), /Unexpected metric rows/);
+});
+
+test('record-sync showcase preserves all workloads and uses separate metric scales', () => {
+  const { render } = figures.get('atuin-showcase-traffic');
+  const source = `| Workload | Fang-Atuin ops/s | Atuin ops/s | Fang-Atuin P99 ms | Atuin P99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Upload | 100 | 100 | 8 | 8 |
+| Download | 400 | 200 | 2 | 4 |
+| Mixed | 200 | 100 | 4 | 8 |`;
+  const { svg } = render(source);
+  for (const name of ['Upload', 'Download', 'Mixed']) assert.ok(svg.includes(`>${name}<`));
+  const widths = Array.from(svg.matchAll(/width="([\d.]+)" height="11"/g), (m) => Number(m[1]));
+  assert.equal(widths.length, 12);
+  assert.equal(widths[4], 2 * widths[5]);
+  assert.equal(widths[7], 2 * widths[6]);
+  assert.throws(() => render(source.replace('P99 ms', 'P99 s')), /Expected a benchmark table/);
+  assert.throws(() => render(source.replace('Download', 'Upload')), /Unexpected workload rows/);
+  const resource = figures.get('atuin-showcase-resource').render(`| Workload | Fang-Atuin CPU µs/op | Atuin CPU µs/op | Fang-Atuin peak RSS MiB | Atuin peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Upload | 10 | 20 | 2 | 4 |
+| Download | 20 | 40 | 3 | 6 |
+| Mixed | 12 | 24 | 4 | 8 |`);
+  assert.match(resource.svg, /CPU \(µs\/op\)/);
+  assert.match(resource.svg, /Peak RSS \(MiB\)/);
+});

@@ -5,10 +5,11 @@ package from #540. No workflow in this slice dispatches or weakens an
 existing gate. Before any merge or release claim:
 
 1. The dedicated workflow/checkers are candidate source, not a hosted result.
-   The source roster pins the PostgreSQL driver at
-   `220018c32e0375b8da0f5b1c89324dae63d64055` and the remaining inputs at
+   The source roster pins the PostgreSQL driver and the TLS client at
+   `553336e5154ebbeecfcc51225a39e95b9e5cbbf0` and the remaining inputs at
    `f70b6f570f7e798e04aa18d544b4a60d7c736b43`. Review the driver changes
-   to exchange counters, per-bind insert counts and audited transactions.
+   to exchange timing, borrowed fields, scoped insert transactions and
+   deadline checks, and the read-ahead of the TLS client.
    The driver keeps strict reset as its default. This package does not
    opt into controlled transactions.
    Relative to the reviewed staged lifecycle source, the

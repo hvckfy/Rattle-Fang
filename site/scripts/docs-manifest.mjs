@@ -26,6 +26,7 @@ export const DOCS = [
   { source: 'PLAN.md', id: 'roadmap', fallbackTitle: 'Fang project plan' },
   { source: 'CONTRIBUTING.md', id: 'contributing', fallbackTitle: 'Contributing to Fang' },
   { source: 'docs/benchmarks.md', id: 'benchmarks', fallbackTitle: 'Benchmarks', optional: true },
+  { source: 'docs/BUILT_WITH_FANG.md', id: 'built-with-fang', fallbackTitle: 'Built with Fang' },
 ];
 
 // FANG-027 is a task list item in PLAN.md, not an ATX heading, so it has no
@@ -71,6 +72,7 @@ export const SIDEBAR = [
     label: 'Overview',
     items: [
       { label: 'Documentation', id: 'docs/index' },
+      { label: 'Built with Fang', id: 'built-with-fang' },
       { label: 'Status', id: 'status' },
       { label: 'Guarantees and evidence', id: 'guarantees' },
       { label: 'Roadmap', id: 'roadmap' },
