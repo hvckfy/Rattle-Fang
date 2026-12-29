@@ -6,6 +6,7 @@ pub mod HeadLines
 pub mod Html
 pub mod InputErrors
 pub mod Mime
+pub mod RouteSearch
 pub mod TextInput
 
 use Rattle.fang.crate.needs as needs
@@ -39,6 +40,8 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as mime-lookup-media_type-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as input_error-report-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_record-summary-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as routing-search-outranks-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as routing-impl-Segment-rank-default_tactic
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same

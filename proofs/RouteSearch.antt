@@ -1,0 +1,36 @@
+from Prim.Native.Nat use ℕ
+from Rattle.fang.types use routing-Segment as Segment
+from Rattle.fang.specs.RouteSearch use outranks, shared_ranks
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, refl
+
+-- Neither matching rank vectors nor a proper shared-rank prefix outrank one another.
+pub shared_ranks_not_ordered : (a b : List Segment)
+    → shared_ranks a b ≡ true
+    → (outranks a b ≡ false) × (outranks b a ≡ false)
+shared_ranks_not_ordered [] [] agree = grind
+shared_ranks_not_ordered [] (_ ∷ _) agree = grind
+shared_ranks_not_ordered (_ ∷ _) [] agree = grind
+shared_ranks_not_ordered (a ∷ ar) (b ∷ br) agree =
+    grind (shared_ranks_not_ordered ar br)
+
+pub outranks_irreflexive : (segments : List Segment) → outranks segments segments ≡ false
+outranks_irreflexive [] = refl
+outranks_irreflexive (_ ∷ rest) = grind (outranks_irreflexive rest)
+
+-- Once two candidates reach different kinds, later ranks cannot change their order.
+pub literal_over_param : (literal name : List ℕ) (ar br : List Segment)
+    → (outranks (Segment.Literal literal ∷ ar) (Segment.Param name ∷ br) ≡ true)
+        × (outranks (Segment.Param name ∷ br) (Segment.Literal literal ∷ ar) ≡ false)
+literal_over_param literal name ar br = grind
+
+pub literal_over_wild : (literal name : List ℕ) (ar br : List Segment)
+    → (outranks (Segment.Literal literal ∷ ar) (Segment.Wild name ∷ br) ≡ true)
+        × (outranks (Segment.Wild name ∷ br) (Segment.Literal literal ∷ ar) ≡ false)
+literal_over_wild literal name ar br = grind
+
+pub param_over_wild : (param wild : List ℕ) (ar br : List Segment)
+    → (outranks (Segment.Param param ∷ ar) (Segment.Wild wild ∷ br) ≡ true)
+        × (outranks (Segment.Wild wild ∷ br) (Segment.Param param ∷ ar) ≡ false)
+param_over_wild param wild ar br = grind
