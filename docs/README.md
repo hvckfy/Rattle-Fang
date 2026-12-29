@@ -23,6 +23,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
+| [Built with Fang](BUILT_WITH_FANG.md) | Matched application workloads for RattleForge and Fang-Atuin, with exact inputs and measurement limits. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
 | [Sync operations](../benchmarks/sync/README.md) | Compare JSON writers, HTTP completion bodies and four PostgreSQL operations. |
 | [JSON codec diagnostics](../benchmarks/json-codec/README.md) | Matched default codec and candidate-only large buffered HTTP/1 profiles; exact hosted evidence pending. |

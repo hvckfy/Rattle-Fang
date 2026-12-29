@@ -31,6 +31,13 @@ fn main() -> io::Result<()> {
 
 [Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. Separate diagnostics cover [WebSockets](benchmarks/websocket/README.md) and [sync operations](benchmarks/sync/README.md). Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
 
+## Built with Fang
+
+- [RattleForge](docs/BUILT_WITH_FANG.md#rattleforge) — a Git forge compared with Forgejo on a mixed application workload.
+- [Fang-Atuin](docs/BUILT_WITH_FANG.md#fang-atuin) — selected encrypted record-synchronization workloads compared with the original Atuin.
+
+See [application comparisons](docs/BUILT_WITH_FANG.md) for exact revisions, measurements and limitations. These comparisons do not establish production readiness.
+
 ## Current capabilities on master
 
 The hosted Linux build checks Rattle contracts and proofs. The [evidence matrix](docs/GUARANTEES.md) separates machine-checked contracts, tested behavior and trusted assumptions. See [status](docs/STATUS.md) for verified scope and [design](docs/DESIGN.md) for the API.
