@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! Generate model types and opt-in literal GET or POST declarations. No transport or execution.
+//! Generate model types, literal operation declarations and opt-in scalar JSON codecs. No transport or execution.
 use fang::{JsonTree, JsonValue};
 use std::io;
 
@@ -283,7 +283,7 @@ fn model(name: String, value: &JsonValue<'_>) -> Answer<Model> {
     Ok(Model { name, fields })
 }
 
-enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations }
+enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs }
 
 enum LiteralMethod { Get, Post }
 
@@ -435,7 +435,7 @@ fn parse(bytes: &[u8], profile: &Profile) -> Answer<(Vec<Model>, Vec<LiteralOper
     info_text(&field(&info, "version")?)?;
     let paths = field(&root, "paths")?;
     let operations = match profile {
-        Profile::Models => { object_names(&paths, 0)?; Vec::new() },
+        Profile::Models | Profile::JsonCodecs => { object_names(&paths, 0)?; Vec::new() },
         Profile::LiteralGet => literal_operations(&paths, LiteralMethod::Get)?,
         Profile::LiteralPost => literal_operations(&paths, LiteralMethod::Post)?,
         Profile::LiteralOperations => mixed_literal_operations(&paths)?,
@@ -521,6 +521,175 @@ fn render_type(field: &Field) -> String {
     if field.required { name } else { format!("Option<{}>", name) }
 }
 
+fn validate_scalar_codecs(models: &[Model]) -> Answer<()> {
+    for model in models {
+        for field in &model.fields {
+            if field.kind.arrays != 0 || field.kind.reference.is_some() {
+                return fail("JSON codec profile supports only scalar fields");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_codec_type(models: &[Model], name: &str) -> bool {
+    models.iter().any(|model| model.fields.iter().any(|field| field.kind.base.as_str() == name))
+}
+
+fn append_codec_support(out: &mut String, models: &[Model]) -> Answer<()> {
+    append(out, "use fang::{InputError, InputErrorKind, JsonBuffer, JsonError, JsonLimits, JsonTree, JsonValue};\n")?;
+    append(out, "\n")?;
+    append(out, "#[derive(Debug)]\n")?;
+    append(out, "pub enum OpenApiCodecError {\n")?;
+    append(out, "    Document(JsonError),\n")?;
+    append(out, "    Input(InputError),\n")?;
+    append(out, "    UnexpectedMember,\n")?;
+    append(out, "    Encode(JsonError),\n")?;
+    append(out, "}\n")?;
+    append(out, "\n")?;
+    append(out, "// Count members in a value already validated by JsonTree; do not parse JSON\n")?;
+    append(out, "// values or decode keys here. Field lookup handles decoded names and duplicates.\n")?;
+    append(out, "fn object_member_count(value: &JsonValue<'_>) -> Result<usize, OpenApiCodecError> {\n")?;
+    append(out, "    let raw = value.text().as_bytes();\n")?;
+    append(out, "    if raw.len() < 2 || raw[0] != b'{' || raw[raw.len() - 1] != b'}' {\n")?;
+    append(out, "        return Err(OpenApiCodecError::Input(InputError::new(InputErrorKind::WrongType, value.path())));\n")?;
+    append(out, "    }\n")?;
+    append(out, "    let end = raw.len() - 1;\n")?;
+    append(out, "    let mut start = 1usize;\n")?;
+    append(out, "    while start < end && matches!(raw[start], b' ' | b'\\t' | b'\\r' | b'\\n') { start += 1; }\n")?;
+    append(out, "    if start == end { return Ok(0); }\n")?;
+    append(out, "    let mut count = 1usize;\n")?;
+    append(out, "    let mut depth = 0usize;\n")?;
+    append(out, "    let mut quoted = false;\n")?;
+    append(out, "    let mut escaped = false;\n")?;
+    append(out, "    for byte in &raw[start..end] {\n")?;
+    append(out, "        let b = *byte;\n")?;
+    append(out, "        if quoted {\n")?;
+    append(out, "            if escaped { escaped = false; }\n")?;
+    append(out, "            else if b == b'\\\\' { escaped = true; }\n")?;
+    append(out, "            else if b == b'\"' { quoted = false; }\n")?;
+    append(out, "            continue;\n")?;
+    append(out, "        }\n")?;
+    append(out, "        match b {\n")?;
+    append(out, "            b'\"' => quoted = true,\n")?;
+    append(out, "            b'{' | b'[' => depth += 1,\n")?;
+    append(out, "            b'}' | b']' => {\n")?;
+    append(out, "                if depth == 0 { return Err(OpenApiCodecError::Document(JsonError::Invalid)); }\n")?;
+    append(out, "                depth -= 1;\n")?;
+    append(out, "            },\n")?;
+    append(out, "            b',' if depth == 0 => {\n")?;
+    append(out, &format!("                if count == {} {{ return Err(OpenApiCodecError::UnexpectedMember); }}\n", MAX_FIELDS))?;
+    append(out, "                count += 1;\n")?;
+    append(out, "            },\n")?;
+    append(out, "            _ => (),\n")?;
+    append(out, "        }\n")?;
+    append(out, "    }\n")?;
+    append(out, "    if quoted || depth != 0 { return Err(OpenApiCodecError::Document(JsonError::Invalid)); }\n")?;
+    append(out, "    Ok(count)\n")?;
+    append(out, "}\n")?;
+    append(out, "\n")?;
+    if has_codec_type(models, "String") {
+        append(out, "fn decode_string(value: &JsonValue<'_>) -> Result<String, OpenApiCodecError> {\n")?;
+        append(out, "    let bytes = value.string().map_err(|error| OpenApiCodecError::Input(error))?;\n")?;
+        append(out, "    let text = std::str::from_utf8(&bytes).map_err(|_| OpenApiCodecError::Input(value.invalid()))?;\n")?;
+        append(out, "    Ok(text.to_string())\n")?;
+        append(out, "}\n")?;
+        append(out, "\n")?;
+    }
+    if has_codec_type(models, "bool") {
+        append(out, "fn decode_bool(value: &JsonValue<'_>) -> Result<bool, OpenApiCodecError> {\n")?;
+        append(out, "    value.boolean().map_err(|error| OpenApiCodecError::Input(error))\n")?;
+        append(out, "}\n")?;
+        append(out, "\n")?;
+    }
+    if has_codec_type(models, "i32") {
+        append(out, "fn decode_i32(value: &JsonValue<'_>) -> Result<i32, OpenApiCodecError> {\n")?;
+        append(out, "    let number = value.integer().map_err(|error| OpenApiCodecError::Input(error))?;\n")?;
+        append(out, "    if number < i32::MIN as i64 || number > i32::MAX as i64 {\n")?;
+        append(out, "        return Err(OpenApiCodecError::Input(InputError::new(InputErrorKind::OutOfRange, value.path())));\n")?;
+        append(out, "    }\n")?;
+        append(out, "    Ok(number as i32)\n")?;
+        append(out, "}\n")?;
+        append(out, "\n")?;
+    }
+    if has_codec_type(models, "i64") {
+        append(out, "fn decode_i64(value: &JsonValue<'_>) -> Result<i64, OpenApiCodecError> {\n")?;
+        append(out, "    value.integer().map_err(|error| OpenApiCodecError::Input(error))\n")?;
+        append(out, "}\n")?;
+        append(out, "\n")?;
+    }
+    Ok(())
+}
+
+
+fn decoder_name(field: &Field) -> Answer<&'static str> {
+    match field.kind.base.as_str() {
+        "String" => Ok("decode_string"),
+        "bool" => Ok("decode_bool"),
+        "i32" => Ok("decode_i32"),
+        "i64" => Ok("decode_i64"),
+        _ => fail("JSON codec profile supports only scalar fields"),
+    }
+}
+
+fn append_decode_field(out: &mut String, field: &Field) -> Answer<()> {
+    let name = &field.name;
+    let decoder = decoder_name(field)?;
+    if field.required {
+        append(out, &format!("        let f_{} = {}(&root.field(\"{}\").map_err(|error| OpenApiCodecError::Input(error))?)?;\n", name, decoder, name))?;
+    } else {
+        append(out, &format!("        let f_{} = match root.optional(\"{}\").map_err(|error| OpenApiCodecError::Input(error))? {{\n", name, name))?;
+        append(out, &format!("            Some(value) => {{ seen += 1; Some({}(&value)?) }},\n", decoder))?;
+        append(out, "            None => None,\n        };\n")?;
+    }
+    Ok(())
+}
+
+fn encode_expression(field: &Field) -> Answer<(&'static str, String)> {
+    let value = if field.required { format!("self.f_{}", field.name) } else { "value".to_string() };
+    let scalar = if field.required { value.clone() } else { "*value".to_string() };
+    match field.kind.base.as_str() {
+        "String" => Ok(("string", format!("{}.as_bytes()", value))),
+        "bool" => Ok(("boolean", scalar)),
+        "i32" => Ok(("integer", format!("{} as i64", scalar))),
+        "i64" => Ok(("integer", scalar)),
+        _ => fail("JSON codec profile supports only scalar fields"),
+    }
+}
+
+fn append_encode_field(out: &mut String, field: &Field) -> Answer<()> {
+    let (writer, expression) = encode_expression(field)?;
+    if field.required {
+        append(out, &format!("        out = out.{}(Some(\"{}\"), {}).map_err(|error| OpenApiCodecError::Encode(error))?;\n", writer, field.name, expression))?;
+    } else {
+        append(out, &format!("        if let Some(value) = &self.f_{} {{\n", field.name))?;
+        append(out, &format!("            out = out.{}(Some(\"{}\"), {}).map_err(|error| OpenApiCodecError::Encode(error))?;\n", writer, field.name, expression))?;
+        append(out, "        }\n")?;
+    }
+    Ok(())
+}
+
+fn append_model_codec(out: &mut String, model: &Model) -> Answer<()> {
+    append(out, &format!("impl Model_{} {{\n", model.name))?;
+    append(out, "    pub fn from_json(bytes: &[u8]) -> Result<Self, OpenApiCodecError> {\n")?;
+    append(out, "        let tree = JsonTree::parse(bytes).map_err(|error| OpenApiCodecError::Document(error))?;\n")?;
+    append(out, "        let root = tree.root();\n        let count = object_member_count(&root)?;\n")?;
+    let mut required = 0usize;
+    for field in &model.fields {
+        if field.required { required += 1; }
+    }
+    let seen_binding = if required == model.fields.len() { "let" } else { "let mut" };
+    append(out, &format!("        {} seen = {}usize;\n", seen_binding, required))?;
+    for field in &model.fields { append_decode_field(out, field)?; }
+    append(out, "        if seen != count { return Err(OpenApiCodecError::UnexpectedMember); }\n        Ok(Self {\n")?;
+    for field in &model.fields { append(out, &format!("            f_{},\n", field.name))?; }
+    append(out, "        })\n    }\n\n    pub fn to_json(&self) -> Result<Vec<u8>, OpenApiCodecError> {\n")?;
+    let out_binding = if model.fields.is_empty() { "let" } else { "let mut" };
+    append(out, &format!("        {} out = JsonBuffer::with_capacity(JsonLimits::standard(), 256).object(None).map_err(|error| OpenApiCodecError::Encode(error))?;\n", out_binding))?;
+    for field in &model.fields { append_encode_field(out, field)?; }
+    append(out, "        out.end().map_err(|error| OpenApiCodecError::Encode(error))?.finish().map_err(|error| OpenApiCodecError::Encode(error))\n    }\n}\n\n")
+}
+
 fn append_get(out: &mut String, operation: &LiteralOperation) -> Answer<()> {
     append(out, &format!("pub struct GetRequest_{} {{}}\n\n", operation.id))?;
     append(out, &format!("impl GetRequest_{} {{\n", operation.id))?;
@@ -550,6 +719,8 @@ fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &
 fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     let (models, operations) = parse(bytes, &profile)?;
     validate(&models)?;
+    let codecs = matches!(&profile, Profile::JsonCodecs);
+    if codecs { validate_scalar_codecs(&models)?; }
     for operation in &operations {
         if let Some(target) = &operation.request_target {
             if model_index(&models, target).is_none() {
@@ -565,13 +736,18 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         Profile::LiteralGet => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal GET contract.\n\n".to_string(),
         Profile::LiteralPost => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal POST contract.\n\n".to_string(),
         Profile::LiteralOperations => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal operation contracts.\n\n".to_string(),
+        Profile::JsonCodecs => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; closed scalar JSON codecs.\n\n".to_string(),
     };
+    if codecs { append_codec_support(&mut out, &models)?; }
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
         for field in &model.fields {
             append(&mut out, &format!("    pub f_{}: {},\n", field.name, render_type(field)))?;
         }
         append(&mut out, "}\n\n")?;
+    }
+    if codecs {
+        for model in &models { append_model_codec(&mut out, model)?; }
     }
     for (i, operation) in operations.iter().enumerate() {
         if i != 0 { append(&mut out, "\n")?; }
@@ -606,8 +782,9 @@ fn main() {
         Some(flag) if flag == b"--literal-get" && args.next_bytes().is_none() => Profile::LiteralGet,
         Some(flag) if flag == b"--literal-post" && args.next_bytes().is_none() => Profile::LiteralPost,
         Some(flag) if flag == b"--literal-operations" && args.next_bytes().is_none() => Profile::LiteralOperations,
+        Some(flag) if flag == b"--json-codecs" && args.next_bytes().is_none() => Profile::JsonCodecs,
         _ => {
-            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations]");
+            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs]");
             std::process::exit(1);
         },
     };
