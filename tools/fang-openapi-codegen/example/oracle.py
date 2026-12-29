@@ -393,6 +393,175 @@ for old, new in (
         raise AssertionError("malformed fixture replacement did not apply")
     reject_get(invalid)
 
+# POST declarations use a separate explicit mode and a distinct typed
+# body contract on each side. The two operations deliberately swap models.
+POST_MODE = "--literal-post"
+post_fixture = (HERE / "literal-post.json").read_bytes()
+post_expected = (HERE / "literal-post.expected.rt.txt").read_bytes()
+post_document = json.loads(post_fixture)
+
+
+def accept_post(data):
+    return accept(data, POST_MODE)
+
+
+def reject_post(data):
+    reject(data, POST_MODE)
+
+
+def changed_post(edit):
+    doc = copy.deepcopy(post_document)
+    edit(doc["paths"]["/record/review"]["post"])
+    return encode(doc)
+
+
+def request_body(post):
+    return post["requestBody"]
+
+
+def request_media(post):
+    return request_body(post)["content"]["application/json"]
+
+
+def post_response(post):
+    return post["responses"]["200"]
+
+
+def post_response_media(post):
+    return post_response(post)["content"]["application/json"]
+
+
+if accept_post(post_fixture) != post_expected or accept_post(post_fixture) != post_expected:
+    raise AssertionError("fixed literal POST source mismatch")
+if accept_post(encode(reverse_members(post_document))) != post_expected:
+    raise AssertionError("member order changed literal POST source")
+reject(post_fixture)
+reject_get(post_fixture)
+for other in (FIXTURE, get_fixture, root_get_fixture, multi_get_fixture):
+    reject_post(other)
+reject(post_fixture, POST_MODE, GET_MODE)
+reject(post_fixture, GET_MODE, POST_MODE)
+reject(post_fixture, POST_MODE, POST_MODE)
+if accept_post(post_fixture + b" " * (65536 - len(post_fixture))) != post_expected:
+    raise AssertionError("exact POST input cap did not retain the same source")
+reject_post(post_fixture + b" " * (65537 - len(post_fixture)))
+
+
+def counted_post_paths(count):
+    doc = copy.deepcopy(post_document)
+    doc["paths"] = {}
+    for i in reversed(range(count)):
+        item = copy.deepcopy(post_document["paths"]["/record"])
+        item["post"]["operationId"] = "Write" + str(i)
+        doc["paths"]["/p" + str(i)] = item
+    return encode(doc)
+
+
+eight_post = accept_post(counted_post_paths(8))
+offset = -1
+for i in range(8):
+    request = f"pub struct PostRequest_Write{i} {{\n    pub body: Model_Draft,\n}}\n".encode()
+    response_type = f"pub struct PostResponse_Write{i} {{\n    pub body: Model_Receipt,\n}}\n".encode()
+    path = f'    pub const PATH: &\'static str = "/p{i}";\n'.encode()
+    if eight_post.count(request) != 1 or eight_post.count(response_type) != 1 or eight_post.count(path) != 1:
+        raise AssertionError("bounded POST set missing or duplicating declaration")
+    if not offset < eight_post.index(request) < eight_post.index(path) < eight_post.index(response_type):
+        raise AssertionError("POST declarations out of order or mismatched")
+    offset = eight_post.index(response_type)
+reject_post(counted_post_paths(9))
+
+# Exercise the common literal-path restriction from the POST mode too.
+for path in ("/", "/" + "A" * 63, "/a-B_9/z"):
+    valid = copy.deepcopy(post_document)
+    valid["paths"] = {path: valid["paths"]["/record"]}
+    if f'    pub const PATH: &\'static str = "{path}";\n'.encode() not in accept_post(encode(valid)):
+        raise AssertionError("valid POST path changed")
+for path in ("/record/", "//", "/{record}", "/" + "A" * 64):
+    invalid = copy.deepcopy(post_document)
+    invalid["paths"][path] = invalid["paths"].pop("/record/review")
+    reject_post(encode(invalid))
+
+# A later invalid operation must refuse the entire input, including all
+# declarations for its valid earlier operation. No constraints are ignored.
+for required in (False, None, "true", 1, [], {}):
+    reject_post(changed_post(lambda post: request_body(post).__setitem__("required", required)))
+
+for change in (
+    lambda post: post.__setitem__("operationId", "submit"),
+    lambda post: post.pop("operationId"),
+    lambda post: post.__setitem__("operationId", "invalid-id"),
+    lambda post: post.update({"parameters": []}),
+    lambda post: post.pop("requestBody"),
+    lambda post: post.pop("responses"),
+    lambda post: post.__setitem__("requestBody", []),
+    lambda post: request_body(post).pop("required"),
+    lambda post: request_body(post).pop("content"),
+    lambda post: request_body(post).update({"description": "extra"}),
+    lambda post: request_body(post).update({"$ref": "#/components/requestBodies/Other"}),
+    lambda post: request_body(post)["content"].update({"text/plain": request_media(post)}),
+    lambda post: request_body(post)["content"].pop("application/json"),
+    lambda post: request_media(post).update({"example": {}}),
+    lambda post: request_media(post).pop("schema"),
+    lambda post: request_media(post).__setitem__("schema", {"type": "string"}),
+    lambda post: request_media(post).__setitem__("schema", ref("Missing")),
+    lambda post: request_media(post).__setitem__("schema", {"$ref": "#/components/schemas/Receipt", "type": "object"}),
+    lambda post: post["responses"].update({"201": post_response(post)}),
+    lambda post: post_response(post).pop("description"),
+    lambda post: post_response(post).__setitem__("description", ""),
+    lambda post: post_response_media(post).__setitem__("schema", ref("Missing")),
+    lambda post: post_response_media(post).update({"example": {}}),
+):
+    reject_post(changed_post(change))
+
+invalid = copy.deepcopy(post_document)
+invalid["paths"]["/record/review"]["get"] = invalid["paths"]["/record/review"].pop("post")
+reject_post(encode(invalid))
+invalid = copy.deepcopy(post_document)
+invalid["paths"]["/record/review"]["parameters"] = []
+reject_post(encode(invalid))
+
+# Retarget only one side and ensure it changes that declaration without
+# altering the opposite model or the previously emitted operation.
+retargeted = accept_post(changed_post(lambda post: request_media(post).__setitem__("schema", ref("Draft"))))
+if b"pub struct PostRequest_review {\n    pub body: Model_Draft,\n}\n" not in retargeted:
+    raise AssertionError("POST request reference did not select its model")
+if b"pub struct PostResponse_review {\n    pub body: Model_Draft,\n}\n" not in retargeted:
+    raise AssertionError("changing POST request altered its response model")
+retargeted = accept_post(changed_post(lambda post: post_response_media(post).__setitem__("schema", ref("Receipt"))))
+if b"pub struct PostRequest_review {\n    pub body: Model_Receipt,\n}\n" not in retargeted:
+    raise AssertionError("changing POST response altered its request model")
+if b"pub struct PostResponse_review {\n    pub body: Model_Receipt,\n}\n" not in retargeted:
+    raise AssertionError("POST response reference did not select its model")
+
+# Isolate repeated and alternate literal spellings in the later request
+# body, after the first path has already been fully specified on input.
+post_ordered = copy.deepcopy(post_document)
+post_ordered["paths"] = {
+    "/record": post_document["paths"]["/record"],
+    "/record/review": post_document["paths"]["/record/review"],
+}
+post_compact = encode(post_ordered)
+later_offset = post_compact.index(b'"/record/review":')
+earlier = post_compact[:later_offset]
+later = post_compact[later_offset:]
+for old, new in (
+    (b'"/record/review":', b'"/record/review":{},"/record/review":'),
+    (b'"/record/review":', b'"/record/\\u0072eview":{},"/record/review":'),
+    (b'"post":', b'"\\u0070ost":'),
+    (b'"requestBody":', b'"\\u0072equestBody":'),
+    (b'"requestBody":', b'"requestBody":{},"requestBody":'),
+    (b'"required":true', b'"required":true,"required":true'),
+    (b'"required":true', b'"\\u0072equired":true'),
+    (b'"content":', b'"content":{},"content":'),
+    (b'"application/json":', b'"application/json":{},"application/json":'),
+    (b'"schema":', b'"schema":{},"schema":'),
+    (b'"#/components/schemas/Receipt"', b'"#/components/schemas/\\u0052eceipt"'),
+):
+    invalid = later.replace(old, new, 1)
+    if invalid == later:
+        raise AssertionError("malformed POST replacement did not apply")
+    reject_post(earlier + invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -411,4 +580,8 @@ for fixture, expected, filename in (
     if actual != expected:
         raise AssertionError("literal GET source changed after qualification")
     (generated / filename).write_bytes(actual)
+actual = accept_post(post_fixture)
+if actual != post_expected:
+    raise AssertionError("literal POST source changed after qualification")
+(generated / "literal_post.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")

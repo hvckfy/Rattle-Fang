@@ -27,6 +27,13 @@ rattle_library(
     proofs = [],
     deps = ["@rattle//library/std"],
 )
+rattle_library(
+    name = "fang_literal_post",
+    root = "generated/literal_post.rt",
+    srcs = ["generated/literal_post.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
 rattle_binary(
     name = "consumer",
     root = "consumer.rt",
@@ -37,6 +44,7 @@ rattle_binary(
         ":fang_literal_get",
         ":fang_literal_root_get",
         ":fang_literal_multi_get",
+        ":fang_literal_post",
         "@rattle//library/std",
     ],
     fallback = False,
