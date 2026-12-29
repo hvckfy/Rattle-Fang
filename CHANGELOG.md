@@ -49,6 +49,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- The optional `fang_sha384` 0.1.0 [migration integrity adapter](packages/fang-sha384/README.md) adds a bounded unkeyed SHA-384 source candidate over the existing shared OpenSSL backend. Input at most 65,536 bytes, exactly 48 bytes on success; no core or default SQLite dependency. Hosted verification and actual SQLite migration integration remain open under [#385](https://github.com/hvckfy/Rattle-Fang/issues/385).
+
 - The optional `fang_workers` 0.1.0 [application queue](packages/fang-workers/README.md) adds owned FIFO admission by queued count and caller-declared cost, ownership-preserving refusal, closing/draining and passive counters. Its new `RunningBudget`, `RunningPermit` and `Queue::try_start` source candidate separates local running count/cost accounting from queued charges; a running refusal preserves the queue. Worker execution and exact hosted verification of the running extension remain open. See [#669](https://github.com/hvckfy/Rattle-Fang/issues/669).
 
 - [PostgreSQL](packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes) adds opt-in typed write leases, final counters on release and stack-backed borrowed rows. Add `exchange_ns` to exhaustive `SessionStats` literals or patterns. The [TLS probe](packages/fang-postgres-secure/README.md#measure-synchronization) compares direct and buffered reads. See [#657](https://github.com/hvckfy/Rattle-Fang/issues/657).
