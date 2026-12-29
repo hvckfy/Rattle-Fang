@@ -71,6 +71,28 @@ For measurements, explain what changed and which conditions stayed fixed. Includ
 
 Review the hosted documentation and website checks. Check narrow screens, both themes, keyboard scrolling and full-size image links when reviewing the rendered site.
 
+## Cite durable evidence
+
+Finished branches are deleted, and GitHub can then remove the commits that only they contained. Documentation must therefore not name a branch, link to one, or cite a commit that only a branch contains. Cite one of these instead:
+
+| To refer to | Cite |
+| --- | --- |
+| Current files | A relative link |
+| Merged code | The commit on `master` or the pull request |
+| Released code | The version tag |
+| Code of an open or closed pull request | The pull request and the commit. GitHub keeps both after the branch is deleted. |
+| Measurements | The workflow run and the issue comment that states revisions, conditions and results |
+
+To cite an experiment that will not be merged:
+
+1. Open a draft pull request from its branch before you publish the result. Write "Do not merge" and the issue number in the description.
+2. Close the pull request when the measurement is complete, and delete the branch.
+3. Cite the pull request next to the commit, for example ``[#318](https://github.com/hvckfy/Rattle-Fang/pull/318) at `1542cb5` ``.
+
+For a short script or a patch, an issue comment with its full text is enough.
+
+The [documentation workflow](.github/workflows/docs.yml) runs the [reference check](scripts/check-doc-references.py) against the branches, tags and pull requests of this repository. It cannot recognize the name of a branch that is already deleted, so reviewers still check for one.
+
 ## Submit and merge
 
 1. Commit using [Conventional Commits](https://www.conventionalcommits.org/), such as `docs: clarify the CI baseline`. Push the task branch and open a pull request.
