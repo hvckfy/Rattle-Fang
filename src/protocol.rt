@@ -1753,6 +1753,30 @@ fn chunk_data_byte_updates_body_and_remaining_together() {
 }
 
 #[test]
+fn payload_prefix_stops_before_framing_at_every_split() {
+    let line = b"10000\r\n";
+    for split in 0..=65536 {
+        let mut chunks = Chunks::new(65536);
+        let mut body = Vec::new();
+        for &byte in line {
+            assert_eq!(chunks.take_payload(usize::MAX), 0);
+            assert!(matches!(chunks.push(byte, &mut body, 65536), Ok(false)));
+        }
+        assert_eq!(chunks.take_payload(split), split);
+        assert_eq!(chunks.take_payload(usize::MAX), 65536 - split);
+        assert_eq!(chunks.overhead, line.len());
+        assert!(matches!(chunks.state, ChunkState::DataCr));
+        for &byte in b"\r\n0\r\n\r" {
+            assert_eq!(chunks.take_payload(1), 0);
+            assert!(matches!(chunks.push(byte, &mut body, 0), Ok(false)));
+        }
+        assert_eq!(chunks.take_payload(1), 0);
+        assert!(matches!(chunks.push(b'\n', &mut body, 0), Ok(true)));
+        assert!(body.is_empty());
+    }
+}
+
+#[test]
 fn chunk_payload_delimiter_resumes_between_cr_and_lf() {
     let mut chunks = Chunks::new(2);
     let mut body = Vec::new();

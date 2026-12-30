@@ -150,9 +150,11 @@ The generated isolated core adds a separate fixed vocabulary of all-event logica
 | Budgeted / unbudgeted no-op | A hold already covered by its existing reservation; the offered held-length target is recorded separately from acquired bytes. |
 | Unbudgeted growth / disposal | Logical held-length change or ended held length with no aggregate budget; neither is a debit or credit. |
 | Initial body resize / growth resize | Before/after actual logical vector lengths and positive growth at the explicit native buffered HTTP body resize operations. These are not vector capacity/reallocation events. |
-| Chunk growth | Actual positive body-length changes from the `read_chunks` caller, locally batched for a body and exported on return/disposal, including incomplete bodies. No shared counter acquisition per decoded payload byte. |
+| Chunk growth | Each positive change of body length in `read_chunks` counts once. A bulk append records its actual before and after lengths and the full byte delta. A framing step with no growth adds no call. The caller exports one local batch on disposal, including incomplete bodies. |
 | Buffered body copy | Checked returned copied length from the native buffered-body caller; the pure copy helper remains unchanged. This covers that caller, not every streaming or parser buffer copy. |
 | Serialized output / serialized body copy | Successful buffered wire vector length and actual appended payload length/before-after wire length when a payload is present. The output includes the copied payload, so these categories overlap; neither claims transport acceptance or peer delivery. |
+
+The 3,000-byte chunk in the logical fixture requires appends starting at offsets 0, 1,024 and 2,048. Input fragmentation may introduce more starts. The driver checks the exact byte delta and bounds the length sums using the earliest and latest possible extra starts for the observed call count.
 
 The ordinary fixture remains unchanged by default. Matched isolated HTTP rows export these separate observations in the versioned JSON and readable comparison report. Such rows explicitly expose partial counters; their sampled timeline, independent processes, or overlapping logical counters cannot be used to infer aggregate budget conservation, total physical allocations, or additional RSS from a particular site. Shared budget helpers may also be used by other protocol paths, but this coverage is validated here only for the native buffered HTTP fixture.
 

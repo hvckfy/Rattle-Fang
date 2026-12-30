@@ -1,0 +1,10 @@
+["fang.sqlite.row.v1", "Entry", [
+  ["id", "integer", false],
+  ["cost", "real", true],
+  ["payload", "blob", false],
+  ["label", "text", true],
+  ["type", "text", false],
+  ["bytes", "blob", true],
+  ["measure", "real", false],
+  ["rank", "integer", true]
+]]

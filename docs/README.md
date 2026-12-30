@@ -52,6 +52,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Experimental cleartext HTTP/2 and unary gRPC pilots, stream ownership, resource limits and remaining gates. |
 | [Response compression evaluation](COMPRESSION_EVALUATION.md) | Evaluated codec/proxy choices, HTTP negotiation, security and resource gates; no native implementation. |
 | [OpenAPI description evaluation](OPENAPI_EVALUATION.md) | External route descriptions versus co-located metadata, independent consumer checks and explicit unsupported scope. |
+| [OpenAPI generator](../tools/fang-openapi-codegen/README.md) | Generate model types, literal GET/POST declarations, closed-model JSON codecs, combined declarations/codecs, optional typed conversions at the ordinary buffered server boundary including bounded scalar GET query fields, and outbound request draft (including bounded scalar GET queries)/completed fixed response conversions from bounded OpenAPI 3.2.0 JSON. |
 | [Build-time static asset evaluation](STATIC_ASSETS_EVALUATION.md) | Optional generated-source consumer, bounded manifest and hosted proof/size comparison; no runtime filesystem serving. |
 
 ### Store and query data
@@ -61,10 +62,12 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
 | [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed queries, [audited write leases](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes), exchange timing and optional TLS with SCRAM. |
 | [MySQL / MariaDB](../packages/fang-mysql/README.md) | Experimental native prepared statements, typed values, transactions and bounded pool over mandatory verified TLS. |
-| [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions and explicit synchronous storage limits; conditional foreign contracts. |
+| [Generate SQLite result-row models](../packages/fang-sqlite/tools/row-codegen/README.md) | Write an ordered result snapshot and generate a typed, strict row decoder without opening a database. |
+| [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions, [positional result-row decoding](../packages/fang-sqlite/README.md#decode-a-typed-result-row) and explicit synchronous storage limits; conditional foreign contracts. |
 | [SQL query builder](../packages/fang-sql/README.md) | Immutable parameterized CRUD and optional PostgreSQL adapter; driver and core remain independent. |
 | [PostgreSQL migration tool](../tools/fang-migrate/README.md) | Standalone bounded additive manifest, read-only plan, explicit locked transaction apply and SHA-256 history checks. |
-| [SHA-384 integrity adapter](../packages/fang-sha384/README.md) | Bounded optional unkeyed digest for migration source bytes, exact 48-byte output, existing shared OpenSSL backend; hosted verification pending. |
+| [SHA-384 integrity adapter](../packages/fang-sha384/README.md) | Bounded optional unkeyed digest for migration source bytes, exact 48-byte output, existing shared OpenSSL backend; both selected provider modes completed the [hosted build/tests](https://github.com/hvckfy/Rattle-Fang/actions/runs/52510027528). |
+| [Fixed Atuin SQLite migration adapter](../packages/fang-sqlx-sqlite/README.md) | Dedicated optional source candidate for the fixed nine-file stock manifest, existing SQLx ledger and transactional apply; no initializer or arbitrary SQL. |
 | [SQLx PostgreSQL profile](../packages/fang-sqlx-profile/README.md) | Independent pure metadata checks for SQLx 0.9.1 migrations; no database connection or SQL execution. |
 | [SQLx PostgreSQL adapter](../packages/fang-sqlx-postgres/README.md) | Separate read-only strict ledger preflight and explicitly authorized reviewed transactional apply; actual digest, held session lock, distinct acknowledged/unknown commit and timing outcomes; no startup apply. |
 
@@ -72,7 +75,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 
 | Document | Contents |
 | --- | --- |
-| [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool and cooperative cancellation; separate HTTPS/HTTP/2 work remains open. |
+| [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool, cooperative cancellation and pure bounded query-pair encoding; separate HTTPS/HTTP/2 work remains open. |
 | [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoint registration, circuit and bulkhead admission, deadlines, retry budget and health metrics. |
 | [Application job queue](../packages/fang-workers/README.md) | Owned bounded FIFO admission, logical queued-cost accounting, ownership-preserving refusal and closing/draining; separate single-owner running-accounting candidate. |
 | [Static endpoint selection](../packages/fang-discovery/README.md) | Optional numerical endpoint validation, bounded unique static membership and Ready-only round robin; no DNS, identity verification or network operation. Candidate pending exact hosted checks. |

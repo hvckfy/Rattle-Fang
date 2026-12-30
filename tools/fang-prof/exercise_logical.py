@@ -99,6 +99,21 @@ def await_budget(port, expected, observation):
     raise RuntimeError("expected actual budget publication not observed")
 
 
+def check_chunk_growth(row):
+    # One chunk starts at zero and must stop at both reservation boundaries.
+    # Each extra input split adds a distinct intermediate length to both sums.
+    required = (0, 1024, 2048)
+    extra = row["calls"] - len(required)
+    if row["logical_bytes"] != CHUNK or not len(required) <= row["calls"] <= CHUNK:
+        raise RuntimeError("unexpected complete logical operation: chunk_growth")
+    optional = [offset for offset in range(1, CHUNK) if offset not in required]
+    minimum = sum(required) + sum(optional[:extra])
+    maximum = sum(required) + sum(optional[len(optional) - extra:])
+    before = row["before_bytes_sum"]
+    if not minimum <= before <= maximum or row["after_bytes_sum"] != before + CHUNK:
+        raise RuntimeError("incorrect actual chunk vector lengths")
+
+
 def check_observed(observed, target):
     counters = target["counters"]
     validated = []
@@ -137,10 +152,8 @@ def check_observed(observed, target):
         growth = counters["body_grow_resize"]
         if growth["before_bytes_sum"] != 65536 or growth["after_bytes_sum"] != FIXED:
             raise RuntimeError("incorrect actual fixed-body resize lengths")
-    if exact("chunk_growth", CHUNK, CHUNK):
-        chunk = counters["chunk_growth"]
-        if chunk["before_bytes_sum"] != CHUNK * (CHUNK - 1) // 2 or chunk["after_bytes_sum"] != CHUNK * (CHUNK + 1) // 2:
-            raise RuntimeError("incorrect actual chunk vector lengths")
+    if eligible("chunk_growth"):
+        check_chunk_growth(counters["chunk_growth"])
     if eligible("body_buffer_copy"):
         copied = counters["body_buffer_copy"]
         # May legitimately be zero if TCP splits the header and body, but is

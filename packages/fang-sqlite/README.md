@@ -30,6 +30,30 @@ let rows = db.query("SELECT id, body FROM notes WHERE body=?", &[Value::Text(Str
 
 Use `Connection::memory(busy_ms)` for a separate, ephemeral in-memory DB. The caller must trust the application SQL templates and database path, including parent directories and database contents. Do not generate SQL by interpolating user-controlled input; bind values instead. Only one statement is accepted, with optional trailing whitespace, and only anonymous `?` parameters, bound in index order. `execute` refuses result-producing statements, including RETURNING. `query` materializes rows of typed Null/Integer/Real/Text/Blob values and rejects non-read-only statements, invalid UTF-8 and over-limit results without returning partial rows. Non-finite real bind values are rejected. SQLite comparisons, affinity, collation, journaling and SQL semantics are those of SQLite, not application-level guarantees.
 
+## Decode a typed result row
+
+Name each column in the SELECT in the order the application expects. Wrap each returned row, not the result set. This example borrows the body from the driver's owned cells; it does not allocate another string.
+
+```rattle
+use fang_sqlite::{Row, RowError, Value};
+
+struct Note<'a> {
+    id: i64,
+    body: Option<&'a str>,
+}
+
+fn read_note(cells: &[Value]) -> Result<Note<'_>, RowError> {
+    let row = Row::new(cells, 2)?;
+    Ok(Note { id: row.integer(0)?, body: row.nullable_text(1)? })
+}
+```
+
+`Row::new` requires exactly the expected width (1 to 64 inclusive). Column indexes start at zero. Use `integer`, `real`, `text` or `blob` for a required `i64`, `f64`, `&str` or `&[u8]`; `nullable_integer`, `nullable_real`, `nullable_text` and `nullable_blob` return `Option` of the same type. Only SQL NULL becomes `None`; empty text and blobs remain present. A missing index, wrong storage class or unexpected NULL returns a `RowError`; the error carries no cell values. There is no numeric widening, text parsing or affinity conversion in the decoder. Check every row: SQLite expressions in one result column can yield different storage classes.
+
+Use the same mapper for rows from `Connection::query` and `Transaction::query`. It changes neither parameter binding nor transaction state. The decoder sees only returned cells: it cannot check column names, an empty result's shape, swapped columns of the same class, a SQL template or an offline schema. The [package probe](tests/probe.rt) uses bound data and maps a mixed-type result within a transaction.
+
+For repeatable mappings, the optional [row snapshot generator](tools/row-codegen/README.md) emits a typed model and decoder from a versioned, ordered list of result columns. It uses the same public accessors; it does not verify or execute SQL.
+
 ## Ownership and limits
 
 Each connection owns one validated, non-reused numeric foreign handle (64 fixed slots process-wide, with non-wrapping generations; allocation can also fail when slots are busy). Separate connections have separate operation locks; no shared global database connection. Statement lifetime is private to one mutable borrow, all statements finalize on every return path, and closing an owned connection releases its database. Bind data is copied by SQLite; result bytes are copied into owned Rattle values before stepping. No foreign pointer or retained caller slice is exposed. A transaction exclusively borrows its connection, uses BEGIN IMMEDIATE, rolls back on drop, and commits explicitly. A failed rollback poisons the connection; closing it remains possible. SQLite automatic rollback never converts a subsequent guard operation into an autocommit write. No nested transactions, statement cache, generic SQL dialect rewriting, pooling or async API yet.

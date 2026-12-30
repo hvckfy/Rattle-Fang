@@ -28,6 +28,7 @@ from Rattle.core.specs.Sequences.Slice use HasAt
 from Rattle.core.specs.Lemmas.Auto use with_lists
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-impl-Chunks-take_payload-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as context-slots-default_tactic

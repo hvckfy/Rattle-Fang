@@ -52,6 +52,8 @@ Chunk sizes are hexadecimal. Each size line, including extensions and CRLF, cost
 
 Malformed framing receives 400; exceeding a size-line, framing-overhead or decoded-body limit receives 413. These errors and 501 use HTTP/1.0, fixed redacted bodies, and `Connection: close`; recognized `HEAD` errors omit both body and length. Incomplete EOF, idle timeout, read failure or exhaustion of the absolute request read budget closes without dispatch or a response. Chunk progress does not restart this budget; writes retain their separate budget. A valid chunked body ends at the final LF: only on successful reuse can later bytes start another request.
 
+Once a size line is accepted, the decoder takes the part of the current input that fits in that chunk. It leaves the following CRLF to the framing parser. A buffered request also stops at the current reservation boundary. When an append needs more capacity, the reader rounds the new length up to a power of two and caps it at the reserved size. This keeps a partial first read from setting the growth pattern for the whole body. Fang checks the reservation again before consuming the next byte, even if it is framing. A streaming reader copies directly into the caller's remaining space and returns available data before waiting for a refill.
+
 `Request::body()` contains the decoded bytes. `header_values(b"Transfer-Encoding")` still exposes the trimmed original value; no `Content-Length` is synthesized. The headers and decoded body are not a normalized message for forwarding.
 
 ### Body limits

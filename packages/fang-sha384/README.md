@@ -73,8 +73,10 @@ module and executes both test targets on separate Ubuntu 24.04 runners
 with the isolated and pinned system provider modes. It runs only for
 relevant pull requests and pushes to `master`; it uses the existing
 pinned Rattle setup, no shared proof cache, and no new provider setup.
-Neither provider run is claimed to have passed until actual hosted results
-are available.
+Both selected provider jobs completed successfully in the [exact hosted run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52510027528)
+on `bf95cfad2f361e230abd23bdfcde663de5abb4ac`; their native build and bounded
+known-answer/shim test steps report success. This is provider evidence for
+that head, not verification of the separate SQLite migration adapter.
 
 This module supplies only the integrity primitive for a later explicitly
 selected migration consumer under [#385](https://github.com/hvckfy/Rattle-Fang/issues/385).
