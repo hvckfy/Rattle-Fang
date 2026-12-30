@@ -30,7 +30,7 @@ below records the **initial** revision to keep that regression visible.
 
 ## HTTP/1 transport measurements
 
-Base `4d66fbbd91c2432525e75173d8f07b8dca652f25` and candidate `5dc0f13a7551cf3a9faac108eb133524e13552d9`.
+The [run inventory](runs.csv) records the first transport sample set as attempt 1 against base `4d66fbbd91c2432525e75173d8f07b8dca652f25`.
 
 5 paired rounds per workload on one Linux loopback runner. All 250 timed samples completed with validated responses and no errors. Each row compares the candidate mode with the synchronous baseline for the same workload.
 
@@ -95,7 +95,7 @@ differ from ratios of the separate medians in the table.
 
 ### Ten-round comparison
 
-Base `11a24a55428a13116573a63f849cbd68b8ca3dc5` and candidate `8f3a4807ef99765c843e19efaa9677d011dc9bfe`.
+The [run inventory](runs.csv) records the repeat as transport attempt 2 against base `11a24a55428a13116573a63f849cbd68b8ca3dc5`.
 
 10 paired rounds per workload on one Linux loopback runner. All 160 timed samples completed with validated responses and no errors. Each row compares the candidate mode with the synchronous baseline for the same workload.
 
