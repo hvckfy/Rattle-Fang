@@ -45,6 +45,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Changed
 
+- The [HTTP/1 benchmarks](docs/benchmarks.md#fixed-rate-matrix) use one Linux C generator with epoll and built-in JSON POST support. Fixed-rate results separate kernel arrival from client processing and avoid forced closes on partial final connections. Compare measurements only within the same generator and schedule.
+
 - The [PostgreSQL driver](packages/fang-postgres/README.md) reads the clock only where a read can wait and after every 16 rows. Before, each result row cost four clock system calls. A transport that keeps received bytes can offer them through the new provided method `Transport::read_buffered`; the secure transport does. An operation still checks its deadline before it reports success. Up to 16 `query_each` callbacks can run after the deadline. See [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
 - The [TLS client](packages/fang-tls-openssl/README.md) lets OpenSSL read ahead, so a record needs one system call instead of two. This also applies to the MySQL, Redis, NATS and RabbitMQ clients. See [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
 
@@ -59,6 +61,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Fixed
 
+- An error for a JSON member with an empty name now has the path `[""]` instead of an empty path, and a value below it has a path such as `[""].x` instead of `x`. `InputError::response()` therefore reports the field instead of omitting it. All other paths are unchanged. See [nested JSON](docs/DESIGN.md#nested-json) and [#591](https://github.com/hvckfy/Rattle-Fang/issues/591).
 - [`fang-password`](packages/fang-password/README.md#memory-between-operations) returns the 19 MiB Argon2 work area to the kernel after each operation when it runs with glibc. Before, every thread that hashed or verified a password could keep one work area resident. The package now sets the `malloc` mapping and trim thresholds of the process. See [#662](https://github.com/hvckfy/Rattle-Fang/issues/662).
 
 - Reader routes on a caller-owned HTTP/1 streaming transport now check the total body deadline when a receive completes with valid progress. Late completion follows the existing latched `BodyError::Interrupted` outcome. Native sockets and the public API are unchanged. See [#574](https://github.com/hvckfy/Rattle-Fang/issues/574).

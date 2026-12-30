@@ -45,12 +45,12 @@ def metadata():
     images["client"] = dict(bytes=9, sha256="c" * 64)
     return dict(revisions=dict(base="a" * 40, head="b" * 40), pair_source="direct", pair_manifest_sha256=None, harness_commit="c" * 40, rattle_commit=tcp.RATTLE_COMMIT,
                 fang_optimization="rattle_binary o3 = True", fang_workers=64, fang_queue_capacity=1024,
-                fang_server_connection_request_cap=100, go_max_procs=4, open_file_limit=10240,
+                fang_server_connection_request_cap=100, client_cpu_count=4, open_file_limit=10240,
                 cpu_model="Processor A", cpu_affinity=[0, 1, 2, 3], root_cgroup_cpu_max="max 100000",
                 cpu_quota_chain=[dict(path="/", cpu_max="max 100000"), dict(path="/runner", cpu_max="400000 100000")],
                 topology={str(cpu): dict(physical_package_id="0", core_id=str(cpu), thread_siblings_list=str(cpu))
                           for cpu in range(4)}, send_q_calibration=calibration(), run_id="17", run_attempt="1",
-                runner="ubuntu-24.04", runner_image="image", uname=dict(release="kernel"), go_version="go", bazel_version="bazel",
+                runner="ubuntu-24.04", runner_image="image", uname=dict(release="kernel"), client_version="fang-http-client 1 linux epoll test", bazel_version="bazel",
                 python_version="python", identical_builds=False, binaries=images,
                 harness=dict.fromkeys(tcp.HARNESS, "e" * 64))
 
@@ -294,7 +294,7 @@ class ProfileTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "saved server CPU percentage"):
                 tcp.validate_resources(dict(row, server_cpu_percent=run.observed(49.0)), 4)
-            # The CPU window includes the entire client subprocess, while Go times only the workload.
+            # The CPU window includes the entire client subprocess, while the client times only the workload.
             valid = copy.deepcopy(row)
             window(valid, seconds=2.1, delta_ticks=740)
             client(valid, 1.0)
@@ -502,6 +502,8 @@ class ReplayTests(unittest.TestCase):
                 ("copy", lambda m: m["binaries"]["base-2"].update(sha256="f" * 64)),
                 ("identity", lambda m: m.update(identical_builds=True)),
                 ("optimizer", lambda m: m.update(fang_optimization="O0")),
+                ("generator", lambda m: m.update(client_version="old")),
+                ("generator CPU count", lambda m: m.update(client_cpu_count=3)),
                 ("topology", lambda m: m["topology"].pop("1")),
                 ("attempt", lambda m: m.update(run_attempt=None)),
                 ("Rattle pin", lambda m: m.update(rattle_commit="d" * 40))):
@@ -585,7 +587,7 @@ class ReplayTests(unittest.TestCase):
             for name, binary in ((meta["revisions"]["base"], meta["binaries"]["base-1"]),
                                  (meta["revisions"]["head"], meta["binaries"]["head-1"]), ("client", meta["binaries"]["client"])):
                 lines += [f"{binary['sha256']}  /tmp/{name}", f"{binary['bytes']} /tmp/{name}"]
-            lines += [meta["go_version"], meta["bazel_version"], json.dumps(
+            lines += [meta["client_version"], meta["bazel_version"], json.dumps(
                 {**{name: meta[name] for name in ("uname", "cpu_model", "cpu_affinity", "topology",
                                                   "cpu_quota_chain", "python_version", "open_file_limit")},
                  "cgroup": "0::/runner\n", "cgroup_mounts": ["1 2 3 / /sys/fs/cgroup rw - cgroup2 cgroup rw"],

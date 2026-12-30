@@ -103,7 +103,6 @@ def phases(raw, clients, per_client, batch, *, trace, rate, stagger_ms):
                 raise ValueError("invalid worker timeline")
             groups["initial"]["worker_start_late"].append(started - target)
             previous = started
-        # The pinned client is older than the even spread of the current one: its neighbors share a first length.
         first = batch - worker * batch // clients if rate else batch
         for request, name, closes in _requests(per_client, first, batch):
             index = worker * per_client + request

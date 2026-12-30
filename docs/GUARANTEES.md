@@ -28,6 +28,7 @@ The definitions are in the linked source; [specs/Lib.antt](../specs/Lib.antt), [
 | [HTTP/1 readiness identity](../src/pool/identity.rt) | Candidate contracts, hosted verification pending: the live 32-bit turn advances once, its terminal value is absorbing, and only a live equal extracted turn is admitted. Packing returns the exact natural-number socket/deferred-source token for indices below 2,048 and nonterminal turns, with a bound below BELL; otherwise None. [Pool](../src/pool.rt) uses these helpers in park, suspend, resume, claim and retirement, refusing foreign report forms before transfer. At exhaustion a slot is no longer reusable and a suspended callback cannot run across the terminal turn; only creation of a new pool restores exhausted slots. | The actual bit extraction and Linux report transformation, lock linearization, unique lease and accounting transitions, successful registration before publication and persistent missed-report behavior are wrapper obligations, with finite proposed tests; not an encoding-inverse, whole lifecycle, OS delivery, fairness or hard deadline theorem. The raw HTTP/2 owner and bell policy are unchanged. See [#321](https://github.com/hvckfy/Rattle-Fang/issues/321). |
 | [HTTP/1 shared extra budget](../src/pool/extra_budget/extra_policy.rt) | Candidate scalar contracts, hosted verification pending: a selected kind obtains one charge only when the sampled continuation gate allows it, the configured selected allowance is at most 1,024 and the combined live count is below it; exact checked refund refuses empty or inconsistent counters. The [private owner](../src/pool/extra_budget.rt) issues non-copyable permits from one shared ledger to the actual [suspended and upgraded owners](../src/pool.rt). | Finite owner and actual pool fixtures cover mixed admission, one-shot release, terminal exhaustion, invalid start, registration failure, cancellation/ready order, fixed and adaptive profiles. Legacy deferred reservation ends before callback execution; WS owns its charge until release. This is not a proof of all mutex interleavings, destructor/unwind execution, epoll delivery, allocator bounds, fairness or hard cancellation. [#325](https://github.com/hvckfy/Rattle-Fang/issues/325) remains open pending hosted verification; the separate response completion work is [#508](https://github.com/hvckfy/Rattle-Fang/issues/508). |
 | [Fixed HTTP/1 owned-result completion](ASYNC_HANDLERS.md#owned-result-completion) | Source candidate [#508](https://github.com/hvckfy/Rattle-Fang/issues/508): production-called [count, charge, nonwrapping nonce and bounded append contracts](../src/pool/extra_budget/extra_policy.rt) are used by the same real issuer and protected metadata/body admission. [Completion owner](../src/pool/completion.rt), [actual slot](../src/pool.rt), [compiled route](../src/routing.rt) and [response wire](../src/protocol.rt): one producer and source, exact winning pre chain, no early response, terminal turn/refusal and last-owner charge retention. The listener applies the same charge and byte contracts to an empty ledger at startup and refuses a route that they could never admit; tests cover this composition, not a proof. Fresh exact hosted native inventory, dual-owner semantic mutation, graph/byte publication and matched ordinary-path performance evidence are required. The known opt-in resource cost and mandatory pre-v1.0.0 follow-up [#553](https://github.com/hvckfy/Rattle-Fang/issues/553) are distinct from these proof/native gates. | The logical initialized charge is not a physical RSS cap. Native canaries exercise actual readiness, forced real ADD/MOD/DEL failures, Busy, stale/terminal, timeout, TCP reset versus read-half close, blocked/ready/claimed publication versus stop, protected metadata and one-worker/pipeline behavior; do not infer a full concurrent ownership, OS delivery, application authorization, scheduler/fairness, hard deadline or external coordinator theorem. No new FFI/runtime dependency or password/DB integration. Additional protected static application policy fields, Token/Bearer selection and the independent stock Atuin oracle remain open under #508. |
+| [HTTP/2 scalar admission and resource transitions](../src/http2_state/admission.rt) | Candidate contracts for nonzero odd 31-bit monotonic high-water and bounded history step, active-slot admission predicate, reserve/release of one selected control position, exact supported-rate bucket refill and token spend, monotonic processed scalar and frozen GOAWAY cutoff; called by the existing [session owner](../src/http2_state.rt). Exact proof, mutation rejection and production transition tests require hosted verification. | Caller applies accepted vector append/admission and queue ownership; no whole-history uniqueness/parity induction or complete history/state/SETTINGS/dispatch, HPACK/frame interoperability, clock source or ownership. |
 
 The production callers are [protocol](../src/protocol.rt), [read_body](../src/lib.rt), [CORS](../src/cors.rt) and [HPACK](../src/hpack.rt). Their broader properties remain **tested**, not proved by these narrow contracts.
 
@@ -251,6 +252,51 @@ The cleartext listener uses the [credit contracts](../src/http2_credit.rt). Host
 - `Outbound::allowance` and `select` enforce the active selection, both windows and the frame cap. Empty terminal DATA is allowed on a negative stream balance. For the selected stream and connection, available credit equals the stored balance minus any unstarted reservation. `start` commits that reservation by subtracting its length from both stored balances. `abandon` and `remove` can release only an unwritten reservation. `finish` consumes a started selection without another charge.
 
 The [state owner](../src/http2_state.rt) supplies the matching live stream, its eligibility and all ordered SETTINGS entries. The [session](../src/http2_session.rt) supplies the validated wire length including padding, processes discarded DATA once, and returns credit only after completing WINDOW_UPDATE. The [listener](../src/http2_server.rt) reports the first committed byte and completes partial output or closes. These caller obligations have state and wire tests. A connection error ends normal processing. A stream error requires disposal of the payload and stream while preserving connection accounting. The contracts assume the pinned compiler and runtime, the OS write result and single ownership. They do not establish admission, scheduler progress, TLS retry behavior, throughput or whole-protocol correctness.
+
+### HTTP/2 fixed-header arithmetic and complete-frame end (candidate; hosted verification pending)
+
+The [production numeric helpers](../src/http2_frame/bounds.rt) are called by
+[the HTTP/2 frame codec](../src/http2_frame.rt): `raw_header` uses `length24`
+and `stream31`, and `complete` and `encode` use `frame_end` before slicing
+input or mutating output. The total candidate contracts specify the exact
+24-bit unsigned big-endian payload length and its bound, the exact 31-bit
+stream identifier after removing only the reserved high bit, and
+`Some(9 + payload)` precisely when the 24-bit payload size and available
+bytes admit that end, otherwise `None`. On success the end is between 9 and
+16,777,224 inclusive and not greater than available. Widened arithmetic or
+a pre-addition cap avoids wrap. These are numeric relations for the
+[RFC 9113 §4.1 frame header](https://www.rfc-editor.org/rfc/rfc9113.html#name-frame-format),
+not negotiated frame-size/stream admission. Existing `FrameLimit`, flag and
+sender validation, field-block sequencing, raw discard accounting, session
+credit and listener paths remain outside the helper contracts. No change
+to caller-visible behavior is intended for admitted wire widths.
+The Rust-dialect wrappers and their byte operations are not separately
+functionally proved by these scalar contracts.
+
+The added deterministic native fixtures compare actual raw-header values
+against independent standard-library big-endian interpretation for every
+first byte and representative trailing byte patterns, all flag values in
+the listed kinds and incomplete header prefixes. They exercise complete and
+incomplete numeric ends at zero, byte carry, the initial limit and the full
+24-bit bound, admit a maximum-length declaration without allocating its
+payload, verify the encoded prefix and payload, preserve a suffix sentinel
+and leave the output unchanged on short rejection. These are finite
+behavior checks, not proofs of the flag mask, typed payload slices, byte
+copy equality, discard accounting, SETTINGS or field-block sequencing.
+The existing independent HTTP/2 wire/conformance fixtures remain mandatory.
+
+The [hosted isolated proof-control harness](../tests/http2_frame/check_proofs.py)
+requests `//:fang` from a temporary source copy, changing one length coefficient,
+retaining the reserved stream bit, rejecting the exact maximum payload and
+accepting a one-byte-short end separately. Only the matching production
+theorem diagnostic and RattleTheorem failure are accepted for each defect;
+an equivalent guard and restored original must both prove. Flag masking,
+exact encoded prefix and suffix sentinel remain finite fixture coverage;
+no fixture-only mutation rejection is claimed. Record actual exact
+hosted proof targets, verdicts, mutation outcomes and independent raw-wire
+results before describing this candidate as verified. [#339](https://github.com/hvckfy/Rattle-Fang/issues/339)
+remains open for broader payload and sequencing obligations; this slice
+does not extend the credit or listener work.
 
 ## Root crate: tested behavior and remaining guarantees
 

@@ -19,10 +19,6 @@ jobs:
     name: Proof-enabled Fang vs UNPROVED external Strike
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      GOTOOLCHAIN: local
-      CGO_ENABLED: '0'
-      GOAMD64: v1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -88,17 +84,12 @@ jobs:
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:strike_server_unproved 2>&1 | tee "$RUNNER_TEMP/strike-artifacts/strike-unproved-build.log"
           install -m 755 bazel-bin/strike_server_unproved "$RUNNER_TEMP/strike-bin/strike"
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-        with:
-          go-version-file: benchmarks/gin/go.mod
-          cache: false
-      - name: Build the unchanged common client
-        run: go build -trimpath -o "$RUNNER_TEMP/strike-bin/client" benchmarks/client/main.go
+      - name: Test and build the native HTTP/1 generator
+        run: bash benchmarks/client/build.sh "$RUNNER_TEMP/strike-bin/client"
       - name: Smoke and compare as a locked, no-new-privileges benchmark UID
         run: |
           set -o pipefail
           fang_commit=$(git rev-parse HEAD)
-          go_version=$(go version)
           fixture="$GITHUB_WORKSPACE/benchmarks/strike"
           benchmark_uid=65530
           if getent passwd "$benchmark_uid" || getent group "$benchmark_uid" || pgrep -u "$benchmark_uid"; then
@@ -151,7 +142,7 @@ jobs:
           run_locked timeout 75m /usr/bin/python3 -I "$sandbox/code/compare.py" \
               --fang "$sandbox/bin/fang" --strike "$sandbox/bin/strike" \
               --client "$sandbox/bin/client" --output "$sandbox/output/results" \
-              --fang-commit "$fang_commit" --rattle-commit "$RATTLE_COMMIT" --go-version "$go_version" \
+              --fang-commit "$fang_commit" --rattle-commit "$RATTLE_COMMIT" \
               --runner-image "${ImageVersion:-unknown}" > "$RUNNER_TEMP/strike-artifacts/compare.log" 2>&1
       - name: Report proof modes and exact comparison
         if: always()

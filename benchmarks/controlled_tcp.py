@@ -23,7 +23,7 @@ import run
 
 
 MATRIX = "controlled-new-tcp"
-SCHEMA = 2
+SCHEMA = 3
 BACKLOG = 4096
 RATTLE_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 HARNESS = ("controlled_tcp.py", *controlled.HARNESS)
@@ -55,7 +55,7 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-# New-TCP schema 2 checks every recorded field, not the legacy KA comparator's
+# New-TCP schema 3 checks every recorded field, not the legacy KA comparator's
 # exception for "higher". JSON booleans are not numbers in evidence.
 def agrees(saved, value):
     if isinstance(value, float):
@@ -179,7 +179,7 @@ def check_listener(row, calibration):
 def checked_latencies(raw, clients, per_client, batch):
     """Check a complete, unpaced, untraced phase before sorting the worker results."""
     # The controlled profiles use neither the mixed workload nor the rated client.
-    # Empty optional fields are omitted by the Go encoder.
+    # Empty optional fields are omitted by the client.
     require(isinstance(raw, dict) and set(raw) == {"elapsed_ns", "connections", "latency_ns", "errors"},
             "unexpected controlled client fields")
     connections = clients * math.ceil(per_client / batch)
@@ -195,7 +195,7 @@ def checked_latencies(raw, clients, per_client, batch):
 
 
 def raw_phase(path, phase, recorded, requests, concurrency):
-    """Derive counts and latency from the unmodified Go client output, not the saved result."""
+    """Derive counts and latency from the raw client output, not the saved result."""
     require(path.is_file() and not path.is_symlink() and not path.parent.is_symlink(),
             "raw phase must be an ordinary file in its scheduled directory")
     data = path.read_bytes()
@@ -231,7 +231,7 @@ def finite_number(value):
 
 
 def validate_resources(row, cpu_count):
-    """Validate recorded procfs/rusage observations; these are not in the Go raw latency arrays."""
+    """Validate recorded procfs/rusage observations; these are not in the raw latency arrays."""
     measurement = row["measurement"]
     window = measurement["server_cpu_window"]
     start, finish, elapsed = row["started_seconds"], row["finished_seconds"], measurement["elapsed_seconds"]
@@ -508,7 +508,10 @@ def check_metadata(metadata):
     require(metadata["fang_optimization"] == "rattle_binary o3 = True"
             and metadata["fang_workers"] == 64 and metadata["fang_queue_capacity"] == 1024
             and metadata["fang_server_connection_request_cap"] == 100
-            and metadata["go_max_procs"] == len(cpus), "wrong build or generator settings")
+            and type(metadata.get("client_cpu_count")) is int and metadata["client_cpu_count"] == len(cpus)
+            and isinstance(metadata.get("client_version"), str)
+            and metadata["client_version"].startswith(run.CLIENT_VERSION_PREFIX)
+            and "\n" not in metadata["client_version"], "wrong build or generator settings")
     require(re.fullmatch(r"[0-9a-f]{40}", metadata["harness_commit"])
             and metadata["rattle_commit"] == RATTLE_COMMIT, "invalid source identity or Rattle pin")
     for key in ("run_id", "run_attempt"):
@@ -604,17 +607,17 @@ def host_key(metadata, identity, listener_policy):
             tuple(metadata["cpu_affinity"]), json.dumps(metadata["topology"], sort_keys=True),
             tuple(entry["cpu_max"] for entry in metadata["cpu_quota_chain"]), metadata["root_cgroup_cpu_max"],
             metadata["send_q_calibration"]["somaxconn"],
-            metadata["open_file_limit"], metadata["rattle_commit"], metadata["go_version"],
+            metadata["open_file_limit"], metadata["rattle_commit"], metadata["client_version"],
             metadata["bazel_version"], metadata["python_version"], json.dumps(listener_policy, sort_keys=True),
             json.dumps(metadata["harness"], sort_keys=True))
 
 
 EXTERNAL_METADATA = ("run_id", "run_attempt", "revisions", "pair_source", "pair_manifest_sha256", "harness_commit",
                      "harness", "binaries", "identical_builds", "rattle_commit", "fang_optimization", "fang_workers",
-                     "fang_queue_capacity", "fang_server_connection_request_cap", "go_version", "bazel_version",
-                     "python_version", "go_max_procs", "runner", "runner_image", "uname", "cpu_model", "cpu_affinity",
+                     "fang_queue_capacity", "fang_server_connection_request_cap", "client_version", "bazel_version",
+                     "python_version", "client_cpu_count", "runner", "runner_image", "uname", "cpu_model", "cpu_affinity",
                      "topology", "root_cgroup_cpu_max", "cpu_quota_chain", "open_file_limit")
-EXTERNAL_FILES = ("controlled-results.json", "progress.jsonl", "fang-build.log", "go-build.log", "go-build-info.log",
+EXTERNAL_FILES = ("controlled-results.json", "progress.jsonl", "fang-build.log", "client-build.log", "client-build-info.log",
                   "host-identity.log")
 
 
@@ -644,7 +647,7 @@ def check_host_log(metadata, trees, path):
         sizes = [line for line in lines[3:-1] if re.fullmatch(r"[1-9][0-9]* .+/" + name, line)]
         require(len(hashes) == len(sizes) == 1 and hashes[0].split()[0] == image["sha256"]
                 and int(sizes[0].split()[0]) == image["bytes"], "independent executable identity differs")
-    require(metadata["go_version"] in lines and metadata["bazel_version"] in lines, "independent tool version differs")
+    require(metadata["client_version"] in lines and metadata["bazel_version"] in lines, "independent tool version differs")
     observed = exact_json(lines[-1])
     fields = ("uname", "cpu_model", "cpu_affinity", "topology", "cpu_quota_chain", "python_version", "open_file_limit")
     require(agrees({name: observed[name] for name in fields}, {name: metadata[name] for name in fields})
@@ -777,7 +780,7 @@ def combine(paths, expected, archives):
                     controlled.show(between[key]) for key in controlled.CONTRASTS) + " |")
         lines += ["", "Within-run intervals use repetitions. Between-run intervals treat whole runs as observations.", ""]
     lines += ["Different host configurations or harnesses are not pooled; local/unknown hosts remain separate. "
-              "Only schema 2 new-TCP is accepted. Raw Go replay detects inconsistencies and copies. The supplied original archive and "
+              "Only schema 3 new-TCP is accepted. Raw client replay detects inconsistencies and copies. The supplied original archive and "
               "external identities must be independently verified by the reviewer; CPU/RSS are recorded observations, not reconstructed raw client data. "
               "The client shares CPUs with the server. No maximum-throughput ranking is implied.", ""]
     return "\n".join(lines)

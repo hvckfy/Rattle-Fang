@@ -1,6 +1,6 @@
 mod summary;
 
-use crate::json::{quote_into, DEPTH_LIMIT};
+use crate::json::{parse_integer, quote_into, DEPTH_LIMIT};
 use std::io::Write;
 use crate::json_bounds;
 #[cfg(test)]
@@ -71,17 +71,14 @@ impl<'a> JsonObject<'a> {
 
     /// Convert a required number without a fraction or exponent.
     pub fn integer(&self, name: &'static str) -> Result<i64, JsonRecordError> {
-        match self.document.field_i64(name) {
-            Ok(value) => value.ok_or(JsonRecordError::Missing(name)),
-            Err(JsonIntegerError::Lookup(error)) => Err(lookup_error(name, error)),
-            Err(JsonIntegerError::NotNumber | JsonIntegerError::NotInteger) => Err(JsonRecordError::WrongType(name)),
-            Err(JsonIntegerError::OutOfRange) => Err(JsonRecordError::OutOfRange(name)),
-        }
+        decode_integer(name, &self.required(name)?)
     }
 
     pub fn optional_integer(&self, name: &'static str) -> Result<Option<i64>, JsonRecordError> {
-        if self.optional(name)?.is_none() { return Ok(None); }
-        Ok(Some(self.integer(name)?))
+        match self.optional(name)? {
+            Some(value) => Ok(Some(decode_integer(name, &value)?)),
+            None => Ok(None),
+        }
     }
 
     /// Accept exactly `true` or `false`.
@@ -124,6 +121,14 @@ fn lookup_error(name: &'static str, error: JsonFieldError) -> JsonRecordError {
 
 fn decode_string(name: &'static str, value: &JsonText) -> Result<Vec<u8>, JsonRecordError> {
     value.decode_string().map_err(|_| JsonRecordError::WrongType(name))
+}
+
+fn decode_integer(name: &'static str, value: &JsonText) -> Result<i64, JsonRecordError> {
+    parse_integer(value.as_bytes()).map_err(|error| match error {
+        JsonIntegerError::Lookup(error) => lookup_error(name, error),
+        JsonIntegerError::NotNumber | JsonIntegerError::NotInteger => JsonRecordError::WrongType(name),
+        JsonIntegerError::OutOfRange => JsonRecordError::OutOfRange(name),
+    })
 }
 
 fn decode_boolean(name: &'static str, value: &JsonText) -> Result<bool, JsonRecordError> {
@@ -447,6 +452,28 @@ fn record_fields_decode_to_owned_values() {
         assert!(none.optional_integer("x").unwrap().is_none());
         assert!(none.optional_boolean("x").unwrap().is_none());
     }
+}
+
+#[test]
+fn optional_integers_keep_the_errors_of_required_ones() {
+    let accepted: &[(&[u8], i64)] = &[(b"{\"x\":0}", 0), (b"{\"x\":-0}", 0), (b"{\"y\":[],\"\\u0078\": 7 }", 7),
+        (b"{\"x\":-9223372036854775808}", i64::MIN), (b"{\"x\":9223372036854775807}", i64::MAX)];
+    for &(text, expected) in accepted {
+        assert_eq!(object(text).optional_integer("x").unwrap(), Some(expected));
+        assert_eq!(object(text).integer("x").unwrap(), expected);
+    }
+    for text in [b"{\"x\":1.0}".as_slice(), b"{\"x\":1e3}", b"{\"x\":99999999999999999999.5}", b"{\"x\":\"1\"}",
+        b"{\"x\":true}", b"{\"x\":[1]}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::WrongType("x"))));
+        assert!(matches!(object(text).integer("x"), Err(JsonRecordError::WrongType("x"))));
+    }
+    for text in [b"{\"x\":9223372036854775808}".as_slice(), b"{\"x\":-9223372036854775809}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::OutOfRange("x"))));
+    }
+    for text in [b"{\"x\":null,\"x\":1}".as_slice(), b"{\"x\":1,\"x\":null}", b"{\"x\":\"a\",\"\\u0078\":1}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::Duplicate("x"))));
+    }
+    assert!(matches!(object(b"[]").optional_integer("x"), Err(JsonRecordError::NotObject)));
 }
 
 #[test]

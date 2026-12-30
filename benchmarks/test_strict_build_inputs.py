@@ -1,5 +1,6 @@
 """Hosted-only finite source/projection admission controls."""
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -11,12 +12,27 @@ class StrictSource(unittest.TestCase):
     def test_reviewed_workload_matches_harness_and_runtime_pins(self):
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github/workflows/controlled-benchmark-verified.yml").read_text()
-        for name in ("benchmarks/client/main.go", "benchmarks/client/main_test.go", "benchmarks/gin/go.mod"):
-            with self.subTest(name=name):
-                actual = source.git_blob(source.regular(root / name))
-                self.assertIn(f'test "$(git hash-object --no-filters {name})" = {actual}\n', workflow)
-                if name == "benchmarks/client/main.go":
-                    self.assertEqual(source.FANG_FIXED[name], actual)
+        self.assertIn('strict_build_inputs.py check-client --repo "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA"', workflow)
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            prefix = Path("benchmarks/client")
+            shutil.copytree(root / prefix, checkout / prefix, ignore=shutil.ignore_patterns("__pycache__"))
+            rows = {str(prefix / path.name): ("100755" if path.stat().st_mode & 0o111 else "100644", "blob",
+                                            source.git_blob(source.regular(path)))
+                    for path in (checkout / prefix).iterdir()}
+            self.assertEqual(set(source.checked_client(checkout, rows)), set(rows))
+            extra = checkout / prefix / "extra.c"
+            extra.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "unexpected native client inputs"):
+                source.checked_client(checkout, rows)
+            extra.unlink()
+            path = prefix / "main.c"
+            (checkout / path).write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "actual final source bytes"):
+                source.checked_client(checkout, rows)
+            rows[str(path)] = ("100644", "blob", source.git_blob(b"changed"))
+            with self.assertRaisesRegex(ValueError, "wrong pinned native client tree"):
+                source.checked_client(checkout, rows)
 
     def test_exact_mode_blob_and_original_file(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -112,7 +112,7 @@ The call did not eliminate the measured gap. These snapshots cannot identify whi
 
 ## Check ordinary HTTP traffic
 
-Use `traffic.py` to check whether changes to shared code affect existing applications. Build `//:fang_server` in each checkout's `benchmarks` module and the Go client from [client/main.go](../client/main.go). Pass the executables and a fresh output directory.
+Use `traffic.py` to check whether changes to shared code affect existing applications. Build `//:fang_server` in each checkout's `benchmarks` module. Build the [shared HTTP client](../client/build.sh) once with `bash benchmarks/client/build.sh "$CLIENT"` from the repository root. Pass the executables and a fresh output directory.
 
 ```sh
 python3 -I traffic.py "$REFERENCE_SERVER" "$CANDIDATE_SERVER" "$CLIENT" "$OUTPUT"
@@ -120,7 +120,7 @@ python3 -I traffic.py "$REFERENCE_SERVER" "$CANDIDATE_SERVER" "$CLIENT" "$OUTPUT
 
 For the 1,024-client samples, set a soft open-file limit of at least 8,192 in the benchmark shell before starting the driver. The driver checks its own limit and the live server's soft limit after readiness. A failed sample is saved in `samples.jsonl` before the run stops. A sufficient descriptor budget alone does not establish that the load generator or TCP stack kept up.
 
-The default placement is 2+2 logical CPUs. Pass `--cpus-per-side 4` with at least eight available CPUs to use 4+4. The driver takes the first group in affinity order for the server and the next group for the client. Check the physical topology separately. The Go scheduler follows each mask. Keep different placements in separate output directories.
+The default placement is 2+2 logical CPUs. Pass `--cpus-per-side 4` with at least eight available CPUs to use 4+4. The driver takes the first group in affinity order for the server and the next group for the client. Check the physical topology separately. The client pins its event loops within its mask. Keep different placements in separate output directories.
 
 The [loopback harness](../run.py) checks status, body, connections, request count and shutdown. It assigns two logical CPUs to the server and two others to the client. With two servers, each workload runs four pairs, alternating which server goes first. Pass `--axum "$AXUM_SERVER"` to include the [pinned Axum server](../axum/Cargo.toml) built with `cargo build --locked --release`. The three-server run uses all six orders for every workload. The mixed route uses Tokio timers in Axum and deferred responses in Fang.
 

@@ -88,13 +88,6 @@ class StartupPhasesTests(unittest.TestCase):
         self.assertEqual(result["interior"]["dispatch_delay"]["p99_ms"], 2.25)
         self.assertEqual(result["reconnect"]["dispatch_delay"]["p99_ms"], 0.25)
 
-    def test_neighbors_of_the_pinned_client_share_a_first_length(self):
-        # Four workers send four requests each, at most two on a connection. The preopened sockets carry 2, 2, 1 and 1.
-        raw = dict(errors=[], elapsed_ns=20 * MS, connections=10, latency_ns=[2 * MS] * 16, blocked_ns=[0] * 16,
-                   late_ns=[0] * 16, dial_ns=[0, 0, MS, 0] * 2 + [0, MS, 0, MS] * 2)
-        result = phases(raw, 4, 4, 2, trace=False, rate=1000, stagger_ms=0)
-        self.assertEqual({k: v["count"] for k, v in result.items()}, dict(initial=4, reconnect=6, last=6, interior=0))
-
     def test_rejects_partial_and_inconsistent_timelines(self):
         for change in (lambda r: r["workers"].pop(), lambda r: r["latency_ns"].pop(),
                        lambda r: r.update(errors=["failed"]), lambda r: r.update(connections=3),
