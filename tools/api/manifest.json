@@ -2659,6 +2659,23 @@
       "path": "fang::JsonBuffer::reuse",
       "scope": "experimental_pre_1_core"
     },
+    "fang::JsonBuffer::string_ref|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError",
+        "JsonStringRef": "crate::json::JsonStringRef"
+      },
+      "declaration": "impl JsonBuffer ; pub fn string_ref ( mut self , key : Option < & str > , text : & JsonStringRef < '_ > ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::string_ref",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::JsonBuffer::string|method|impl JsonBuffer": {
       "attributes": [],
       "bindings": {
@@ -3332,6 +3349,52 @@
       "origin": "crate::json_record::JsonRecordError",
       "path": "fang::JsonRecordError",
       "reexport": "crate::json_record::JsonRecordError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonStringRef::is_plain_ascii|method|impl < 'a > JsonStringRef < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "JsonStringRef": "crate::json::JsonStringRef"
+      },
+      "declaration": "impl < 'a > JsonStringRef < 'a > ; pub fn is_plain_ascii ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonStringRef < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json::JsonStringRef",
+      "path": "fang::JsonStringRef::is_plain_ascii",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonStringRef::new|method|impl < 'a > JsonStringRef < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonStringRef": "crate::json::JsonStringRef"
+      },
+      "declaration": "impl < 'a > JsonStringRef < 'a > ; pub fn new ( bytes : & 'a [ u8 ] , limits : JsonLimits ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonStringRef < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json::JsonStringRef",
+      "path": "fang::JsonStringRef::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonStringRef|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct JsonStringRef < 'a >",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::json::JsonStringRef",
+      "path": "fang::JsonStringRef",
+      "reexport": "crate::json::JsonStringRef",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonText::as_bytes|method|impl < 'a > JsonText < 'a >": {
