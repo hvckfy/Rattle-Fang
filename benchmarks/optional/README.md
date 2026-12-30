@@ -23,10 +23,10 @@ run IDs identify hosted runs. Keep results from different machines separate.
 | [quoted](../json-page/QUOTED.md) | Repeated and one-off canonical strings | Separate initial preparation from reuse |
 | [json](json.md) | Nested writer, bounded buffer and fixed-layout writer | Output-only, independent canonical byte oracle |
 | [git](git.md) | Git reads, edits and merges | Matched repositories, two object formats, cold consumer processes |
-| [git-cost](git-debian.md) | Package revisions and [repository reuse](../../packages/rattle-git/bench/README.md) | Request this profile explicitly. Runs the repository suite on both process pins, then measures a frozen consumer and three long-lived read paths. |
-| [git-http](../../packages/fang-git-http/bench/README.md) | ZIP, throttled ZIP and Git RPC | Loopback with direct and CGI paths, no production data |
-| [files](../../packages/fang-files/linux/README.md) | Memory and disk-backed staging and reads | Same native shim, warmed page cache, 100 MiB and 5 GiB |
-| [resilience](../../packages/fang-resilience/README.md) | Policy wrapper and direct call | Healthy case with an atomic increment, one thread |
+| [git-cost](git-debian.md) | Package revisions and [repository reuse](git-warm.md) | Request this profile explicitly. Runs the repository suite on both process pins, then measures a frozen consumer and three long-lived read paths. |
+| [git-http](git-http.md) | ZIP, throttled ZIP and Git RPC | Loopback with direct and CGI paths, no production data |
+| [files](files.md) | Memory and disk-backed staging and reads | Same native shim, warmed page cache, 100 MiB and 5 GiB |
+| [resilience](resilience.md) | Policy wrapper and direct call | Healthy case with an atomic increment, one thread |
 | [discovery](discovery.md) | Ready numerical endpoints | The integration profile prints four rounds at each size. Rerun the standalone target without concurrent builds for timing. |
 | [transport](../../packages/fang-https-openssl/bench/README.md) | HTTP and HTTPS readiness, streams and deferred work | Same runner for base and candidate, separate fixtures |
 
@@ -53,3 +53,7 @@ without the debugger. No production secret is loaded.
 Each profile specifies its own comparison. Shared hosted hardware introduces
 noise. These observations cannot establish application parity, production
 latency or a general advantage across workloads.
+
+## HTTP/1 transport
+
+See [paired HTTP and HTTPS measurements](transport.md) for ordinary requests, deferred completion, fixed lengths and binary streams. The [driver](../../.github/package-suite/transport-measure.sh) builds a separate baseline and candidate.

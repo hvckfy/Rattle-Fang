@@ -118,3 +118,35 @@ counts, order, inputs, process counts and summary statistics. Fast-forward
 and two-parent merge now use four and six Git commands respectively.
 Keep paired deltas within a run. Absolute times moved even for unchanged
 operations between runs.
+
+## Patch-only comparison on the integrated branch
+
+Revision `5dc0f13` adds a patch-only request. The [96 cells](git-forge-3.csv)
+cover 9,600 fresh invocations on the same VM with the same two object
+formats and alternating order as above. Both patch outputs match the same
+Git byte oracle. Replay verified the sample counts, order, Git calls and
+summary rows. Times are milliseconds. Each time column gives the median of
+the four per-round, per-format statistics. The range gives the four paired
+changes in median time, relative to Forge.
+
+| Operation | Git execs Forge / package | Forge | Package | Delta % | Forge p99 | Package p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| tree | 1 / 2 | 2.25 | 3.42 | 50.54 to 54.05 | 2.59 | 4.08 |
+| tree-pages | 1 / 2 | 2.23 | 3.36 | 49.77 to 52.98 | 2.52 | 3.82 |
+| log | 1 / 2 | 2.42 | 3.58 | 47.80 to 49.51 | 2.86 | 4.01 |
+| log-pages | 1 / 2 | 2.39 | 3.62 | 49.88 to 51.43 | 2.77 | 4.26 |
+| refs | 1 / 2 | 2.16 | 3.32 | 52.15 to 55.78 | 2.48 | 3.76 |
+| blob | 2 / 3 | 4.78 | 5.95 | 24.41 to 24.72 | 5.65 | 6.76 |
+| zip | 3 / 3 | 15.38 | 15.01 | -3.23 to -1.70 | 17.41 | 16.87 |
+| diff | 2 / 2 | 5.87 | 7.42 | 26.08 to 27.66 | 6.37 | 8.56 |
+| patch | 2 / 2 | 5.82 | 6.05 | 2.48 to 4.10 | 7.42 | 7.63 |
+| edit | 11 / 9 | 16.34 | 13.72 | -16.43 to -15.98 | 19.33 | 16.77 |
+| ff | 4 / 4 | 7.03 | 6.82 | -3.39 to -2.48 | 8.29 | 7.87 |
+| merge | 8 / 6 | 13.02 | 10.26 | -21.25 to -20.89 | 15.21 | 12.06 |
+
+Use `patch_at` when line counts and binary markers are unnecessary.
+The extra median time for that call was 2.48–4.10% against Forge.
+The structured `diff_at` still spent 26.08–27.66% more. On tree and log
+reads, opening and validating a fresh handle still costs an extra process.
+Reuse a handle only for an authorized, stable repository as described in
+[the warm experiment](git-warm.md).
