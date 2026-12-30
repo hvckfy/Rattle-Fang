@@ -1,0 +1,103 @@
+use crate::{Credentials, MAX_TOKEN_BYTES, Scheme, Unavailable, authenticate, identity, parse};
+use fang::{App, ApplicationError, Request, RequestValues, Response};
+
+fn accepts(field: &[u8], scheme: Scheme) -> bool {
+    parse::credentials(&[field], scheme, &mut Vec::new()).is_some()
+}
+
+#[test]
+fn bearer_is_an_opaque_token_with_terminal_padding() {
+    let field = b"bEaReR  Az09-._~+/===";
+    let mut scratch = Vec::new();
+    let Some(Credentials::Bearer(token)) = parse::credentials(&[field], Scheme::Bearer, &mut scratch)
+        else { panic!("rejected valid bearer"); };
+    assert!(token == b"Az09-._~+/===");
+    for value in ["Bearer", "Bearer ", "Bearer =", "Bearer\tvalue", "Bearer x=1",
+        "Bearer a b", "Bearer a,b", "Bearer x\r", "Basic dTpw", "Bearer         x"] {
+        assert!(!accepts(value.as_bytes(), Scheme::Bearer));
+    }
+    for byte in 0u8..=255 {
+        let mut input = b"Bearer ".to_vec();
+        input.push(byte);
+        let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~+/".contains(&byte);
+        assert!(accepts(&input, Scheme::Bearer) == allowed);
+    }
+    let mut full = b"Bearer        ".to_vec();
+    full.extend_from_slice(&vec![b'x'; MAX_TOKEN_BYTES]);
+    assert!(accepts(&full, Scheme::Bearer));
+    full.push(b'x');
+    assert!(!accepts(&full, Scheme::Bearer));
+    assert!(parse::credentials(&[], Scheme::Bearer, &mut Vec::new()).is_none());
+    assert!(parse::credentials(&[field, field], Scheme::Bearer, &mut Vec::new()).is_none());
+}
+
+#[test]
+fn basic_preserves_the_password_after_the_first_colon() {
+    let mut scratch = Vec::new();
+    let Some(Credentials::Basic { username, password }) =
+        parse::credentials(&[b"bASIC dTpwOg=="], Scheme::Basic, &mut scratch)
+        else { panic!("rejected valid basic field"); };
+    assert!(username == b"u" && password == b"p:");
+    assert!(accepts(b"Basic dTpw", Scheme::Basic));
+    assert!(accepts(b"Basic dTpwOjI=", Scheme::Basic));
+    for field in ["Basic ", "Basic dTpwOg", "Basic dTpwOh==", "Basic dTpwOjJ=",
+        "Basic dTpwOg=A", "Basic dTpw====", "Basic dTpwOg==dTpw", "Basic dT p w",
+        "Basic dTpw-", "Basic dTpw_", "Basic dTpw\n", "Basic dTpw,",
+        "Basic dTo=", "Basic OnA=", "Basic Zm9v", "Basic dToA", "Basic dTr/", "Bearer dTpw"] {
+        assert!(!accepts(field.as_bytes(), Scheme::Basic));
+    }
+}
+
+#[test]
+fn basic_limits_apply_to_each_decoded_part() {
+    // 126 'u' + "uu:" + 255 'p' followed by one or two 'p' bytes.
+    let prefix = format!("Basic {}dXU6{}", "dXV1".repeat(42), "cHBw".repeat(85));
+    assert!(accepts(format!("{}cA==", prefix).as_bytes(), Scheme::Basic));
+    assert!(!accepts(format!("{}cHA=", prefix).as_bytes(), Scheme::Basic));
+    assert!(!accepts(format!("Basic {}OnA=", "dXV1".repeat(43)).as_bytes(), Scheme::Basic));
+    assert!(!accepts(format!("Basic {}", "dTpw".repeat(130)).as_bytes(), Scheme::Basic));
+}
+
+struct Account;
+
+fn unavailable(req: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    authenticate(req, values, Scheme::Bearer, |_| -> Result<Option<Account>, Unavailable> {
+        Err(Unavailable)
+    })
+}
+
+fn must_skip(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    panic!("a failed check must skip the protected handler")
+}
+
+#[test]
+fn only_valid_single_credentials_reach_the_check() {
+    let mut app = App::new();
+    app.use_middleware(unavailable);
+    app.get(b"/", must_skip).unwrap();
+    let router = app.into_router().unwrap();
+    let unauthorized = b"HTTP/1.0 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer realm=\"application\"\r\nContent-Length: 0\r\n\r\n";
+    for headers in ["", "Authorization: Basic dTpw\r\n", "Authorization: Bearer a, Bearer b\r\n",
+        "Authorization: Bearer a\r\naUtHoRiZaTiOn: Bearer a\r\n",
+        "Authorization: Bearer a\r\nAuthorization: Basic dTpw\r\n"] {
+        let request = format!("GET / HTTP/1.0\r\n{}\r\n", headers);
+        let wire = fang::testing::exchange(&router, request.as_bytes()).unwrap();
+        assert!(wire.as_slice() == unauthorized);
+    }
+    let response = fang::testing::exchange(&router,
+        b"GET / HTTP/1.0\r\nAuthorization: Bearer synthetic\r\n\r\n").unwrap();
+    assert!(response.as_slice() == b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n");
+}
+
+#[test]
+fn ordinary_request_values_do_not_authenticate() {
+    let mut app = App::new();
+    app.get(b"/", |_: &Request, values: &mut RequestValues| {
+        values.insert(Account).unwrap();
+        identity::<Account>(values)?;
+        panic!("unguarded route accepted ordinary context")
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let wire = fang::testing::exchange(&router, b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 500 "));
+}
