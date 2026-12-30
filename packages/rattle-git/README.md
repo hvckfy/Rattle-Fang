@@ -276,26 +276,60 @@ modes and content conflicts.
 The [comparison](bench/compare.py) builds both adapters in one optimized
 consumer with the same Git and process revision. By default it uses the
 RattleForge process pin. To repeat with an existing checkout, pass
-`--process /absolute/path/to/rattle-process` at either supported revision
-and choose fresh output names. Set `RATTLE_WORKSPACE` to the pinned
-checkout's rattle directory to use its local Bazel module.
+`--process /absolute/path/to/rattle-process` at either supported revision.
+Set `RATTLE_WORKSPACE` to the pinned checkout's rattle directory to use its
+local Bazel module. Run the [report tests](bench/test_bench_report.py)
+and choose new output paths for every measurement.
 
-Two rounds of 100 pairs alternate execution order on both object formats.
-The workloads cover tree, log, refs, a 1 MiB blob, ZIP, patch, single text
-edit, fast-forward and clean two-parent merge. Paged rows compare consuming
-the whole listing in small slices with the application's single listing.
-The package verifies IDs and computes a path summary alongside the patch.
-RattleForge also checks visibility for archives. The benchmark authorizes
-the same fixture objects in advance. Edit identity policies differ, so
-the driver compares resulting trees and parent IDs rather than commit IDs.
-Each writer receives a fresh copy. Setup and independent result checks
-are outside the timing interval. Failed commands abort the run.
+```sh
+python3 -IB bench/test_bench_report.py
+python3 -IB bench/compare.py /path/to/RattleForge --raw-json reads.json > reads.csv
+python3 -IB bench/compare.py /path/to/RattleForge --raw pairs.csv \
+  --rounds 2 --samples 100 --raw-json extended.json > summary.csv
+```
 
-Each measurement includes a fresh consumer process and the package's
-bare-format lookup. Git exec counts come from a separate traced invocation.
-CPU includes reaped children. Median, population standard deviation and
-nearest-rank p99 use elapsed milliseconds. Linux peak RSS reports the
-largest process high-water mark, without a simultaneous process-tree sum.
-Keep the stderr metadata, raw pairs and summary CSV together. Standalone
+Without `--raw`, the compact comparison runs 200 alternating pairs for
+tree, history and the one-MiB blob in each two-commit repository. It keeps
+the original compact CSV summary. With `--raw`, the extended matrix adds
+paged tree and history traversal, branches, ZIP, patch, single text edit,
+fast-forward and clean two-parent merge. Its defaults remain two rounds
+of 100 pairs for both object formats. The raw CSV records zero-based
+round, pair and position with the implementation, refs and resource values.
+The extended summary includes median and population standard deviation
+of elapsed milliseconds. Paged rows compare consuming the entire listing
+in small slices with the application's single listing. The package also
+verifies IDs and computes a path summary alongside the patch. RattleForge
+checks visibility for archives. The benchmark authorizes the same fixture
+objects in advance.
+
+Both modes accept `--raw-json`. The report retains the immutable tip, object
+format, operation, fixture parity, untimed Git exec counts, both raw samples
+and their actual order per one-based pair, and the same summary statistics.
+Extended cells also carry the base ID and zero-based round. JSON is written
+after the complete run. The raw CSV can contain partial results on failure.
+Neither option overwrites an existing file.
+
+Before timing either format, separate traced invocations compare all six
+immediate tree entries (mode, kind, object ID and name), both history
+records (object ID, author, timestamp and subject) and every byte of the
+one-MiB zero blob with the [synthetic oracle](bench/bench_report.py).
+The ordinary package history must have no next page. The forge API has
+no equivalent flag. Extended checks verify the same rows through the page
+APIs, exact branch names and IDs, and ZIP and patch bytes against direct
+Git output. Each writer receives a fresh copy. Independent checks inspect
+the resulting trees and parent IDs because edit identities differ. Setup,
+validation and cleanup run outside the measured interval. These checks cover
+only this synthetic fixture. Failed commands abort the run.
+
+Wall time includes fresh process startup, the operation, exit observation
+and the package's bare-format lookup. CPU includes user and system time
+reported by Linux wait4, including reaped children. Peak RSS is the reported
+high-water mark without a simultaneous process-tree sum. Both summaries
+use nearest-rank p99 in elapsed milliseconds. Keep stderr metadata, raw
+pairs and summary CSV together. Compare only within this harness revision.
+The consumer now checks the optional fixture-mode argument in both arms.
+The OS filesystem cache can remain warm. A repeated-read comparison would
+need a separate cell with a shared open Repository, the stateless forge API
+in the same fresh process and opening cost reported separately. Standalone
 results exclude Smart HTTP, network transfers and application services.
 See the [cold process measurements](../../benchmarks/optional/git.md) for the initial fixture.

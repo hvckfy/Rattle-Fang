@@ -4,6 +4,113 @@
 //! each sample on the package side.
 
 use rattle_git::{CommitInfo, Edit, MAX_LIST_BYTES, MergeMode, Patch, Repository, Signature, Tip};
+use std::io::Write;
+
+// The synthetic witness runs only in the untimed traced invocation. It uses
+// the same read operation once, without changing production repository APIs.
+fn verify_zero_blob(blob: &[u8]) {
+    assert_eq!(blob.len(), 1 << 20);
+    for &byte in blob { assert_eq!(byte, 0u8); }
+    println!("{}", blob.len());
+}
+
+fn verify_fixture(source: &str, method: &str, path: &str, tip: &str, base: &str) {
+    if source == "forge" {
+        match method {
+            "tree" | "tree-pages" => {
+                let rows = forge_git::tree(path, tip, "").unwrap();
+                println!("{}", rows.len());
+                for row in &rows {
+                    println!("{}\t{}\t{}\t{}", row.mode.as_str(), row.kind.as_str(),
+                        row.oid.as_str(), row.name.as_str());
+                }
+            },
+            "log" | "log-pages" => {
+                let rows = forge_git::log(path, tip, 10).unwrap();
+                println!("{}", rows.len());
+                for row in &rows {
+                    println!("{}\t{}\t{}\t{}", row.oid.as_str(), row.author.as_str(),
+                        row.timestamp, row.subject.as_str());
+                }
+            },
+            "refs" => {
+                let rows = forge_git::branches(path).unwrap();
+                println!("{}", rows.len());
+                for row in &rows {
+                    println!("{}\t{}", row.oid.as_str(), row.name.as_str());
+                }
+            },
+            "zip" => std::io::stdout().write_all(&forge_git::archive(path, tip, "zip").unwrap()).unwrap(),
+            "diff" => std::io::stdout().write_all(forge_git::diff(path, base, tip).unwrap().as_bytes()).unwrap(),
+            "blob" => {
+                let blob = forge_git::blob(path, tip, "limit").unwrap();
+                verify_zero_blob(blob.as_slice());
+            },
+            _ => panic!("unknown operation"),
+        }
+    } else {
+        assert!(source == "package");
+        let repo = Repository::open(path).unwrap();
+        match method {
+            "tree-pages" => {
+                let mut rows = repo.tree_pages(tip, "").unwrap();
+                println!("{}", rows.remaining());
+                while rows.remaining() > 0 {
+                    for row in rows.next_page(3).unwrap() {
+                        println!("{}\t{}\t{}\t{}", row.mode.as_str(), row.kind.as_str(),
+                            row.oid.as_str(), row.name.as_str());
+                    }
+                }
+            },
+            "log-pages" => {
+                let mut rows = repo.log_pages(tip).unwrap();
+                println!("{}", rows.remaining());
+                while rows.remaining() > 0 {
+                    for row in rows.next_page(1).unwrap() {
+                        println!("{}\t{}\t{}\t{}", row.oid.as_str(), row.author.as_str(),
+                            row.timestamp, row.subject.as_str());
+                    }
+                }
+            },
+            "refs" => {
+                let mut rows = repo.branch_pages().unwrap();
+                println!("{}", rows.remaining());
+                while rows.remaining() > 0 {
+                    for row in rows.next_page(2).unwrap() {
+                        println!("{}\t{}", row.oid.as_str(), row.name.as_str());
+                    }
+                }
+            },
+            "zip" => std::io::stdout().write_all(&repo.archive_zip(tip).unwrap()).unwrap(),
+            "diff" => match repo.diff(base, tip, MAX_LIST_BYTES).unwrap().patch {
+                Patch::Complete(data) => std::io::stdout().write_all(&data).unwrap(),
+                Patch::Truncated => panic!("unexpected truncated patch"),
+            },
+            "tree" => {
+                let rows = repo.tree(tip, "").unwrap();
+                println!("{}", rows.len());
+                for row in &rows {
+                    println!("{}\t{}\t{}\t{}", row.mode.as_str(), row.kind.as_str(),
+                        row.oid.as_str(), row.name.as_str());
+                }
+            },
+            "log" => {
+                let history = repo.log(tip, 10).unwrap();
+                assert!(!history.has_more);
+                println!("{}", history.commits.len());
+                for row in &history.commits {
+                    println!("{}\t{}\t{}\t{}", row.oid.as_str(), row.author.as_str(),
+                        row.timestamp, row.subject.as_str());
+                }
+            },
+            "blob" => {
+                let blob = repo.blob(tip, "limit").unwrap();
+                verify_zero_blob(blob.as_slice());
+            },
+            _ => panic!("unknown operation"),
+        }
+    }
+}
 
 fn forge(path: &str, method: &str, tip: &str, base: &str) -> usize {
     match method {
@@ -81,7 +188,21 @@ fn main() {
     let method = std::env::args().nth(2).unwrap();
     let path = std::env::args().nth(3).unwrap();
     let tip = std::env::args().nth(4).unwrap();
-    let base = std::env::args().nth(5).unwrap();
+    // The compact reader originally took only the tip and optional witness
+    // flag. Extended operations pass a base ID before that flag.
+    let base = match std::env::args().nth(5) {
+        Some(value) => value,
+        None => String::new(),
+    };
+    if base.as_str() == "verify-fixture" {
+        verify_fixture(&source, &method, &path, &tip, "");
+        return;
+    }
+    if let Some(action) = std::env::args().nth(6) {
+        assert_eq!(action.as_str(), "verify-fixture");
+        verify_fixture(&source, &method, &path, &tip, &base);
+        return;
+    }
     let size = if source.as_str() == "forge" {
         forge(&path, &method, &tip, &base)
     } else {
