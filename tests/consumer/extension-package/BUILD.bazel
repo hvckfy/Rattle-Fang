@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "fang_example_extension",
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)

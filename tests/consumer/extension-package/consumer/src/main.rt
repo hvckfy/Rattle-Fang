@@ -1,0 +1,36 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, Response, Router};
+use fang_example_extension::install;
+use std::io;
+
+fn check(router: &Router, input: &[u8], expected: &[u8]) {
+    assert_eq!(exchange(router, input).unwrap().as_slice(), expected);
+}
+
+fn main() -> io::Result<()> {
+    let path = b"/optional/status";
+    let request = b"GET /optional/status HTTP/1.0\r\n\r\n";
+    let health = b"GET /health HTTP/1.0\r\n\r\n";
+    let ready = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\n\r\nready";
+    let unavailable = b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n";
+
+    let mut disabled = App::new();
+    disabled.get(b"/health", |_, _| Response::text("ready"))?;
+    let disabled = disabled.into_router()?;
+    check(&disabled, request, unavailable);
+    check(&disabled, health, ready);
+
+    let mut enabled = App::new();
+    enabled.get(b"/health", |_, _| Response::text("ready"))?;
+    install(&mut enabled, path)?;
+    let enabled = enabled.into_router()?;
+    check(&enabled, request,
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 15\r\n\r\nextension ready");
+    check(&enabled, health, ready);
+    check(&enabled, b"GET /missing HTTP/1.0\r\n\r\n", unavailable);
+
+    let mut invalid = App::new();
+    assert!(install(&mut invalid, b"relative").is_err());
+    Ok(())
+}

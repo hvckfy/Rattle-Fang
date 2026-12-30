@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+
+use fang::{App, Response};
+use std::io;
+
+/// Register an optional status route at the caller's chosen path.
+pub fn install(app: &mut App, path: &[u8]) -> io::Result<()> {
+    app.get(path, |_, _| Response::text("extension ready"))
+}
