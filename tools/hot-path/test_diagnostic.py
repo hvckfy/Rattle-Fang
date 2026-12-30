@@ -119,6 +119,61 @@ class Code(unittest.TestCase):
         self.assertIn("| `a` | 0 | n/a | n/a | n/a |", diagnostic.report(data))
 
 
+class Frames(unittest.TestCase):
+    def frame(self, *instructions, ran=None):
+        """The frame of a function with 4 bytes for each instruction. `ran` has the indexes that the profiles ran."""
+        observed = {} if ran is None else {"work": {0x1000 + 4 * index for index in ran}}
+        listing = disassembly((0x1000, "work", [(4, instruction) for instruction in instructions]))
+        return diagnostic.parse_code(listing, observed)["work"]["frame"]
+
+    def test_what_an_instruction_reserves(self):
+        for text, reserved in (
+                ("push   %rbp", 8), ("sub    $0x58,%rsp", 0x58), ("subq   $0x58,%rsp", 0x58), ("lea    -0x58(%rsp),%rsp", 0x58),
+                ("add    $0xffffffffffffff80,%rsp", 128), ("and    $0xffffffffffffffc0,%rsp", 56), ("and    $0xfffffffffffffff0,%rsp", 8),
+                ("add    $0x58,%rsp", 0), ("sub    $0xffffffffffffff80,%rsp", 0), ("lea    0x58(%rsp),%rsp", 0),
+                ("cmp    %r15,%rsp", 0), ("cmpq   %r15,%rsp", 0), ("mov    %rsp,%rax", 0), ("lea    -0x58(%rsp),%rax", 0),
+                ("mov    %rax,(%rsp)", 0), ("sub    %rax,%rcx", 0), ("ret", 0),
+                ("sub    %rax,%rsp", None), ("cmp    %r11,%rsp", None), ("mov    0xf8(%rsp),%rsp", None), ("mov    %rbp,%rsp", None),
+                ("lea    -0x28(%rbp),%rsp", None), ("and    %rax,%rsp", None), ("and    $0xffffffffffffffc8,%rsp", None),
+                ("and    $0x40,%rsp", None), ("xchg   %rax,%rsp", None), ("pop    %rsp", None), ("enter  $0x10,$0x0", None), ("(bad)", None)):
+            with self.subTest(text):
+                self.assertEqual(diagnostic.reservation(text), reserved)
+
+    def test_the_check_of_the_stack_limit_does_not_hide_the_frame(self):
+        self.assertEqual(self.frame("sub    $0x58,%rsp", "cmp    %r15,%rsp", "jl     2000 <over>", "ret"), 96)
+        self.assertEqual(self.frame("cmp    %r15,%rsp", "push   %rbx", "lea    -0x20(%rsp),%rsp", "lea    0x20(%rsp),%rsp", "ret"), 48)
+
+    def test_an_aligned_frame_counts_the_largest_gap(self):
+        # The compiler checks the limit for 0x140 bytes here: 0xf8, 8 and 64 for the alignment.
+        start = ("mov    %rsp,%rax", "and    $0xffffffffffffffc0,%rsp", "sub    $0x8,%rsp", "mov    %rax,(%rsp)", "sub    $0xf8,%rsp")
+        self.assertEqual(self.frame(*start, "mov    0xf8(%rsp),%rsp", "ret"), 8 + 56 + 8 + 0xf8)
+        self.assertEqual(self.frame(*start, "call   1000 <work>", "mov    0xf8(%rsp),%rsp", "ret"), 8 + 56 + 8 + 0xf8)
+        self.assertIsNone(self.frame("sub    $0xf8,%rsp", "mov    0xf8(%rsp),%rsp", "ret"))
+
+    def test_an_unknown_reservation_counts_only_if_it_ran(self):
+        code = ("je     2000 <other>", "sub    %rax,%rsp", "ret")
+        self.assertIsNone(self.frame(*code, ran=[0, 1, 2]))
+        self.assertEqual(self.frame(*code, ran=[0]), 8)
+
+    def test_a_later_reservation(self):
+        for before in (["call   1000 <work>"], ["nop"] * hot_path.PROLOGUE):
+            late = len(before)
+            for instruction in ("sub    $0x58,%rsp", "sub    %rax,%rsp"):
+                with self.subTest(instruction, late=late):
+                    self.assertIsNone(self.frame(*before, instruction))
+                    self.assertIsNone(self.frame(*before, instruction, ran=[0, late]))
+                    self.assertEqual(self.frame(*before, instruction, ran=[0]), 8)
+            self.assertEqual(self.frame(*before, "push   $0x76fffff8"), 8)
+        # The same frame again after a release, and a larger one.
+        self.assertEqual(self.frame("sub    $0x58,%rsp", "call   1000 <work>", "add    $0x58,%rsp", "sub    $0x58,%rsp"), 96)
+        self.assertIsNone(self.frame("sub    $0x58,%rsp", "call   1000 <work>", "add    $0x58,%rsp", "sub    $0x60,%rsp"))
+
+    def test_the_report_names_the_functions_without_a_frame(self):
+        code = {**CODE, "work": {**CODE["work"], "frame": None}}
+        data = diagnostic.build({name: [one()] * 3 for name in hot_path.WORKLOADS}, code, record()["inputs"])
+        self.assertIn("Stack estimate, json: n/a (no frame evidence for 1 of 2 functions: `work`)", diagnostic.report(data))
+
+
 class Evidence(unittest.TestCase):
     def test_profile_pcs_select_a_definition_and_replay_rejects_substitution(self):
         listing = disassembly((0x1000, "work", [(1, "ret")]), (0x1100, "a", [(1, "ret")]),
