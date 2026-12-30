@@ -73,6 +73,9 @@ impl Budget {
             if cancel.load(Ordering::Acquire) { return None; }
         }
         let left = budget_left(now.checked_duration_since(self.start)?, self.total, self.total)?;
+        // Progress starts at or after start. An idle interval as long as
+        // the total can never expire before the absolute deadline.
+        if self.idle >= self.total { return Some(left); }
         budget_left(now.checked_duration_since(self.progress)?, self.idle, left)
     }
 
@@ -101,8 +104,8 @@ pub(super) fn send(socket: StreamTransport<'_>, head: &[u8], is_head: bool, prod
     let mut writer = StreamWriter { socket, clock, remaining: options.content_length,
         limit: config.response_body_limit, failed: false };
     writer.bytes(head).ok()?;
+    writer.flush().ok()?;
     if !is_head {
-        writer.flush().ok()?;
         producer.run(&mut writer).ok()?;
         // Completion of a fixed body on the wire does not clear a producer error,
         // an ignored writer error or an expired deadline.
@@ -110,7 +113,10 @@ pub(super) fn send(socket: StreamTransport<'_>, head: &[u8], is_head: bool, prod
         match writer.remaining {
             Some(0) => (),
             Some(_) => return None,
-            None => writer.bytes(b"0\r\n\r\n").ok()?,
+            None => {
+                writer.bytes(b"0\r\n\r\n").ok()?;
+                writer.flush().ok()?;
+            }
         }
     }
     Some(())
@@ -138,8 +144,13 @@ impl<'a> StreamWriter<'a> {
             let left = self.budget()?;
             match self.socket.write_with_timeout(bytes, left) {
                 Ok(n) if n > 0 && n <= bytes.len() => {
-                    let Ok(now) = Instant::try_now() else { return self.fail() };
-                    if self.clock.advance(now).is_none() { return self.fail(); }
+                    // For a total-only budget the next write or the flush
+                    // before returning to the producer checks this boundary.
+                    // A shorter idle window needs the exact progress time.
+                    if self.clock.idle < self.clock.total || self.clock.cancel.is_some() {
+                        let Ok(now) = Instant::try_now() else { return self.fail() };
+                        if self.clock.advance(now).is_none() { return self.fail(); }
+                    }
                     bytes = &bytes[n..];
                 }
                 _ => return self.fail(),
@@ -167,12 +178,13 @@ impl<'a> StreamWriter<'a> {
 
     /// Write one unit of at most `response_body_limit` bytes. Empty writes only check state.
     pub fn write(&mut self, data: &[u8]) -> Result<(), RequestError> {
-        self.flush()?;
-        if data.is_empty() { return Ok(()); }
+        if data.is_empty() { return self.flush(); }
+        if self.failed { return Err(CLOSED); }
         if data.len() > self.limit { return self.fail(); }
         self.prefix(data.len())?;
         self.bytes(data)?;
-        if self.remaining.is_some() { Ok(()) } else { self.bytes(b"\r\n") }
+        if self.remaining.is_none() { self.bytes(b"\r\n")?; }
+        self.flush()
     }
 
     /// Write a UTF-8 SSE data event in one unit. The cap applies after encoding.
@@ -199,7 +211,8 @@ impl<'a> StreamWriter<'a> {
             self.bytes(b"\n")?;
             match next { Some(tail) => rest = tail, None => break }
         }
-        if self.remaining.is_some() { self.bytes(b"\n") } else { self.bytes(b"\n\r\n") }
+        if self.remaining.is_some() { self.bytes(b"\n")?; } else { self.bytes(b"\n\r\n")?; }
+        self.flush()
     }
 }
 

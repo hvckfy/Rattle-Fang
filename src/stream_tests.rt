@@ -299,4 +299,12 @@ fn positive_progress_renews_idle_only_before_both_deadlines() {
     clock.advance(at(6)).unwrap();
     assert_eq!(clock.left(at(6)), Some(Duration::from_secs(1)));
     assert!(clock.advance(at(7)).is_none());
+    // Neither an equal nor a longer idle window may extend a total deadline.
+    for idle in [None, Some(Duration::from_secs(7)), Some(Duration::from_secs(30))] {
+        let options = crate::StreamOptions { idle_timeout: idle, ..crate::StreamOptions::default() };
+        let mut clock = crate::stream::Budget::new(start, &options, Duration::from_secs(7));
+        clock.advance(at(5)).unwrap();
+        assert_eq!(clock.left(at(6)), Some(Duration::from_secs(1)));
+        assert!(clock.advance(at(7)).is_none());
+    }
 }
