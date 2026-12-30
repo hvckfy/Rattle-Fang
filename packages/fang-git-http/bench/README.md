@@ -46,7 +46,9 @@ sources, their BUILD files and the current Fang checkout. A shared
 interface. Both paths use the reference Basic decoder, one public test
 vector and an in-memory mapping from `owner/demo.git` to `1.git`. Real
 accounts, databases, credentials and writes are outside this fixture.
-The system OpenSSL backend supplies the decoder's buffer cleansing routine.
+The default system OpenSSL backend supplies the decoder's buffer cleansing
+routine. Pass `--provider isolated` for the pinned private build used in
+the [Debian comparison](../../../benchmarks/optional/git-http.md).
 There is no TLS on the loopback connection.
 
 Each run generates one bare SHA-1 repository with a deterministic 12 MiB blob

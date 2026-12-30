@@ -24,7 +24,7 @@ run IDs identify hosted runs. Keep results from different machines separate.
 | [json](json.md) | Nested writer, bounded buffer and fixed-layout writer | Output-only, independent canonical byte oracle |
 | [git](git.md) | Git reads, edits and merges | Matched repositories, two object formats, cold consumer processes |
 | [git-cost](git-debian.md) | Package revisions and [repository reuse](git-warm.md) | Request this profile explicitly. Runs the repository suite on both process pins, then measures a frozen consumer and three long-lived read paths. |
-| [git-http](../../packages/fang-git-http/bench/README.md) | ZIP, throttled ZIP and Git RPC | Loopback with direct and CGI paths, no production data |
+| [git-http](git-http.md) | ZIP, throttled ZIP and Git RPC | Loopback with direct and CGI paths, no production data |
 | [files](files.md) | Memory and disk-backed staging and reads | Same native shim, warmed page cache, 100 MiB and 5 GiB |
 | [resilience](resilience.md) | Policy wrapper and direct call | Healthy case with an atomic increment, one thread |
 | [discovery](discovery.md) | Ready numerical endpoints | The integration profile prints four rounds at each size. Rerun the standalone target without concurrent builds for timing. |
