@@ -73,6 +73,53 @@ assert!(config.get("enabled") == Some(Value::Boolean(true)));
 assert!(config.get("count") == Some(Value::Integer(17)));
 ```
 
+## Explicit typed layer precedence
+
+`fang_config::layers::merge(&[&low, &high])` takes complete, already
+parsed configurations supplied by the caller in **lowest-to-highest**
+precedence order. No source is discovered or read; names such as
+defaults, file, environment and CLI are application decisions, not
+implicit sources in this library.
+
+- Zero through four layers are admitted. Each layer already satisfies
+  the parser's 64-entry uniqueness and value limits, for at most 256
+  input entries across four layers. The effective result has at most
+  64 distinct keys.
+- The first occurrence determines a key's output order. A value of the
+  same scalar kind from a later layer replaces the earlier value in
+  that slot. Absent keys do not replace anything. Empty text, `false`
+  and zero are explicit values, not absence or deletion.
+- Different scalar kinds for the same key refuse the complete merge,
+  even if a later layer would have replaced the conflicting value.
+  There is no coercion, schema validation or silent conflict handling.
+  Duplicate assignments within an individual parsed layer are already
+  refused by the parser; callers must preserve each parse error, not
+  replace an invalid layer with an empty one.
+- The result owns only a bounded vector of entries. Keys borrow the source bytes of the
+  first occurrence of that particular key; values borrow the winning layer's bytes
+  where applicable. Those backing bytes must stay alive, but the
+  parsed layer containers need not. No strings are copied.
+
+```rust
+use fang_config::{parse, layers::merge, Value};
+
+let low = parse(b"label=\"demo\"\ncount=17").unwrap();
+let high = parse(b"label=\"\"").unwrap();
+let combined = merge(&[&low, &high]).unwrap();
+assert!(combined.get("label") == Some(Value::Text("")));
+assert!(combined.get("count") == Some(Value::Integer(17)));
+```
+
+This precedence profile is intentionally strict and is not a full
+TOML table merge or an application setting schema. The separate
+production-called layer count predicate has a scalar comparison
+contract, and the same effective entry cap predicate is reused.
+Neither establishes a full proof of the overlay. Synthetic native
+fixtures cover order, explicit empties, conflict and duplicate refusal,
+exact layer/entry bounds and long borrowed values. The public consumer
+also exercises the merge interface. Fresh ordinary hosted evidence
+for this additive layer slice is required.
+
 ## Verification boundary
 
 The production-called scalar cap predicates in `src/bounds.rt` have
@@ -93,6 +140,6 @@ No existing workflow or CI inventory is changed here. The documented
 source candidate has no hosted verdict yet.
 
 Tables, sections, dotted keys, richer scalar types, file/environment
-sources and merge/default precedence remain open in #465. No
-application-specific `server.toml`, actual Atuin setting or deployment
-behavior is implemented by this slice.
+sources, application defaults and schema-specific precedence remain open
+in #465. No application-specific `server.toml`, actual Atuin setting or
+deployment behavior is implemented by this slice.
