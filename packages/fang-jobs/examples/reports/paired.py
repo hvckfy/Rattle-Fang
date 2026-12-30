@@ -32,8 +32,12 @@ def sample(binary, worker_count, queue, mode):
         if fields.pop("mode") != mode or fields.pop("queue") != queue:
             raise ValueError("unexpected workload")
         metrics = {name: int(number) for name, number in fields.items()}
-        if metrics["jobs"] != 1024 or metrics["workers"] != worker_count:
+        if (metrics["jobs"] != 1024 or metrics["workers"] != worker_count
+                or metrics["claims"] != metrics["jobs"] or metrics["renewals"] != metrics["jobs"]):
             raise ValueError("unexpected operation count")
+        if metrics["retry_us"] != 250:
+            raise ValueError("unexpected contention policy")
+        metrics["busy_total"] = sum(metrics[name] for name in ("busy_begin", "busy_operation", "busy_commit"))
         metrics["cpu_us_per_job"] = None
         metrics["peak_rss_kib"] = None
         if usage.exists():
@@ -73,7 +77,8 @@ def main():
                     pair[mode] = metrics
                 if len(pair) == 2:
                     for name in ("claims_per_second", "claim_p99_ns", "renew_p99_ns",
-                                 "busy_begin", "cpu_us_per_job", "peak_rss_kib"):
+                                 "busy_begin", "busy_operation", "busy_commit", "busy_total",
+                                 "cpu_us_per_job", "peak_rss_kib"):
                         a, b = pair["fifo"][name], pair["eligible"][name]
                         if a is not None and b is not None:
                             deltas.setdefault(name, []).append(b - a)
