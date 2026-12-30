@@ -18,8 +18,10 @@ fi
 sudo apt-get -qq update
 sudo apt-get -qq install --no-install-recommends strace
 strace --version >> "$OUT/inputs.txt"
+python3 -IB packages/rattle-git/bench/test_bench_report.py
 timeout 70m python3 -I -B packages/rattle-git/bench/compare.py "$ref" \
-    --raw "$OUT/pairs.csv" --rounds 2 --samples 100 > "$OUT/summary.csv"
+    --raw "$OUT/pairs.csv" --raw-json "$OUT/paired.json" --rounds 2 --samples 100 > "$OUT/summary.csv"
 test -s "$OUT/pairs.csv"
+test -s "$OUT/paired.json"
 test -s "$OUT/summary.csv"
-(cd "$OUT" && sha256sum pairs.csv summary.csv > samples.sha256)
+(cd "$OUT" && sha256sum pairs.csv paired.json summary.csv > samples.sha256)
