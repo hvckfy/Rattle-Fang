@@ -1,4 +1,6 @@
 import unittest
+import os
+import sys
 import io
 import hashlib
 import json
@@ -665,6 +667,75 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(parsed["status"], "partial")
         self.assertEqual(parsed["value"]["syscalls:sys_enter_epoll_ctl"]["value"]["count"], 12)
         self.assertIsNone(parsed["value"]["raw_syscalls:sys_enter"]["value"])
+
+    def test_fixture_readiness_leaves_following_output_for_communicate(self):
+        for text, line, port in ((True, b"1\n", 1), (False, b"65535\r\n", 65535)):
+            script = ("import os, time; os.write(1, b'READ'); time.sleep(0.02); "
+                      f"os.write(1, b'Y ' + {line!r} + b'STAGE next\\n'); os.read(0, 1)")
+            process = subprocess.Popen([sys.executable, "-I", "-c", script], text=text,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                self.assertEqual(exercise.read_ready_port(process), port)
+                self.assertTrue(os.get_blocking(process.stdout.fileno()))
+                output, _ = process.communicate(timeout=5)
+                self.assertEqual(output, "STAGE next\n" if text else b"STAGE next\n")
+                self.assertEqual(process.returncode, 0)
+            finally:
+                exercise.close_fixture(process)
+
+    def test_fixture_readiness_refuses_invalid_or_unfinished_first_records(self):
+        for data in (b"", b"READY 42", b"READY 42\r", b"\nREADY 42\n", b"WAIT 42\n", b"READY 0\n",
+                     b"READY 65536\n", b"READY +1\n", b"READY 1_2\n", b"READY 3 extra\n",
+                     b"READY \xff\n", b"READY 1\r\r\n", b"READY " + b"9" * 100 + b"\nREADY 1\n"):
+            read, write = os.pipe()
+            with self.subTest(data=data), os.fdopen(read, "rb") as stream:
+                with os.fdopen(write, "wb") as writer:
+                    writer.write(data)
+                with self.assertRaises(RuntimeError):
+                    exercise.read_ready_port(Mock(stdout=stream, poll=Mock(return_value=None)))
+
+    def test_fixture_readiness_rechecks_deadline_and_process_before_acceptance(self):
+        for failure in ("timed out", "exited"):
+            read, write = os.pipe()
+            with os.fdopen(read, "rb") as stream, os.fdopen(write, "wb", buffering=0) as writer:
+                writer.write(b"READY 80\n")
+                process = Mock(stdout=stream, poll=Mock(return_value=None))
+                read_byte = os.read
+                with patch.object(exercise, "time") as clock:
+                    clock.monotonic.return_value = 0
+
+                    def delayed_read(fd, size):
+                        data = read_byte(fd, size)
+                        if data == b"\n":
+                            if failure == "timed out":
+                                clock.monotonic.return_value = 10
+                            else:
+                                process.poll.return_value = 0
+                        return data
+
+                    with patch.object(exercise.os, "read", delayed_read), self.assertRaisesRegex(RuntimeError, failure):
+                        exercise.read_ready_port(process)
+
+    def test_unterminated_fixture_startup_is_bounded_and_never_measured(self):
+        script = "import os, time; os.write(1, b'READY 42'); time.sleep(3)"
+        process = subprocess.Popen([sys.executable, "-I", "-c", script],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        read_port = exercise.read_ready_port
+        try:
+            with (tempfile.TemporaryDirectory() as temporary,
+                  patch.object(subprocess, "Popen", return_value=process),
+                  patch.object(exercise, "read_ready_port", lambda child: read_port(child, timeout=0.2)),
+                  patch.object(exercise, "verify_server_affinity") as affinity,
+                  patch.object(exercise, "load") as load):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    exercise.run_one("fixture", "wait", False, None, Path(temporary) / "attempt",
+                                     "shared", {"server": os.sched_getaffinity(0)}, False)
+                affinity.assert_not_called()
+                load.assert_not_called()
+                self.assertIsNotNone(process.returncode)
+                self.assertTrue(process.stdin.closed and process.stdout.closed)
+        finally:
+            exercise.close_fixture(process)
 
     def test_shared_and_split_cpu_selection(self):
         masks = exercise.placements({9, 2, 4, 7, 11}, "both")
