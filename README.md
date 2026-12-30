@@ -110,6 +110,7 @@ The independent experimental modules below are available from the default-branch
 | Module | Scope |
 | --- | --- |
 | [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, bounded concurrency and idempotent retry admission. The application owns the transport, cancellation and backoff. |
+| [Git Smart HTTP](packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. Hosted transport evidence pending. |
 | [Process response streams](packages/fang-process-stream/README.md) | Optional synchronous adapter for prepared child stdout with admission ownership, a deadline and total byte limits. HTTP and HTTPS qualification pending. |
 | [Application job queue](packages/fang-workers/README.md) | Optional owned FIFO admission by count and declared cost; returns refused jobs and supports closing/draining. A separate local running-budget candidate retains charges until caller-owned permits are released; no worker execution. |
 | [Static endpoint selection](packages/fang-discovery/README.md) | Optional bounded trusted numerical configuration and explicit-health round robin candidate; no resolver, transport, SSRF policy or default runtime integration. Hosted verification required. |
