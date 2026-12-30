@@ -117,7 +117,9 @@ class PairTests(unittest.TestCase):
         self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"], load["connects"]), (None, None, 4095))
         self.assertTrue(load["rate_met"])
         # Each client is accepted only where it belongs.
-        row = analyzed("fixed", dict(fixed, **timer), client_heartbeat=True)
+        native = dict(fixed, **timer, wire_ns=[1000] * 65536, receive_ns=[500] * 65536,
+                      clock_drift_ns=10, event_loops=len(PLACES["shared"]["client"]))
+        row = analyzed("fixed", native, client_heartbeat=True)
         self.assertEqual(row["measurement"]["status"], "passed")
         for raw, expected in ((fixed, True), (dict(fixed, **timer), False)):
             with self.subTest(heartbeat=expected):
