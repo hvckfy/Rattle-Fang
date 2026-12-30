@@ -37,8 +37,9 @@ CONTROL_CELL = (1, 16, 20)
 STAMP_CELL = (1, 64, 65)
 
 MIN_RUNNERS, MAX_RUNNERS, MIN_CPU_MODELS = 8, 16, 2
-LIMITED_SAMPLES = 0.05  # Largest share of samples in a cell with a missed rate or a busy client.
-LATE_CHANGE = 10.0  # Percent, for P99 of the late sends with Fang against Axum.
+LIMITED_SAMPLES = 0.05  # Largest share of samples in a cell with a missed rate or late sends.
+# P99 of the late sends with Fang against Axum: percent, and the time between two requests of the schedule.
+LATE_CHANGE, LATE_INTERVALS = 10.0, 0.5
 SAME_BINARY_CHANGE = 5.0  # Percent, for P99 of two copies of one file over all cells.
 SAME_BINARY_HALF_WIDTH = 10.0  # Percentage points, for the interval of this change in each cell.
 ALL_LOSS_US = (9.0, 13.0)
@@ -69,7 +70,7 @@ def placements(cpus, root=Path("/sys/devices/system/cpu")):
 
 def options(places, server_cpus, variant, clients, **rest):
     return dict(variant=f"{variant}-{server_cpus}", server_cpus=server_cpus, cpus=places[server_cpus], batch=run.RATE_BATCH,
-                stagger_ms=0, trace=False, extended_tail=True, requests=min(REQUESTS, clients * MAX_REQUESTS_PER_CLIENT), **rest)
+                stagger_ms=0, trace=False, extended_tail=True, client_heartbeat=False, requests=min(REQUESTS, clients * MAX_REQUESTS_PER_CLIENT), **rest)
 
 
 def calibrations(places):
@@ -159,9 +160,9 @@ def compact(row, output):
     if row["repetition"] == 1:
         (path.parent / "measurement.json.gz").write_bytes(gzip.compress(data, mtime=0))
     path.unlink()
-    return dict(result, rate_met=load["rate_met"], client_limits=load["client_limits"], client_cpu_share=load["client_cpu_share"],
+    return dict(result, rate_met=load["rate_met"], client_limits=load["client_limits"],
                 values=dict(times, late_p99_us=1000 * load["late_p99_ms"], **{name: resources[name] for name in (
-                    "server_cpu_us_per_request", "client_cpu_us_per_request", "server_switches_per_request",
+                    "server_cpu_us_per_request", "server_switches_per_request",
                     "server_peak_rss_mib")}))
 
 
@@ -220,7 +221,8 @@ def cell_rows(reports, cell):
 
 
 def limited(row):
-    return row["status"] == "passed" and (not row["rate_met"] or "client-cpu" in row["client_limits"])
+    """The polling client always uses all its CPU time, so only its late sends show that it is the limit."""
+    return row["status"] == "passed" and (not row["rate_met"] or "late-sends" in row["client_limits"])
 
 
 def median_value(reports, kind, cell, arm, metric):
@@ -239,9 +241,10 @@ def client_check(reports, cells):
         count = sum(row["status"] != "passed" or limited(row) for row in rows)
         if not rows or count > LIMITED_SAMPLES * len(rows):
             problems.append(f"{cell_name(cell)}: {count} of {len(rows)} samples limited or failed")
-        # Late requests go out together, so a different lateness is a different load.
-        late = compared(reports, cell, "late_p99_us")
-        if late and abs(late["percent"]) > LATE_CHANGE and excludes_zero(late):
+        # Late requests can go out together, so a different lateness is a different load.
+        late, medians = compared(reports, cell, "late_p99_us"), [median_value(reports, "compared", cell, arm, "late_p99_us") for arm in ("fang", "axum")]
+        if (late and abs(late["percent"]) > LATE_CHANGE and excludes_zero(late)
+                and abs(medians[0] - medians[1]) > LATE_INTERVALS * 1e6 / statistics.median(row["rate"] for row in rows)):
             problems.append(f"{cell_name(cell)}: P99 of the late sends {show_change(late)}")
     return not problems, "; ".join(problems) or "all cells"
 
@@ -334,12 +337,11 @@ def summary(reports):
         lines += [
             "", f"### {server_cpus} server CPU{'s' if server_cpus > 1 else ''}", "",
             "| Clients | Load | Req/s | Server time P50 µs | Server time P99 µs | Change of P99 | Scheduled P99 µs | Change "
-            "| Whole P99 µs | Change | Late sends P99 µs | Server CPU µs/req | Client CPU | Limited or failed |",
-            "| ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |",
+            "| Whole P99 µs | Change | Late sends P99 µs | Server CPU µs/req | Limited or failed |",
+            "| ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |",
         ]
         for cell in cells:
             rows = cell_rows(reports, cell)
-            passed = [row for row in rows if row["status"] == "passed"]
 
             def both(metric, cell=cell):
                 return " / ".join(show(median_value(reports, "compared", cell, arm, metric)) for arm in ("fang", "axum"))
@@ -350,7 +352,6 @@ def summary(reports):
                 both("scheduled_p99_us"), show_change(compared(reports, cell, "scheduled_p99_us")),
                 both("latency_p99_us"), show_change(compared(reports, cell, "latency_p99_us")),
                 both("late_p99_us"), both("server_cpu_us_per_request"),
-                f"{100 * statistics.median(row['client_cpu_share'] for row in passed):.0f}%" if passed else "n/a",
                 f"{sum(row['status'] != 'passed' or limited(row) for row in rows)}/{len(rows)}")) + " |")
         idle = [row["idle_cpu_busy_share"] for cell in cells for row in cell_rows(reports, cell) if row["idle_cpu_busy_share"] is not None]
         if idle:
@@ -368,7 +369,8 @@ def summary(reports):
 
 def measure(bin_dir, output):
     output.mkdir(parents=True, exist_ok=True)
-    binaries = {name: bin_dir.resolve() / name for name in ("fang", "fang-copy", "axum", "slow", "client")}
+    binaries = {name: bin_dir.resolve() / name for name in ("fang", "fang-copy", "axum", "slow")}
+    binaries["client"] = bin_dir.resolve() / "polling"
     copies = run.binary_identity({name: binaries[name] for name in ("fang", "fang-copy")})
     if copies["fang"] != copies["fang-copy"]:
         raise ValueError("the copy of the Fang binary differs")

@@ -968,7 +968,9 @@ The `single` placement of the [fixed-rate matrix](#fixed-rate-matrix) also has o
 
 **Load.** 16, 64, 256 and 1,024 clients send `GET /plaintext` at a share of the unpaced throughput of the slower server. The schedule is that of the fixed-rate matrix. Twelve repetitions run Fang, a second copy of the same Fang binary and Axum in each of the six orders twice. A pause of the virtual machine can multiply P99 of a single sample, so each runner counts with the median of its paired changes. The summary then gives the mean over the runners with a 95% interval.
 
-**What it measures.** With `-arrivals`, the client asks the kernel for the receive time of each response (`SO_TIMESTAMPNS`). Over loopback, the kernel takes this time when the send of the server reaches the device, just before it puts the response into the socket of the client. Each sample has three latencies:
+**The client.** This comparison has a [request generator of its own](../benchmarks/polling/main.go). It has one thread on each of its CPUs, and each thread polls its connections in a loop without sleeping. The general [Go client](../benchmarks/client/main.go) sleeps between events, so it sends in small bursts and reads late, and most of its measured latency comes from itself. The polling client always uses all CPU time of its core. The server does not pay for waking it, as with a client on another machine.
+
+**What it measures.** The client asks the kernel for the receive time of each response (`SO_TIMESTAMPNS`). Over loopback, the kernel takes this time when the send of the server reaches the device, just before it puts the response into the socket of the client. Each sample has three latencies:
 
 - **Server time:** from the send of a request until this receive time. It leaves out late sends and the wait until the client reads the response.
 - **Scheduled:** from the due time, for a client without any delay of its own. A slow response also delays the next request of its client here, which the server time alone would hide. The connect counts too.
@@ -986,7 +988,7 @@ The summary has one table for each number of server CPUs and states whether thes
 
 | Check | Limit |
 | --- | --- |
-| The client is not the limit | At most 5% of the samples of a cell fail, miss the rate or have a client that uses at least 90% of its CPUs. P99 of the late sends does not differ between Fang and Axum by more than 10% with an interval that excludes zero. |
+| The client is not the limit | At most 5% of the samples of a cell fail, miss the rate or have the `late-sends` mark of the fixed-rate matrix. P99 of the late sends does not differ between Fang and Axum by more than 10% and half of the time between two requests, with an interval that excludes zero. |
 | Two copies of one binary do not differ | The change of P99 of the server time is at most 5% as the mean over all cells. In each cell, the half-width of its interval is at most 10 percentage points. |
 | The result repeats | 8 to 16 runners with at least two CPU models. Where the interval of Fang against Axum excludes zero, at least three quarters of the runners agree on the direction. |
 | A known loss is visible | The [control server](../benchmarks/slow_server.rt) loses 10 µs on each request, or 200 µs on every 50th. The first must raise P50 by 9 to 13 µs. The second must put P99 195 to 240 µs above the P50 without a loss. |

@@ -248,6 +248,8 @@ jobs:
             test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
             go test benchmarks/client/main.go benchmarks/client/main_test.go
             go build -trimpath -o "$RUNNER_TEMP/benchmark-bin/client" benchmarks/client/main.go
+            go test benchmarks/polling/main.go benchmarks/polling/main_test.go
+            go build -trimpath -o "$RUNNER_TEMP/benchmark-bin/polling" benchmarks/polling/main.go
           } > "$log" 2>&1
       - name: Build the Gin executable
         if: env.FANG_ONLY != 'true'

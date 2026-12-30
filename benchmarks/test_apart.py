@@ -29,7 +29,7 @@ def result(runner, p99=lambda arm: 100.0):
             p50, tail = 25.0, p99(arm) * noise
         samples.append(dict(
             arm=arm, cell=[options["server_cpus"], clients, options["offered_share"]], repetition=repetition, kind=options["kind"],
-            rate=options["rate"], logs="", status="passed", reason=None, rate_met=True, client_limits=[], client_cpu_share=0.4,
+            rate=options["rate"], logs="", status="passed", reason=None, rate_met=True, client_limits=[],
             idle_cpu_busy_share=0.02 if options["cpus"]["idle"] else None,
             values=dict(server_p50_us=p50, server_p99_us=tail, scheduled_p99_us=tail + 5, latency_p50_us=60.0, latency_p99_us=300.0,
                         late_p99_us=70.0, server_cpu_us_per_request=14.0)))
@@ -142,8 +142,7 @@ class RequestTimesTest(unittest.TestCase):
 class CompactTest(unittest.TestCase):
     def test_only_the_first_repetition_keeps_the_request_times(self):
         raw = RequestTimesTest().raw()
-        metrics = {name: 1.0 for name in ("server_cpu_us_per_request", "client_cpu_us_per_request",
-                                          "server_switches_per_request", "server_peak_rss_mib")}
+        metrics = {name: 1.0 for name in ("server_cpu_us_per_request", "server_switches_per_request", "server_peak_rss_mib")}
         output = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for repetition, changes, status in ((1, {}, "passed"), (2, {}, "passed"), (3, dict(arrival_ns=[]), "failed")):
             logs = output / str(repetition)
@@ -152,7 +151,7 @@ class CompactTest(unittest.TestCase):
             row = dict(framework="fang", clients=2, repetition=repetition, logs=logs.name, status="passed", reason=None,
                        idle_cpu_busy_share=0.02,
                        diagnostic=dict(kind="compared", server_cpus=1, offered_share=65, rate=1000, arrivals=True),
-                       measurement=dict(load=dict(rate_met=True, client_limits=[], client_cpu_share=0.4, late_p99_ms=0.07)))
+                       measurement=dict(load=dict(rate_met=True, client_limits=[], late_p99_ms=0.07)))
             with patch.object(apart.run, "latency_metrics", return_value=metrics):
                 found = apart.compact(row, output)
             self.assertEqual(found["status"], status)
@@ -184,18 +183,26 @@ class ChecksTest(unittest.TestCase):
         reports = self.reports()
         rows = apart.cell_rows(reports, (1, 64, 80))
         allowed = int(apart.LIMITED_SAMPLES * len(rows))
-        for row in rows[:allowed]:
+        for row in rows:
             row["client_limits"] = ["client-cpu"]
+        for row in rows[:allowed]:
+            row["client_limits"] = ["client-cpu", "late-sends"]
         self.assertEqual(failed(reports), [])
         rows[allowed]["rate_met"] = False
         self.assertEqual(failed(reports), [(self.CLIENT, 1)])
 
     def test_different_late_sends_are_rejected(self):
         reports = self.reports()
+        self.scale(reports, "late_p99_us", 3)
         self.scale(reports, "late_p99_us", 1.09, arm="fang", cell=[2, 64, 50])
         self.assertEqual(failed(reports), [])
         self.scale(reports, "late_p99_us", 1.03, arm="fang", cell=[2, 64, 50])
         self.assertEqual(failed(reports), [(self.CLIENT, 2)])
+        # Within half of the time between two requests, the load is the same.
+        reports = self.reports()
+        self.scale(reports, "late_p99_us", 0.1)
+        self.scale(reports, "late_p99_us", 1.5, arm="fang", cell=[2, 64, 50])
+        self.assertEqual(failed(reports), [])
         # An interval that includes zero does not show a difference.
         reports = self.reports()
         self.scale(reports, "late_p99_us", lambda runner: 0.6 if runner % 2 else 2.2, arm="fang", cell=[2, 64, 50])
@@ -286,7 +293,7 @@ class PoolTest(unittest.TestCase):
     def test_a_failed_check_marks_only_its_table(self):
         reports = [result(runner) for runner in range(8)]
         for row in apart.cell_rows(reports, (2, 256, 65)):
-            row["client_limits"] = ["client-cpu"]
+            row["client_limits"] = ["late-sends"]
         text = self.pool(reports)
         self.assertEqual((text.count("All checks pass"), text.count("Do not use this table")), (1, 1))
         self.assertLess(text.index("All checks pass"), text.index("Do not use this table"))

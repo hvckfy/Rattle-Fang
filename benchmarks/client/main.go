@@ -61,11 +61,6 @@ type result struct {
 	DialNS    []int64 `json:"dial_ns,omitempty"`    // The worker opened a new connection.
 	CPUNS     int64   `json:"cpu_ns,omitempty"`     // CPU time of this process while the schedule ran.
 
-	// The time from each send until the kernel received the response, in the same order. It leaves out
-	// the wait until this process reads the response. The drift is the difference between the two clocks.
-	ArrivalNS    []int64 `json:"arrival_ns,omitempty"`
-	ClockDriftNS int64   `json:"clock_drift_ns,omitempty"`
-
 	// The heartbeat runs only with an offered rate.
 	HeartbeatNS          int64  `json:"heartbeat_ns,omitempty"`          // Its interval.
 	HeartbeatExpirations uint64 `json:"heartbeat_expirations,omitempty"` // Those read while the schedule ran.
@@ -112,120 +107,6 @@ func (conn *firstByteConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-var errNoReceiveTime = errors.New("the kernel gave no receive time")
-
-// A control message with a receive time has a header of 16 bytes and a timespec.
-const receiveTimeSize = 32
-
-// receiveTime returns the CLOCK_REALTIME value of the only control message.
-func receiveTime(control []byte) (int64, bool) {
-	if len(control) != receiveTimeSize || binary.NativeEndian.Uint64(control) != receiveTimeSize ||
-		binary.NativeEndian.Uint32(control[8:]) != syscall.SOL_SOCKET ||
-		binary.NativeEndian.Uint32(control[12:]) != syscall.SCM_TIMESTAMPNS {
-		return 0, false
-	}
-	seconds, rest := binary.NativeEndian.Uint64(control[16:]), binary.NativeEndian.Uint64(control[24:])
-	return int64(seconds)*int64(time.Second) + int64(rest), true
-}
-
-// stampedConn keeps the time of the last send and the time at which the kernel received the last data.
-type stampedConn struct {
-	net.Conn
-	raw              syscall.RawConn
-	control          [receiveTimeSize]byte
-	sentNS, received int64
-}
-
-// newStampedConn closes the connection if the kernel refuses receive times.
-func newStampedConn(conn net.Conn) (*stampedConn, error) {
-	raw, err := conn.(*net.TCPConn).SyscallConn()
-	if err == nil {
-		var refused error
-		err = raw.Control(func(fd uintptr) {
-			refused = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_TIMESTAMPNS, 1)
-		})
-		err = errors.Join(err, os.NewSyscallError("setsockopt", refused))
-	}
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return &stampedConn{Conn: conn, raw: raw}, nil
-}
-
-func (conn *stampedConn) Write(p []byte) (int, error) {
-	conn.sentNS = time.Now().UnixNano()
-	return conn.Conn.Write(p)
-}
-
-func (conn *stampedConn) Read(p []byte) (int, error) {
-	var n, size int
-	var failure error
-	err := conn.raw.Read(func(fd uintptr) bool {
-		failure = syscall.EINTR
-		for failure == syscall.EINTR {
-			n, size, _, _, failure = syscall.Recvmsg(int(fd), p, conn.control[:], 0)
-		}
-		return failure != syscall.EAGAIN
-	})
-	if err != nil {
-		return 0, err
-	}
-	if failure != nil {
-		return 0, os.NewSyscallError("recvmsg", failure)
-	}
-	if n == 0 {
-		return 0, io.EOF
-	}
-	received, ok := receiveTime(conn.control[:size])
-	if !ok {
-		return 0, errNoReceiveTime
-	}
-	conn.received = received
-	return n, nil
-}
-
-// startReceiveTimes waits until arriving data has a receive time. The kernel switches this on in the
-// background after the first socket asks for it, and off again when no socket needs it. The returned
-// connections keep it on until they are closed.
-func startReceiveTimes() (io.Closer, error) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
-	}
-	defer listener.Close()
-	sender, err := net.DialTimeout("tcp4", listener.Addr().String(), timeout)
-	if err != nil {
-		return nil, err
-	}
-	defer sender.Close()
-	accepted, err := listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	receiver, err := newStampedConn(accepted)
-	if err != nil {
-		return nil, err
-	}
-	err = receiver.SetDeadline(time.Now().Add(timeout))
-	for err == nil {
-		if _, err = sender.Write([]byte{0}); err != nil {
-			break
-		}
-		var data [1]byte
-		_, err = receiver.Read(data[:])
-		if err == nil {
-			return receiver, nil
-		}
-		if errors.Is(err, errNoReceiveTime) {
-			err = nil
-			time.Sleep(time.Millisecond)
-		}
-	}
-	receiver.Close()
-	return nil, err
-}
-
 func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload, data []byte, closeAfter bool) error {
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return err
@@ -262,8 +143,7 @@ func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload
 type schedule struct {
 	begin          time.Time
 	clients, batch int
-	rate           int  // Requests per second of all workers together.
-	arrivals       bool // Ask the kernel for the receive time of each response.
+	rate           int // Requests per second of all workers together.
 }
 
 func (s *schedule) due(worker, request int) time.Duration {
@@ -322,11 +202,6 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 			conn, err = net.DialTimeout("tcp4", address, timeout)
 			dialed = time.Since(dialing).Nanoseconds()
 		}
-		var stamped *stampedConn
-		if err == nil && plan != nil && plan.arrivals {
-			stamped, err = newStampedConn(conn)
-			conn = stamped
-		}
 		if err != nil {
 			out.Errors = append(out.Errors, err.Error())
 			break
@@ -382,9 +257,6 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 				out.BlockedNS = append(out.BlockedNS, blocked)
 				out.LateNS = append(out.LateNS, late)
 				out.DialNS = append(out.DialNS, dialed)
-			}
-			if stamped != nil {
-				out.ArrivalNS = append(out.ArrivalNS, stamped.received-stamped.sentNS)
 			}
 			if mixed {
 				if current.path == fast.path {
@@ -499,11 +371,11 @@ func processCPU() int64 {
 	return usage.Utime.Nano() + usage.Stime.Nano()
 }
 
-func measure(address string, want workload, clients, perClient, batch int, trace bool, stagger time.Duration, rate int, arrivals bool) result {
+func measure(address string, want workload, clients, perClient, batch int, trace bool, stagger time.Duration, rate int) result {
 	results := make([]result, clients)
 	var plan *schedule
 	if rate > 0 {
-		plan = &schedule{clients: clients, batch: batch, rate: rate, arrivals: arrivals}
+		plan = &schedule{clients: clients, batch: batch, rate: rate}
 	}
 	var traces []workerTrace
 	if trace {
@@ -555,13 +427,6 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 		}()
 	}
 	ready.Wait()
-	if plan != nil && plan.arrivals {
-		times, err := startReceiveTimes()
-		if err != nil {
-			log.Fatal(err)
-		}
-		defer times.Close()
-	}
 	var beat *heartbeat
 	var expired uint64
 	if plan != nil {
@@ -581,11 +446,7 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	}
 	close(start)
 	done.Wait()
-	end := time.Now()
-	out := result{ElapsedNS: end.Sub(begin).Nanoseconds(), LatencyNS: []int64{}, Errors: []string{}}
-	if plan != nil && plan.arrivals {
-		out.ClockDriftNS = end.UnixNano() - begin.UnixNano() - out.ElapsedNS
-	}
+	out := result{ElapsedNS: time.Since(begin).Nanoseconds(), LatencyNS: []int64{}, Errors: []string{}}
 	if plan != nil {
 		out.CPUNS = processCPU() - cpu
 	}
@@ -608,7 +469,6 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 		out.BlockedNS = append(out.BlockedNS, worker.BlockedNS...)
 		out.LateNS = append(out.LateNS, worker.LateNS...)
 		out.DialNS = append(out.DialNS, worker.DialNS...)
-		out.ArrivalNS = append(out.ArrivalNS, worker.ArrivalNS...)
 		out.FastLatencyNS = append(out.FastLatencyNS, worker.FastLatencyNS...)
 		out.WaitLatencyNS = append(out.WaitLatencyNS, worker.WaitLatencyNS...)
 		out.Errors = append(out.Errors, worker.Errors...)
@@ -625,13 +485,12 @@ func main() {
 	trace := flag.Bool("trace", false, "record diagnostic worker timelines")
 	stagger := flag.Duration("stagger", 0, "spread worker starts across this interval")
 	rate := flag.Int("rate", 0, "requests per second offered by all clients together; zero sends each request after the last response")
-	arrivals := flag.Bool("arrivals", false, "with a rate, report when the kernel received each response")
 	flag.Parse()
 	want, ok := lookup(*name)
 	if *port < 1 || *port > 65535 || *clients < 1 || *clients > 1024 ||
 		*perClient < 1 || *perClient > 4096 || *batch < 1 || *batch > 100 ||
 		*stagger < 0 || *stagger > time.Second || *rate < 0 || *rate > 1_000_000 ||
-		(*rate > 0 && (*trace || *stagger > 0)) || (*arrivals && *rate == 0) || !ok || flag.NArg() != 0 {
+		(*rate > 0 && (*trace || *stagger > 0)) || !ok || flag.NArg() != 0 {
 		log.Fatal("invalid loopback benchmark workload")
 	}
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
@@ -639,7 +498,7 @@ func main() {
 		// Collect garbage less often, because a collection delays the sends that are due.
 		debug.SetGCPercent(400)
 	}
-	out := measure(address, want, *clients, *perClient, *batch, *trace, *stagger, *rate, *arrivals)
+	out := measure(address, want, *clients, *perClient, *batch, *trace, *stagger, *rate)
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		log.Fatal(err)
 	}

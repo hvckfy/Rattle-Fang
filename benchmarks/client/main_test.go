@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -42,12 +41,12 @@ func TestMeasureConnectionPolicies(t *testing.T) {
 			}
 			server.Start()
 			defer server.Close()
-			plain := measure(server.Listener.Addr().String(), want, 2, 5, tc.batch, false, 0, 0, false)
+			plain := measure(server.Listener.Addr().String(), want, 2, 5, tc.batch, false, 0, 0)
 			if len(plain.LatencyNS) != 10 || len(plain.Workers) != 0 || len(plain.Errors) != 0 ||
 				plain.Connections != tc.connections || int(accepted.Load()) != tc.connections {
 				t.Fatalf("unexpected untraced result: %+v, accepted=%d", plain, accepted.Load())
 			}
-			got := measure(server.Listener.Addr().String(), want, 2, 5, tc.batch, true, time.Millisecond, 0, false)
+			got := measure(server.Listener.Addr().String(), want, 2, 5, tc.batch, true, time.Millisecond, 0)
 			if len(got.LatencyNS) != 10 || len(got.Errors) != 0 ||
 				got.Connections != tc.connections || int(accepted.Load()) != 2*tc.connections {
 				t.Fatalf("unexpected result: %+v, accepted=%d", got, accepted.Load())
@@ -105,7 +104,7 @@ func TestMeasureRejectsWrongBody(t *testing.T) {
 		io.WriteString(w, "Wrong, World!")
 	}))
 	defer server.Close()
-	got := measure(server.Listener.Addr().String(), want, 1, 2, 1, false, 0, 0, false)
+	got := measure(server.Listener.Addr().String(), want, 1, 2, 1, false, 0, 0)
 	if len(got.Workers) != 0 || len(got.LatencyNS) != 0 || len(got.Errors) != 1 || len(got.LateNS) != 0 {
 		t.Fatalf("unexpected result: %+v", got)
 	}
@@ -130,7 +129,7 @@ func TestMixedMeasureAlternatesAndSeparatesLatency(t *testing.T) {
 	if !ok {
 		t.Fatal("invalid mixed workload")
 	}
-	got := measure(server.Listener.Addr().String(), want, 2, 5, 4, false, 0, 0, false)
+	got := measure(server.Listener.Addr().String(), want, 2, 5, 4, false, 0, 0)
 	if len(got.Errors) != 0 || got.Connections != 4 || len(got.LatencyNS) != 10 ||
 		len(got.FastLatencyNS) != 5 || len(got.WaitLatencyNS) != 5 {
 		t.Fatalf("unexpected mixed result: %+v", got)
@@ -280,7 +279,7 @@ func TestHeartbeatFailureIsNotARequestError(t *testing.T) {
 	})
 	defer server.Close()
 	want, _ := lookup("plaintext")
-	got := measure(server.Listener.Addr().String(), want, 2, 4, 4, false, 0, 100, false)
+	got := measure(server.Listener.Addr().String(), want, 2, 4, 4, false, 0, 100)
 	if len(got.LatencyNS) != 8 || len(got.Errors) != 0 {
 		t.Fatalf("the requests do not all count as successes: %+v", got)
 	}
@@ -312,7 +311,7 @@ func TestHeartbeatMustCoverTheSchedule(t *testing.T) {
 	server := plaintextServer(func() {})
 	defer server.Close()
 	want, _ := lookup("plaintext")
-	got := measure(server.Listener.Addr().String(), want, 1, 4, 4, false, 0, 100, false)
+	got := measure(server.Listener.Addr().String(), want, 1, 4, 4, false, 0, 100)
 	if len(got.LatencyNS) != 4 || len(got.Errors) != 0 || got.HeartbeatExpirations != 0 ||
 		got.HeartbeatError == "" || !got.failed() {
 		t.Fatalf("the stalled heartbeat is hidden: %+v", got)
@@ -357,7 +356,7 @@ func TestRateCountsTheDelayBehindASlowResponse(t *testing.T) {
 	defer server.Close()
 	want, _ := lookup("plaintext")
 	// One worker sends a request each millisecond, so the first response delays the next requests.
-	got := measure(server.Listener.Addr().String(), want, 1, 8, 4, false, 0, 1000, false)
+	got := measure(server.Listener.Addr().String(), want, 1, 8, 4, false, 0, 1000)
 	if len(got.Errors) != 0 || got.Connections != 2 || len(got.LatencyNS) != 8 ||
 		len(got.BlockedNS) != 8 || len(got.LateNS) != 8 || len(got.DialNS) != 8 || got.CPUNS <= 0 {
 		t.Fatalf("unexpected result: %+v", got)
@@ -389,7 +388,7 @@ func TestRateConnectionPolicies(t *testing.T) {
 	defer server.Close()
 	want, _ := lookup("plaintext")
 	address := server.Listener.Addr().String()
-	fresh := measure(address, want, 2, 4, 1, false, 0, 1000, false)
+	fresh := measure(address, want, 2, 4, 1, false, 0, 1000)
 	if len(fresh.Errors) != 0 || fresh.Connections != 8 || len(fresh.DialNS) != 8 {
 		t.Fatalf("unexpected result: %+v", fresh)
 	}
@@ -399,7 +398,7 @@ func TestRateConnectionPolicies(t *testing.T) {
 		}
 	}
 	// The connections of the first worker take 4 and 2 requests, those of the second 2 and 4.
-	reused := measure(address, want, 2, 6, 4, false, 0, 1000, false)
+	reused := measure(address, want, 2, 6, 4, false, 0, 1000)
 	if len(reused.Errors) != 0 || reused.Connections != 4 || len(reused.LatencyNS) != 12 {
 		t.Fatalf("unexpected result: %+v", reused)
 	}
@@ -411,123 +410,9 @@ func TestRateReportsFailedConnects(t *testing.T) {
 	server.Close()
 	want, _ := lookup("plaintext")
 	for _, batch := range []int{1, 4} {
-		got := measure(address, want, 2, 3, batch, false, 0, 1000, false)
+		got := measure(address, want, 2, 3, batch, false, 0, 1000)
 		if len(got.Errors) != 2 || len(got.LatencyNS) != 0 || len(got.LateNS) != 0 || got.Connections != 0 {
 			t.Fatalf("unexpected result: %+v", got)
 		}
-	}
-}
-
-func TestArrivalLeavesOutTheWaitOfTheReader(t *testing.T) {
-	const pause = 200 * time.Millisecond
-	times, err := startReceiveTimes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer times.Close()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	delays := make(chan time.Duration, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		var data [1]byte
-		for delay := range delays {
-			if _, err := io.ReadFull(conn, data[:]); err != nil {
-				return
-			}
-			time.Sleep(delay)
-			conn.Write(data[:])
-		}
-	}()
-	defer close(delays)
-	opened, err := net.DialTimeout("tcp4", listener.Addr().String(), timeout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err := newStampedConn(opened)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	for _, tc := range []struct {
-		name           string
-		server, reader time.Duration
-	}{{"slow reader", 0, pause}, {"slow server", pause, 0}} {
-		delays <- tc.server
-		if _, err := conn.Write([]byte{1}); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(tc.reader)
-		var data [1]byte
-		if _, err := conn.Read(data[:]); err != nil {
-			t.Fatal(err)
-		}
-		if arrival := time.Duration(conn.received - conn.sentNS); arrival <= 0 || (arrival >= pause) != (tc.server == pause) {
-			t.Fatalf("%s: the response arrived after %v", tc.name, arrival)
-		}
-	}
-}
-
-func TestReceiveTimeNeedsItsExactMessage(t *testing.T) {
-	control := make([]byte, receiveTimeSize)
-	binary.NativeEndian.PutUint64(control, receiveTimeSize)
-	binary.NativeEndian.PutUint32(control[8:], syscall.SOL_SOCKET)
-	binary.NativeEndian.PutUint32(control[12:], syscall.SCM_TIMESTAMPNS)
-	binary.NativeEndian.PutUint64(control[16:], 3)
-	binary.NativeEndian.PutUint64(control[24:], 7)
-	if got, ok := receiveTime(control); !ok || got != 3_000_000_007 {
-		t.Fatalf("got %d, %t", got, ok)
-	}
-	for _, at := range []int{0, 8, 12} {
-		wrong := append([]byte(nil), control...)
-		wrong[at]++
-		if _, ok := receiveTime(wrong); ok {
-			t.Fatalf("a wrong byte %d is accepted", at)
-		}
-	}
-	if _, ok := receiveTime(control[:receiveTimeSize-8]); ok {
-		t.Fatal("a short message is accepted")
-	}
-	if _, ok := receiveTime(nil); ok {
-		t.Fatal("a missing message is accepted")
-	}
-}
-
-func TestRateReportsArrivals(t *testing.T) {
-	const pause = 50 * time.Millisecond
-	var requests atomic.Int32
-	server := plaintextServer(func() {
-		if requests.Add(1) == 1 {
-			time.Sleep(pause)
-		}
-	})
-	defer server.Close()
-	want, _ := lookup("plaintext")
-	got := measure(server.Listener.Addr().String(), want, 2, 6, 4, false, 0, 1000, true)
-	if got.failed() || len(got.LatencyNS) != 12 || len(got.ArrivalNS) != 12 {
-		t.Fatalf("unexpected result: %+v", got)
-	}
-	slow := 0
-	for i, arrival := range got.ArrivalNS {
-		if arrival <= 0 || arrival > got.LatencyNS[i]+time.Millisecond.Nanoseconds() {
-			t.Fatalf("request %d has latency %d and arrives after %d", i, got.LatencyNS[i], arrival)
-		}
-		if arrival >= pause.Nanoseconds() {
-			slow++
-		}
-	}
-	if slow == 0 {
-		t.Fatalf("the slow response is hidden: %v", got.ArrivalNS)
-	}
-	plain := measure(server.Listener.Addr().String(), want, 2, 6, 4, false, 0, 1000, false)
-	if plain.failed() || len(plain.ArrivalNS) != 0 || plain.ClockDriftNS != 0 {
-		t.Fatalf("receive times without a request for them: %+v", plain)
 	}
 }
