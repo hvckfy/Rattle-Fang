@@ -8,7 +8,13 @@ These docs follow `master`. For `v0.2.0`, download the source archive and SHA-25
 
 ## Quick start
 
-To depend on published `v0.1.0`, use `bazel_dep(name = "fang", version = "0.1.0")` with the [community registry configuration](docs/GETTING_STARTED.md#installation). The entry points to the immutable source archive; the pinned Rattle module and prebuilt compiler still require the [documented toolchain override](docs/STATUS.md#rattle-baseline). For current development, use a Fang checkout through Bazel's `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). That checkout-based build, not a registry-resolved build, is the verified CI path.
+Choose one [installation channel](docs/GETTING_STARTED.md#installation):
+
+- **Source archive `v0.2.0`**, the latest release: extract the archive and use Bazel's `local_path_override`.
+- **Community registry `0.1.0`**, an older version: use `bazel_dep(name = "fang", version = "0.1.0")` with the unofficial registry.
+- **Checkout of `master`**, unreleased development: use `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). Fang CI verifies this arrangement, not a registry-resolved build.
+
+Every channel needs the pinned Rattle module and prebuilt compiler from the [toolchain override](docs/STATUS.md#rattle-baseline).
 
 The [App example](tests/consumer/app_example.rt) registers `GET /healthz` and serves it on `127.0.0.1:8080`:
 
@@ -29,7 +35,29 @@ fn main() -> io::Result<()> {
 
 ## Performance
 
-[Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. [WebSocket diagnostics](benchmarks/websocket/README.md) are separate. Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
+When the server is the limit, Fang serves 10% to 34% more keep-alive requests per second than Axum 0.8.9 and uses 11% to 23% less server CPU per request. Axum serves more when server and load generator have [two CPUs each](docs/benchmarks.md#where-axum-leads-two-cpus-each), and when [more handlers block](docs/benchmarks.md#handlers-that-wait-1-ms) than Fang has workers. More workers or a deferred reply remove the second difference. The [full comparison](docs/benchmarks.md#comparison-with-axum-on-a-separate-machine) has every cell, the probable reasons and the limits.
+
+| CPUs | Load | Clients | Fang / Axum req/s | Req/s change | Server CPU per request | Fang / Axum P99 ms | Fang / Axum peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 server + 6 client | Keep-alive | 16 | 110,831 / 81,222 | +34% (+21 to +47) | -23% | 0.42 / 0.54 | 3.9 / 3.8 |
+| 2 server + 6 client | Keep-alive | 64 | 110,277 / 97,692 | +12% (+5 to +20) | -11% | 2.50 / 2.25 | 3.9 / 4.8 |
+| 2 server + 6 client | Keep-alive | 256 | 106,166 / 96,444 | +10% (+4 to +17) | -14% | 9.60 / 6.42 | 3.9 / 8.1 |
+| 2 server + 6 client | Keep-alive | 1,024 | 94,815 / 84,676 | +10% (-2 to +25) | -14% | 32.32 / 51.50 | 3.9 / 20.3 |
+| 4 shared | Keep-alive | 64 | 86,850 / 76,385 | +14% (+12 to +17) | -18% | 3.75 / 3.23 | 3.9 / 6.2 |
+| 2 server + 6 client | New TCP | 64 | 31,722 / 32,418 | -1% (-6 to +5) | -8% | 9.91 / 8.48 | 3.9 / 4.5 |
+| 2 server + 2 client | Keep-alive | 16 | 58,079 / 63,241 | -12% (-23 to -0.1) | -17% | 1.02 / 0.99 | 3.9 / 3.8 |
+| 4 server + 4 client | Keep-alive, handler waits 1 ms | 256 | 45,667 / 62,376 | -27% (-34 to -19) | +54% | 19.63 / 17.51 | 3.9 / 9.2 |
+
+This is `GET /plaintext` over loopback on one separate virtual machine with 8 vCPUs, not a hosted run. Fang is a revision of `master` newer than `v0.2.0`, with 64 workers. Values are medians of four repetitions, and changes are paired means with 95% intervals in parentheses. An interval that includes zero shows no clear difference.
+
+[Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. Separate diagnostics cover [WebSockets](benchmarks/websocket/README.md) and [sync operations](benchmarks/sync/README.md). Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
+
+## Built with Fang
+
+- [RattleForge](docs/BUILT_WITH_FANG.md#rattleforge) — a Git forge compared with Forgejo on a mixed application workload.
+- [Fang-Atuin](docs/BUILT_WITH_FANG.md#fang-atuin) — selected encrypted record-synchronization workloads compared with the original Atuin.
+
+See [application comparisons](docs/BUILT_WITH_FANG.md) for exact revisions, measurements and limitations. These comparisons do not establish production readiness.
 
 ## Current capabilities on master
 
@@ -39,10 +67,12 @@ The hosted Linux build checks Rattle contracts and proofs. The [evidence matrix]
 
 - HTTP/1.0 and HTTP/1.1 bounded framing; fixed-length and bounded chunked requests, configurable body limits and shared allocation budget, opt-in persistence and in-order pipelining.
 - Owned `App`, exact and compiled method/path routing, raw path captures, nested groups, route modules (`Routes`) mounted below a prefix with `App::mount` or nested with `Routes::mount`, synchronous scoped middleware, request-local typed values, configurable application errors and response policies.
+- [`JsonBuffer`](docs/DESIGN.md#write-nested-json-in-one-buffer) writes nested objects and arrays directly into one vector. [`CompletionSender::set_body_owned`](docs/ASYNC_HANDLERS.md#owned-result-completion) accepts a finished vector within the route cap.
 - Headers, query parameters, cookies, URL-encoded and multipart input, typed text/integer/Boolean input, bounded JSON text, nested JSON objects and arrays, JSON writers (64 KiB by default, explicit codec ceilings up to 64 MiB and matching buffered HTTP/1 helpers), response metadata, in-memory attachments and HTML text escaping. `Status` names common REST statuses, including 205 and 304 with their empty-body framing, and `Status::from_code` accepts other registered 4xx/5xx codes that Fang does not reserve; `Response::redirect_with` chooses 301, 302, 303, 307 or 308 for a validated local `Location`, and `Response::html`/`Response::binary` send owned bytes with an explicit content type. The proposed [conditional GET/HEAD query](docs/DESIGN.md#conditional-response-selection) is an explicit application opt-in to compare the selected representation's entity tag; it chooses no response status or metadata automatically.
 
 ### Concurrency and cancellation
 
+- For fixed HTTP/1 workers on Linux, [wakeable shutdown](docs/DESIGN.md#wakeable-shutdown) lets a quiet listener wait for activity or cancellation. Use `Server::run_concurrent_with_shutdown` with a shared `Shutdown`. Flag-based calls retain periodic polling.
 - Configurable serial or bounded concurrent serving, cooperative stop, fixed or [adaptive workers](docs/DESIGN.md#adaptive-worker-pool), parked idle connections, route-specific body reading, chunked response streams and server-sent events.
 - Cooperative cancellation for synchronous handlers: `Request::interruption()` reports a concurrent server stop, the opt-in `ServerConfig::handler_timeout` deadline (also returned by `Request::deadline()`), or a reset client, without reading from the socket. Fang never preempts a handler; streams, WebSocket callbacks and deferred continuations get no report, and HTTP/2 handlers use `Request::http2_context()` instead.
 - Opt-in [owned HTTP continuations](docs/ASYNC_HANDLERS.md) park a response on a one-shot timer or owned readable TCP stream without retaining a worker in the fixed concurrent server. Serial/adaptive serving and HTTPS do not support deferred drafts; this is not a general Future executor or asynchronous DB driver.
@@ -70,19 +100,21 @@ The independent experimental modules below are available from the default-branch
 | Module | Scope |
 | --- | --- |
 | [Redis / Valkey](packages/fang-redis/README.md) and [TLS](packages/fang-redis/tls/README.md) | Bounded RESP2 commands, authentication, pipeline, connection pool; optional authenticated TLS. |
-| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Typed binary parameters/results, scoped session/lease operations, optional counted DML acknowledgement and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256. |
+| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Binary UUID, owned or borrowed rows, counted DML, transaction-scoped insert batches, audited typed writes, exchange timing, TLS buffering and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256. |
 | [MySQL / MariaDB](packages/fang-mysql/README.md) | Bounded server-prepared binary values/NULLs, transactions and pool; verified TLS required, caching_sha2_password only (MariaDB compatibility plugin opt-in). |
-| [SQLite](packages/fang-sqlite/README.md) | Bounded synchronous typed parameter binding and transactions over a pinned optional SQLite C engine; conditional FFI, no core dependency. |
+| [SQLite row model generator](packages/fang-sqlite/tools/row-codegen/README.md) | Offline model and positional decoder generation from a versioned result-column snapshot; no queries or live schema access. |
+| [SQLite](packages/fang-sqlite/README.md) | Bounded synchronous parameter binding, transactions and [typed result-row decoding](packages/fang-sqlite/README.md#decode-a-typed-result-row) over a pinned optional SQLite C engine; conditional FFI, no core dependency. |
 
 ### Services and messaging
 
 | Module | Scope |
 | --- | --- |
 | [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, bounded concurrency and idempotent retry admission. The application owns the transport, cancellation and backoff. |
+| [Application job queue](packages/fang-workers/README.md) | Optional owned FIFO admission by count and declared cost; returns refused jobs and supports closing/draining. A separate local running-budget candidate retains charges until caller-owned permits are released; no worker execution. |
 | [Static endpoint selection](packages/fang-discovery/README.md) | Optional bounded trusted numerical configuration and explicit-health round robin candidate; no resolver, transport, SSRF policy or default runtime integration. Hosted verification required. |
 | [NATS / JetStream](packages/fang-nats/README.md) and [TLS-first](packages/fang-nats/tls/README.md) | Synchronous publish/subscribe, request/reply, bounded subscriptions, durable pull ACK/NAK and redelivery; optional authenticated TLS-first, not exactly-once. |
 | [RabbitMQ](packages/fang-rabbitmq/README.md) and [TLS](packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, publisher confirms and mandatory returns, manual ACK/NACK, prefetch=1; verified TLS is a separate module. No exactly-once claim. |
-| [Outbound HTTP client](packages/fang-http-client/README.md) | Independent experimental native HTTP/1.1 request/response streaming, bounded per-origin pool and synchronous deadlines; HTTPS and HTTP/2 outbound stages remain planned. |
+| [Outbound HTTP client](packages/fang-http-client/README.md) | Independent experimental native HTTP/1.1 request/response streaming, bounded per-origin pool, synchronous deadlines and an opt-in pure bounded query-pair encoder; HTTPS and HTTP/2 outbound stages remain planned. |
 | [OpenSSL adapter](packages/fang-tls-openssl/README.md) and [HTTPS serving](packages/fang-https-openssl/README.md) | Optional foreign transport and cryptographic contracts; external OpenSSL code and trust configuration remain assumptions, not proved cryptography. |
 
 ### Identity and security
@@ -94,16 +126,18 @@ The independent experimental modules below are available from the default-branch
 | [Opaque token primitives](packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and separate keyed CLI/API-token digests; no store, historical migration, session policy or authorization. |
 | [Session lifecycle policy](packages/fang-session/README.md) | Optional pure explicit cap, expiry, revocation/credential-epoch and nonwrapping issuance planning candidate; exact hosted verification required. No store, token, identity or authorization. |
 | [Password profile](packages/fang-password/README.md) | Optional fixed Argon2id PHC profile with bounded synchronous gate and dedicated CPU-worker owner; optional prepared credential admission; consuming coordinator wait candidate requires fresh hosted verification; no login/session or HTTP completion integration. |
-| [Shared OpenSSL backend](packages/fang-openssl-backend/README.md) | Optional native provider used only by the secure packages: source-pinned private 3.5.10 by default, explicit system compatibility; one build selection per supported process. Ordinary TLS stays classical. |
+| [Shared OpenSSL backend](packages/fang-openssl-backend/README.md) | Optional native provider used by opt-in secure and integrity packages: source-pinned private 3.5.10 by default, explicit system compatibility; one build selection per supported process. Ordinary TLS stays classical. |
 
 ### Codecs and RPC
 
 | Module | Scope |
 | --- | --- |
 | [Protocol Buffers](packages/fang-protobuf/README.md) | Bounded native scalar, nested and repeated wire codec; independently verified, no HTTP/2 or gRPC serving. |
+| [Distributed tracing primitives](packages/fang-otel/README.md) | Staged optional codec for explicit W3C propagation, bounded trace queue and OTLP protobuf encoding; no automatic instrumentation or collector transport; fresh exact hosted verification required. |
 | [UUID values](packages/fang-uuid/README.md) | Optional native fixed-octet value and exact ASCII codec with explicit legacy spellings; checked UUIDv7 layout and timestamp extraction for supplied fields are separately [verified](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361). No clock or entropy dependency in this value module. |
 | [Random UUIDv7 adapter](packages/fang-uuid-random/README.md) | Separate optional generator using one existing provider fill and a caller-supplied timestamp; no default Fang dependency, fallback or monotonicity guarantee. Dedicated proof/dual-provider consumer and real-failure CI checks remain pending. |
 | [Fang protoc](tools/fang-protoc/README.md) | Optional native developer tool generating bounded proto3 codecs and RPC metadata; no generator or gRPC transport in runtime. |
+| [OpenAPI generator](tools/fang-openapi-codegen/README.md) | Optional native developer tool for bounded OpenAPI 3.2.0 model types and opt-in request/response declarations for up to eight literal GET or POST operations in single-method or mixed profiles. Closed-model JSON codec generation supports scalar fields, acyclic local model references and bounded one-dimensional arrays of either using Fang JSON APIs; an opt-in combined mode emits both operation declarations and model codecs. The separate buffered server adapter modes convert existing Fang requests into typed declarations and typed success models into ordinary 200 JSON responses; an opt-in extension reads bounded required or optional scalar query parameters on fixed GET paths, and a separate server-only profile converts required typed whole-segment path captures already bound by Fang. Opt-in outbound adapter modes prepare fixed HTTP client request drafts (including a bounded scalar GET query profile and a separate fixed-template GET/POST path-value profile) and decode already supplied, fully consumed fixed-length 200 JSON responses. The shared buffered-operation family combines bounded GET path and query scalar fields and the existing POST path/body contract in one schema with explicit server or client output. No generated route registration, network execution or runtime generator dependency. |
 | [gRPC wire helpers](packages/fang-grpc/README.md) | Independent bounded unary framing, status, timeout and metadata helpers; no listener dependency. |
 | [Unary gRPC server pilot](packages/fang-grpc/server/README.md) | Separate experimental cleartext HTTP/2 unary router, bounded messages, metadata, status trailers and cooperative callback deadlines. [Independent raw-wire, curl and pinned official grpcio client checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/51304117850/job/158486354472) passed for the unary subset; streaming, TLS and hard wire deadlines are not claimed. |
 
@@ -114,6 +148,8 @@ The independent experimental modules below are available from the default-branch
 | [Profiler](tools/fang-prof/README.md) | Independent Linux process measurements, application-stage counters and an isolated bounded HTTP/1 timeline. |
 | [SQL query builder](packages/fang-sql/README.md) | Bounded parameterized CRUD, optional PostgreSQL session adapter; no dependency in Fang core. |
 | [PostgreSQL migration tool](tools/fang-migrate/README.md) | Explicit snapshot plan or locked, transactional apply of bounded additive DDL. No application startup migration or arbitrary SQL. |
+| [SHA-384 integrity adapter](packages/fang-sha384/README.md) | Optional bounded unkeyed digest for reviewed migration source bytes; existing OpenSSL provider, no core or default SQLite dependency. Both selected provider modes completed the [hosted build/tests](https://github.com/hvckfy/Rattle-Fang/actions/runs/52510027528). |
+| [Fixed Atuin SQLite migrations](packages/fang-sqlx-sqlite/README.md) | Explicit existing-ledger apply for the immutable nine-file stock Atuin SQLite profile; actual hosted stock/native acceptance pending. |
 | [SQLx PostgreSQL migration profile](packages/fang-sqlx-profile/README.md) | Bounded SQLx advisory lock ID, digest/manifest/span admission and exact clean ledger-prefix metadata checks; caller-supplied digest provider, no database execution or startup apply. |
 | [SQLx PostgreSQL backend preflight](packages/fang-sqlx-postgres/README.md) | Explicitly owned read-only PostgreSQL session, native digest and strict existing-ledger checks under nonblocking held SQLx lock; no SQL execution or initialization. |
 | [Explicit SQLx PostgreSQL apply](packages/fang-sqlx-postgres/README.md#explicit-trusted-transactional-apply) | Separate caller-reviewed immutable DDL, required historical-schema admission, one transaction per file and strict command acknowledgement with no automatic migration or replay. |

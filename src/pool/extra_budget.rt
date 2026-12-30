@@ -4,6 +4,7 @@
 // and privately staged completion owner. No ordinary request takes this lock.
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use crate::CompletionConfig;
 mod extra_policy;
 
 pub(super) const MAX_EXTRA: usize = extra_policy::MAX_EXTRA;
@@ -110,6 +111,15 @@ struct CompletionLimits {
     count: usize,
     bytes: usize,
     body: usize,
+}
+
+impl CompletionConfig {
+    /// Whether an idle listener can admit a completion with this body ceiling.
+    /// These are the charge and the byte limit of `reserve_completion`.
+    pub(crate) fn can_admit(&self, body_cap: usize, response_body_limit: usize) -> bool {
+        extra_policy::completion_charge(body_cap, response_body_limit)
+            .and_then(|amount| extra_policy::reserve_bytes(0, amount, self.initialized_bytes)).is_some()
+    }
 }
 
 impl ExtraBudget {

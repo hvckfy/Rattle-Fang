@@ -35,6 +35,8 @@ printf '%s\n' 'subjectAltName=DNS:localhost' 'extendedKeyUsage=serverAuth' \
   'keyUsage=critical,digitalSignature,keyEncipherment' > "$dir/extensions"
 openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
   -CAcreateserial -days 1 -sha256 -extfile "$dir/extensions" -out "$dir/certs/server.crt" >/dev/null 2>&1
+timeout 90 python3 -I packages/fang-mysql/tests/peer.py "$dir/certs/server.crt" "$dir/certs/server.key" \
+  packages/fang-mysql/bazel-bin/peer_test "$dir/ca.pem"
 install -m 644 "$dir/ca.pem" "$dir/certs/ca.pem"
 chmod 644 "$dir/certs/server.crt"
 docker pull --platform linux/amd64 "$IMAGE"
