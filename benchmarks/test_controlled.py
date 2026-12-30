@@ -5,6 +5,7 @@ import io
 import json
 import math
 import random
+import resource
 import tempfile
 import unittest
 from collections import Counter
@@ -700,9 +701,14 @@ class CombineTests(unittest.TestCase):
                 seen[name] = (clients, per_client, batch)
                 return dict(status="passed"), run.observed(1.0)
 
+            # The server is synthetic. Never ask the kernel about a mock PID.
+            limits = (run.HIGH_CONCURRENCY_NOFILE, run.HIGH_CONCURRENCY_NOFILE)
             with tempfile.TemporaryDirectory() as directory, patch.object(run, "request_phase", request), \
                     patch.object(run, "await_port", return_value=1), patch.object(run, "peak_rss", return_value=run.observed(1)), \
+                    patch.object(resource, "getrlimit", return_value=limits) as driver_limit, \
+                    patch.object(resource, "prlimit", return_value=limits) as server_limit, \
                     patch.object(run.subprocess, "Popen") as server:
+                server.return_value.pid = 42
                 server.return_value.wait.return_value = 0
                 binary = Path(directory) / "binary"
                 binary.touch()
@@ -710,6 +716,12 @@ class CombineTests(unittest.TestCase):
                                  controlled.options_of(False))
             self.assertEqual((row["status"], row["reason"]), ("passed", None))
             self.assertEqual(seen, controlled.phases(clients))
+            if clients == 1024:
+                driver_limit.assert_called_once_with(resource.RLIMIT_NOFILE)
+                server_limit.assert_called_once_with(42, resource.RLIMIT_NOFILE)
+            else:
+                driver_limit.assert_not_called()
+                server_limit.assert_not_called()
 
     def test_another_balanced_order_is_not_the_schedule(self):
         def exchange_copies(report):

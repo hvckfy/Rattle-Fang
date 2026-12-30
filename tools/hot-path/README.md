@@ -15,9 +15,9 @@ There are two versions of the measurement, and their values must not be compared
 
 | Metric | Meaning |
 | --- | --- |
-| `code_lines` | Distinct 64-byte lines of machine code that a request runs. More lines need more of the instruction cache. |
+| `code_lines` | Distinct 64-byte lines of machine code that a request runs. This approximates instruction cache demand. It cannot measure cache residency or misses. |
 | `instructions` | Instructions that a request runs in the server process. |
-| `stack_bytes` | Sum of the stack frames on the deepest call path. The touched part of a worker stack stays in resident memory. |
+| `stack_bytes` | Sum of the stack frames on the deepest call path. The frame estimate is a proxy for stack demand. It cannot measure resident pages or RSS. |
 
 The workloads are the `/plaintext` and `/json` routes of the [benchmark server](../../benchmarks/fang_server.rt), built with proofs and the release optimization. The server runs under Callgrind, a tool of Valgrind that emulates the processor and counts each instruction. Each value is the difference between 2,500 and 500 requests, divided by 2,000, so startup and shutdown do not count. The report uses the median of three repetitions. In the first runs, instructions differed by up to 10 between repetitions, code lines by up to 6, and the stack not at all.
 
@@ -31,14 +31,17 @@ Version 2 corrects the definitions that [#579](https://github.com/hvckfy/Rattle-
 
 - **Growth.** Every value starts from the signed difference between the two profiles, for every function, address and call in either of them. A count that falls is negative.
 - **Ordinary functions.** A call is frequent if it grows by at least 0.5 for each request. A function is ordinary if it is on either side of a frequent call, or if the signed growth of the calls from all other functions adds up to that rate. Two callers with 0.3 calls per request each are enough.
-- **Instructions.** The report gives the signed sum for the ordinary functions and, separately, for all other observed functions. Together they are all counted instructions.
+- **Instructions.** The report gives the signed sum for the ordinary functions and, separately, for all other observed functions. Within one repetition the exact sums cover every counted instruction. The independently selected medians may come from different repetitions, so adding them need not give the median of the total.
 - **Code lines.** Distinct 64-byte lines of ordinary functions with an instruction that runs for at least every second request. This does not count executed bytes or cache misses.
 - **Stack estimate.** It follows the frequent calls. If no other function calls an ordinary function frequently, it also follows every call to it that grows and comes from an ordinary function. Without such a call, the function starts its own path. Functions that can call each other form one group, which counts each frame once. The sum of a group is a conservative estimate and not a simple path. It does not bound recursion that enters a function again.
 - **Finite work.** The estimate walks the graph once for each function. It refuses a graph with more than 2,000 functions or 20,000 calls.
-- **Code bytes.** The size of a function up to the end of its last listed instruction. This includes padding or data before the next function. Version 1 stops at the start of that instruction.
-- **Repetitions.** Each metric takes its value and its details from the repetition with its median. The first one wins a tie.
+- **Code bytes.** The extent runs from the symbol address through the last listed instruction byte. Listed padding and data count. An unlisted gap after the last instruction and before the next symbol contributes nothing. Version 1 stops at the last instruction’s start. This explanatory size is independent of the count of distinct executed lines.
+- **Missing evidence.** The diagnostic requests full instruction bytes, including zeroes. It refuses truncated rows, ambiguous symbol names and gaps inside a listing. With no listing for an ordinary function, its size, frame and call sites are unavailable. A dynamic stack reservation also leaves its frame unknown. An unavailable frame in any repetition makes the workload’s stack median unavailable. The report displays these values as n/a, so a measured zero remains distinct.
+- **Repetitions.** Each metric takes its value and details from its own median repetition. Both instruction counts use the exact signed numerators over the same 2,000 additional requests. Selection precedes rounding for display. The first repetition wins an exact tie.
 
 `diagnostic.json` keeps the details of every repetition and, in `chosen`, the repetition for each metric. Before a report, the tool computes the metrics, the stack path and `chosen` again from these details and refuses a record that differs. An earlier record that is missing or refused is reported as not comparable.
+
+The fixed input inventory stores 14 SHA-256 digests covering the server ELF, the complete disassembly and all twelve named Callgrind profiles. The report identifies the canonical record by its SHA-256, excluding the digest field itself. Before publishing, the workflow measures the same local inputs again and checks the full record. It uploads only the JSON and Markdown summaries. A downloaded record allows consistency checks but cannot reproduce raw measurements or establish the origin of its own digests. The version 2 fixture tests are mandatory. The report is optional and its values never decide the version 1 budget.
 
 ### Before version 2 can become the gate
 
@@ -49,6 +52,7 @@ Version 2 has no reviewed limits. A successful run, or values that fit the versi
 
 ## Limits
 
+- Each emulated server has 60 seconds to announce its loopback port on stdout. The first line must contain `READY` and an ASCII decimal port from 1 to 65535, separated by spaces or tabs. The 128-byte limit includes LF or CRLF. Partial writes do not extend the deadline. Early exit, EOF, invalid output or timeout stops the measurement before any requests. Failure diagnostics include at most the last 4,096 bytes of the Callgrind log.
 - A result inside the budget does not prove equal speed, and a larger one does not prove a slower server. The [controlled comparison](../../docs/benchmarks.md#controlled-comparison) decides about CPU per request, throughput and P99.
 - The emulation does not show the kernel, waiting, lock contention, heap memory or the caches of a real processor.
 - Request bodies, HTTP/2, TLS, WebSocket, deferred and streamed responses, and the code of an application are not measured.

@@ -6,6 +6,8 @@ The [independent catalogue consumer](../tests/openapi/fixture.rt) compares this 
 
 There is no new runtime API, route enumeration, request-path generator, change to default request-log behavior, generated package or documentation endpoint. Neither description is served by Fang.
 
+The independent [OpenAPI generator](../tools/fang-openapi-codegen/README.md) parses a separate [#383](https://github.com/hvckfy/Rattle-Fang/issues/383) subset: empty `paths` for plain model generation or the separate closed-model JSON codec profile, or one to eight literal GET or POST operations in separate or mixed opt-in declaration profiles, with additional opt-in modes combining the mixed declarations and model codecs, converting existing fully buffered Fang requests and typed success models to ordinary responses (including an opt-in bounded scalar query profile on literal GETs and a separate server-only typed whole-segment path-capture profile on GET/POST using existing router bindings), and preparing outbound request drafts (including bounded scalar GET query fields and a separate fixed-template GET/POST typed path-value profile) and decoding caller-supplied completed fixed-length 200 JSON responses. It does not derive a description from the router, generate route registration or network execution, or replace this evaluation.
+
 ## What registration can tell us
 
 | Information | What the application still supplies |

@@ -1,0 +1,65 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Mixed unit contracts", "version": "1"},
+  "paths": {
+    "/unit/history": {
+      "get": {
+        "operationId": "history",
+        "responses": {"200": {
+          "description": "Most recent update",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/UpdateResult"}
+          }}
+        }}
+      }
+    },
+    "/unit": {
+      "post": {
+        "operationId": "update",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Change"}
+          }}
+        },
+        "responses": {"200": {
+          "description": "Update applied",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/UpdateResult"}
+          }}
+        }}
+      },
+      "get": {
+        "operationId": "read",
+        "responses": {"200": {
+          "description": "Current snapshot",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Snapshot"}
+          }}
+        }}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "UpdateResult": {
+        "type": "object",
+        "properties": {"accepted": {"type": "boolean"}},
+        "required": ["accepted"],
+        "additionalProperties": false
+      },
+      "Snapshot": {
+        "type": "object",
+        "properties": {"revision": {"type": "integer", "format": "int64"}},
+        "required": ["revision"],
+        "additionalProperties": false
+      },
+      "Change": {
+        "type": "object",
+        "properties": {"label": {"type": "string"}},
+        "required": ["label"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

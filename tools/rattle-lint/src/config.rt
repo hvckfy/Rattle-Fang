@@ -9,6 +9,7 @@ const MAX_REASON:usize=256;
 pub struct Exemption{
     pub path:String,pub rule:String,pub symbol:String,pub reason:String,
 }
+// Entries stay sorted by path, rule and symbol; that key is unique.
 pub struct Config{entries:Vec<Exemption>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ConfigError{pub line:usize}
@@ -42,16 +43,20 @@ impl Config{
                 }
                 if rule=="RL000"||rule=="RL004"{if symbol!="-"{return Err(ConfigError{line});}}
                 else if !(rule=="RL001"||rule=="RL002"||rule=="RL003")||!identifier(symbol){return Err(ConfigError{line});}
-                if config.suppressed(path,rule,symbol).is_some(){return Err(ConfigError{line});}
-                config.entries.push(Exemption{path:String::from(path),rule:String::from(rule),symbol:String::from(symbol),reason:String::from(reason)});
+                let Err(at)=config.position(path,rule,symbol) else{return Err(ConfigError{line});};
+                config.entries.insert(at,Exemption{path:String::from(path),rule:String::from(rule),symbol:String::from(symbol),reason:String::from(reason)});
             }
             start=i+1;line+=1;
         }
         Ok(config)
     }
     pub fn suppressed(&self,path:&str,rule:&str,symbol:&str)->Option<&str>{
-        for e in &self.entries{if e.path==path&&e.rule==rule&&e.symbol==symbol{return Some(e.reason.as_str());}}
-        None
+        match self.position(path,rule,symbol){Ok(at)=>Some(self.entries[at].reason.as_str()),Err(_)=>None}
+    }
+    // The index of the entry with this key, or else where to insert it.
+    fn position(&self,path:&str,rule:&str,symbol:&str)->Result<usize,usize>{
+        self.entries.binary_search_by(|e|e.path.as_str().cmp(path)
+            .then_with(||e.rule.as_str().cmp(rule)).then_with(||e.symbol.as_str().cmp(symbol)))
     }
     pub fn excluded(&self,path:&str)->Option<&str>{self.suppressed(path,"RL000","-")}
 }

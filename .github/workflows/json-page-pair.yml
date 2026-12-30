@@ -1,0 +1,173 @@
+name: Fang JSON page pair
+
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/json-page-pair/**'
+      - '.github/workflows/json-page-pair.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: json-page-pair-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BASE: e0f09ea4fcf8defeb381da7b41ab57ed1f1b7fa6
+      BASE_TREE: af89c2e268634b5f8961b05ed5a4ba42343f1e26
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      CANDIDATE: ${{ github.event.pull_request.head.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record exact inputs and fixed candidate delta
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          test "$EVENT_BASE" = "$BASE"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse "$BASE^{tree}")" = "$BASE_TREE"
+          test "$(git rev-parse HEAD:src/json.rt)" = "17e657c32993dccf383562d6f4295b6ea7ba2a95"
+          expected="$(printf '%s\n' $'A\t.github/workflows/json-page-pair.yml' \
+            $'A\tbenchmarks/json-page-pair/README.md' $'A\tbenchmarks/json-page-pair/run.py' \
+            $'M\tsrc/json.rt' | LC_ALL=C sort)"
+          test "$(git diff --name-status --no-renames "$BASE" HEAD | LC_ALL=C sort)" = "$expected"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          OUT="$RUNNER_TEMP/json-page-pair-results"
+          mkdir "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          {
+            echo "Base $BASE"
+            echo "Base tree $BASE_TREE"
+            echo "Candidate $CANDIDATE"
+            echo "Candidate tree $(git rev-parse HEAD^{tree})"
+            echo "Workflow $GITHUB_WORKFLOW_REF $GITHUB_WORKFLOW_SHA"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            uname -a
+            lscpu
+            python3 --version
+            sha256sum .github/workflows/json-page-pair.yml \
+              benchmarks/json-page-pair/{run.py,README.md} \
+              benchmarks/json-page/{.bazelversion,MODULE.bazel,BUILD.bazel,main.rt,run.py,test_run.py,README.md} \
+              benchmarks/sync/measure.py src/json_record.rt src/json.rt
+          } > "$OUT/inputs.txt"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '0'
+          cache-proofs: 'false'
+      - name: Verify pinned toolchain and ordinary synthetic fixture
+        timeout-minutes: 10
+        working-directory: benchmarks/json-page
+        run: |
+          set -euo pipefail
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(git -C "$RATTLE_WORKSPACE" rev-parse HEAD)" = "$RATTLE_COMMIT"
+          test "$(bazel --version)" = "bazel 9.3.1"
+          {
+            echo "Rattle $RATTLE_COMMIT"
+            compiler="$(command -v rattle)"
+            compiler_sha="$(sha256sum "$compiler" | cut -d ' ' -f1)"
+            test "$compiler_sha" = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+            echo "Compiler SHA-256 $compiler_sha"
+            bazel --version
+          } >> "$OUT/inputs.txt"
+          python3 -I -B test_run.py
+      - name: Build exact proof-enabled reference page target
+        timeout-minutes: 100
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/json-page-pair-base" "$BASE"
+          cd "$RUNNER_TEMP/json-page-pair-base/benchmarks/json-page"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          test "$(git rev-parse HEAD^{tree})" = "$BASE_TREE"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:json_page_profile
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Build exact proof-enabled candidate page target
+        timeout-minutes: 100
+        working-directory: benchmarks/json-page
+        run: |
+          set -euo pipefail
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:json_page_profile
+          test -z "$(git status --porcelain --untracked-files=no)"
+          base_sha="$(sha256sum "$RUNNER_TEMP/json-page-pair-base/benchmarks/json-page/bazel-bin/json_page_profile" | cut -d ' ' -f1)"
+          candidate_sha="$(sha256sum bazel-bin/json_page_profile | cut -d ' ' -f1)"
+          printf '%s  base\n%s  candidate\n' "$base_sha" "$candidate_sha" > "$OUT/binaries.sha256"
+      - name: Measure fixed paired page schedule
+        timeout-minutes: 36
+        run: |
+          set -euo pipefail
+          result=0
+          python3 -I -B benchmarks/json-page-pair/run.py > "$OUT/samples.jsonl" || result=$?
+          printf '%s\n' "$result" > "$OUT/measurement-exit.txt"
+          (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
+          test "$result" -eq 0
+      - name: Verify completion and numeric artifact identity
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          base_sha="$(sha256sum "$RUNNER_TEMP/json-page-pair-base/benchmarks/json-page/bazel-bin/json_page_profile" | cut -d ' ' -f1)"
+          candidate_sha="$(sha256sum benchmarks/json-page/bazel-bin/json_page_profile | cut -d ' ' -f1)"
+          test "$(cat "$OUT/binaries.sha256")" = "$(printf '%s  base\n%s  candidate\n' "$base_sha" "$candidate_sha")"
+          (cd "$OUT" && sha256sum -c samples.sha256)
+          python3 -I -B - "$OUT" "$BASE" "$BASE_TREE" "$CANDIDATE" "$(git rev-parse HEAD^{tree})" <<'PY'
+          import collections
+          import json
+          from pathlib import Path
+          import sys
+
+          out = Path(sys.argv[1])
+          base, base_tree, candidate, candidate_tree = sys.argv[2:]
+          binary = {}
+          for line in (out / "binaries.sha256").read_text().splitlines():
+              digest, name = line.split()
+              if name in binary or len(digest) != 64:
+                  raise ValueError("invalid binary checksum list")
+              binary[name] = digest
+          if set(binary) != {"base", "candidate"}:
+              raise ValueError("incomplete binary checksums")
+          if (out / "measurement-exit.txt").read_bytes() != b"0\n":
+              raise ValueError("measurement did not complete successfully")
+          rows = [json.loads(line) for line in (out / "samples.jsonl").read_text().splitlines()]
+          expected = {"manifest": 1, "oracle": 20, "sample": 180, "complete": 1}
+          if collections.Counter(row["type"] for row in rows) != expected:
+              raise ValueError("incomplete numeric observations")
+          manifest = rows[0]
+          if (manifest["type"] != "manifest" or
+              manifest["base"] != {"commit": base, "tree": base_tree} or
+              manifest["candidate"] != {"commit": candidate, "tree": candidate_tree} or
+              manifest["binaries_sha256"] != binary or
+              rows[-1] != {"type": "complete", "samples": 180, "binaries_sha256": binary}):
+              raise ValueError("observation identity differs")
+          latencies = sum(len(row["metrics"]["latencies_ns"]) for row in rows if row["type"] == "sample")
+          if latencies != 92160:
+              raise ValueError("incomplete raw latencies")
+          PY
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test -z "$(git -C "$RUNNER_TEMP/json-page-pair-base" status --porcelain --untracked-files=no)"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: fang-json-page-pair-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/json-page-pair-results/inputs.txt
+            ${{ runner.temp }}/json-page-pair-results/binaries.sha256
+            ${{ runner.temp }}/json-page-pair-results/samples.jsonl
+            ${{ runner.temp }}/json-page-pair-results/samples.sha256
+            ${{ runner.temp }}/json-page-pair-results/measurement-exit.txt
+          retention-days: 30
+          if-no-files-found: error

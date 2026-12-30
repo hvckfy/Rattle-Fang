@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Controls for the version 2 diagnostic. They need neither Valgrind nor a server."""
 import contextlib
+import hashlib
 import io
 import json
 import sys
@@ -40,7 +41,8 @@ def one(lines=2, growth=4000, frames=("work", "a"), other=0):
 def record(plaintext=None, encoded=None):
     """A record as it is read from a file."""
     details = {"plaintext": plaintext or [one(frames=("work", "text"))] * 3, "json": encoded or [one(frames=("work", "encode"))] * 3}
-    return json.loads(diagnostic.canonical(diagnostic.build(details, CODE)))
+    inputs = {key: "1" * 64 for key in ("elf", "disassembly", *diagnostic.PROFILES)}
+    return json.loads(diagnostic.canonical(diagnostic.build(details, CODE, inputs)))
 
 
 class Code(unittest.TestCase):
@@ -57,6 +59,63 @@ class Code(unittest.TestCase):
         for text in ("", "0000000000001000 <work>:\n    1000:\tpush   %rbp\n"):
             with self.assertRaises(ValueError):
                 diagnostic.parse_code(text)
+
+    def test_incomplete_or_ambiguous_evidence_is_refused(self):
+        prefix = disassembly((0x1000, "work", [(1, "ret")]))
+        for row in ("    1001:\tpush   %rbp", "    1001:\t9\tret", "    1001:\t" + "90 " * 16 + "\tnop",
+                    "    1002:\t90\tret", "    1000:\t90\tret", "   ...", "0000000000001100 <work>:"):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                diagnostic.parse_code(prefix + row + "\n")
+
+    def test_unavailable_frame_or_symbol_does_not_count_as_zero(self):
+        text = disassembly((0x1000, "work", [(3, "sub    %rax,%rsp")]), (0x1100, "none", []))
+        code = diagnostic.parse_code(text)
+        self.assertIsNone(code["work"]["frame"])
+        self.assertEqual(code["work"]["size"], 3)
+        self.assertEqual(code["work"]["call_sites"], 0)
+        self.assertEqual(code["none"], diagnostic.UNKNOWN)
+        details = {name: [one()] * 3 for name in hot_path.WORKLOADS}
+        data = diagnostic.build(details, code, record()["inputs"])
+        self.assertTrue(diagnostic.consistent(data))
+        self.assertIsNone(data["workloads"]["json"]["chosen"]["stack_bytes"])
+        self.assertIn("Stack estimate, json: n/a", diagnostic.report(data))
+        self.assertIn("| `a` | 0 | n/a | n/a | n/a |", diagnostic.report(data))
+
+
+class Evidence(unittest.TestCase):
+    def test_the_same_input_bytes_are_required_including_the_source_profiles(self):
+        listing = disassembly((0x1000, "work", [(1, "ret")]), (0x1100, "a", [(1, "ret")])).encode()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(diagnostic.subprocess, "check_output",
+                                                                   return_value=listing) as dump:
+            root = Path(tmp)
+            server = root / "server"
+            server.write_bytes(b"\x7fELF\x00")
+            for key in diagnostic.PROFILES:
+                count = int(key.split("-")[1])
+                (root / key).write_text("positions: instr line\nevents: Ir\nfn=(1) work\n"
+                                        f"0x1000 0 {count}\ncfn=(2) a\ncalls={count} 0\n0x1000 0 {count}\n")
+            result = diagnostic.measure(server, root)
+            self.assertTrue(diagnostic.consistent(result))
+            inputs = result["inputs"]
+            self.assertEqual(len(inputs), 14)
+            for key, data in [("elf", server.read_bytes()), ("disassembly", listing),
+                              *((key, (root / key).read_bytes()) for key in diagnostic.PROFILES)]:
+                self.assertEqual(inputs[key], hashlib.sha256(data).hexdigest())
+            path = root / "diagnostic.json"
+            path.write_text(diagnostic.canonical(result))
+            command = ["diagnostic.py", "report", str(path), "--server", str(server)]
+            with mock.patch.object(sys, "argv", command), contextlib.redirect_stdout(io.StringIO()) as output:
+                diagnostic.main()
+                self.assertIn(result["sha256"], output.getvalue())
+                for source in (server, root / diagnostic.PROFILES[0]):
+                    before = source.read_bytes()
+                    source.write_bytes(before + b"\n")
+                    with self.assertRaisesRegex(ValueError, "same-run inputs"):
+                        diagnostic.main()
+                    source.write_bytes(before)
+                dump.return_value = listing + b"\n"
+                with self.assertRaisesRegex(ValueError, "same-run inputs"):
+                    diagnostic.main()
 
 
 class Selection(unittest.TestCase):
@@ -159,6 +218,15 @@ class Record(unittest.TestCase):
         self.assertEqual(diagnostic.chosen(found, "plaintext", "stack_bytes")["path"], [["work"], ["leaf"]])
         self.assertEqual(set(diagnostic.by_name(found, "plaintext")), {"work", "text"})
 
+    def test_exact_marginals_choose_the_repetition_before_display_rounding(self):
+        # All six displayed figures tie. The exact medians are from different repetitions.
+        rows = [one(growth=4003, other=-4002), one(growth=4001, other=-4003), one(growth=4002, other=-4001)]
+        found = record(rows)["workloads"]["plaintext"]
+        self.assertEqual(found["chosen"]["instructions"], 2)
+        self.assertEqual(found["chosen"]["other_instructions"], 0)
+        self.assertEqual([(row["instructions"], row["other_instructions"]) for row in found["repetitions"]],
+                         [(2, -2)] * 3)
+
     def test_the_first_repetition_wins_a_tie(self):
         found = record([one(9, 8000), one(7, 8000), one(7, 6000)])
         self.assertEqual(found["workloads"]["plaintext"]["chosen"],
@@ -188,10 +256,18 @@ class Loading(unittest.TestCase):
         def changed(name, change):
             found = record([one(5, 10000), one(7, 6000, ("work", "text")), one(9, 8000, ("work", "leaf"))])
             change(found, found["workloads"]["plaintext"], found["workloads"]["plaintext"]["repetitions"][1])
+            # A matching checksum cannot excuse a malformed record or a wrong median.
+            if name not in ("digest substitution", "no sha256"):
+                found.pop("sha256")
+                found["sha256"] = hashlib.sha256(diagnostic.canonical(found).encode()).hexdigest()
             return name, found
 
-        for part in ("requests", "workloads", "functions"):
+        for part in ("requests", "workloads", "functions", "inputs", "sha256"):
             yield changed(f"no {part}", lambda found, workload, middle: found.pop(part))
+        yield changed("missing profile", lambda found, *_: found["inputs"].pop(diagnostic.PROFILES[0]))
+        yield changed("unknown input", lambda found, *_: found["inputs"].update(extra="a" * 64))
+        yield changed("digest substitution", lambda found, *_: found["inputs"].update(elf="b" * 64))
+        yield changed("malformed digest", lambda found, *_: found["inputs"].update(disassembly="not a digest"))
         for part in ("chosen", "repetitions"):
             yield changed(f"no {part}", lambda found, workload, middle: workload.pop(part))
         for part in record()["workloads"]["json"]["repetitions"][0]:
