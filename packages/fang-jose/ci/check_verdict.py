@@ -2131,6 +2131,8 @@ FANG_SOURCE_PATHS = [
     "src/pool/extra_budget/extra_policy.rt",
     "src/pool/extra_tests.rt",
     "src/pool/identity.rt",
+    "src/pool/ready.rt",
+    "src/pool/ready/binary.rt",
     "src/protocol.rt",
     "src/protocol/chunk_data.rt",
     "src/protocol/framing.rt",
