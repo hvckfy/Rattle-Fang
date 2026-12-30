@@ -1,0 +1,274 @@
+#![dialect(Rust)]
+
+// Private A2 loopback CI consumer. All credentials and rows are disposable.
+// Fixed role/port/test cases; no arbitrary SQL or caller-selected live DB.
+use fang_session_store_postgres_ops::{ActiveKey, Error, LookupAuthority, LookupObservation,
+    RevokeAuthority, StoreConfig};
+use fang_api_auth::{ApiToken, LegacyCliToken, TokenKey, LegacyCliTokenKey};
+use fang_session_store::KeyId;
+use fang_tls_openssl::cleanse;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::net::SocketAddr;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+// Only synthetic credentials in a private, trusted CI runner directory.
+// Linux x86-64 flags: a final-component symlink or replacement FIFO
+// cannot be followed/blocked on open. Do not accept arbitrary devices.
+const O_NOFOLLOW: i32 = 0o400000;
+const O_NONBLOCK: i32 = 0o4000;
+
+struct Secret { bytes: Vec<u8>, used: usize }
+impl Drop for Secret {
+    fn drop(&mut self) { cleanse(self.bytes.as_mut_slice()); }
+}
+
+fn private_file(meta: &fs::Metadata) -> bool {
+    meta.is_file() && (meta.permissions().mode() & 0o077)==0
+        && meta.len()>0 && meta.len()<=1024
+}
+
+fn password(path: &str) -> Result<Secret,Error> {
+    let before=fs::symlink_metadata(path).map_err(|_|Error::InvalidScope)?;
+    if !private_file(&before) { return Err(Error::InvalidScope); }
+    let mut file=OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path).map_err(|_|Error::InvalidScope)?;
+    let opened=file.metadata().map_err(|_|Error::InvalidScope)?;
+    if !private_file(&opened) || opened.len()!=before.len() { return Err(Error::InvalidScope); }
+    let mut secret=Secret { bytes:vec![0u8;1025], used:0 };
+    // Read a bounded buffer including one overflow sentinel even if the
+    // file grows. The trusted private directory must not be changed concurrently.
+    let mut interruptions=0usize;
+    while secret.used<secret.bytes.len() {
+        match file.read(&mut secret.bytes[secret.used..]) {
+            Ok(0)=>break,
+            Ok(n)=>{
+                if n>secret.bytes.len()-secret.used { return Err(Error::InvalidScope); }
+                secret.used+=n;
+            }
+            Err(error) if error.kind()==io::ErrorKind::Interrupted=>{
+                if interruptions==16 { return Err(Error::InvalidScope); }
+                interruptions+=1;
+            },
+            Err(_)=>return Err(Error::InvalidScope),
+        }
+    }
+    let after=file.metadata().map_err(|_|Error::InvalidScope)?;
+    if secret.used==0 || secret.used>1024 || !private_file(&after)
+        || secret.used as u64!=opened.len() || after.len()!=opened.len() {
+        return Err(Error::InvalidScope);
+    }
+    Ok(secret)
+}
+
+
+fn arg(args: &mut std::env::Args) -> Result<String,Error> {
+    String::from_utf8(args.next_bytes().ok_or(Error::InvalidScope)?.to_vec()).map_err(|_|Error::InvalidScope)
+}
+
+// These public synthetic fixtures must never be used by a deployed store.
+// Independently compute the exact HMAC of the fixed spelling in the CI
+// owner fixture and insert only digests, not these raw token bytes.
+fn api(which: &str) -> Result<ApiToken,Error> {
+    let wire:&[u8]=match which {
+        "other-account"=>b"fat1_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        "other-tenant"=>b"fat1_DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+        "missing"=>b"fat1_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        _=>b"fat1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    };
+    ApiToken::parse(wire).map_err(|_|Error::InvalidBearer)
+}
+
+fn legacy() -> Result<LegacyCliToken,Error> {
+    LegacyCliToken::parse_generated(b"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB").map_err(|_|Error::InvalidBearer)
+}
+
+fn active(cli: bool, wrong_key: bool, key_label: i64) -> Result<ActiveKey,Error> {
+    let id=KeyId::new(key_label).ok_or(Error::InvalidScope)?;
+    if cli {
+        Ok(ActiveKey::legacy_cli(id,LegacyCliTokenKey::import(&[0x6a;32]).map_err(|_|Error::InvalidScope)?))
+    } else {
+        let bytes=if wrong_key { [0x5b;32] } else { [0x5a;32] };
+        Ok(ActiveKey::api(id,TokenKey::import(&bytes).map_err(|_|Error::InvalidScope)?))
+    }
+}
+
+fn lookup_result(result: Result<Option<LookupObservation>,Error>, expected_error: Option<Error>,
+    expected_account: Option<i64>, tenant: i64,before: u64) -> Result<(),Error> {
+    match (result,expected_error,expected_account) {
+        (Err(actual),Some(wanted),None) if actual==wanted=>Ok(()),
+        (Ok(None),None,None)=>Ok(()),
+        (Ok(Some(observation)),None,Some(account))=>{
+            let after=UNIX_EPOCH.try_elapsed().map_err(|_|Error::Clock)?.as_secs();
+            if observation.scope().tenant()!=tenant || observation.scope().account()!=account
+                || observation.observed_at_seconds()<before || observation.observed_at_seconds()>after {
+                return Err(Error::UnexpectedReply);
+            }
+            Ok(())
+        },
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn revoke_result(result: Result<(),Error>, expected_error: Option<Error>) -> Result<(),Error> {
+    match (result,expected_error) {
+        (Err(actual),Some(wanted)) if actual==wanted=>Ok(()),
+        (Ok(()),None)=>Ok(()),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn main() -> Result<(),Error> {
+    let mut args=std::env::args();
+    args.next_bytes();
+    if arg(&mut args)?.as_str()!="--disposable-ci" { return Err(Error::InvalidScope); }
+    let path=arg(&mut args)?;
+    let ca=arg(&mut args)?;
+    let case=arg(&mut args)?;
+    let repeat=matches!(case.as_str(),"lookup-api-repeat"|"lookup-repeat-known-refusal"|"lookup-repeat-unknown-commit");
+    let signal=if case.as_str()=="lookup-late-cancel" || repeat {
+        Some((arg(&mut args)?,arg(&mut args)?))
+    } else { None };
+    if args.next_bytes().is_some() { return Err(Error::InvalidScope); }
+    if case.as_str()=="credential-file" {
+        return match password(path.as_str()) { Err(Error::InvalidScope)=>Ok(()),_=>Err(Error::UnexpectedReply) };
+    }
+    let (revoke,cli,expected_error,expected_account)=match case.as_str() {
+        "lookup-api-allow"|"lookup-race-first"|"lookup-api-repeat"=> (false,false,None,Some(1)),
+        "lookup-api-other-account"=> (false,false,None,Some(2)),
+        "lookup-api-other-tenant-authorized"=> (false,false,None,Some(3)),
+        "lookup-cli-allow"=> (false,true,None,Some(1)),
+        "lookup-api-deny"|"lookup-api-missing"|"lookup-api-other-tenant-refused"|"lookup-wrong-secret"=>
+            (false,false,None,None),
+        "lookup-cli-deny"=> (false,true,None,None),
+        "lookup-catalogue"=> (false,false,Some(Error::Catalogue),None),
+        "lookup-marker-missing"=> (false,false,Some(Error::UnexpectedReply),None),
+        "lookup-marker"|"lookup-wrong-generation"|"lookup-wrong-key-label"|"lookup-wrong-installation"=>
+            (false,false,Some(Error::Marker),None),
+        "lookup-lock"|"lookup-account-lock"|"lookup-repeat-known-refusal"=> (false,false,Some(Error::LockBusy),None),
+        "lookup-floor-regression"=> (false,false,Some(Error::Clock),None),
+        "lookup-pre-cancel"|"lookup-late-cancel"=> (false,false,Some(Error::Cancelled),None),
+        "lookup-deadline"|"lookup-transport"|"lookup-unknown-commit"|"lookup-repeat-unknown-commit"=> (false,false,Some(Error::Finish),None),
+        "lookup-cross-profile"=> (false,false,Some(Error::InvalidBearer),None),
+        "lookup-bad-tls"|"lookup-bad-secret"|"lookup-bad-role"|"lookup-bad-db"=>
+            (false,false,Some(Error::Backend),None),
+        "revoke-api"|"revoke-api-again"=> (true,false,None,None),
+        "revoke-cli"=> (true,true,None,None),
+        "revoke-missing"=> (true,false,Some(Error::Refused),None),
+        "revoke-account-lock"|"revoke-maintenance-lock"=> (true,false,Some(Error::LockBusy),None),
+        "revoke-catalogue"=> (true,false,Some(Error::Catalogue),None),
+        "revoke-unknown-commit"=> (true,false,Some(Error::Finish),None),
+        _=>return Err(Error::InvalidScope),
+    };
+    let secret=password(path.as_str())?;
+    let tenant=if case.as_str()=="lookup-api-other-tenant-authorized" {2} else {1};
+    let installation=if case.as_str()=="lookup-wrong-installation" {72} else {71};
+    let generation=if case.as_str()=="lookup-wrong-generation" {13} else if cli {12} else {11};
+    let key_id=if case.as_str()=="lookup-wrong-key-label" {2} else {1};
+    let address:SocketAddr="127.0.0.1:15435".parse().unwrap();
+    let identity=if case.as_str()=="lookup-bad-tls" {"wrong.invalid"} else {"localhost"};
+    let database=if case.as_str()=="lookup-bad-db" {"fang_store_a2_missing"} else {"fang_store_a2_ci"};
+    let lookup_role=if case.as_str()=="lookup-bad-role" {"fang_store_a2_missing"} else {"fang_store_a2_lookup"};
+    let scope=StoreConfig::new(database,"fang_store_a2_owner",lookup_role,"fang_store_a2_revoke",tenant,installation,generation)?;
+    let key=active(cli,case.as_str()=="lookup-wrong-secret",key_id)?;
+    let cancelled=Arc::new(AtomicBool::new(case.as_str()=="lookup-pre-cancel"));
+    // The independent observer sets this signal only after an exact real
+    // blocked FLOOR query (or the approved catalogue predecessor) and
+    // binds the candidate PID. Ack precedes releasing its own blocker.
+    let (repeat_signal,watcher_signal)=if repeat { (signal,None) } else { (None,signal) };
+    let watcher=match watcher_signal {
+        Some((signal,ack))=>{
+            let shared=cancelled.clone();
+            Some(thread::spawn(move || -> Result<(),Error> {
+                let start=Instant::try_now().map_err(|_|Error::Clock)?;
+                loop {
+                    let now=Instant::try_now().map_err(|_|Error::Clock)?;
+                    if now.checked_duration_since(start).ok_or(Error::Clock)? >= Duration::from_secs(10) { return Err(Error::Deadline); }
+                    match fs::symlink_metadata(signal.as_str()) {
+                        Ok(meta) if private_file(&meta) && meta.len()==1=>break,
+                        Ok(_)=>return Err(Error::InvalidScope),
+                        Err(error) if error.kind()==io::ErrorKind::NotFound=>(),
+                        Err(_)=>return Err(Error::InvalidScope),
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                shared.store(true,Ordering::Release);
+                let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600)
+                    .custom_flags(O_NOFOLLOW | O_NONBLOCK).open(ack.as_str()).map_err(|_|Error::InvalidScope)?;
+                file.write_all(b"1").map_err(|_|Error::UnexpectedReply)?;
+                Ok(())
+            }))
+        },
+        None=>None,
+    };
+    let timeout=if case.as_str()=="lookup-deadline" {Duration::from_secs(4)}
+        else if case.as_str()=="lookup-late-cancel" || case.as_str()=="lookup-transport"
+            || case.as_str()=="lookup-race-first" || case.as_str()=="lookup-unknown-commit"
+            || case.as_str()=="revoke-unknown-commit" || case.as_str()=="lookup-repeat-unknown-commit" {Duration::from_secs(20)}
+        else {Duration::from_secs(10)};
+    let choice=match case.as_str() {
+        "lookup-api-other-account"=>"other-account",
+        "lookup-api-other-tenant-authorized"|"lookup-api-other-tenant-refused"=>"other-tenant",
+        "lookup-api-missing"|"revoke-missing"=>"missing",
+        _=> "primary",
+    };
+    let check=if revoke {
+        let authority=RevokeAuthority::new(address,identity,ca.as_str(),scope,&secret.bytes[..secret.used],key,1)?;
+        drop(secret);
+        let observed=if cli {
+            let token=legacy()?;
+            authority.revoke_legacy_cli(&token,timeout,&cancelled)
+        } else {
+            let token=api(choice)?;
+            authority.revoke_api(&token,timeout,&cancelled)
+        };
+        revoke_result(observed,expected_error)
+    } else {
+        let authority=LookupAuthority::new(address,identity,ca.as_str(),scope,&secret.bytes[..secret.used],key,1)?;
+        drop(secret);
+        let before=UNIX_EPOCH.try_elapsed().map_err(|_|Error::Clock)?.as_secs();
+        let observed=if cli || case.as_str()=="lookup-cross-profile" {
+            let token=legacy()?;
+            authority.lookup_legacy_cli(&token,timeout,&cancelled)
+        } else {
+            let token=api(choice)?;
+            authority.lookup_api(&token,timeout,&cancelled)
+        };
+        let initial=lookup_result(observed,expected_error,expected_account,tenant,before);
+        if let Some((signal,ack))=repeat_signal {
+            // The same capacity-one authority remains alive. First
+            // actual result (success, known rollback, or uncertain
+            // COMMIT refusal) precedes external independent zero-backend
+            // witness. The second call is explicit, never a retry.
+            initial?;
+            {
+                let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600)
+                    .custom_flags(O_NOFOLLOW | O_NONBLOCK).open(ack.as_str()).map_err(|_|Error::InvalidScope)?;
+                file.write_all(b"1").map_err(|_|Error::UnexpectedReply)?;
+            }
+            let start=Instant::try_now().map_err(|_|Error::Clock)?;
+            loop {
+                let now=Instant::try_now().map_err(|_|Error::Clock)?;
+                if now.checked_duration_since(start).ok_or(Error::Clock)? >= Duration::from_secs(10) { return Err(Error::Deadline); }
+                match fs::symlink_metadata(signal.as_str()) {
+                    Ok(meta) if private_file(&meta) && meta.len()==1=>break,
+                    Ok(_)=>return Err(Error::InvalidScope),
+                    Err(error) if error.kind()==io::ErrorKind::NotFound=>(),
+                    Err(_)=>return Err(Error::InvalidScope),
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let token=api(choice)?;
+            let again_before=UNIX_EPOCH.try_elapsed().map_err(|_|Error::Clock)?.as_secs();
+            let again=authority.lookup_api(&token,timeout,&cancelled);
+            lookup_result(again,None,Some(1),tenant,again_before)
+        } else {
+            initial
+        }
+    };
+    if let Some(handle)=watcher { handle.join().unwrap()?; }
+    check
+}

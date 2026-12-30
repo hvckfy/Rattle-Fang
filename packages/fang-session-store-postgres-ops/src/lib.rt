@@ -1,0 +1,514 @@
+#![dialect(Rust)]
+
+//! Optional A2 operation-specific durable session observation and self-revoke.
+//! Not issuance, a verifier, a principal, HTTP authorization or a migration.
+//! The operator provisions and maintains a dedicated primary under external
+//! cooperative fleet exclusion; every operation rechecks the exact A2 face.
+//! A1 historical observations and caller-built driver replies are not inputs.
+mod catalog;
+mod policy;
+#[cfg(test)]
+mod tests;
+
+use fang_api_auth::{ApiToken, LegacyCliToken, TokenKey, LegacyCliTokenKey,
+    TokenDigest, LegacyCliTokenDigest};
+use fang_postgres::{Field, Parameter, QueryResult, SessionLease, TransactionStatus};
+use fang_postgres_secure::{Config, Pool, SecureTransport, pool};
+use fang_session_store::{AccountScope, ClockObservation, CredentialStamp, DigestSelector,
+    KeyId, Profile, decode_projected_session};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// Deliberately redacted; no SQL, role names, identifiers, bearer, key,
+/// digest, driver message, SQLSTATE or row value escapes through errors.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    InvalidScope, InvalidBearer, Deadline, Cancelled, Clock, Backend, Identity,
+    LockBusy, UnexpectedReply, Catalogue, Marker, Refused, Finish,
+}
+
+fn identifier(value: &str) -> bool {
+    if !policy::identity_bytes(value.len()) { return false; }
+    let bytes=value.as_bytes();
+    if bytes[0]<b'a' || bytes[0]>b'z' || (bytes.len()>=3 && bytes[0]==b'p' && bytes[1]==b'g' && bytes[2]==b'_') { return false; }
+    for byte in bytes {
+        let c=*byte;
+        if !(c>=b'a' && c<=b'z' || c>=b'0' && c<=b'9' || c==b'_') { return false; }
+    }
+    true
+}
+
+fn positive(value: i64) -> bool {
+    value>0 && policy::positive_bigint(value as u64)
+}
+
+/// Immutable operator-owned configuration for one independently chosen tenant,
+/// exact installation, two distinct service roles and one key generation.
+/// This is configuration, NOT a catalogue observation or authority. Tenant
+/// is selected by the trusted deployment rather than extracted from a token.
+/// A change of profile/key/generation/ACL requires stop+drain+exclusive
+/// maintenance and reconfiguration. No owner password is retained here.
+pub struct StoreConfig {
+    database: String,
+    owner: String,
+    lookup: String,
+    revoke: String,
+    tenant: i64,
+    installation: i64,
+    generation: i64,
+}
+
+impl StoreConfig {
+    pub fn new(database: &str, owner: &str, lookup: &str, revoke: &str, tenant: i64,
+        installation: i64, generation: i64) -> Result<Self,Error> {
+        if !identifier(database) || !identifier(owner) || !identifier(lookup) || !identifier(revoke)
+            || owner==lookup || owner==revoke || lookup==revoke || !positive(tenant)
+            || !positive(installation) || !positive(generation) { return Err(Error::InvalidScope); }
+        Ok(Self {
+            database:String::from(database), owner:String::from(owner), lookup:String::from(lookup),
+            revoke:String::from(revoke), tenant, installation, generation,
+        })
+    }
+
+    fn role(&self, operation: Operation) -> &str {
+        match operation { Operation::Lookup=>self.lookup.as_str(), Operation::Revoke=>self.revoke.as_str() }
+    }
+}
+
+enum Key { Api(TokenKey), LegacyCli(LegacyCliTokenKey) }
+
+/// One immutable, already-owned typed HMAC key. The caller is the trusted
+/// configuration owner and must supply the actual stable high-entropy key
+/// for the installation/generation. The key ID is a nonsecret label,
+/// never a proof of secret equality or authorization. No raw-key accessor.
+pub struct ActiveKey { id: KeyId, key: Key }
+
+impl ActiveKey {
+    pub fn api(id: KeyId, key: TokenKey) -> Self { Self { id, key:Key::Api(key) } }
+    pub fn legacy_cli(id: KeyId, key: LegacyCliTokenKey) -> Self { Self { id, key:Key::LegacyCli(key) } }
+
+    fn profile(&self) -> Profile {
+        match &self.key { Key::Api(_)=>Profile::ApiV1, Key::LegacyCli(_)=>Profile::LegacyCliV1 }
+    }
+
+    fn code(&self) -> i32 {
+        match self.profile() { Profile::ApiV1=>1, Profile::LegacyCliV1=>2 }
+    }
+
+    fn digest(&self, bearer: Bearer<'_>) -> Result<OwnedDigest,Error> {
+        match (&self.key,bearer) {
+            (Key::Api(key),Bearer::Api(token))=>Ok(OwnedDigest::Api(key.digest(token).map_err(|_|Error::Backend)?)),
+            (Key::LegacyCli(key),Bearer::LegacyCli(token))=>Ok(OwnedDigest::LegacyCli(key.digest(token).map_err(|_|Error::Backend)?)),
+            _=>Err(Error::InvalidBearer),
+        }
+    }
+}
+
+enum Bearer<'a> { Api(&'a ApiToken), LegacyCli(&'a LegacyCliToken) }
+enum OwnedDigest { Api(TokenDigest), LegacyCli(LegacyCliTokenDigest) }
+
+impl OwnedDigest {
+    fn selector(&self, id: KeyId) -> DigestSelector<'_> {
+        match self {
+            Self::Api(digest)=>DigestSelector::api(digest,id),
+            Self::LegacyCli(digest)=>DigestSelector::legacy_cli(digest,id),
+        }
+    }
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Operation { Lookup, Revoke }
+
+/// Historical matched observation, not a principal or reusable grant.
+/// It only describes an actual locked projection and real clock sample
+/// whose floor transaction was acknowledged. Revocation/expiry after
+/// the observation remains possible. An actual protected action must
+/// revalidate at its boundary or execute under the same authoritative lock.
+pub struct LookupObservation { observed: (AccountScope,u64) }
+
+impl LookupObservation {
+    pub fn scope(&self) -> AccountScope { self.observed.0 }
+    pub fn observed_at_seconds(&self) -> u64 { self.observed.1 }
+}
+
+struct Budget<'a> {
+    start: Instant,
+    limit: Duration,
+    cancelled: &'a AtomicBool,
+}
+
+impl<'a> Budget<'a> {
+    fn new(limit: Duration, cancelled: &'a AtomicBool) -> Result<Self, Error> {
+        if limit==Duration::ZERO || limit>Duration::from_secs(60) { return Err(Error::Deadline); }
+        if cancelled.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+        let start=Instant::try_now().map_err(|_|Error::Clock)?;
+        Ok(Self { start,limit,cancelled })
+    }
+
+    fn remaining(&self, cleanup: bool) -> Result<Duration, Error> {
+        if !cleanup && self.cancelled.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+        let now=Instant::try_now().map_err(|_|Error::Clock)?;
+        let elapsed=now.checked_duration_since(self.start).ok_or(Error::Clock)?;
+        if elapsed>=self.limit { return Err(Error::Deadline); }
+        Ok(self.limit-elapsed)
+    }
+}
+
+fn at_most_one<'a>(reply: &'a QueryResult, expected: &[(&[u8],u32)]) -> Result<Option<&'a [Field]>, Error> {
+    if reply.columns.len()!=expected.len() { return Err(Error::UnexpectedReply); }
+    for i in 0..expected.len() {
+        let column=&reply.columns[i];
+        if column.name.as_slice()!=expected[i].0 || column.oid!=expected[i].1 { return Err(Error::UnexpectedReply); }
+    }
+    if reply.rows.is_empty() {
+        if reply.command.as_slice()!=b"SELECT 0" { return Err(Error::UnexpectedReply); }
+        return Ok(None);
+    }
+    if !policy::one_row(reply.rows.len()) || reply.command.as_slice()!=b"SELECT 1" { return Err(Error::UnexpectedReply); }
+    match reply.rows.as_slice() {
+        [row] if row.len()==expected.len()=>Ok(Some(row.as_slice())),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn one<'a>(reply: &'a QueryResult, expected: &[(&[u8],u32)]) -> Result<&'a [Field], Error> {
+    at_most_one(reply,expected)?.ok_or(Error::UnexpectedReply)
+}
+
+fn boolean(reply: &QueryResult, name: &[u8]) -> Result<bool,Error> {
+    match one(reply,&[(name,16)])? {
+        [Field::Bool(value)]=>Ok(*value),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn decode_catalogue(reply: &QueryResult) -> Result<(),Error> {
+    let shape: [(&[u8],u32);13]=[
+        (b"admitted",16),(b"database_oid",20),(b"owner_oid",20),(b"lookup_oid",20),(b"revoke_oid",20),
+        (b"schema_oid",20),(b"meta_oid",20),(b"account_oid",20),(b"session_oid",20),
+        (b"meta_pk_oid",20),(b"account_pk_oid",20),(b"session_pk_oid",20),(b"cleanup_oid",20),
+    ];
+    let row=one(reply,&shape)?;
+    if !matches!(&row[0],Field::Bool(true)) { return Err(Error::Catalogue); }
+    let mut ids=[0u64;12];
+    for i in 0..ids.len() {
+        let value=match &row[i+1] { Field::I64(value)=>*value, _=>return Err(Error::UnexpectedReply) };
+        if value<=0 || !policy::positive_oid(value as u64) { return Err(Error::Identity); }
+        ids[i]=value as u64;
+    }
+    if policy::same_number(ids[1],ids[2]) || policy::same_number(ids[1],ids[3])
+        || policy::same_number(ids[2],ids[3]) { return Err(Error::Identity); }
+    Ok(())
+}
+
+fn decode_marker(reply: &QueryResult, scope: &StoreConfig, active: &ActiveKey) -> Result<(),Error> {
+    match one(reply,&[(b"singleton".as_slice(),23),(b"schema_version".as_slice(),23),
+        (b"installation_id".as_slice(),20),(b"active_profile".as_slice(),23),
+        (b"active_key_id".as_slice(),20),(b"config_generation".as_slice(),20)])? {
+        [Field::I32(1),Field::I32(2),Field::I64(installation),Field::I32(profile),
+            Field::I64(key),Field::I64(generation)] if *installation==scope.installation
+            && *profile==active.code() && *key==active.id.as_bigint() && *generation==scope.generation=>Ok(()),
+        _=>Err(Error::Marker),
+    }
+}
+
+fn decode_hint(reply: &QueryResult, tenant: i64) -> Result<Option<AccountScope>,Error> {
+    let observed=at_most_one(reply,&[(b"tenant_id".as_slice(),20),(b"account_id".as_slice(),20)])?;
+    match observed {
+        None=>Ok(None),
+        Some([Field::I64(t),Field::I64(a)]) if *t==tenant=>
+            Ok(Some(AccountScope::new(*t,*a).ok_or(Error::UnexpectedReply)?)),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+/// Private intermediate created only from the actual NOWAIT account query
+/// on the chosen transaction. No public factory or raw connection.
+struct LockedAccount { scope: AccountScope, epoch: i64, revision: i64, floor: i64, stamp: CredentialStamp }
+
+fn decode_account(reply: &QueryResult, expected: AccountScope) -> Result<LockedAccount,Error> {
+    match one(reply,&[(b"tenant_id".as_slice(),20),(b"account_id".as_slice(),20),
+        (b"credential_epoch".as_slice(),20),(b"verifier_revision".as_slice(),20),(b"clock_floor_seconds".as_slice(),20)])? {
+        [Field::I64(tenant),Field::I64(account),Field::I64(epoch),Field::I64(revision),Field::I64(floor)]
+            if *tenant>0 && *account>0 && *epoch>=0 && *revision>=0 && *floor>=0
+            && policy::same_scope(expected.tenant() as u64,expected.account() as u64,*tenant as u64,*account as u64)=>{
+                let stamp=CredentialStamp::from_observed(expected,*epoch,*revision).ok_or(Error::UnexpectedReply)?;
+                Ok(LockedAccount { scope:expected,epoch:*epoch,revision:*revision,floor:*floor,stamp })
+            },
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn pg_error(error: fang_postgres::Error) -> Error {
+    match error {
+        fang_postgres::Error::Timeout=>Error::Deadline,
+        fang_postgres::Error::Database(code) if code==*b"55P03"=>Error::LockBusy,
+        _=>Error::Backend,
+    }
+}
+
+struct Run<'p,'b,'c> {
+    lease: SessionLease<'p,SecureTransport>,
+    budget: &'b Budget<'c>,
+}
+
+// This enum is NOT a receipt. A positive candidate cannot cross the
+// authority boundary until strict actual terminal command succeeds.
+enum Pending { Missing, Lookup(Option<LookupObservation>), Revoke }
+enum Finished { Lookup(Option<LookupObservation>), Revoke }
+
+impl Run<'_,'_,'_> {
+    fn query(&mut self, sql: &str, params: &[Parameter<'_>], state: TransactionStatus) -> Result<QueryResult,Error> {
+        let timeout=self.budget.remaining(false)?;
+        let reply=self.lease.query_with_timeout(sql,params,timeout).map_err(pg_error)?;
+        if self.lease.transaction_status()!=Some(state) { return Err(Error::UnexpectedReply); }
+        self.budget.remaining(false)?;
+        Ok(reply)
+    }
+
+    fn command(&mut self, sql: &str, params: &[Parameter<'_>], tag: &[u8], state: TransactionStatus,
+        cleanup: bool) -> Result<(),Error> {
+        let timeout=self.budget.remaining(cleanup)?;
+        let result=self.lease.query_command_with_timeout(sql,params,tag,state,timeout).map_err(pg_error)?;
+        if self.lease.transaction_status()!=Some(state) || result.status!=state || result.command.as_slice()!=tag {
+            return Err(Error::UnexpectedReply);
+        }
+        // If COMMIT was actually acknowledged, a later cancel/deadline
+        // still prevents publication, not compensation or a replay.
+        self.budget.remaining(cleanup)?;
+        Ok(())
+    }
+
+    fn identity(&mut self, scope: &StoreConfig, mode: Operation) -> Result<(),Error> {
+        if self.lease.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::Identity); }
+        let reply=self.query(catalog::IDENTITY,&[],TransactionStatus::Idle)?;
+        match one(&reply,&[
+            (b"database_name".as_slice(),25),(b"role_name".as_slice(),25),(b"session_role".as_slice(),25),
+            (b"server_version".as_slice(),25),(b"client_encoding".as_slice(),25),(b"server_encoding".as_slice(),25),
+            (b"no_temp".as_slice(),16),(b"no_advisory".as_slice(),16),(b"primary_node".as_slice(),16),(b"tls".as_slice(),16)])? {
+            [Field::Text(db),Field::Text(current),Field::Text(session),Field::Text(version),
+                Field::Text(client),Field::Text(server),Field::Bool(true),Field::Bool(true),Field::Bool(true),Field::Bool(true)]
+                if db.as_slice()==scope.database.as_bytes() && current.as_slice()==scope.role(mode).as_bytes()
+                && session.as_slice()==scope.role(mode).as_bytes() && version.as_slice()==b"170006"
+                && client.as_slice()==b"UTF8" && server.as_slice()==b"UTF8"=>Ok(()),
+            _=>Err(Error::Identity),
+        }
+    }
+
+    fn admit(&mut self, scope: &StoreConfig, active: &ActiveKey) -> Result<(),Error> {
+        self.command("BEGIN",&[],b"BEGIN",TransactionStatus::InTransaction,false)?;
+        self.command("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE",&[],b"SET",TransactionStatus::InTransaction,false)?;
+        self.command("SET LOCAL search_path TO pg_catalog",&[],b"SET",TransactionStatus::InTransaction,false)?;
+        self.command("SET LOCAL row_security TO off",&[],b"SET",TransactionStatus::InTransaction,false)?;
+        let settings=self.query(catalog::SETTINGS,&[],TransactionStatus::InTransaction)?;
+        match one(&settings,&[(b"isolation".as_slice(),25),(b"read_only".as_slice(),25),(b"path".as_slice(),25),(b"row_security".as_slice(),25)])? {
+            [Field::Text(iso),Field::Text(readonly),Field::Text(path),Field::Text(rls)]
+                if iso.as_slice()==b"read committed" && readonly.as_slice()==b"off"
+                && path.as_slice()==b"pg_catalog" && rls.as_slice()==b"off"=>(),
+            _=>return Err(Error::UnexpectedReply),
+        };
+        // One nonblocking transaction-shared lock. Its lifetime is the
+        // actual transaction. Do not separately unlock or retry. A1's
+        // historical role census does not restrict concurrent A2 instances.
+        let locked=self.query(catalog::LOCK,&[Parameter::I64(catalog::LOCK_KEY)],TransactionStatus::InTransaction)?;
+        if !boolean(&locked,b"locked")? { return Err(Error::LockBusy); }
+        // Both actual distinct roles' exact ACLs and schema shape checked
+        // under the same coherent catalogue statement on every operation.
+        // Operator maintenance must take the conflicting exclusive lock;
+        // it must also stop/drain all instances before configuration change.
+        let face=self.query(catalog::CATALOG,&[Parameter::Text(scope.database.as_str()),
+            Parameter::Text(scope.owner.as_str()),Parameter::Text(scope.lookup.as_str()),
+            Parameter::Text(scope.revoke.as_str())],TransactionStatus::InTransaction)?;
+        decode_catalogue(&face)?;
+        let marker=self.query(catalog::MARKER,&[],TransactionStatus::InTransaction)?;
+        decode_marker(&marker,scope,active)
+    }
+
+    fn advance_floor(&mut self, locked: &mut LockedAccount) -> Result<ClockObservation,Error> {
+        self.budget.remaining(false)?;
+        // Pinned Rattle std UNIX_EPOCH.try_elapsed reads actual realtime,
+        // returns an error on clock failure or pre-epoch; no injected clock.
+        let seconds=UNIX_EPOCH.try_elapsed().map_err(|_|Error::Clock)?.as_secs();
+        if !policy::ordered_floor(seconds,locked.floor as u64) { return Err(Error::Clock); }
+        let clock=ClockObservation::from_sample(locked.scope,seconds,locked.floor).ok_or(Error::Clock)?;
+        let next=clock.prospective_floor();
+        self.command(catalog::FLOOR,&[Parameter::I64(next),Parameter::I64(locked.scope.tenant()),
+            Parameter::I64(locked.scope.account()),Parameter::I64(locked.floor),Parameter::I64(locked.epoch),
+            Parameter::I64(locked.revision)],b"UPDATE 1",TransactionStatus::InTransaction,false)?;
+        locked.floor=next;
+        Ok(clock)
+    }
+
+    fn execute(&mut self, scope: &StoreConfig, active: &ActiveKey, selector: &DigestSelector<'_>,
+        mode: Operation) -> Result<Pending,Error> {
+        if selector.profile()!=active.profile() || selector.key_id()!=active.id { return Err(Error::Refused); }
+        self.admit(scope,active)?;
+        // A hint identifies which *already independently scoped tenant*
+        // account to try to lock. It conveys no principal or permission.
+        let [profile,key,digest]=selector.postgres_parameters();
+        let reply=self.query(catalog::HINT,&[profile,key,digest,Parameter::I64(scope.tenant)],TransactionStatus::InTransaction)?;
+        let Some(hint)=decode_hint(&reply,scope.tenant)? else { return Ok(Pending::Missing); };
+        let row=self.query(catalog::ACCOUNT,&[Parameter::I64(hint.tenant()),Parameter::I64(hint.account())],TransactionStatus::InTransaction)?;
+        let mut locked=decode_account(&row,hint)?;
+        // Fresh READ COMMITTED statement under the actual account row
+        // lock. Every supported writer serializes on that account; no
+        // direct uncontrolled role credentials or noncooperating DDL.
+        let [profile,key,digest]=selector.postgres_parameters();
+        let projected=self.query(catalog::FINAL,&[profile,key,digest,Parameter::I64(locked.scope.tenant()),
+            Parameter::I64(locked.scope.account())],TransactionStatus::InTransaction)?;
+        let Some(observation)=decode_projected_session(selector,&locked.scope,&projected).map_err(|_|Error::Refused)?
+            else { return Ok(Pending::Missing); };
+        // No clock/counter mutation solely from the preliminary hint.
+        self.advance_floor(&mut locked)?;
+        if mode==Operation::Revoke {
+            // Idempotent exact matched row; never DELETE or refund. An
+            // already expired/revoked/old-epoch bearer may self-revoke.
+            let [profile,key,digest]=selector.postgres_parameters();
+            self.command(catalog::REVOKE,&[profile,key,digest,Parameter::I64(locked.scope.tenant()),
+                Parameter::I64(locked.scope.account())],b"UPDATE 1",TransactionStatus::InTransaction,false)?;
+        }
+        // At most two real samples/updates, both before terminal outcome.
+        // Advance the durable floor even on a matched expired/revoked/
+        // wrong-epoch lookup denial; clock regression refuses and rolls back.
+        let clock=self.advance_floor(&mut locked)?;
+        if mode==Operation::Revoke { return Ok(Pending::Revoke); }
+        if observation.eligible_at(&locked.stamp,&clock,active.profile(),active.id) {
+            Ok(Pending::Lookup(Some(LookupObservation { observed:(locked.scope,clock.seconds()) })))
+        } else {
+            Ok(Pending::Lookup(None))
+        }
+    }
+
+    fn rollback_known(&mut self) -> Result<(),Error> {
+        match self.lease.transaction_status() {
+            Some(TransactionStatus::InTransaction)|Some(TransactionStatus::Failed)=>
+                self.command("ROLLBACK",&[],b"ROLLBACK",TransactionStatus::Idle,true).map_err(|_|Error::Finish),
+            Some(TransactionStatus::Idle)=>Ok(()),
+            None=>Err(Error::Finish),
+        }
+    }
+
+    fn commit(&mut self) -> Result<(),Error> {
+        // The concrete lease closes its transport on an uncertain or
+        // refused COMMIT; its held slot survives until Drop. Never retry.
+        self.command("COMMIT",&[],b"COMMIT",TransactionStatus::Idle,false).map_err(|_|Error::Finish)
+    }
+}
+
+// This private adapter owns the concrete cleansing connector, chosen role,
+// bounded slot pool and typed active key. It never accepts a caller-built
+// driver observation or a generic connector, and never recycles a session.
+struct Core { pool: Pool, scope: StoreConfig, active: ActiveKey, operation: Operation }
+
+impl Core {
+    fn new(address: SocketAddr, identity: &str, ca_file: &str, scope: StoreConfig, password: &[u8],
+        active: ActiveKey, capacity: usize, operation: Operation) -> Result<Self,Error> {
+        let config=Config::new(address,identity,ca_file,scope.role(operation),scope.database.as_str(),password)
+            .map_err(|_|Error::InvalidScope)?;
+        let pool=pool(config,capacity,Duration::from_secs(60)).map_err(|_|Error::InvalidScope)?;
+        Ok(Self { pool,scope,active,operation })
+    }
+
+    fn operate(&self, bearer: Bearer<'_>, timeout: Duration, cancelled: &AtomicBool) -> Result<Finished,Error> {
+        let budget=Budget::new(timeout,cancelled)?;
+        let digest=self.active.digest(bearer)?;
+        let selector=digest.selector(self.active.id);
+        let lease=self.pool.checkout(budget.remaining(false)?).map_err(pg_error)?;
+        let mut run=Run { lease,budget:&budget };
+        let result=match run.identity(&self.scope,self.operation) {
+            Ok(())=>run.execute(&self.scope,&self.active,&selector,self.operation),
+            Err(error)=>Err(error),
+        };
+        let result=match result {
+            Ok(Pending::Missing)=>{
+                run.rollback_known()?;
+                if self.operation==Operation::Lookup { Ok(Finished::Lookup(None)) } else { Err(Error::Refused) }
+            },
+            Ok(Pending::Lookup(observation))=>{
+                match run.commit() {
+                    Ok(())=>Ok(Finished::Lookup(observation)),
+                    Err(error)=>{ run.rollback_known()?; Err(error) },
+                }
+            },
+            Ok(Pending::Revoke)=>{
+                match run.commit() {
+                    Ok(())=>Ok(Finished::Revoke),
+                    Err(error)=>{ run.rollback_known()?; Err(error) },
+                }
+            },
+            Err(error)=>{
+                run.rollback_known()?;
+                Err(error)
+            },
+        };
+        // Drop closes unreleased transport first and retires its held
+        // slot. No second default-budget DISCARD ALL or implicit replay.
+        drop(run);
+        budget.remaining(false)?;
+        result
+    }
+}
+
+/// Optional bounded lookup role. Creation configures a lazy secure pool,
+/// not an admitted session store. All lookups perform fresh A2 admission.
+/// A lookup has only the exact floor UPDATE privilege, never session DML.
+/// The operator exclusively owns this role secret and config lifetime.
+pub struct LookupAuthority { core: Core }
+
+impl LookupAuthority {
+    pub fn new(address: SocketAddr, identity: &str, ca_file: &str, scope: StoreConfig, password: &[u8],
+        active: ActiveKey, capacity: usize) -> Result<Self,Error> {
+        Ok(Self { core:Core::new(address,identity,ca_file,scope,password,active,capacity,Operation::Lookup)? })
+    }
+
+    fn lookup(&self, bearer: Bearer<'_>, timeout: Duration, cancelled: &AtomicBool) -> Result<Option<LookupObservation>,Error> {
+        match self.core.operate(bearer,timeout,cancelled)? {
+            Finished::Lookup(observation)=>Ok(observation),
+            _=>Err(Error::Refused),
+        }
+    }
+
+    /// The caller can parse the canonical typed token, but the digest
+    /// and profile selection are derived internally; no raw-token/digest
+    /// projection supplied by a caller can select the database row.
+    pub fn lookup_api(&self, token: &ApiToken, timeout: Duration, cancelled: &AtomicBool)
+        -> Result<Option<LookupObservation>,Error> {
+        self.lookup(Bearer::Api(token),timeout,cancelled)
+    }
+
+    pub fn lookup_legacy_cli(&self, token: &LegacyCliToken, timeout: Duration, cancelled: &AtomicBool)
+        -> Result<Option<LookupObservation>,Error> {
+        self.lookup(Bearer::LegacyCli(token),timeout,cancelled)
+    }
+}
+
+/// Distinct optional self-revoke role with only one additional privilege:
+/// UPDATE(revoked). This does not grant administrator or account-wide
+/// revocation, issue a token, delete a row or alter retention accounting.
+pub struct RevokeAuthority { core: Core }
+
+impl RevokeAuthority {
+    pub fn new(address: SocketAddr, identity: &str, ca_file: &str, scope: StoreConfig, password: &[u8],
+        active: ActiveKey, capacity: usize) -> Result<Self,Error> {
+        Ok(Self { core:Core::new(address,identity,ca_file,scope,password,active,capacity,Operation::Revoke)? })
+    }
+
+    fn revoke(&self, bearer: Bearer<'_>, timeout: Duration, cancelled: &AtomicBool) -> Result<(),Error> {
+        match self.core.operate(bearer,timeout,cancelled)? {
+            Finished::Revoke=>Ok(()),
+            _=>Err(Error::Refused),
+        }
+    }
+
+    /// Success only means this exact supported adapter's matched self-revoke
+    /// transaction was acknowledged. Do not expose row existence, error
+    /// distinctions or raw database results as a public protocol response.
+    pub fn revoke_api(&self, token: &ApiToken, timeout: Duration, cancelled: &AtomicBool) -> Result<(),Error> {
+        self.revoke(Bearer::Api(token),timeout,cancelled)
+    }
+
+    pub fn revoke_legacy_cli(&self, token: &LegacyCliToken, timeout: Duration, cancelled: &AtomicBool) -> Result<(),Error> {
+        self.revoke(Bearer::LegacyCli(token),timeout,cancelled)
+    }
+}

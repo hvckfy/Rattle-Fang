@@ -10,7 +10,7 @@
 
 <!-- Link relevant GitHub Actions runs or checks and report actual results. List checks not run and why. Use hosted Linux CI only. -->
 
-Benchmark: <!-- Needed or not, and why. See docs/benchmarks.md#when-to-run-benchmarks. If needed, add the `benchmark` label. -->
+Benchmark: <!-- Needed or not, and why. See docs/benchmarks.md#when-to-run-benchmarks. If needed, add the `benchmark` label. For a change under src/, report the result of the "Ordinary request path" workflow. If it grew, follow docs/CODE_STYLE.md#when-the-budget-check-fails. -->
 
 ## Compatibility and documentation
 

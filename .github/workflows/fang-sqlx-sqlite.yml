@@ -1,0 +1,173 @@
+name: Fixed Atuin SQLite migration profile
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-sqlx-sqlite/**'
+      - 'packages/fang-sqlite/**'
+      - 'packages/fang-sqlx-profile/**'
+      - 'packages/fang-sha384/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-sqlx-sqlite.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-sqlx-sqlite/**'
+      - 'packages/fang-sqlite/**'
+      - 'packages/fang-sqlx-profile/**'
+      - 'packages/fang-sha384/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-sqlx-sqlite.yml'
+      - '.bazelversion'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fixed-stock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: atuinsh/atuin
+          ref: d57805f70157da858c3d7fb6644315cc7720f1dc
+          path: stock
+          persist-credentials: false
+      - name: Verify the exact fixed stock sources and prepare the reference binary
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git -C stock rev-parse HEAD)" = d57805f70157da858c3d7fb6644315cc7720f1dc
+          test "$(git -C stock hash-object Cargo.lock)" = 7983c1aa0fb8550a230fd73a9fa1d85e6ef82b4c
+          git -C candidate diff --exit-code HEAD --
+          git -C stock diff --exit-code HEAD --
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          names = (
+              "20231203124112_create-store.sql",
+              "20240108124830_create-history.sql",
+              "20240108124831_create-sessions.sql",
+              "20240621110730_create-users.sql",
+              "20240621110731_create-user-verification-token.sql",
+              "20240702094825_create-store-idx-cache.sql",
+              "20260127000000_remove-email-verification.sql",
+              "20260827000000_drop-store-idx-cache.sql",
+              "20260828000000_purge-orphaned-store.sql",
+          )
+          source = Path("stock/crates/atuin-server/src/db/sqlite/migrations")
+          inventory = Path("candidate/packages/fang-sqlx-sqlite/stock-migration-inventory.json")
+          records = json.loads(inventory.read_text("ascii"))["files"]
+          if tuple(sorted(p.name for p in source.iterdir() if p.suffix == ".sql")) != names:
+              raise SystemExit("unexpected stock SQLite source inventory")
+          if tuple(record["filename"] for record in records) != names:
+              raise SystemExit("unexpected fixed migration inventory")
+          total_bytes, total_spans = 0, 0
+          for name, record in zip(names, records):
+              path = source / name
+              if not path.is_file() or path.is_symlink():
+                  raise SystemExit("unexpected stock source kind")
+              data = path.read_bytes()
+              git_blob = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
+              if (len(data) != record["bytes"] or git_blob != record["git"]
+                      or hashlib.sha384(data).hexdigest() != record["sha384"]):
+                  raise SystemExit("exact stock SQLite source digest mismatch")
+              cursor = 0
+              for span in record["spans"]:
+                  end = span["end"]
+                  if (span["start"] != cursor or not cursor < end <= len(data)
+                          or hashlib.sha384(data[cursor:end]).hexdigest() != span["sha384"]):
+                      raise SystemExit("exact stock SQLite span digest mismatch")
+                  cursor = end
+                  total_spans += 1
+              if cursor != len(data):
+                  raise SystemExit("incomplete stock SQLite source partition")
+              total_bytes += len(data)
+          if (total_bytes, total_spans) != (2986, 15):
+              raise SystemExit("unexpected fixed stock migration size")
+          PY
+          echo "Candidate $EXPECTED_HEAD; stock $(git -C stock rev-parse HEAD)"
+          fixtures=candidate/packages/fang-sqlx-sqlite/fixtures
+          dest=stock/crates/atuin-server/src/bin/fang_sqlx_sqlite_reference
+          mkdir -m 700 "$dest"
+          cp "$fixtures/reference.rs" "$dest/main.rs"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          cache-proofs: 'false'
+          swap-gb: '0'
+      - name: Build the fixed optional native library and fixture without fallback
+        working-directory: candidate/packages/fang-sqlx-sqlite
+        run: |
+          set -euo pipefail
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --@fang_openssl_backend//:mode=isolated \
+            --sandbox_default_allow_network=false --jobs=2 //:fang_sqlx_sqlite //:fixed_stock_fixture
+          test -x bazel-bin/fixed_stock_fixture
+      - name: Test the actual native fixed manifest, ledger and refusal cases
+        working-directory: candidate/packages/fang-sqlx-sqlite
+        run: |
+          set -euo pipefail
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --@fang_openssl_backend//:mode=isolated \
+            --sandbox_default_allow_network=false --jobs=2 --test_output=all //:fixed_stock_test
+      - name: Build the reference with the locked stock workspace
+        working-directory: stock
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/fixed-stock-sqlite-target
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.98.0 --profile minimal
+          case "$(rustc +1.98.0 --version)" in 'rustc 1.98.0 '*) ;; *) exit 1 ;; esac
+          case "$(cargo +1.98.0 --version)" in 'cargo 1.98.0 '*) ;; *) exit 1 ;; esac
+          timeout 45m cargo +1.98.0 build --locked --jobs 2 -p atuin-server --bin fang_sqlx_sqlite_reference
+          test "$(git hash-object Cargo.lock)" = 7983c1aa0fb8550a230fd73a9fa1d85e6ef82b4c
+          git diff --exit-code HEAD --
+          test -x "$CARGO_TARGET_DIR/debug/fang_sqlx_sqlite_reference"
+      - name: Run the owned stock/native migration fixture and compare actual receipts
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git -C stock rev-parse HEAD)" = d57805f70157da858c3d7fb6644315cc7720f1dc
+          test "$(git -C stock hash-object Cargo.lock)" = 7983c1aa0fb8550a230fd73a9fa1d85e6ef82b4c
+          git -C candidate diff --exit-code HEAD --
+          git -C stock diff --exit-code HEAD --
+          fixtures=candidate/packages/fang-sqlx-sqlite/fixtures
+          dest=stock/crates/atuin-server/src/bin/fang_sqlx_sqlite_reference
+          cmp "$fixtures/reference.rs" "$dest/main.rs"
+          python3 -I "$fixtures/run-pair.py" \
+            candidate/packages/fang-sqlx-sqlite/bazel-bin/fixed_stock_fixture \
+            "$RUNNER_TEMP/fixed-stock-sqlite-target/debug/fang_sqlx_sqlite_reference"

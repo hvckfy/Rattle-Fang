@@ -239,6 +239,10 @@ uint64_t fang_tls_open(int32_t fd, const uint8_t *identity, size_t identity_len,
     uint64_t id = 0;
     *error = FAILURE;
     if (!fang_tls_configure_client(ctx)) goto done;
+    // Take a record header and its body from the socket in one read. Every
+    // transfer asks OpenSSL first and polls only after WANT_READ, so buffered
+    // records cannot be missed.
+    SSL_CTX_set_read_ahead(ctx, 1);
     *error = VERIFY;
     if (!load_ca(ctx, path)) goto done;
     ssl = SSL_new(ctx);

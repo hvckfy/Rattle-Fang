@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compare disabled and inline counting log sinks using one proof-enabled binary."""
+"""Compare a plain server with an inline counting log sink, or with an active CORS policy, using one proof-enabled binary."""
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,23 @@ HARNESS = runpy.run_path(str(Path(__file__).resolve().parents[1] / "run.py"))
 REQUESTS = 16384
 REPETITIONS = 4
 CLIENTS = (16, 64, 256)
-ARMS = ("disabled", "enabled")
+REFERENCE = "disabled"
+SINKS = {"enabled": "inline relaxed counting sink (no output on serving path)",
+         "cors": "none; the arm answers every request with Access-Control-Allow-Origin: *"}
+
+
+def require_policy(port, workload, arm):
+    """The arm's responses have the CORS field exactly if it has the policy."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("GET", "/" + workload, headers={"Connection": "close"})
+        response = connection.getresponse()
+        response.read()
+        allowed = response.headers.get_all("Access-Control-Allow-Origin")
+    finally:
+        connection.close()
+    if response.status != 200 or allowed != (["*"] if arm == "cors" else None):
+        raise RuntimeError("the arm does not have its CORS policy")
 
 
 def sample(server_binary, client, output, env, arm, workload, mode, clients, repetition, calibration):
@@ -30,6 +47,7 @@ def sample(server_binary, client, output, env, arm, workload, mode, clients, rep
                                   stdout=out, stderr=err, env=env) as process:
                 try:
                     port = HARNESS["await_port"](process, stdout)
+                    require_policy(port, workload, arm)
                     for phase, count in (("readiness", 1), ("warmup", max(4, 1024 // clients))):
                         row[phase], _ = HARNESS["request_phase"](
                             client, port, workload, 1 if phase == "readiness" else clients,
@@ -57,7 +75,7 @@ def sample(server_binary, client, output, env, arm, workload, mode, clients, rep
         if len(records) != 1 or len(records[0]) != 3:
             raise RuntimeError("missing or ambiguous log sink witness")
         observed, missing_clock = map(int, records[0][1:])
-        expected = 1 + clients * max(4, 1024 // clients) + REQUESTS if arm == "enabled" else 0
+        expected = 2 + clients * max(4, 1024 // clients) + REQUESTS if arm == "enabled" else 0
         row["log_events"] = dict(expected=expected, observed=observed, missing_clock=missing_clock)
         if observed != expected or missing_clock != 0:
             raise RuntimeError("inline sink witness differs from successful requests")
@@ -72,15 +90,17 @@ def main():
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--client", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--arm", choices=tuple(SINKS), default="enabled", help="the arm to compare with the plain one")
     args = parser.parse_args()
+    arms = (REFERENCE, args.arm)
     args.output.mkdir(parents=True, exist_ok=True)
     cpus = sorted(os.sched_getaffinity(0))
     env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
     binaries = dict(fang=args.server.resolve(), client=args.client.resolve())
     metadata = HARNESS["metadata"](cpus, binaries, args.output)
     metadata["binaries"] = HARNESS["binary_identity"](binaries)
-    report = dict(schema_version=1, reference="disabled", status="incomplete",
-                  sink="inline relaxed counting sink (no output on serving path)",
+    report = dict(schema_version=1, reference=REFERENCE, status="incomplete",
+                  sink=SINKS[args.arm],
                   requests_per_sample=REQUESTS, repetitions=REPETITIONS, metadata=metadata,
                   samples=[], comparisons=[])
     calibration = HARNESS["calibrate_send_q"]()
@@ -91,7 +111,7 @@ def main():
         target.write_text(json.dumps(report, indent=2) + "\n")
 
     for repetition in range(1, REPETITIONS + 1):
-        order = ARMS if repetition % 2 == 1 else ARMS[::-1]
+        order = arms if repetition % 2 == 1 else arms[::-1]
         for workload in ("plaintext", "json"):
             for mode in ("keep-alive", "new-tcp"):
                 for clients in CLIENTS:
@@ -102,7 +122,7 @@ def main():
                         publish()
                         print(workload, mode, clients, repetition, arm, row["status"], flush=True)
     report["status"] = "passed" if all(row["status"] == "passed" for row in report["samples"]) else "failed"
-    report["comparisons"] = HARNESS["latency_comparisons"](report["samples"], "disabled")
+    report["comparisons"] = HARNESS["latency_comparisons"](report["samples"], REFERENCE)
     publish()
     return 0 if report["status"] == "passed" else 1
 

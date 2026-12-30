@@ -30,4 +30,6 @@ These are the current bounded semantics, not a stable compatibility guarantee. T
 | Equivalent fixed-length and chunked bodies | Produce the same decoded pairs |
 | A following request on a reused connection | Preserve its framing and body unchanged |
 
+For outbound component encoding, the separately versioned optional HTTP client exposes [a bounded pure query-pair encoder](../packages/fang-http-client/README.md#encode-decoded-query-pairs) with finite synthetic round-trip fixtures against this decoder. The core input API does not depend on that encoder.
+
 This helper excludes multipart input (use `Request::multipart()` with explicit limits), file writes, upload cleanup, and streaming. It also does not promise a response or a particular error status for application-level decoding errors; callers remain responsible for mapping those errors.
