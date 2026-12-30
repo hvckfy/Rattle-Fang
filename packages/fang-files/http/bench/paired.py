@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[4]
 SPEC = importlib.util.spec_from_file_location("measure", ROOT / "benchmarks/sync/measure.py")
 meter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(meter)
+SELECTORS_PER_BATCH = 16
 CASES = (
     ("stream", 64, 8192, ("mutex", "owned")),
     ("stream", 1 << 20, 128, ("mutex", "owned")),
@@ -27,7 +28,8 @@ def emit(**values):
 
 
 def allocations(binary, kind, size, mode, count):
-    command = [str(binary), kind, mode, str(size), str(count), "--counters"]
+    scenario = "selection:1" if kind == "selection" else kind
+    command = [str(binary), scenario, mode, str(size), str(count), "--counters"]
     raw = subprocess.check_output(meter.debugger(command), timeout=120)
     counters = meter.counts(raw)
     calls = sum(counters[::2])
@@ -59,9 +61,20 @@ def main():
                 if args.allocations:
                     result = allocations(binary, kind, size, mode, repeats)
                 else:
-                    result = meter.sample(str(binary), kind, size, mode, repeats)
+                    batch = SELECTORS_PER_BATCH if kind == "selection" else 1
+                    scenario = f"selection:{batch}" if kind == "selection" else kind
+                    if repeats % batch:
+                        raise ValueError("incomplete selector batch")
+                    result = meter.sample(str(binary), scenario, size, mode, repeats // batch)
                     if result["cpu_ns"] <= 0 or min(result["latencies_ns"]) <= 0:
-                        raise ValueError("incomplete timing data")
+                        raise ValueError(f"{kind} {mode} {size} pair {pair}: "
+                                         f"CPU ns {result['cpu_ns']}, min ns {min(result['latencies_ns'])}")
+                    result["operations_per_interval"] = batch
+                    if batch > 1:
+                        result["cpu_ns_per_op"] = result["cpu_ns"] / repeats
+                        result["ops_per_s"] *= batch
+                        for metric in ("latencies_ns", "p50_ns", "p55_ns", "p95_ns", "p99_ns"):
+                            result["batch_" + metric] = result.pop(metric)
                 emit(event="sample", kind=kind, size=size, count=repeats, pair=pair,
                      position=position, mode=mode, **result)
     if args.allocations:

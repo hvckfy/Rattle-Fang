@@ -48,9 +48,13 @@ validator. Both modes select from the same fields 32,768 times per
 timed sample, varying the representation length and checking every
 window. The legacy mode includes both `header_values` calls and the
 standalone `fang_files::ranges::select` used by the earlier handler.
-The core mode uses `Request::byte_range`. Each interval includes the
-clock reads and result check. Parsing and response rendering stay
-outside it. These short intervals can be sensitive to timer resolution.
+The core mode uses `Request::byte_range`. Each timed interval covers 16
+checked selections so fast operations can be measured on coarse clocks.
+The driver keeps all 2,048 raw batch durations, rejects nonpositive
+durations and reports batch percentiles in the `batch_*` fields. CPU
+and throughput use the number of individual selections. The allocation
+probe still counts individual calls. Parsing and response rendering stay
+outside the intervals.
 The buffered control never requests selection. No unconditional
 range scan is added to parsing or dispatch.
 

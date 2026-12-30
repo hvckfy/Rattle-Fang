@@ -93,16 +93,18 @@ fn legacy(request: &Request, length: u64, tag: &[u8]) -> ByteRange {
 
 // Keep request parsing out of the selection interval. Compare against
 // the standalone storage selector as used by the original HTTP adapter.
-fn selections(present: bool, core: bool, count: usize, counted: bool) {
+fn selections(present: bool, core: bool, count: usize, counted: bool, batch: usize) {
     let mut app = App::new();
     app.get(b"/", move |request: &Request, _: &mut RequestValues| {
         let tag = b"\"fixed\"";
         let mut length = 1_048_576u64;
         measure(count, counted, || {
-            length += 1;
-            let actual = if core { request.byte_range(length, tag) } else { legacy(request, length, tag) };
-            let expected = if present { ByteRange::Partial { start: 13, bytes: length - 13 } } else { ByteRange::Full };
-            assert_eq!(actual, expected);
+            for _ in 0..batch {
+                length += 1;
+                let actual = if core { request.byte_range(length, tag) } else { legacy(request, length, tag) };
+                let expected = if present { ByteRange::Partial { start: 13, bytes: length - 13 } } else { ByteRange::Full };
+                assert_eq!(actual, expected);
+            }
         });
         Ok(Response::no_content())
     }).unwrap();
@@ -123,9 +125,11 @@ pub fn run(counted: bool) {
     let count = args[4].parse::<usize>().unwrap();
     assert!(count > 0 && count <= 100_000);
     assert!(if counted { args.len() == 6 && args[5] == "--counters" } else { args.len() == 5 });
-    if kind == "selection" {
+    if let Some(width) = kind.strip_prefix("selection:") {
+        let batch = width.parse::<usize>().unwrap();
+        assert!(batch > 0 && batch <= 64 && (!counted || batch == 1));
         assert!(size <= 1 && matches!(mode, "legacy" | "core"));
-        selections(size == 1, mode == "core", count, counted);
+        selections(size == 1, mode == "core", count, counted, batch);
         return;
     }
     let plain = kind == "buffered";
