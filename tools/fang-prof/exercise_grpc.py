@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Profile the existing cleartext unary gRPC fixture, not a new client."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -44,14 +43,11 @@ def load(port, cpus):
                     wire.assert_rpc(wire.rpc_collect(conn, sid), 0, wire.framed(wire.VALUE))
                     times.append(time.monotonic_ns() - start)
         return times
-    start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=ex.CLIENTS) as pool:
-        futures = [pool.submit(client) for _ in range(ex.CLIENTS)]
-        times = sorted(n for future in futures for n in future.result())
-    elapsed = time.monotonic() - start
+    results, elapsed = ex.timed_load(client, ex.CLIENTS)
+    times = [n for result in results for n in result]
     return {"connections": ex.CLIENTS * CONNECTIONS_PER_CLIENT, "completed_rpcs": len(times),
             "elapsed_seconds": elapsed, "rpcs_per_second_including_connections": len(times) / elapsed,
-            "rpc_status_roundtrip_p99_ns": times[(len(times) * 99 + 99) // 100 - 1]}
+            "rpc_status_roundtrip_p99_ns": ex.p99(times)}
 
 
 def targeted(port, process):

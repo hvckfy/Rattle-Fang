@@ -94,6 +94,7 @@ NATIVE_NAMES = (
     "fang::buffered_transport_tests::chunked_fills_preserve_the_body_and_following_request_at_the_limit",
     "fang::buffered_transport_tests::chunked_reservation_stops_before_the_first_unfunded_byte",
     "fang::buffered_transport_tests::repeated_transport_does_not_dispatch_after_stop",
+    "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_empty_request_values",
     "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_its_own_deadline",
     "fang::buffered_transport_tests::repeated_transport_preserves_pipeline_and_closes_at_limit",
     "fang::buffered_transport_tests::repeated_transport_rejects_unsupported_routes_and_pipeline",
@@ -105,10 +106,16 @@ NATIVE_NAMES = (
     "fang::closed_admission_before_followup_head_refill_leaves_head_suffix_unread",
     "fang::complete_but_late_write_is_terminal_not_incomplete",
     "fang::complete_request_leaves_only_the_next_message_in_the_connection_buffer",
+    "fang::context::tests::a_full_store_rejects_a_new_type_and_keeps_every_value",
+    "fang::context::tests::an_empty_store_has_no_value",
+    "fang::context::tests::replacement_in_a_full_store_changes_one_value",
+    "fang::context::tests::replacement_leaves_room_for_the_last_type",
     "fang::cors::builder_rejects_invalid_and_conflicting_policies",
     "fang::cors::largest_accepted_preflight_fits_response_metadata",
     "fang::cors::list_values_are_bounded_including_separators",
+    "fang::cors::origin_answer_needs_the_only_listed_origin",
     "fang::cors::origin_syntax_follows_browser_serialization",
+    "fang::cors::requested_names_split_at_commas_and_skip_empty_members",
     "fang::deadline_includes_elapsed_time",
     "fang::held_open_peer_cannot_extend_terminal_drain",
     "fang::held_open_pipeline_stops_discard_at_exact_byte_ceiling",
@@ -399,7 +406,9 @@ NATIVE_NAMES = (
     "fang::text_input::lookup_counts_exact_names_in_order",
     "fang::text_input::repeated_names_are_refused_without_their_values",
     "fang::text_input::text_conversions_name_the_field",
+    "fang::trusted_proxies::a_network_matches_exactly_its_leading_bits",
     "fang::trusted_proxies::client_is_the_nearest_untrusted_hop",
+    "fang::trusted_proxies::every_short_field_list_follows_the_walk",
     "fang::trusted_proxies::invalid_networks_are_rejected",
     "fang::trusted_proxies::networks_match_whole_prefixes",
     "fang::websocket::close_payloads",
@@ -969,19 +978,21 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
-                       "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
-                       "specs/RecordErrors.antt", "specs/TextInput.antt")
-LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Html.antt",
-                     "proofs/InputErrors.antt", "proofs/Invariants.antt",
-                     "proofs/Mime.antt", "proofs/TextInput.antt")
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt",
+                       "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
+                       "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
+                       "specs/Whitespace.antt")
+LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
+                     "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
+                     "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
+                     "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt", "src/pool/completion.rt",
                      "src/routing.rt", "src/cors.rt", "src/server.rt",
-                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt")
+                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt",
+                     "src/protocol/whitespace.rt", "src/trusted_proxies.rt", "src/trusted_proxies/policy.rt")
 
 
 def local_antt_sources(name):

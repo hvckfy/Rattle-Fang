@@ -30,7 +30,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [Sync operations](../benchmarks/sync/README.md) | Compare JSON writers, HTTP completion bodies and four PostgreSQL operations. |
 | [JSON codec diagnostics](../benchmarks/json-codec/README.md) | Matched default codec and candidate-only large buffered HTTP/1 profiles; exact hosted evidence pending. |
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
-| [Ordinary request path budget](../tools/hot-path/README.md) | Emulated count of the machine code, instructions and stack of one ordinary request, checked against a reviewed budget. |
+| [Ordinary request path budget](../tools/hot-path/README.md) | Emulated count of the machine code, instructions and stack of one ordinary request. Version 1 is checked against a reviewed budget. Version 2 is a separate diagnostic without one. |
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling, offline compiled ELF layout, explicit application-stage counters and an isolated bounded HTTP/1 timeline. |
 
 ### Check releases and guarantees

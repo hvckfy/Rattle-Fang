@@ -47,6 +47,19 @@ def expected(workload):
     return value.to_bytes(8, "little")
 
 
+def timed_load(client, clients):
+    """Run `client` in each thread and stop the clock after the last one, before anything is sorted."""
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=clients) as executor:
+        results = [future.result() for future in [executor.submit(client) for _ in range(clients)]]
+    return results, time.monotonic() - start
+
+
+def p99(values):
+    ordered = sorted(values)
+    return ordered[(len(ordered) * 99 + 99) // 100 - 1]
+
+
 def load(port, workload, client_cpus, payload):
     def client():
         if set(os.sched_getaffinity(0)) != set(client_cpus):
@@ -66,14 +79,11 @@ def load(port, workload, client_cpus, payload):
         finally:
             connection.close()
         return durations
-    start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=CLIENTS) as executor:
-        futures = [executor.submit(client) for _ in range(CLIENTS)]
-        durations = sorted(n for future in futures for n in future.result())
-    elapsed = time.monotonic() - start
+    results, elapsed = timed_load(client, CLIENTS)
+    durations = [n for result in results for n in result]
     return {"requests": len(durations), "elapsed_seconds": elapsed,
             "requests_per_second": len(durations) / elapsed,
-            "p99_ns": durations[(len(durations) * 99 + 99) // 100 - 1]}
+            "p99_ns": p99(durations)}
 
 
 def parse_stages(stdout, prefix, names):

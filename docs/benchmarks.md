@@ -222,6 +222,8 @@ The automatic workload compares frameworks and cannot resolve a change of about 
 
 The [ordinary request path budget](../tools/hot-path/README.md) runs for each change under `src/`. It counts the machine code, instructions and stack of one request, so it can show a small change that timing cannot resolve. It is not evidence of speed. When it fails or shows growth, add `benchmark-controlled`.
 
+Only version 1 of this measurement has a budget and decides the check. Its report also has a version 2 diagnostic with corrected definitions. Do not compare values of the two versions. The published figures for [#531](https://github.com/hvckfy/Rattle-Fang/pull/531), such as the stack of 14,528 bytes in [#572](https://github.com/hvckfy/Rattle-Fang/pull/572), are version 1. A budget for version 2 first needs a [reviewed baseline calibration and an A/A control with an identical image](../tools/hot-path/README.md#before-version-2-can-become-the-gate).
+
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
 ## Sync operations
@@ -683,7 +685,11 @@ Three unpaced samples per server determine capacity for each case. The slowest s
 - `client-cpu`: the client uses at least 90% of the CPU time of its CPUs.
 - `late-sends`: the late sends of the client make up at least 50% of the latency of the slowest 1%.
 
+The slowest 1% are `ceil(count / 100)` requests. If latencies are equal, the earlier request in the client's output comes first. Each result names this rule in `slowest_percent_rule`. Results without this field rounded down and preferred the later request, so do not pool their `slowest_percent_share` or `late-sends` marks with newer ones. The latency percentiles did not change.
+
 A sample below 99% of the offered rate counts as missed.
+
+**Request accounting.** In every matrix, a client stops at its first error. A result is rejected if it has more than one error per client, if requests are missing without an error, or if its connections do not fit its requests. A possible result with errors stays in the report as failed, with its counts. A sample passes only if all requests succeed over exactly the expected connections.
 
 #### Fixed-rate results
 
@@ -1057,6 +1063,10 @@ The numeric export is diagnostic and does not change benchmark admission or meas
 The [dedicated request-log diagnostic](../.github/workflows/request-log-diagnostic.yml) uses one proof-enabled O3 native server executable, the canonical Go request generator and the existing [measurement helpers](../benchmarks/run.py). It alternates disabled and enabled arms for each plaintext/JSON, keep-alive/new-TCP and 16/64/256-client cell, with four repetitions and 16,384 successful measured requests per sample. Both arms share the same runner, limits, route definitions, backlog calibration and build. The enabled arm invokes a minimal inline counting sink (one relaxed counter increment per event, plus missing-clock accounting when necessary); it performs no formatting or storage I/O. Both arms allocate its counter handles at setup to keep setup comparable. A final fixture witness checks the exact number of events including readiness and warmup and requires no missing-clock observations. This measures the cost of the selected counting sink plus observation, not an arbitrary production logger.
 
 The retained raw samples record throughput, nearest-rank P95/P99, server CPU time per successful request, and peak RSS. The comparison pairs each arm with the same repetition; it does not claim that enabling observation is free or that a synchronous storage sink has bounded latency. The ordinary base/head regression matrix independently checks the default disabled path. No queued writer comparison is included; #138 tracks it.
+
+The same workflow runs a second matrix with the same executable, client and cells, in which the other arm has a [CORS policy](../src/cors.rt) that allows any origin and no log sink. Before each sample, one request checks that the response has `Access-Control-Allow-Origin: *` in that arm only. The client sends no `Origin`, so this measures the lookup of that field and the added response field. It does not measure a listed origin, credentials or a preflight.
+
+Both matrices of this workflow run in a separate network namespace. The new-TCP cells open several hundred thousand connections within a minute, and the connection tracking of a runner can drop new ones once its table is full.
 
 Historical paired evidence on one shared four-vCPU runner, not a prediction for every machine or sink:
 
