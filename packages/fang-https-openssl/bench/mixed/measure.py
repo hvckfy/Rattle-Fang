@@ -199,7 +199,8 @@ def inputs(protocols, baseline):
         rattle=os.environ.get("RATTLE_COMMIT"), github_run=os.environ.get("GITHUB_RUN_ID"),
         github_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"),
         affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(), client_tls=ssl.OPENSSL_VERSION,
-        rounds_order="alternating", groups=peer.GROUPS, health_per_group=peer.SHORT, warmup=transport.WARMUP)
+        client_tcp_nodelay=True, rounds_order="alternating", groups=peer.GROUPS,
+        health_per_group=peer.SHORT, warmup=transport.WARMUP)
 
 
 def main():

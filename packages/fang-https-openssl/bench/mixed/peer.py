@@ -73,7 +73,7 @@ def final(reader, status, fields, body, blocks=1):
 
 
 def request(server, action, wire):
-    with server.connect() as (sock, reader):
+    with server.connect(nodelay=True) as (sock, reader):
         if action == "prefix":
             sock.sendall(wire + UPLOAD[:173])
         else:

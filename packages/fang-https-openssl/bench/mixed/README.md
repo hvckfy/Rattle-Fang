@@ -38,6 +38,12 @@ request uses a fresh HTTP/1.1 connection. TLS uses a disposable local CA,
 hostname validation, TLS 1.3 and HTTP/1.1 ALPN. Every response must match
 its expected status, headers without duplicates, body and EOF.
 
+Every mixed-profile client socket enables and checks `TCP_NODELAY`, including
+the warmup and baseline arms. This prevents a small request following the
+client's TLS Finished record from waiting for a delayed acknowledgement.
+The inputs record this setting. Compare only runs with the same client
+setting. The separate bulk transfer benchmark retains its original default.
+
 | Pair | Left arm | Right arm |
 | --- | --- | --- |
 | `ordinary` (optional TCP) | Earlier Fang, standalone control | Current Fang, standalone control |
