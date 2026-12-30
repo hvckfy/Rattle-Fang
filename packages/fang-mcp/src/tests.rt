@@ -122,7 +122,7 @@ fn status(wire: &str, code: u16) {
 
 #[test]
 fn catalog_and_admission_configuration_reject_invalid_bounds() {
-    let valid = |entries: &'static [Entry], origin: &'static str, cap, timeout| {
+    let valid = |entries: &'static [Entry], origin: &'static str, cap: usize, timeout: u64| {
         Server::new(Fixture(state()), entries, origin, cap, Duration::from_millis(timeout)).is_some()
     };
     const CATALOG: &[Entry] = &[
@@ -163,6 +163,41 @@ fn catalog_and_admission_configuration_reject_invalid_bounds() {
     ];
     assert!(!valid(DUPLICATES, "", 1, 1000));
     assert!(!valid(BAD_RESOURCE, "", 1, 1000));
+}
+
+#[test]
+fn resource_keys_need_a_scheme_and_complete_escapes() {
+    let valid = |key: &'static str| {
+        let entry = Entry { kind: Kind::Resource, key, description: "", input: false };
+        entry.valid()
+    };
+    for key in ["demo://catalog", "file:///example", "git+demo://docs/a%20b"] {
+        assert!(valid(key));
+    }
+    for key in ["://docs", "1demo://docs", "foo_://docs", "demo://", "demo://a b",
+        "demo://a%", "demo://a%2", "demo://a%2z", "demo://<name>", "demo://a\\b"] {
+        assert!(!valid(key));
+    }
+}
+
+#[test]
+fn legacy_notifications_validate_params_before_acknowledgement() {
+    let state = state();
+    let app = router(&state, 5000);
+    for fields in ["", r#","params":{}"#, r#","params":{"_meta":{"example":"ok"}}"#] {
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"notifications/initialized"{}}}"#, fields);
+        status(&post(&app, "/mcp", "", &body), 202);
+    }
+    for fields in [r#""params":[]"#, r#""params":null"#, r#""params":{},"params":{}"#,
+        r#""params":{"_meta":false}"#, r#""params":{"_meta":{},"_meta":{}}"#,
+        r#""params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}"#] {
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"notifications/initialized",{}}}"#, fields);
+        let response = post(&app, "/mcp", "", &body);
+        status(&response, 400);
+        assert!(response.ends_with("\r\n\r\n"));
+    }
+    assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+    status(&request(&app, "ping", "{}"), 200);
 }
 
 #[test]

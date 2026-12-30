@@ -27,11 +27,33 @@ impl Entry {
         let limit = if self.kind == Kind::Resource { 256 } else { 128 };
         if name.is_empty() || name.len() > limit || self.description.len() > 256 { return false; }
         if self.kind == Kind::Resource {
-            return !self.input && self.key.contains("://") &&
-                name.iter().all(|c| c.is_ascii_graphic() && *c != b'"' && *c != b'\\');
+            return !self.input && resource_key(name);
         }
         name.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'-' | b'.'))
     }
+}
+
+// Catalog keys are carried verbatim in Mcp-Name. They are never resolved.
+fn resource_key(key: &[u8]) -> bool {
+    let Some(colon) = key.iter().position(|c| *c == b':') else { return false; };
+    if colon == 0 || !key[0].is_ascii_alphabetic() ||
+        !key[..colon].iter().all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(c)) ||
+        !key[colon..].starts_with(b"://") || key.len() <= colon + 3 { return false; }
+    let mut i = colon + 3;
+    while i < key.len() {
+        if key[i] == b'%' {
+            if i + 2 >= key.len() || !key[i+1].is_ascii_hexdigit() || !key[i+2].is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else {
+            if !key[i].is_ascii_alphanumeric() && !b"-._~:/?#[]@!$&'()*+,;=".contains(&key[i]) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
 }
 
 pub struct Budget<'a> {

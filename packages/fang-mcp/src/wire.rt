@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 use crate::{Application, Budget, Entry, Kind, Server};
 use fang::{quote_json_string, ApplicationError as Error, JsonError, JsonText, Request, Response, Status};
 
@@ -61,6 +63,15 @@ fn valid_client(params: &JsonText<'_>, info_name: &str, capabilities: &str) -> b
         && object(params, capabilities).is_ok()
 }
 
+// Field lookup also rejects non-objects and duplicate decoded keys.
+fn legacy_params(params: &JsonText<'_>) -> bool {
+    match field(params, "_meta") {
+        Ok(None) => true,
+        Ok(Some(meta)) => matches!(field(&meta, "io.modelcontextprotocol/protocolVersion"), Ok(None)),
+        Err(_) => false,
+    }
+}
+
 fn matches_header(req: &Request, name: &[u8], expected: &str) -> bool {
     let values = req.header_values(name);
     values.len() == 1 && values[0] == expected.as_bytes()
@@ -92,16 +103,17 @@ fn descriptor(entry: &Entry) -> Result<String, Error> {
 impl<A: Application> Server<A> {
     fn list(&self, user: u64, id: &str, kind: Kind, label: &str, budget: &Budget<'_>,
         disclosed: &mut Vec<usize>) -> Reply {
-        let mut rows = Vec::new();
+        let mut rows = String::new();
         for (index, entry) in self.entries.iter().enumerate() {
             if entry.kind != kind { continue; }
             if budget.stopped() { return empty(Status::ServiceUnavailable); }
             if self.app.allows(user, entry) {
                 disclosed.push(index);
-                rows.push(descriptor(entry)?);
+                if !rows.is_empty() { rows.push(','); }
+                rows.push_str(&descriptor(entry)?);
             }
         }
-        result(id, &format!(r#"{{"{}":[{}]}}"#, label, rows.join(",")))
+        result(id, &format!(r#"{{"{}":[{}]}}"#, label, rows))
     }
 
     fn call(&self, user: u64, id: &str, kind: Kind, key: &str, params: &JsonText<'_>,
@@ -156,7 +168,12 @@ impl<A: Application> Server<A> {
         let method = text(&body, "method", 64)?;
         let versions = req.header_values(b"MCP-Protocol-Version");
         let Some(id) = field(&body, "id")? else {
-            if method == "notifications/initialized" && versions.len() <= 1 &&
+            let valid_params = match field(&body, "params") {
+                Ok(None) => true,
+                Ok(Some(p)) => legacy_params(&p),
+                Err(_) => false,
+            };
+            if method == "notifications/initialized" && valid_params && versions.len() <= 1 &&
                 versions.iter().all(|v| *v == LEGACY.as_bytes()) { return empty(Status::Accepted); }
             return empty(Status::BadRequest);
         };
@@ -184,8 +201,8 @@ impl<A: Application> Server<A> {
                 r#"{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28","2025-11-25"]}}"#);
         } else if method != "initialize" && versions.is_empty() {
             return header_error(id);
-        } else if let Some(meta) = field(&params, "_meta")? {
-            if field(&meta, "io.modelcontextprotocol/protocolVersion")?.is_some() { return header_error(id); }
+        } else if !legacy_params(&params) {
+            return header_error(id);
         }
         let target = match method.as_str() {
             "tools/call" => Some((Kind::Tool, "name")),
