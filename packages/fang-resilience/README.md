@@ -89,7 +89,7 @@ timeout 60s ./bazel-bin/policy_overhead > "$RUNNER_TEMP/policy-overhead.csv"
 
 The [paired measurement](example/overhead.rt) runs one warmup then ten
 alternating pairs in one optimized binary. Each arm performs 100,000
-atomic increments on a single thread. The enabled arm wraps each increment
+calls to the same non-inlined atomic increment on a single thread. Both arms check each returned counter value. The enabled arm wraps each increment
 in a fresh five-second operation with bulkhead, circuit and successful
 completion, without retries. The disabled arm bypasses policy calls.
 Divide elapsed nanoseconds by operations for each row and retain the
