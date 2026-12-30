@@ -1,0 +1,62 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Record exchange", "version": "1"},
+  "paths": {
+    "/record/review": {
+      "post": {
+        "operationId": "review",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Receipt"}
+          }}
+        },
+        "responses": {"200": {
+          "description": "Reviewed draft",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Draft"}
+          }}
+        }}
+      }
+    },
+    "/record": {
+      "post": {
+        "operationId": "submit",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Draft"}
+          }}
+        },
+        "responses": {"200": {
+          "description": "Submission receipt",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Receipt"}
+          }}
+        }}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Receipt": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "accepted": {"type": "boolean"}
+        },
+        "required": ["id", "accepted"],
+        "additionalProperties": false
+      },
+      "Draft": {
+        "type": "object",
+        "properties": {
+          "label": {"type": "string"},
+          "comment": {"type": "string"}
+        },
+        "required": ["label"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

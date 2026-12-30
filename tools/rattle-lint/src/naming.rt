@@ -14,6 +14,15 @@ pub(crate) fn proof_word(s:&[u8])->bool{
 }
 pub(crate) struct Finding{pub(crate) rule:Rule,pub(crate) start:usize,pub(crate) end:usize}
 pub(crate) struct Scan{pub(crate) findings:Vec<Finding>,pub(crate) examined:usize,pub(crate) skipped:usize}
+impl Scan{
+    // Every rule adds its findings here, before suppression, so the cap has one
+    // unit and bounds the storage. The error is the first finding over the cap.
+    pub(crate) fn push(&mut self,rule:Rule,start:usize,end:usize)->Result<(),usize>{
+        if self.findings.len()>=MAX_DIAGNOSTICS{return Err(start);}
+        self.findings.push(Finding{rule,start,end});
+        Ok(())
+    }
+}
 fn bare(s:&[u8])->&[u8]{
     if s.starts_with(b"r#"){&s[2..]}else{s}
 }
@@ -48,10 +57,8 @@ fn name(tokens:&[Token],i:usize)->bool{matches!(tokens.get(i),Some(v) if v.kind=
 fn group(s:&[u8])->bool{s==b"("||s==b"["||s==b"{"}
 pub(crate) fn add(scan:&mut Scan,src:&[u8],token:Token,rule:Rule)->Result<(),usize>{
     scan.examined+=1;
-    if !valid(rule,token.text(src)){
-        if scan.findings.len()>=MAX_DIAGNOSTICS{return Err(token.start);}
-        scan.findings.push(Finding{rule,start:token.start,end:token.end});
-    }Ok(())
+    if !valid(rule,token.text(src)){scan.push(rule,token.start,token.end)?;}
+    Ok(())
 }
 fn enum_variants(scan:&mut Scan,src:&[u8],tokens:&[Token],open:usize)->Result<(),usize>{
     let end=tokens[open].mate;let mut i=open+1;

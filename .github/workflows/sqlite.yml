@@ -63,10 +63,13 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
             //:fang_sqlite //:sqlite_probe
           bash ci/check-verdict.sh bazel-bin/sqlite_probe.verdict.axioms probe
-      - name: Test numeric handle and ownership controls
+      - name: Test handle, ownership, automatic reprepare and call count controls
         working-directory: packages/fang-sqlite
         run: |
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:shim_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
+            //:shim_test //:reprepare_test //:cell_calls_test
+      - name: Reject planted defects in the row width and result charge
+        run: python3 -I packages/fang-sqlite/tests/check_defects.py
       - name: Exercise a real isolated SQLite file and contention
         working-directory: packages/fang-sqlite
         run: |
@@ -88,3 +91,24 @@ jobs:
           temp_db="$(mktemp -d)"
           trap 'rm -rf "$temp_db"' EXIT
           timeout 90s bazel-bin/app_example "$temp_db/consumer.db"
+
+      - name: Build the standalone native row snapshot generator
+        working-directory: packages/fang-sqlite/tools/row-codegen
+        run: |
+          set -euo pipefail
+          cmp .bazelversion ../../.bazelversion
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_sqlite_row_codegen
+      - name: Compare native output with independent source fixtures
+        working-directory: packages/fang-sqlite/tools/row-codegen
+        run: python3 -I tests/check.py "$PWD/bazel-bin/fang_sqlite_row_codegen"
+      - name: Compile the emitted row decoders and run the independent consumer
+        working-directory: packages/fang-sqlite
+        run: |
+          set -euo pipefail
+          generator=tools/row-codegen/bazel-bin/fang_sqlite_row_codegen
+          for name in entry count; do
+            timeout 10s "$generator" < "tests/snapshot/$name.json" > "tests/snapshot/$name.rt"
+          done
+          git diff --exit-code -- tests/snapshot/entry.rt tests/snapshot/count.rt
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //tests/snapshot:consumer
+          timeout 20s ./bazel-bin/tests/snapshot/consumer

@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+
+//! Optional bounded unkeyed SHA-384 for migration integrity.
+
+mod ffi;
+#[cfg(test)]
+mod tests;
+
+const MAX_INPUT_BYTES: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InputTooLarge,
+    ProviderFailure,
+}
+
+/// Hash an exact byte slice of at most 65,536 bytes using the selected
+/// OpenSSL backend. On success returns all 48 digest bytes; no partial
+/// value is returned on failure.
+pub fn sha384(input: &[u8]) -> Result<[u8; 48], Error> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(Error::InputTooLarge);
+    }
+
+    let mut output = [0u8; 48];
+    if !ffi::fang_sha384_digest(input, &mut output) {
+        return Err(Error::ProviderFailure);
+    }
+    Ok(output)
+}

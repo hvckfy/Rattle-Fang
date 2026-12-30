@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+use super::*;
+use super::layers::{merge, MergeError};
+
+#[test]
+fn layer_precedence_preserves_first_position_and_explicit_empty_values() {
+    let low = parse(b"label=\"base\"\nkeep=\"original\"\nenabled=true\ncount=9").unwrap();
+    let middle = parse(b"label=\"\"\nenabled=false\ncount=0\nextra=\"middle\"").unwrap();
+    let high = parse(b"count=17\nlast=\"high\"").unwrap();
+    let composed = merge(&[&low, &middle, &high]).unwrap();
+    assert_eq!(composed.len(), 6);
+    assert_eq!(composed.entries()[0].key(), "label");
+    assert_eq!(composed.entries()[1].key(), "keep");
+    assert_eq!(composed.entries()[2].key(), "enabled");
+    assert_eq!(composed.entries()[3].key(), "count");
+    assert_eq!(composed.entries()[4].key(), "extra");
+    assert_eq!(composed.entries()[5].key(), "last");
+    assert!(composed.get("label") == Some(Value::Text("")));
+    assert!(composed.get("keep") == Some(Value::Text("original")));
+    assert!(composed.get("enabled") == Some(Value::Boolean(false)));
+    assert!(composed.get("count") == Some(Value::Integer(17)));
+    assert!(composed.get("extra") == Some(Value::Text("middle")));
+    assert!(composed.get("last") == Some(Value::Text("high")));
+    assert!(composed.get("absent").is_none());
+    let first_two = merge(&[&low, &middle]).unwrap();
+    assert!(first_two.get("count") == Some(Value::Integer(0)));
+    assert!(low.get("label") == Some(Value::Text("base")));
+    assert!(low.get("enabled") == Some(Value::Boolean(true)));
+}
+
+#[test]
+fn layer_limit_empty_absence_and_type_conflict_are_explicit() {
+    let empty = parse(b"# no assignments").unwrap();
+    assert!(merge(&[]).unwrap().is_empty());
+    assert!(merge(&[&empty, &empty, &empty, &empty]).unwrap().is_empty());
+    assert_eq!(merge(&[&empty, &empty, &empty, &empty, &empty]).err(),
+        Some(MergeError::LayerLimit));
+    let text = parse(b"mode=\"text\"").unwrap();
+    let count = parse(b"mode=1").unwrap();
+    let boolean = parse(b"mode=false").unwrap();
+    let later_text = parse(b"mode=\"other\"").unwrap();
+    assert!(merge(&[&text, &empty]).unwrap().get("mode") == Some(Value::Text("text")));
+    assert_eq!(merge(&[&text, &count]).err(), Some(MergeError::TypeConflict));
+    assert_eq!(merge(&[&count, &boolean]).err(), Some(MergeError::TypeConflict));
+    // A later matching type cannot hide an earlier conflict.
+    assert_eq!(merge(&[&text, &count, &later_text]).err(), Some(MergeError::TypeConflict));
+    // Invalid raw layers must be refused before a merge is possible.
+    assert_eq!(parse(b"x=1\nx=2").err(), Some(Error::DuplicateKey));
+}
+
+fn assignments(start: usize, end: usize, value: i64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for i in start..end {
+        bytes.extend_from_slice(format!("k{}={}\n", i, value).as_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn effective_entry_bound_and_full_input_layer_bound() {
+    let low_bytes = assignments(0, 32, 1);
+    let mid_bytes = assignments(32, 64, 2);
+    let low = parse(&low_bytes).unwrap();
+    let mid = parse(&mid_bytes).unwrap();
+    let override_zero = parse(b"k0=0").unwrap();
+    let extra = parse(b"k64=3").unwrap();
+    let at_cap = merge(&[&low, &mid, &override_zero]).unwrap();
+    assert_eq!(at_cap.len(), MAX_ENTRIES);
+    assert!(at_cap.get("k0") == Some(Value::Integer(0)));
+    assert!(at_cap.get("k63") == Some(Value::Integer(2)));
+    assert_eq!(at_cap.entries()[0].key(), "k0");
+    assert_eq!(at_cap.entries()[63].key(), "k63");
+    assert_eq!(merge(&[&low, &mid, &override_zero, &extra]).err(),
+        Some(MergeError::EntryLimit));
+
+    // Four fully populated, duplicate-free individual layers: 256
+    // input entries, exactly 64 effective entries.
+    let first_bytes = assignments(0, MAX_ENTRIES, 4);
+    let last_bytes = assignments(0, MAX_ENTRIES, 5);
+    let first = parse(&first_bytes).unwrap();
+    let last = parse(&last_bytes).unwrap();
+    let full = merge(&[&first, &last, &first, &last]).unwrap();
+    assert_eq!(full.len(), MAX_ENTRIES);
+    assert!(full.get("k0") == Some(Value::Integer(5)));
+    assert!(full.get("k63") == Some(Value::Integer(5)));
+}
+
+#[test]
+fn exact_long_values_remain_borrowed_from_sources_not_layer_containers() {
+    let mut low_bytes = vec![b'a'; MAX_KEY_BYTES];
+    low_bytes.extend_from_slice(b"=\"base\"");
+    let mut high_bytes = vec![b'a'; MAX_KEY_BYTES];
+    high_bytes.extend_from_slice(b"=\"");
+    high_bytes.extend_from_slice(&vec![b'x'; MAX_TEXT_BYTES]);
+    high_bytes.push(b'"');
+
+    // The parsed layer containers are dropped before the overlay is used.
+    // The backing bytes remain alive, so the borrowed result stays valid.
+    let composed = {
+        let low = parse(&low_bytes).unwrap();
+        let high = parse(&high_bytes).unwrap();
+        merge(&[&low, &high]).unwrap()
+    };
+    assert_eq!(composed.len(), 1);
+    assert_eq!(composed.entries()[0].key().len(), MAX_KEY_BYTES);
+    match composed.entries()[0].value() {
+        Value::Text(text) => {
+            assert_eq!(text.len(), MAX_TEXT_BYTES);
+            assert!(text.as_bytes().iter().all(|byte| *byte == b'x'));
+        },
+        _ => panic!("missing bounded text"),
+    }
+
+    let mut invalid = vec![b'a'; MAX_KEY_BYTES + 1];
+    invalid.extend_from_slice(b"=1");
+    assert_eq!(parse(&invalid).err(), Some(Error::KeyLimit));
+}
