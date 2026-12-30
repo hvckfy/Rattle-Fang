@@ -198,6 +198,10 @@ The [hosted package run](https://github.com/hvckfy/Rattle-Fang/actions/runs/5277
 | [Jobs #734](packages/fang-jobs/README.md) | Leases, SQLite and restart recovery | Compare claim and renewal latency, throughput, contention and recovery at multiple worker counts. |
 | [AES-GCM #735](packages/fang-crypto/aes_gcm/README.md) | Detached authenticated records and import ledger | Review the provider boundary and compare CPU and allocations with the RattleForge adapter. |
 
+### HTTP/1 transfer qualification
+
+In progress for [#691](https://github.com/hvckfy/Rattle-Fang/issues/691), [#633](https://github.com/hvckfy/Rattle-Fang/issues/633) and [#690](https://github.com/hvckfy/Rattle-Fang/issues/690). The [response metadata and binary routes](docs/DESIGN.md#nonblocking-binary-streams) and [HTTPS readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion) need exact-revision proof, independent wire, ordinary-path and [matched performance](docs/benchmarks.md#http1-readiness-comparison) evidence. Consumer adoption remains separate.
+
 ### Permanent formal verification track
 
 The [guarantee and evidence matrix](docs/GUARANTEES.md) records current production-linked contracts, finite test coverage and trusted assumptions separately from the acceptance goals below. [#156](https://github.com/hvckfy/Rattle-Fang/issues/156) tracks its initial publication; the contributor workflow requires updates when a contract, verified subset or assumption changes.

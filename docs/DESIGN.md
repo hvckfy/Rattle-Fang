@@ -359,6 +359,56 @@ After writing the complete head and checking the deadline, the exchange worker i
 
 There is no asynchronous queue or compression. Writes block on the socket; `flush()` just checks state and deadline, not packet delivery. The monotonic total budget covers the head, synchronous production, every short write and the final chunk. A producer that does not return cannot be interrupted. After producer success in chunked mode Fang writes `0\r\n\r\n` only if no writer error was latched and budget remains. A size error, expired budget, producer error or failed write closes without attempting another status or a clean terminator. A transport failure can leave a partial chunk. Writes can detect a disconnected peer but not necessarily immediately; a client that closes only its write half can still read the stream. An active stream occupies an existing worker; stopping admission does not interrupt the producer or a blocked write, or establish a hard shutdown deadline.
 
+### Nonblocking binary streams
+
+Register a dedicated HTTP/1.1 method and pattern with `RouterBuilder::add_pattern_with_binary`. The usual winning route supplies captures. Its global and local pre middleware run before the factory receives the parsed head, an empty body, request values and a `BinarySignal`. A response from a pre callback ends the exchange without calling the factory. Entered contextual post hooks prevent admission. This profile applies the router's security fields, CORS and request ID on a successful reply. It does not report a synchronous dispatch-log event or invoke a custom error renderer for the incremental callbacks.
+
+```rust
+use fang::{ApplicationError, BinaryProgress, BinaryReply, BinaryStream, BodyLimits,
+    ReadyHttpConfig, Response, RouterBuilder, ServerConfig, run_ready_http1};
+use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+struct Count { bytes: usize }
+
+impl BinaryStream for Count {
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        self.bytes += data.len();
+        Ok(BinaryProgress::Bytes(data.len()))
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        Ok(BinaryReply::Buffered(Response::text(&self.bytes.to_string())?))
+    }
+
+    fn produce(&mut self, _: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        Ok(BinaryProgress::Bytes(0))
+    }
+}
+
+fn serve(listener: &TcpListener, stop: &AtomicBool) -> std::io::Result<()> {
+    let mut routes = RouterBuilder::new(&[]);
+    let body = BodyLimits { bytes: 536870912, time: Duration::from_secs(60) };
+    routes.add_pattern_with_binary(b"POST", b"/count", body,
+        |_, _, _| Ok(Count { bytes: 0 }), &[]).unwrap();
+    let router = routes.build().unwrap();
+    let limits = ReadyHttpConfig { connections: 16, max_requests: 20,
+        handshake_timeout: Duration::from_secs(3), completion: None };
+    run_ready_http1(listener, &router, stop, &ServerConfig::default(), limits, |stream| Ok(stream))
+}
+```
+
+For HTTPS, pass the same router to [`HttpsServer::run_ready`](../packages/fang-https-openssl/README.md#readiness-and-completion). All inline methods must return promptly, including disposal. Use a separate bounded coordinator for work that might block. The ordinary worker APIs never invoke binary handlers.
+
+- `consume` accepts a positive prefix of the borrowed decoded input, at most 16 KiB. A short acceptance preserves the suffix. While a span is pending, the owner reads no further socket bytes. Both fixed and chunked input use `BodyLimits` up to 1 TiB and one day. The server idle budget covers pauses between reads or positive consumption. Invalid framing and oversized bodies end in 400 or 413.
+- After the complete body, `reply` returns a bounded buffered response eligible for reuse, or `BinaryReply::Stream(status, options)` for a terminal `application/octet-stream` response. HEAD suppresses production. The same [status and length rules](#streaming-and-server-sent-events) apply to the stream. An outstanding reply decision still spends the upload budget.
+- `produce` writes into one borrowed buffer of at most `min(response_body_limit, 16384)` bytes. `Bytes(0)` declares EOF even after filling an exact known length. Fang requests another unit only after all previous bytes are written. A producer error, an out-of-range count or a deadline ends delivery. No clean terminal chunk follows a failed unknown-length producer.
+- `Pending` from any method parks the connection. Publish state before calling `signal.notify()`. A notification can arrive before parking, and multiple signals can coalesce. Recheck actual availability on every callback. `cancel` requests terminal disposal. `is_cancelled` and `is_closed` let an external producer release resources. After retirement, a retained handle keeps no event descriptor. User code owns all queue and work limits.
+- A dedicated nonblocking listener has 1–64 slots and serves 1–100 sequential requests per socket. Each binary transfer uses its slot's 16 KiB input, one bounded header and at most one output unit plus eight framing bytes, one eventfd and the callback's state. Input payload size does not determine Fang's buffer capacity. Kernel buffers, TLS state and application allocations are additional. Stop and deadlines are checked between turns with a maximum epoll wait of 10 ms. A TCP reset cancels a parked producer. A peer that stops sending can still read output, so a FIN alone does not cancel it.
+
+The [independent client](../packages/fang-https-openssl/tests/https_integration.py) drives the [same router](../packages/fang-https-openssl/tests/fixture.rt) over TCP and TLS, including controlled pauses, late wake attempts, cancellation, large binary payloads, pipelining, and ordinary requests alongside a stalled reader. The [comparison procedure](benchmarks.md#http1-readiness-comparison) measures a separate held-work scenario.
+
 ### Bounded JSON (implemented; hosted verification passed)
 
 `JsonText::parse(bytes)` borrows one complete UTF-8 JSON document up to 65,536 bytes, including surrounding JSON whitespace. `as_bytes()` returns the original slice. Arrays and objects may nest up to 32 levels; scalars do not count as a level. The validator uses a fixed stack, accepts every JSON root type, and rejects trailing data, a byte-order mark, unescaped controls, invalid UTF-8 and unpaired surrogate escapes. It validates number syntax without converting numbers. Parsing accepts repeated object names and does not apply schema validation.

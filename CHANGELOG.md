@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [Binary routes](docs/DESIGN.md#nonblocking-binary-streams) incrementally read HTTP/1.1 request bodies and produce terminal responses over plaintext or optional HTTPS. The opt-in owner supports backpressure, cancellation, independent deadlines and admitted completions. See [#690](https://github.com/hvckfy/Rattle-Fang/issues/690).
+
 - The optional [HTTPS readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion) supports the existing bounded completion sender, independent TLS retries and sequential reuse. See [#633](https://github.com/hvckfy/Rattle-Fang/issues/633).
 
 - [`Response::stream_with`](docs/DESIGN.md#streaming-and-server-sent-events) selects an HTTP status, optional exact payload size, idle and total write deadlines and cooperative cancellation for native HTTP/1.1 and optional HTTPS. See [#691](https://github.com/hvckfy/Rattle-Fang/issues/691).
