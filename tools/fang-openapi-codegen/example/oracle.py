@@ -2021,6 +2021,169 @@ for old, new in (
         raise AssertionError("malformed outbound template fixture replacement did not apply")
     reject_template_client(invalid)
 
+# One schema family admits either buffered adapter direction. Its
+# independent declaration oracle fixes the typed path/query fields.
+SHARED_SERVER_MODE = "--buffered-operation-adapters=server"
+SHARED_CLIENT_MODE = "--buffered-operation-adapters=client"
+shared_fixture = (HERE / "buffered-operation-adapters.json").read_bytes()
+shared_document = json.loads(shared_fixture)
+shared_reordered = reverse_members(shared_document)
+for item in shared_reordered["paths"].values():
+    for operation in item.values():
+        if isinstance(operation, dict) and "parameters" in operation:
+            operation["parameters"].reverse()
+
+shared_server_source = accept(shared_fixture, SHARED_SERVER_MODE)
+shared_client_source = accept(shared_fixture, SHARED_CLIENT_MODE)
+for mode, expected in ((SHARED_SERVER_MODE, shared_server_source), (SHARED_CLIENT_MODE, shared_client_source)):
+    if accept(shared_fixture, mode) != expected or accept(encode(shared_reordered), mode) != expected:
+        raise AssertionError("shared operation source was nondeterministic")
+    for public in (
+        b"pub struct GetRequest_readPath {\n    pub p_slug: String,\n    pub p_enabled: bool,\n    pub p_limit: i32,\n    pub p_offset: i64,\n    pub q_enabled: Option<bool>,\n    pub q_limit: Option<i32>,\n    pub q_offset: Option<i64>,\n    pub q_slug: String,\n}",
+        b"pub struct GetRequest_optionalPath {\n    pub p_slug: String,\n    pub q_cursor: Option<String>,\n}",
+        b"pub struct GetRequest_fixedQuery {\n    pub q_cursor: Option<String>,\n}",
+        b"pub struct PostRequest_writePath {\n    pub p_slug: String,\n    pub p_enabled: bool,\n    pub p_limit: i32,\n    pub p_offset: i64,\n    pub body: Model_Change,\n}",
+        b"pub struct GetRequest_fixedPrecedence {}",
+        b"pub const PATH: &'static str = \"/unit/{slug}/{enabled}/{limit}/{offset}\";",
+        b"pub struct GetResponse_readPath {\n    pub body: Model_Snapshot,\n}",
+    ):
+        if public not in expected:
+            raise AssertionError("shared operation public declaration missing or changed")
+    if accept(shared_fixture + b" " * (65536 - len(shared_fixture)), mode) != expected:
+        raise AssertionError("shared operation exact input cap changed")
+    reject(shared_fixture + b" " * (65537 - len(shared_fixture)), mode)
+
+if b"pub const ROUTE: &'static str = \"/unit/:slug/:enabled/:limit/:offset\";" not in shared_server_source:
+    raise AssertionError("shared inbound template route declaration missing")
+if b"pub const ROUTE:" in shared_client_source:
+    raise AssertionError("shared outbound profile emitted inbound route syntax")
+if shared_server_source.count(b"pub fn from_request(") != 8 or shared_server_source.count(b"pub fn to_response(") != 8:
+    raise AssertionError("shared server operation count changed")
+if shared_client_source.count(b"pub fn to_request(") != 8 or shared_client_source.count(b"pub fn from_response<") != 8:
+    raise AssertionError("shared client operation count changed")
+
+reject(shared_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE, TEMPLATE_MODE, TEMPLATE_CLIENT_MODE):
+    reject(shared_fixture, old_mode)
+    for new_mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+        reject(shared_fixture, old_mode, new_mode)
+        reject(shared_fixture, new_mode, old_mode)
+reject(shared_fixture, "--buffered-operation-adapters")
+reject(shared_fixture, "--buffered-operation-adapters=unknown")
+reject(shared_fixture, SHARED_SERVER_MODE, SHARED_CLIENT_MODE)
+reject(shared_fixture, SHARED_CLIENT_MODE, SHARED_SERVER_MODE)
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    for fixture in (get_fixture, post_fixture, mixed_fixture, combined_fixture, query_fixture, template_fixture):
+        accept(fixture, mode)
+    for model_only in (FIXTURE, codec_fixture, reference_array_fixture):
+        reject(model_only, mode)
+
+
+def shared_param(location, name, required=True, schema=None):
+    if schema is None:
+        schema = {"type": "string", "minLength": 1}
+    return {"name": name, "in": location, "required": required, "schema": schema}
+
+
+def shared_with_paths(paths):
+    doc = copy.deepcopy(shared_document)
+    doc["paths"] = paths
+    return encode(doc)
+
+
+def shared_get(name, parameters):
+    return {"get": {
+        "operationId": name, "parameters": parameters,
+        "responses": copy.deepcopy(shared_document["paths"][template_path]["get"]["responses"]),
+    }}
+
+
+def reject_shared(data):
+    reject(data, SHARED_SERVER_MODE)
+    reject(data, SHARED_CLIENT_MODE)
+
+
+def changed_shared(edit):
+    doc = copy.deepcopy(shared_document)
+    edit(doc)
+    return encode(doc)
+
+
+# Both location lists have their own eight-entry cap; same names are
+# allowed across locations and total sixteen is supported.
+names = ["n" + str(i) for i in range(8)]
+path = "/p/" + "/".join("{" + name + "}" for name in names)
+parameters = [shared_param("path", name) for name in reversed(names)]
+parameters += [shared_param("query", name, False) for name in reversed(names)]
+both_sixteen = shared_with_paths({path: shared_get("both", parameters)})
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    source = accept(both_sixteen, mode)
+    for name in names:
+        if f"    pub p_{name}: String,\n".encode() not in source or f"    pub q_{name}: Option<String>,\n".encode() not in source:
+            raise AssertionError("shared per-location parameter cap lost a field")
+reject_shared(shared_with_paths({
+    path: shared_get("tooMany", parameters + [shared_param("query", "extra", False)]),
+}))
+# Nine query declarations with only one path declaration exceed the
+# location cap independently of the aggregate sixteen-entry cap.
+single_path = shared_param("path", "id")
+eight_queries = [shared_param("query", name, False) for name in names]
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(shared_with_paths({"/a/{id}": shared_get("eightQuery", [single_path] + eight_queries)}), mode)
+reject_shared(shared_with_paths({
+    "/a/{id}": shared_get("nineQuery", [single_path] + eight_queries + [shared_param("query", "extra", False)]),
+}))
+nine_names = names + ["n8"]
+reject_shared(shared_with_paths({
+    "/p/" + "/".join("{" + name + "}" for name in nine_names):
+        shared_get("tooManyPath", [shared_param("path", name) for name in nine_names]),
+}))
+
+extra = copy.deepcopy(shared_document["paths"]["/unit"])
+extra.pop("post")
+extra["get"]["operationId"] = "extra"
+reject_shared(changed_shared(lambda doc: doc["paths"].update({"/extra": extra})))
+
+for first, second in (
+    ("/a/{x}", "/a/{y}"), ("/a/{x}", "/{y}/b"),
+):
+    reject_shared(shared_with_paths({
+        first: shared_get("first", [shared_param("path", "x")]),
+        second: shared_get("second", [shared_param("path", "y")]),
+    }))
+
+
+def shared_parameters(doc, method="get"):
+    return doc["paths"][template_path][method]["parameters"]
+
+
+def shared_selected(doc, location, name):
+    return next(parameter for parameter in shared_parameters(doc) if parameter["in"] == location and parameter["name"] == name)
+
+
+for edit in (
+    lambda doc: shared_parameters(doc).append(copy.deepcopy(shared_selected(doc, "path", "slug"))),
+    lambda doc: shared_parameters(doc).append(copy.deepcopy(shared_selected(doc, "query", "slug"))),
+    lambda doc: shared_parameters(doc, "post").append(shared_param("query", "extra", False)),
+    lambda doc: shared_parameters(doc).append(shared_param("path", "extra")),
+    lambda doc: shared_selected(doc, "path", "slug").__setitem__("required", False),
+    lambda doc: shared_selected(doc, "path", "slug").__setitem__("name", "different"),
+    lambda doc: shared_selected(doc, "query", "slug").__setitem__("in", "header"),
+    lambda doc: shared_selected(doc, "query", "slug").pop("required"),
+    lambda doc: shared_selected(doc, "query", "slug").update({"style": "form"}),
+    lambda doc: shared_selected(doc, "query", "limit").__setitem__("schema", {"type": "integer", "format": "int32", "minimum": -1}),
+    lambda doc: shared_selected(doc, "path", "limit").__setitem__("schema", {"type": "integer", "format": "int32", "minimum": 1, "maximum": 2147483648}),
+    lambda doc: shared_selected(doc, "query", "slug").__setitem__("schema", {"type": "string"}),
+    lambda doc: shared_selected(doc, "query", "slug").__setitem__("schema", {"type": "array", "items": {"type": "string"}, "maxItems": 1}),
+    lambda doc: doc["paths"][template_path]["get"].pop("parameters"),
+    lambda doc: doc["paths"][template_path]["post"].pop("requestBody"),
+    lambda doc: post_response_media(doc["paths"][template_path]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"][template_path]["get"].__setitem__("operationId", "writePath"),
+    lambda doc: doc["paths"][template_path]["get"].update({"security": []}),
+    lambda doc: doc.update({"security": []}),
+):
+    reject_shared(changed_shared(edit))
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -2103,4 +2266,12 @@ actual = accept_template_client(template_fixture)
 if actual != template_client_source:
     raise AssertionError("outbound templated source changed after qualification")
 (generated / "templated_buffered_client_adapters.rt").write_bytes(actual)
+for mode, expected, filename in (
+    (SHARED_SERVER_MODE, shared_server_source, "buffered_operation_server.rt"),
+    (SHARED_CLIENT_MODE, shared_client_source, "buffered_operation_client.rt"),
+):
+    actual = accept(shared_fixture, mode)
+    if actual != expected:
+        raise AssertionError("shared operation source changed after qualification")
+    (generated / filename).write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
