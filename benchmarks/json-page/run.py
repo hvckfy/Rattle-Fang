@@ -26,7 +26,7 @@ MAIN_ARMS = ("nested", "buffer", "fixed")
 ALL_ARMS = (*MAIN_ARMS, "buffer-grow", "fixed-grow")
 CELLS = (("page-plain", 0), ("page-plain", 1), ("page-escaped", 1),
          ("page-plain", 100), ("page-escaped", 100))
-SOURCE_BASE = "836bf97f6da49b5ce0d194f046859406c8d29f1d"
+SOURCE_BASE = "d5104f45e9d0183756aadec33b8c9cd7b51ce9ce"
 # Ordinary source markers, not an independent proof or whole-tree receipt.
 SOURCE_PINS = {
     "benchmarks/sync/measure.py": "61626acb6f7e479a68a636c1df73cbe11f8f0870",
