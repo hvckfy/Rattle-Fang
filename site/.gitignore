@@ -19,3 +19,6 @@ npm-debug.log*
 
 # macOS-specific files
 .DS_Store
+
+# SVGs generated from canonical documentation
+public/figures/

@@ -54,13 +54,15 @@ def positive_native(directory):
         "actual_provider_smoke", "explicit_rejection_and_failure_propagation",
         "exact_projection_without_high_bit_leakage",
         "projection_retains_each_of_the_74_bits_in_its_own_field",
+        "batch_admission_before_provider", "batch_exact_projection_and_one_call",
+        "batch_provider_failure_publishes_no_values", "batch_ceiling_and_real_provider",
     )}
     observed = re.findall(r"^ok\s+(fang_uuid_random::\S+)$", completed.stdout, re.MULTILINE)
     summaries = re.findall(r"^(\d+) passed, (\d+) failed$", completed.stdout, re.MULTILINE)
     if (completed.returncode != 0 or set(observed) != expected
             or len(observed) != len(expected) or summaries != [(str(len(expected)), "0")]):
-        raise AssertionError("positive native projection did not execute all four tests")
-    print("All four actual native projection/provider tests passed", flush=True)
+        raise AssertionError("positive native projection did not execute all eight tests")
+    print("All eight actual native projection/provider tests passed", flush=True)
 
 
 def replace_one(source, old, new):

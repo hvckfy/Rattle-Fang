@@ -65,7 +65,8 @@ def raw_fixture(path, phase, count):
         # About 0.2% exceed P99; exactly two requests reach the 100 ms threshold.
         for i in range(count // 500):
             times[i] = 10_000_000
-        times[0], times[1] = 100_000_000, 1_000_000_000
+        # Keep each worker's 256 sequential requests within the two-second phase.
+        times[0], times[1], times[-1] = 100_000_000, times[-1], 1_000_000_000
     raw = dict(elapsed_ns=2_000_000_000, latency_ns=times, connections=count, errors=[])
     path.write_text(json.dumps(raw))
     result = dict(status="passed", client_exit_code=0, expected_requests=count, successes=count,
@@ -191,12 +192,19 @@ class ProfileTests(unittest.TestCase):
                 with patch.object(run, "request_phase", request), patch.object(run, "await_port", return_value=12345), \
                         patch.object(run, "peak_rss", return_value=run.observed(8)), \
                         patch.object(run, "listener_context", return_value=observed) as identity, \
+                        patch.object(run.resource, "getrlimit", return_value=(8192, 8192)), \
+                        patch.object(run.resource, "prlimit", create=True, return_value=(8192, 8192)) as limits, \
                         patch.object(run.subprocess, "Popen") as process:
                     process.return_value.pid = 42
                     process.return_value.wait.return_value = 0
                     row = run.sample("base-1", "json", clients, "new-tcp", 1, {"base-1": binary, "client": binary},
                                      root, {}, tcp.options_of(False), cal)
                 self.assertEqual((row["status"], row["shutdown"]), ("passed", "clean"))
+                if clients == 1024:
+                    limits.assert_called_once_with(42, run.resource.RLIMIT_NOFILE)
+                    self.assertEqual(row["descriptor_budget"]["server_soft"], 8192)
+                else:
+                    limits.assert_not_called()
                 self.assertEqual([phase[:4] for phase in seen],
                                  [("readiness", 1, 1, 1), ("warmup", clients, warmup, 1),
                                   ("measurement", clients, 65536 // clients, 1)])
@@ -292,6 +300,19 @@ class ProfileTests(unittest.TestCase):
             client(valid, 1.0)
             valid["server_cpu_percent"] = run.observed(100 * 7.4 / 2.1)
             tcp.validate_resources(valid, 4)
+
+    def test_only_complete_unpaced_raw_worker_results_are_accepted(self):
+        raw = dict(elapsed_ns=10, latency_ns=[8, 2, 4, 1], connections=4, errors=[])
+        self.assertEqual(tcp.checked_latencies(raw, 2, 2, 1), [8, 2, 4, 1])
+        for key, value in (("fast_latency_ns", [1]), ("wait_latency_ns", []), ("blocked_ns", [0] * 4),
+                           ("dial_ns", [1] * 4), ("workers", []), ("cpu_ns", 1), ("heartbeat_error", "late"),
+                           ("elapsed_ns", 2**63), ("latency_ns", [8, 4, 2, 1])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                tcp.checked_latencies({**raw, key: value}, 2, 2, 1)
+        # One client failed on its final request. This is possible client output,
+        # but cannot appear in a successful controlled measurement.
+        with self.assertRaisesRegex(ValueError, "incomplete controlled phase"):
+            tcp.checked_latencies(dict(raw, errors=["request failed"], latency_ns=[8, 2, 4]), 2, 2, 1)
 
     def test_raw_validation_recomputes_phase_counts_and_tail_values(self):
         with tempfile.TemporaryDirectory() as directory:

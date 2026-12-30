@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+use fang_api_auth::TokenDigest;
+use fang_session_store::{DigestSelector, KeyId};
+
+pub fn negative(digest: &TokenDigest, key_id: KeyId) -> DigestSelector<'_> {
+    DigestSelector::legacy_cli(digest, key_id)
+}

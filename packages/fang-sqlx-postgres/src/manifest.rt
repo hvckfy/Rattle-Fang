@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+
+//! Migrations whose immutable source and descriptors passed the complete
+//! public profile check. Later steps take this type instead of repeating the
+//! scan. It says nothing about digests or about the ledger.
+use fang_sqlx_profile::{self, Applied, Error, Migration};
+
+/// Only `check` constructs this type. The shared borrow keeps the checked
+/// descriptors, spans and source bytes unchanged while the value exists.
+pub(super) struct CheckedManifest<'a> { migrations: &'a [Migration<'a>] }
+
+impl<'a> CheckedManifest<'a> {
+    pub(super) fn check(migrations: &'a [Migration<'a>]) -> Result<Self, Error> {
+        fang_sqlx_profile::check_manifest(migrations)?;
+        Ok(Self { migrations })
+    }
+
+    pub(super) fn migrations(&self) -> &'a [Migration<'a>] { self.migrations }
+
+    /// The row checks of `fang_sqlx_profile::check_prefix` in the same order,
+    /// without its source scan. The tests compare both functions.
+    pub(super) fn check_prefix(&self, applied: &[Applied<'_>]) -> Result<usize, Error> {
+        if applied.len() > self.migrations.len() { return Err(Error::LedgerLength); }
+        for (migration, row) in self.migrations.iter().zip(applied.iter()) {
+            if !row.success { return Err(Error::DirtyLedger); }
+            if row.version != migration.version || row.description != migration.description || row.digest != migration.digest {
+                return Err(Error::LedgerMismatch);
+            }
+            if row.execution_time < -1 { return Err(Error::LedgerTiming); }
+        }
+        Ok(applied.len())
+    }
+}

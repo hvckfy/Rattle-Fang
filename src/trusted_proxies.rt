@@ -1,56 +1,19 @@
-use crate::protocol::trim_ows;
+mod policy;
+
+use self::policy::{address, prefix_length, Network, Networks};
 use crate::RequestError;
 use std::net::IpAddr;
 
-const NETWORK_LIMIT: usize = 64;
 const INVALID_NETWORK: RequestError = "invalid trusted proxy";
 
-/// One address or CIDR network. The prefix is never zero.
-struct Network {
-    address: IpAddr,
-    prefix: u32,
-}
-
-impl Network {
-    fn parse(text: &[u8]) -> Option<Self> {
-        let slash = text.iter().position(|b| *b == b'/');
-        let address = address(&text[..slash.unwrap_or(text.len())])?;
-        // A mapped address would never match, because peers are compared in their IPv4 form.
-        if address.to_canonical() != address { return None; }
-        let width = if address.is_ipv4() { 32 } else { 128 };
-        let prefix = match slash {
-            Some(at) => prefix_length(&text[at + 1..])?,
-            None => width,
-        };
-        if prefix == 0 || prefix > width { return None; }
-        let has_host_bits = prefix < width && match address {
-            IpAddr::V4(ip) => ip.to_bits() << prefix != 0,
-            IpAddr::V6(ip) => ip.to_bits() << prefix != 0,
-        };
-        if has_host_bits { None } else { Some(Self { address, prefix }) }
-    }
-
-    fn contains(&self, address: IpAddr) -> bool {
-        match (self.address, address) {
-            (IpAddr::V4(network), IpAddr::V4(ip)) => (network.to_bits() ^ ip.to_bits()) >> (32 - self.prefix) == 0,
-            (IpAddr::V6(network), IpAddr::V6(ip)) => (network.to_bits() ^ ip.to_bits()) >> (128 - self.prefix) == 0,
-            _ => false,
-        }
-    }
-}
-
-fn address(text: &[u8]) -> Option<IpAddr> {
-    std::str::from_utf8(text).ok()?.parse::<IpAddr>().ok()
-}
-
-fn prefix_length(digits: &[u8]) -> Option<u32> {
-    if digits.is_empty() || digits.len() > 3 || digits[0] == b'0' { return None; }
-    let mut length = 0;
-    for &digit in digits {
-        if !digit.is_ascii_digit() { return None; }
-        length = length * 10 + u32::from(digit - b'0');
-    }
-    Some(length)
+fn parse_network(text: &[u8]) -> Option<Network> {
+    let slash = text.iter().position(|b| *b == b'/');
+    let address = address(&text[..slash.unwrap_or(text.len())])?;
+    let prefix = match slash {
+        Some(at) => prefix_length(&text[at + 1..])?,
+        None => if address.is_ipv4() { 32 } else { 128 },
+    };
+    Network::new(address, prefix)
 }
 
 /// The reverse proxies whose `X-Forwarded-For` field a compiled router believes.
@@ -59,41 +22,24 @@ fn prefix_length(digits: &[u8]) -> Option<u32> {
 /// peer to the field: a trusted proxy that forwards the client's field unchanged lets the client
 /// choose its address.
 pub struct TrustedProxies {
-    networks: Vec<Network>,
+    networks: Networks,
 }
 
 impl TrustedProxies {
     /// Start without a trusted proxy.
-    pub fn new() -> Self { Self { networks: Vec::new() } }
+    pub fn new() -> Self { Self { networks: Networks::new() } }
 
     /// Trust one IPv4 or IPv6 address, or every address of one CIDR network such as `10.0.0.0/8`.
     ///
     /// Fails for a zero prefix, for address bits after the prefix, for an IPv4 address in its
     /// IPv6-mapped form, and beyond 64 entries.
     pub fn trust(mut self, network: &[u8]) -> Result<Self, RequestError> {
-        if self.networks.len() == NETWORK_LIMIT { return Err(INVALID_NETWORK); }
-        self.networks.push(Network::parse(network).ok_or(INVALID_NETWORK)?);
-        Ok(self)
+        let network = parse_network(network).ok_or(INVALID_NETWORK)?;
+        if self.networks.push(network) { Ok(self) } else { Err(INVALID_NETWORK) }
     }
 
-    fn contains(&self, address: IpAddr) -> bool {
-        self.networks.iter().any(|network| network.contains(address))
-    }
-
-    /// Walk from the peer towards the client and stop at the first address that is not a trusted
-    /// proxy. Whatever stands before it is that host's own claim and is not read.
     pub(crate) fn client_ip(&self, peer: IpAddr, fields: &[&[u8]]) -> Option<IpAddr> {
-        let mut nearest = peer.to_canonical();
-        if !self.contains(nearest) { return Some(nearest); }
-        let mut entries = Vec::new();
-        for field in fields {
-            for entry in field.split(|b| *b == b',') { entries.push(entry); }
-        }
-        while let Some(entry) = entries.pop() {
-            nearest = address(trim_ows(entry))?.to_canonical();
-            if !self.contains(nearest) { break; }
-        }
-        Some(nearest)
+        self.networks.client_ip(peer, fields)
     }
 }
 
@@ -126,9 +72,33 @@ fn networks_match_whole_prefixes() {
         (b"8000::/1", b"128.0.0.1", false),
     ];
     for &(network, ip, expected) in cases {
-        assert_eq!(policy(&[network]).contains(address(ip).unwrap()), expected);
+        assert_eq!(policy(&[network]).networks.contains(address(ip).unwrap()), expected);
     }
-    assert!(!TrustedProxies::new().contains(address(b"127.0.0.1").unwrap()));
+    assert!(!TrustedProxies::new().networks.contains(address(b"127.0.0.1").unwrap()));
+}
+
+#[test]
+fn a_network_matches_exactly_its_leading_bits() {
+    let v4: u32 = 0xa5c3_965a;
+    for prefix in 1..=32 {
+        let network = v4 >> (32 - prefix) << (32 - prefix);
+        let policy = policy(&[format!("{}/{prefix}", std::net::Ipv4Addr::from_bits(network)).as_bytes()]);
+        assert!(policy.networks.contains(IpAddr::V4(std::net::Ipv4Addr::from_bits(v4))));
+        for bit in 0..32 {
+            let other = std::net::Ipv4Addr::from_bits(v4 ^ (1 << (31 - bit)));
+            assert_eq!(policy.networks.contains(IpAddr::V4(other)), bit >= prefix, "{other} in /{prefix}");
+        }
+    }
+    let v6: u128 = 0xa5c3_965a_0ff0_1234_8765_c0de_5aa5_3cc3;
+    for prefix in 1..=128 {
+        let network = v6 >> (128 - prefix) << (128 - prefix);
+        let policy = policy(&[format!("{}/{prefix}", std::net::Ipv6Addr::from_bits(network)).as_bytes()]);
+        assert!(policy.networks.contains(IpAddr::V6(std::net::Ipv6Addr::from_bits(v6))));
+        for bit in 0..128 {
+            let other = std::net::Ipv6Addr::from_bits(v6 ^ (1 << (127 - bit)));
+            assert_eq!(policy.networks.contains(IpAddr::V6(other)), bit >= prefix, "{other} in /{prefix}");
+        }
+    }
 }
 
 #[test]
@@ -136,10 +106,12 @@ fn invalid_networks_are_rejected() {
     let invalid: &[&[u8]] = &[b"", b"/", b"/8", b"localhost", b"10.0.0.0/", b"0.0.0.0/0", b"::/0", b"10.0.0.0/33",
         b"2001:db8::/129", b"10.0.0.0/08", b"10.0.0.0/+8", b"10.0.0.0/8 ", b"10.0.0.0/8/8", b"10.0.0.0/1000",
         b"10.0.0.1/8", b"2001:db8::1/32", b" 10.0.0.1", b"10.0.0.1:80", b"010.0.0.1", b"[2001:db8::1]",
-        b"::ffff:10.0.0.1", b"::ffff:10.0.0.0/104", b"\xff"];
+        b"::ffff:10.0.0.1", b"::ffff:10.0.0.0/104", b"::ffff:0:0/96", b"128.0.0.1/31", b"192.0.0.0/1",
+        b"2001:db8::1/127", b"c000::/1", b"10.0.0.0/-1", b"10.0.0.0/4294967304",
+        b"10.0.0.0/18446744073709551624", b"10.0.0.0/8,", b"\xff"];
     for &network in invalid { assert!(TrustedProxies::new().trust(network).is_err()); }
     let mut full = TrustedProxies::new();
-    for _ in 0..NETWORK_LIMIT { full = full.trust(b"10.0.0.1").unwrap(); }
+    for _ in 0..64 { full = full.trust(b"10.0.0.1").unwrap(); }
     assert!(full.trust(b"10.0.0.1").is_err());
 }
 
@@ -178,5 +150,38 @@ fn client_is_the_nearest_untrusted_hop() {
     for &(peer, fields, expected) in cases {
         let expected = expected.map(|ip| address(ip).unwrap());
         assert_eq!(policy.client_ip(address(peer).unwrap(), fields), expected);
+    }
+}
+
+#[test]
+fn every_short_field_list_follows_the_walk() {
+    // The network, one address outside it, and two entries that name none.
+    let entries: [&[u8]; 4] = [b"10.0.0.2", b"203.0.113.7", b"", b"bad"];
+    let policy = policy(&[b"10.0.0.0/8"]);
+    let peer = address(b"10.0.0.1").unwrap();
+    for count in 0..=4u32 {
+        for code in 0..4usize.pow(count) {
+            let hops: Vec<&[u8]> = (0..count).map(|place| entries[code / 4usize.pow(place) % 4]).collect();
+            // The first entry from the right that is not a trusted address decides.
+            let expected = match hops.iter().rev().find(|hop| **hop != entries[0]) {
+                Some(hop) => address(hop),
+                None => address(hops.first().copied().unwrap_or(b"10.0.0.1")),
+            };
+            // Each bit joins two neighbours by a comma or starts another field between them.
+            for joins in 0..1usize << count.saturating_sub(1) {
+                let mut fields: Vec<Vec<u8>> = Vec::new();
+                for (place, hop) in hops.iter().enumerate() {
+                    if place > 0 && joins >> (place - 1) & 1 == 1 {
+                        let field = fields.last_mut().unwrap();
+                        field.extend_from_slice(b" ,\t");
+                        field.extend_from_slice(hop);
+                    } else {
+                        fields.push(hop.to_vec());
+                    }
+                }
+                let fields: Vec<&[u8]> = fields.iter().map(|field| field.as_slice()).collect();
+                assert_eq!(policy.client_ip(peer, &fields), expected);
+            }
+        }
     }
 }

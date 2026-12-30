@@ -175,22 +175,34 @@ def check_listener(row, calibration):
     return deltas
 
 
+def checked_latencies(raw, clients, per_client, batch):
+    """Check a complete, unpaced, untraced phase before sorting the worker results."""
+    # The controlled profiles use neither the mixed workload nor the rated client.
+    # Empty optional fields are omitted by the Go encoder.
+    require(isinstance(raw, dict) and set(raw) == {"elapsed_ns", "connections", "latency_ns", "errors"},
+            "unexpected controlled client fields")
+    connections = clients * math.ceil(per_client / batch)
+    run.check_client_result(raw, clients, per_client, batch, connections, mixed=False, rated=False)
+    require(not raw["errors"] and raw["connections"] == connections, "incomplete controlled phase")
+    # The client appends each worker's results in order. A global bound alone
+    # would let an impossible sequential worker borrow time from the others.
+    times = raw["latency_ns"]
+    require(all(sum(times[i:i + per_client]) <= raw["elapsed_ns"]
+                for i in range(0, len(times), per_client)),
+            "sequential worker latencies exceed elapsed time")
+    return times
+
+
 def raw_phase(path, phase, recorded, requests, concurrency):
     """Derive counts and latency from the unmodified Go client output, not the saved result."""
     require(path.is_file() and not path.is_symlink() and not path.parent.is_symlink(),
             "raw phase must be an ordinary file in its scheduled directory")
     data = path.read_bytes()
     raw = exact_json(data)
-    elapsed, times = raw["elapsed_ns"], raw["latency_ns"]
-    require(type(elapsed) is int and elapsed > 0
-            and isinstance(times, list) and len(times) == requests
-            and all(type(value) is int and value > 0 for value in times)
-            and raw["errors"] == [] and type(raw["connections"]) is int and raw["connections"] == requests,
-            f"{phase} raw request counts or latency are invalid")
-    require(type(concurrency) is int and concurrency > 0
-            and max(times) <= elapsed and sum(times) <= elapsed * concurrency,
-            f"{phase} latency cannot fit its measured elapsed time and sequential client work")
-    times = sorted(times)
+    require(type(concurrency) is int and concurrency > 0 and type(requests) is int
+            and requests > 0 and requests % concurrency == 0, f"{phase} has an invalid schedule")
+    times = sorted(checked_latencies(raw, concurrency, requests // concurrency, 1))
+    elapsed = raw["elapsed_ns"]
     counts = dict(status="passed", client_exit_code=0, expected_requests=requests, successes=requests,
                   errors=0, unattempted=0, connections=requests, expected_connections=requests,
                   elapsed_seconds=elapsed / 1e9, requests_per_second=requests * 1e9 / elapsed)

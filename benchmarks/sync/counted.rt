@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+
+mod driver;
+mod legacy;
+mod optimized;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const COUNTED: bool = true;
+static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+// In the no-inlining diagnostic build the profiler stops here twice,
+// after warmup and at the end of the measured operations.
+#[inline(never)]
+fn snapshot() {
+    MARKERS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn main() -> std::io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    if args.next_bytes().unwrap() == b"calibrate" {
+        snapshot();
+        let mut data = Vec::<u8>::with_capacity(257);
+        let zeros = vec![0u8; 4096];
+        data.reserve_exact(513);
+        snapshot();
+        assert_eq!(data.capacity(), 513);
+        assert_eq!(zeros.len(), 4096);
+    } else {
+        driver::run()?;
+    }
+    assert_eq!(MARKERS.load(Ordering::Relaxed), 2);
+    Ok(())
+}

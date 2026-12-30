@@ -1,0 +1,151 @@
+use crate::{legacy, optimized, snapshot, COUNTED};
+
+use fang::{ApplicationError, CompletionConfig, ConcurrentConfig, JsonLimits,
+    RouterBuilder, Server, ServerConfig, Status};
+use fang_postgres::{Connection, Field, Parameter, Pool};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const READS: &[&str] = &["SELECT $1::int4"];
+pub(crate) const INSERT: &str = "INSERT INTO sync_items(n) VALUES ($1)";
+pub(crate) const ROWS: &str = "SELECT repeat('v',32), repeat('t',32), repeat('a',32), repeat('b',32), repeat('d',128), repeat('c',64) FROM generate_series(1,$1::int4)";
+
+fn control() {
+    assert_eq!(io::stdin().read(&mut [0u8; 1]).unwrap(), 1);
+}
+
+fn measure<F: FnMut() -> usize>(count: usize, counters: bool, mut operation: F) {
+    let expected = operation();
+    for _ in 0..15 { assert_eq!(operation(), expected); }
+    let mut samples = Vec::with_capacity(if counters { 0 } else { count });
+    println!("READY");
+    control();
+    snapshot();
+    let start = Instant::now();
+    for _ in 0..count {
+        let tick = Instant::now();
+        assert_eq!(operation(), expected);
+        if !counters { samples.push(tick.elapsed().as_nanos()); }
+    }
+    let elapsed = start.elapsed().as_nanos();
+    snapshot();
+    println!("DONE {}", elapsed);
+    control();
+    for ns in samples { println!("{}", ns); }
+}
+
+fn document(n: usize, fast: bool) -> Vec<u8> {
+    let limits = JsonLimits::new(1048576).unwrap();
+    let tag = b"sync\"tag\n";
+    if fast { optimized::document(n, limits, tag) } else { legacy::document(n, limits, tag) }
+}
+
+fn http(size: usize, fast: bool) -> io::Result<()> {
+    let mut routes = RouterBuilder::new(&[]);
+    routes.add_pattern_with_completion(b"GET", b"/body", size, move |_, _, mut sender| {
+        let data = vec![b'x'; size];
+        if !sender.set_status(Status::Ok) { return Err(ApplicationError::Internal); }
+        let accepted = if fast { optimized::body(&mut sender, data) } else { legacy::body(&mut sender, data) };
+        if !accepted || !sender.publish().unwrap() { return Err(ApplicationError::Internal); }
+        Ok(())
+    }, &[]).unwrap();
+    let router = routes.build().unwrap();
+    let mut config = ServerConfig::default();
+    config.response_body_limit = size;
+    let server = Server::bind("127.0.0.1:0", config)?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let watcher = scope.spawn(|| {
+            if COUNTED {
+                control();
+                snapshot();
+                println!("ARMED");
+            }
+            let _ = io::stdin().read(&mut [0u8; 1]);
+            if COUNTED { snapshot(); }
+            stop.store(true, Ordering::Release);
+        });
+        println!("READY {}", address.port());
+        let result = server.run_concurrent_with_completion(&router, &stop,
+            ConcurrentConfig { workers: 1, queue_capacity: 2, drain_timeout: Duration::ZERO },
+            CompletionConfig { extra_count: 2, initialized_bytes: 2 * (16512 + 2 * size) });
+        watcher.join().unwrap();
+        result
+    })
+}
+
+fn postgres(kind: &[u8], n: usize, fast: bool, count: usize, counters: bool) {
+    if kind == b"pool" || kind == b"prepared" {
+        let pool = Pool::loopback_trust(15432, "fang", "fang", 1, TIMEOUT).unwrap();
+        let pool = optimized::configure(pool, kind, fast);
+        if kind == b"pool" {
+            measure(count, counters, || {
+                pool.checkout(TIMEOUT).unwrap().release().unwrap();
+                1
+            });
+        } else {
+            measure(count, counters, || {
+                let mut lease = pool.checkout(TIMEOUT).unwrap();
+                let result = lease.query(READS[0], &[Parameter::I32(42)]).unwrap();
+                assert_eq!(result.rows[0][0], Field::I32(42));
+                lease.release().unwrap();
+                result.rows.len()
+            });
+        }
+        return;
+    }
+    let mut conn = Connection::connect_loopback_trust(15432, "fang", "fang", TIMEOUT).unwrap();
+    if kind == b"decode" {
+        measure(count, counters, || {
+            let params = [Parameter::I32(n as i32)];
+            let size = if fast { optimized::decode(&mut conn, &params) } else { legacy::decode(&mut conn, &params) };
+            assert_eq!(size, 320 * n);
+            size
+        });
+    } else {
+        assert_eq!(kind, b"batch");
+        conn.query("CREATE TEMP TABLE sync_items(n int) ON COMMIT DELETE ROWS", &[]).unwrap();
+        let values = [Parameter::I32(42)];
+        let rows = vec![values.as_slice(); n];
+        measure(count, counters, || {
+            if fast { optimized::insert(&mut conn, &rows) } else { legacy::insert(&mut conn, &rows) }
+        });
+    }
+}
+
+pub(crate) fn run() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let kind = args.next_bytes().unwrap();
+    let mode = args.next_bytes().unwrap();
+    let size = args.next_bytes().unwrap();
+    let repeats = args.next_bytes().unwrap();
+    let n = std::str::from_utf8(&size).unwrap().parse::<usize>().unwrap();
+    let count = std::str::from_utf8(&repeats).unwrap().parse::<usize>().unwrap();
+    assert!(mode == b"base" || mode == b"fast");
+    assert!(count > 0 && count <= 100000);
+    let counters = args.next_bytes().is_some();
+    assert_eq!(counters, COUNTED);
+    let fast = mode == b"fast";
+    if kind == b"http" {
+        assert!(matches!(n, 1024 | 65536 | 1048576));
+        return http(n, fast);
+    }
+    assert!(matches!(n, 1 | 10 | 100 | 1000));
+    if kind == b"json" {
+        let expected = document(n, false);
+        assert_eq!(expected, document(n, true));
+        measure(count, counters, || {
+            let bytes = document(n, fast);
+            assert_eq!(bytes, expected);
+            bytes.len()
+        });
+    } else {
+        postgres(&kind, n, fast, count, counters);
+    }
+    Ok(())
+}

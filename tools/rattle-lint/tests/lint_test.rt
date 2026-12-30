@@ -1,7 +1,68 @@
 #![dialect(Rust)]
 
-use rattle_lint::{lint,Config,Coverage,Rule,valid_path,MAX_SOURCE_BYTES,MAX_DEPTH};
+use rattle_lint::{lint,Config,Coverage,Rule,valid_path,MAX_SOURCE_BYTES,MAX_DEPTH,MAX_DIAGNOSTICS};
+// The cap counts findings before suppression. Each fixture has exactly one
+// suppressed finding, so a count after suppression would accept cap+1.
+fn check_diagnostic_cap(){
+    for path in ["cap.rs","cap.rt"]{
+        for (rule,symbol,missing_newline) in [("RL001","Hidden",false),("RL001","Hidden",true),("RL004","-",true)]{
+            let config=Config::parse(format!("{}\t{}\t{}\tcap fixture\n",path,rule,symbol).as_bytes()).unwrap();
+            for total in [MAX_DIAGNOSTICS-1,MAX_DIAGNOSTICS,MAX_DIAGNOSTICS+1]{
+                // One bad name on each line, then possibly the final-newline finding.
+                let names=if missing_newline{total-1}else{total};
+                let mut src=format!("fn Hidden(){{}}\n{}","fn Bad(){}\n".repeat(names-1));
+                if missing_newline{src.pop();}
+                let r=lint(path,src.as_bytes(),&config);
+                if total<=MAX_DIAGNOSTICS{
+                    assert_eq!(r.exit_status(),1);assert_eq!(r.examined_names,names);
+                    assert_eq!(r.diagnostics.len(),total-1);assert_eq!(r.suppressed.len(),1);
+                    assert_eq!(r.suppressed[0].rule,rule);assert_eq!(r.suppressed[0].symbol,symbol);
+                    assert_eq!(r.diagnostics[total-2].line,names);
+                }else{
+                    // RL092 replaces every finding and names the first one over the cap.
+                    assert_eq!(r.coverage,Coverage::Invalid);assert_eq!(r.exit_status(),2);
+                    assert_eq!(r.diagnostics.len(),1);assert!(r.suppressed.is_empty());
+                    assert_eq!(r.diagnostics[0].rule,Rule::Limit);assert_eq!(r.diagnostics[0].line,names);
+                    assert_eq!(r.diagnostics[0].column,if missing_newline{11}else{4});
+                }
+            }
+        }
+    }
+}
+fn check_exemption_lookup(){
+    // Keys that differ in one field only, in no sorted order.
+    let config=Config::parse(b"x.rs\tRL002\tA\tone\nx.rs\tRL001\tB\ttwo\nx.rs\tRL004\t-\tthree\nw.rs\tRL001\tA\tfour\nx.rs\tRL001\tA\tfive\n").unwrap();
+    assert_eq!(config.suppressed("x.rs","RL002","A"),Some("one"));assert_eq!(config.suppressed("x.rs","RL001","B"),Some("two"));
+    assert_eq!(config.suppressed("x.rs","RL004","-"),Some("three"));assert_eq!(config.suppressed("w.rs","RL001","A"),Some("four"));
+    assert_eq!(config.suppressed("x.rs","RL001","A"),Some("five"));
+    assert!(config.suppressed("w.rs","RL001","B").is_none());assert!(config.suppressed("x.rs","RL003","A").is_none());
+    assert!(config.suppressed("y.rs","RL001","A").is_none());assert!(Config::empty().suppressed("x.rs","RL001","A").is_none());
+    // Suppressions follow the source, not the configuration.
+    let config=Config::parse(b"o.rs\tRL004\t-\tlast\no.rs\tRL001\tZed\tfirst\no.rs\tRL001\tAbe\tsecond\n").unwrap();
+    let r=lint("o.rs",b"fn Zed(){}\nfn Abe(){}",&config);
+    assert!(r.diagnostics.is_empty());assert_eq!(r.suppressed.len(),3);
+    assert_eq!(r.suppressed[0].reason,"first");assert_eq!(r.suppressed[1].reason,"second");assert_eq!(r.suppressed[2].reason,"last");
+    // The entry cap, inserted in a scattered order: 389 is coprime to 1024.
+    let mut rows=String::new();
+    for i in 0..1023usize{let n=i*389%1024;rows.push_str(&format!("e{}.rs\tRL004\t-\tr{}\n",n,n));}
+    let last=1023usize*389%1024;
+    let full=format!("{}e{}.rs\tRL004\t-\tr{}\n",rows,last,last);
+    let config=Config::parse(full.as_bytes()).unwrap();
+    for n in 0..1024usize{
+        let path=format!("e{}.rs",n);let reason=format!("r{}",n);
+        assert_eq!(config.suppressed(&path,"RL004","-"),Some(reason.as_str()));
+    }
+    assert!(config.suppressed("e1024.rs","RL004","-").is_none());
+    assert!(matches!(Config::parse(format!("{}z.rs\tRL004\t-\tz\n",full).as_bytes()),Err(e) if e.line==1025));
+    // The error is on the second row of a duplicate pair, wherever the first is.
+    for i in [0usize,511,1022]{
+        let repeated=format!("{}e{}.rs\tRL004\t-\tagain\n",rows,i*389%1024);
+        assert!(matches!(Config::parse(repeated.as_bytes()),Err(e) if e.line==1024));
+    }
+    assert!(matches!(Config::parse(b"# note\nb.rs\tRL004\t-\tx\r\n\na.rs\tRL004\t-\tx\nb.rs\tRL004\t-\ty\nbroken\n"),Err(e) if e.line==5));
+}
 fn main(){
+    check_diagnostic_cap();check_exemption_lookup();
     let config=Config::empty();
     let good=br###"#![dialect(Rust)]
 // fn BadComment() {}
