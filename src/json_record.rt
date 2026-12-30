@@ -367,6 +367,16 @@ impl JsonBuffer {
         limits: JsonLimits, capacity: usize, rows: usize, mut append: F,
     ) -> Result<Vec<u8>, JsonError> {
         if rows == 0 { return Ok(b"[]".to_vec()); }
+        Self::write_rows(limits, capacity, rows, &mut append)
+    }
+
+    // The optimized page fixture inlined the row callback and reserved a
+    // 1.5 KiB stack frame before testing for zero rows. Pay that cost only
+    // once per nonempty page, keeping the callback inside the loop.
+    #[inline(never)]
+    fn write_rows<F: FnMut(JsonBuffer, usize) -> Result<JsonBuffer, JsonError>>(
+        limits: JsonLimits, capacity: usize, rows: usize, append: &mut F,
+    ) -> Result<Vec<u8>, JsonError> {
         let mut page = Self::with_capacity(limits, capacity).array(None)?;
         for index in 0..rows {
             let before = page.out.len();
