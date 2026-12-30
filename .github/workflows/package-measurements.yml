@@ -69,7 +69,7 @@ jobs:
           case "$PROFILE" in
             git|git-http|git-cost) bash benchmarks/optional/git.sh "$PROFILE"; exit 0 ;;
             transport)
-              bash .github/package-suite/transport-measure.sh b85b9e02e0e158dd7e474c5dfc42501317af194a "$OUT" ;;
+              bash .github/package-suite/transport-measure.sh e326693798de7a6436187cc0dc8ea3f476769685 "$OUT" ;;
             files)
               source .github/package-suite/common.sh
               cd packages/fang-files/linux

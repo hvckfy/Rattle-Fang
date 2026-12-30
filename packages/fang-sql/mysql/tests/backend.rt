@@ -6,6 +6,7 @@ use fang_sql::{Column, Compare, Id, Predicate, Set, Statement, Table, Type, Valu
 use fang_sql_mysql::execute;
 use std::fs::File;
 use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const READ_SQL: &str = "SELECT `id`, `label` FROM `plans` WHERE `id` = ? LIMIT ?";
@@ -27,22 +28,30 @@ fn write(db: &mut Connection, stmt: &Statement<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+// Both arms pass the actual output through the same observable check.
+#[inline(never)]
+fn observe_render(sql: &str, parameters: &[Value<'_>], verified: &AtomicUsize) {
+    assert_eq!(sql, READ_SQL);
+    assert!(parameters == &[Value::I64(5), Value::I64(1)]);
+    verified.fetch_add(1, Ordering::Relaxed);
+}
+
 fn render_time(stmt: &Statement<'_>, generated: bool) -> u128 {
-    let mut bytes = 0usize;
+    let verified = AtomicUsize::new(0);
     let start = Instant::now();
     for _ in 0..RENDERS {
         if generated {
             let plan = render_mysql(stmt).unwrap();
-            bytes += plan.sql().len() + plan.parameters().len();
+            observe_render(plan.sql(), plan.parameters(), &verified);
         } else {
             // Same owned SQL and parameter descriptors as the generated plan.
             let sql = String::from(READ_SQL);
             let parameters = vec![Value::I64(5), Value::I64(1)];
-            bytes += sql.len() + parameters.len();
+            observe_render(sql.as_str(), &parameters, &verified);
         }
     }
     let elapsed = start.elapsed().as_nanos();
-    assert_eq!(bytes, RENDERS * (READ_SQL.len() + 2));
+    assert_eq!(verified.load(Ordering::Relaxed), RENDERS);
     elapsed
 }
 
