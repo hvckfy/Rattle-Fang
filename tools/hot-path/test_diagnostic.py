@@ -80,7 +80,9 @@ class Code(unittest.TestCase):
                              dict(size=5, frame=16, call_sites=2))
             self.assertEqual(diagnostic.parse_code(listing, {"work": {0x56cc0}})["work"],
                              dict(size=3, frame=None, call_sites=0))
-            for pcs in (set(), {0x136c1}, {0x109b0, 0x136c0}, {0x136c4, 0x20000}):
+            # Two definitions ran, so only the larger frame is known. The third one has none, but it matters only if it ran.
+            self.assertEqual(diagnostic.parse_code(listing, {"work": {0x109b0, 0x136c0}})["work"], {**diagnostic.UNKNOWN, "frame": 16})
+            for pcs in (set(), {0x136c1}, {0x109b0, 0x56cc0}, {0x136c4, 0x20000}):
                 with self.subTest(pcs=pcs):
                     code = diagnostic.parse_code(listing, {"work": pcs})
                     self.assertEqual(code["work"], diagnostic.UNKNOWN)
@@ -90,7 +92,7 @@ class Code(unittest.TestCase):
                     self.assertIn("Stack estimate, plaintext: n/a", diagnostic.report(data))
         self.assertEqual(diagnostic.parse_code(listing)["work"], diagnostic.UNKNOWN)
         ambiguous = listing.replace("call   109b0 <work>", "call   20000 <work>")
-        self.assertEqual(diagnostic.parse_code(ambiguous, {"work": {0x136c0}})["work"], diagnostic.UNKNOWN)
+        self.assertEqual(diagnostic.parse_code(ambiguous, {"work": {0x136c0}})["work"], {**diagnostic.UNKNOWN, "frame": 16})
 
     def test_duplicate_overlapping_and_incomplete_definitions_are_refused(self):
         first = (0x1000, "work", [(4, "sub    $0x8,%rsp")])
@@ -201,7 +203,7 @@ class Evidence(unittest.TestCase):
             profile = root / diagnostic.PROFILES[-1]
             profile.write_text(profile.read_text().replace("0x1000", "0x1200"))
             mixed = diagnostic.measure(server, root)
-            self.assertEqual(mixed["functions"]["work"], diagnostic.UNKNOWN)
+            self.assertEqual(mixed["functions"]["work"], {**diagnostic.UNKNOWN, "frame": 16})
             self.assertTrue(diagnostic.consistent(mixed))
 
     def test_the_same_input_bytes_are_required_including_the_source_profiles(self):

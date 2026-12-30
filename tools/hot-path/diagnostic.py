@@ -128,7 +128,10 @@ def parse_code(text, observed=None):
             pcs = observed.get(name)
             found = [start for start in starts if pcs and matches[start] == pcs]
             if len(found) != 1 or sum(direct[name, start] for start in starts) != calls:
-                result[name] = UNKNOWN
+                # The addresses still show which definitions ran, and the stack needs only their largest frame.
+                ran = [start for start in starts if matches[start]]
+                known = pcs and pcs == set().union(*(matches[start] for start in ran)) and uncertain.isdisjoint(ran)
+                result[name] = {**UNKNOWN, "frame": max(frames[start] for start in ran) if known else None}
                 continue
             first = found[0]
             calls = direct[name, first]
@@ -308,9 +311,10 @@ def consistent(record):
             and all(len(found) == hot_path.REPETITIONS for found in details.values())
             and whole(one["other_growth"] for one in repetitions)
             and all(whole([function["growth"]]) and whole(function["lines"], 0) for function in kept)
-            and all(code == UNKNOWN or (set(code) == set(UNKNOWN) and whole([code["size"]], 1)
-                    and whole([code["call_sites"]], 0) and (code["frame"] is None or
-                    whole([code["frame"]], hot_path.RETURN_ADDRESS))) for code in record["functions"].values())
+            and all(set(code) == set(UNKNOWN)
+                    and (code["frame"] is None or whole([code["frame"]], hot_path.RETURN_ADDRESS))
+                    and (code["size"] is code["call_sites"] is None or whole([code["size"]], 1) and whole([code["call_sites"]], 0))
+                    for code in record["functions"].values())
             and canonical(build(details, record["functions"], record["inputs"])) == canonical(record))
 
 
