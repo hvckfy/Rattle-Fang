@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [fang-secrets](packages/fang-secrets/README.md) adds an experimental owned buffer and explicit Linux startup file policy. See [#670](https://github.com/hvckfy/Rattle-Fang/issues/670).
+
 - The [UUID adapters](packages/fang-uuid/README.md#optional-uuid-adapters) add optional UUIDv4 generation, Fang JSON, PostgreSQL, MySQL and SQLite bindings. See [#464](https://github.com/hvckfy/Rattle-Fang/issues/464).
 
 - The optional [UUIDv7 generator](packages/fang-uuid-random/README.md#bounded-batches) adds `generate_batch_at` for an explicitly bounded slice of caller-owned Unix millisecond timestamps. A nonempty accepted batch uses one existing provider fill, preserves input order and returns all identifiers or a redacted error; empty input requires no entropy. No new default dependency, clock or monotonicity guarantee. See [#673](https://github.com/hvckfy/Rattle-Fang/issues/673).
