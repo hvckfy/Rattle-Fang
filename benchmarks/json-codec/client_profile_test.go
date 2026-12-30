@@ -26,7 +26,7 @@ func TestProfilePostUsesSharedMeasureAndValidatesResponse(t *testing.T) {
 				io.WriteString(w, want.body)
 			}
 		}))
-		got := measure(server.Listener.Addr().String(), want, 2, 5, 4, false, 0, 0)
+		got := measure(server.Listener.Addr().String(), want, 2, 5, 4, false, 0, 0, false)
 		server.Close()
 		if bad {
 			if len(got.LatencyNS) != 0 || len(got.Errors) != 2 {
