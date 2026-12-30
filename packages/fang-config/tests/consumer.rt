@@ -17,5 +17,20 @@ fn main() {
     assert_eq!(parse(b"count=17\ncount=18").err(), Some(Error::DuplicateKey));
     assert_eq!(parse(b"count=17\n[table]\nitem=1").err(), Some(Error::InvalidKey));
     assert_eq!(parse(b"label=\"\\n\"").err(), Some(Error::UnsupportedEscape));
+    // Independent public overlay consumer; no environment or file source.
+    let higher = parse(b"label=\"\"\ncount=0\nenabled=false\nextra=true").unwrap();
+    let merged = fang_config::layers::merge(&[&config, &higher]).unwrap();
+    assert_eq!(merged.len(), 5);
+    assert_eq!(merged.entries()[0].key(), "label");
+    assert_eq!(merged.entries()[4].key(), "extra");
+    assert!(merged.get("label") == Some(Value::Text("")));
+    assert!(merged.get("count") == Some(Value::Integer(0)));
+    assert!(merged.get("enabled") == Some(Value::Boolean(false)));
+    assert!(merged.get("empty") == Some(Value::Text("")));
+    assert!(merged.get("extra") == Some(Value::Boolean(true)));
+    assert!(merged.get("missing").is_none());
+    let wrong = parse(b"count=\"wrong kind\"").unwrap();
+    assert_eq!(fang_config::layers::merge(&[&merged, &wrong]).err(),
+        Some(fang_config::layers::MergeError::TypeConflict));
     println!("Flat configuration consumer passed");
 }

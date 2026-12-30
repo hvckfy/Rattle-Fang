@@ -3,13 +3,18 @@
 //! Pure bounded flat TOML subset for ordinary scalar application settings.
 //! The caller supplies complete bytes; this crate reads no external state.
 mod bounds;
+mod layer_bounds;
+pub mod layers;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod layers_tests;
 
 pub const MAX_INPUT_BYTES: usize = 16_384;
 pub const MAX_ENTRIES: usize = 64;
 pub const MAX_KEY_BYTES: usize = 48;
 pub const MAX_TEXT_BYTES: usize = 1_024;
+pub const MAX_LAYERS: usize = 4;
 
 /// Static error categories only. No submitted key, value, offset or text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,7 +51,8 @@ impl<'a> Entry<'a> {
     pub fn value(&self) -> Value<'a> { self.value }
 }
 
-/// Successful complete-document result, preserving input assignment order.
+/// Successful complete-document or layer-merge result. Parsing preserves
+/// input assignment order; layers preserve first occurrence order.
 /// Neither entries nor their values implement Debug.
 pub struct Config<'a> {
     entries: Vec<Entry<'a>>,
