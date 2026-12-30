@@ -1,6 +1,6 @@
 mod summary;
 
-use crate::json::{parse_integer, quote_into, DEPTH_LIMIT};
+use crate::json::{parse_integer, quote_into, JsonStringRef, DEPTH_LIMIT};
 use std::io::Write;
 use crate::json_bounds;
 #[cfg(test)]
@@ -292,6 +292,7 @@ fn boolean_text(value: bool) -> &'static [u8] { if value { b"true" } else { b"fa
 enum Value<'a> {
     Raw(&'a [u8]),
     Text(&'a [u8]),
+    Checked(&'a JsonStringRef<'a>),
     Integer(i64),
     Number(f64),
 }
@@ -311,6 +312,7 @@ fn write_value(out: &mut Vec<u8>, limit: usize, first: bool, key: Option<&str>, 
     }
     match value {
         Value::Text(bytes) => quote_into(out, bytes, limit),
+        Value::Checked(text) => text.append(out, limit),
         Value::Raw(bytes) => put(out, limit, bytes),
         Value::Integer(n) => {
             let mut digits = [0u8; 20];
@@ -407,6 +409,13 @@ impl JsonBuffer {
         Ok(self)
     }
 
+    /// Write a checked borrow without revalidating UTF-8 or allocating a
+    /// quoted copy. The destination still pays for every escape and closer.
+    pub fn string_ref(mut self, key: Option<&str>, text: &JsonStringRef<'_>) -> Result<Self, JsonError> {
+        self.value(key, Value::Checked(text), false)?;
+        Ok(self)
+    }
+
     /// Copy a validated string. Field names are still escaped. The
     /// destination's document budget includes every pending delimiter.
     pub fn quoted(mut self, key: Option<&str>, value: &JsonQuoted) -> Result<Self, JsonError> {
@@ -441,6 +450,30 @@ impl JsonBuffer {
 }
 
 #[test]
+fn checked_borrow_charges_destination_and_preserves_input() {
+    let standard = JsonLimits::standard();
+    assert!(matches!(JsonStringRef::new(b"1234567\xff", standard), Err(JsonError::Invalid)));
+    assert!(matches!(JsonStringRef::new(b"\xff", JsonLimits::new(2).unwrap()), Err(JsonError::TooLarge)));
+    let text = JsonStringRef::new(b"1234567\xc3\xa9\0", standard).unwrap();
+    assert!(!text.is_plain_ascii());
+    let expected = b"[{\"a\\\"\":\"1234567\xc3\xa9\\u0000\"}]";
+    let exact = JsonLimits::new(expected.len()).unwrap();
+    let short = JsonLimits::new(expected.len() - 1).unwrap();
+    let page = JsonBuffer::with_capacity(exact, 0).array(None).unwrap().object(None).unwrap()
+        .string_ref(Some("a\""), &text).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+    assert_eq!(page.as_slice(), expected);
+    assert!(matches!(JsonBuffer::with_capacity(short, 0).array(None).unwrap().object(None).unwrap()
+        .string_ref(Some("a\""), &text), Err(JsonError::TooLarge)));
+    let plain = JsonStringRef::new(b"abcdefgh", standard).unwrap();
+    assert!(plain.is_plain_ascii());
+    let small = JsonLimits::new(11).unwrap();
+    assert!(matches!(JsonBuffer::with_capacity(small, 0).array(None).unwrap()
+        .string_ref(None, &plain), Err(JsonError::TooLarge)));
+    assert!(matches!(JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+        .string_ref(None, &plain), Err(JsonError::Invalid)));
+}
+
+#[test]
 fn reusable_quoted_strings_respect_both_limits_and_container_shape() {
     let standard = JsonLimits::standard();
     assert!(matches!(JsonQuoted::new(b"\xff", standard), Err(JsonError::Invalid)));
@@ -463,6 +496,11 @@ fn reusable_quoted_strings_respect_both_limits_and_container_shape() {
             .string(Some("a\""), raw).unwrap().array(Some("b")).unwrap()
             .string(None, raw).unwrap().end().unwrap().end().unwrap().finish().unwrap();
         assert_eq!(bytes, ordinary);
+        let text = JsonStringRef::new(raw, standard).unwrap();
+        let borrowed = JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+            .string_ref(Some("a\""), &text).unwrap().array(Some("b")).unwrap()
+            .string_ref(None, &text).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+        assert_eq!(borrowed, ordinary);
         assert!(matches!(JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
             .quoted(None, &prepared), Err(JsonError::Invalid)));
     }
