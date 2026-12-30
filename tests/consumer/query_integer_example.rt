@@ -75,7 +75,8 @@ fn main() -> io::Result<()> {
 
     let rejected: &[(&[u8], &[u8])] = &[(b"/offset", b"missing"), (b"/offset?offset", b"empty"),
         (b"/offset?offset=", b"empty"), (b"/offset?offset=1&offset=1", b"repeated"),
-        (b"/offset?offset=1&%6Fffset=x", b"repeated"), (b"/offset?offset=-1", b"not an integer"),
+        (b"/offset?offset=1&%6Fffset=x", b"repeated"), (b"/offset?offset=x&offset=4", b"repeated"),
+        (b"/offset?offset=3&offset=4&x=%7F", b"invalid query"), (b"/offset?offset=-1", b"not an integer"),
         (b"/offset?offset=+1", b"not an integer"), (b"/offset?offset=%2B1", b"not an integer"),
         (b"/offset?offset=1.0", b"not an integer"), (b"/offset?offset=%2531", b"not an integer"),
         (b"/offset?offset=%ff", b"not an integer"), (b"/offset?offset=18446744073709551616", b"out of range"),

@@ -1,9 +1,11 @@
 //! Linux readiness shared by the serving workers, and socket calls that never wait.
 
 use std::io;
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::linux;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const CLOSE_ON_EXEC: u32 = 0x80000;
 const NONBLOCKING: u32 = 0x800;
@@ -114,6 +116,13 @@ impl Readiness {
         Ok(self.next(timeout_ms)?.map(|(_, token)| token))
     }
 
+    /// Bounded test-only wait with the exact marked HTTP/1 pool semantics.
+    /// The separate HTTP/2 owner's raw wait_for remains unchanged.
+    #[cfg(test)]
+    pub(super) fn wait_for_http1_test(&self, timeout_ms: u32) -> io::Result<Option<u64>> {
+        Ok(self.next(timeout_ms)?.map(mark))
+    }
+
     /// Take the oldest report if there is one now.
     pub(super) fn look(&self) -> io::Result<Option<u64>> { Ok(self.next(0)?.map(mark)) }
 
@@ -131,7 +140,143 @@ impl Readiness {
     }
 }
 
-/// Reusable eventfd notification for the independent HTTP/2 worker mailbox.
+/// One-way cancellation for listeners. A single control may be shared across
+/// threads and listeners. Each control owns one nonblocking Linux eventfd.
+pub struct Shutdown {
+    pub(super) stopped: AtomicBool,
+    wake: Wake,
+}
+
+impl Shutdown {
+    /// Create an unset control. Returns an error if eventfd creation fails.
+    pub fn new() -> io::Result<Self> {
+        Ok(Self { stopped: AtomicBool::new(false), wake: Wake::new()? })
+    }
+
+    /// Set the flag, then wake all current and future waiters. The event is
+    /// never drained. An error leaves the flag set and the caller can retry.
+    pub fn stop(&self) -> io::Result<()> {
+        self.stopped.store(true, Ordering::Release);
+        self.wake.notify()
+    }
+
+    /// True once any caller has requested shutdown.
+    pub fn is_stopped(&self) -> bool { self.stopped.load(Ordering::Acquire) }
+
+    /// Wait for listener readiness or shutdown. An interruption is also a
+    /// hint. Check is_stopped before retrying accept on a nonblocking listener.
+    pub fn wait(&self, listener: &TcpListener) -> io::Result<bool> {
+        crate::server::poll_hint(poll_pair(listener.as_raw_fd(), self.wake.fd()))
+    }
+}
+
+// Two complete Linux pollfd records with POLLIN set and both revents cleared.
+fn poll_pair(fd: RawFd, stop: RawFd) -> isize {
+    let [a, b, c, d] = fd.to_le_bytes();
+    let [e, f, g, h] = stop.to_le_bytes();
+    let mut entries = [a, b, c, d, 1, 0, 0, 0, e, f, g, h, 1, 0, 0, 0];
+    let answer = linux::poll(&mut entries, 2, NO_TIMEOUT);
+    answer
+}
+
+const ARRIVAL: u64 = 1;
+const RESCHEDULE: u64 = 2;
+const TIME_LIMIT: u64 = 3;
+const SHUTDOWN: u64 = 4;
+
+/// Only the acceptor waits on this set. A failed worker rings the local
+/// permanent bell without cancelling other listeners using the same Shutdown.
+pub(super) struct AdmissionWait {
+    set: Readiness,
+    changed: Wake,
+    timer: OwnedFd,
+    listener: RawFd,
+    recent: AtomicBool,
+    watching: AtomicBool,
+}
+
+impl AdmissionWait {
+    pub(super) fn new(listener: RawFd, shutdown: &Shutdown) -> io::Result<Self> {
+        let set = Readiness::new()?;
+        let changed = Wake::new()?;
+        let timer = crate::suspend::timer(Duration::ZERO)?;
+        set.register(listener, READABLE, ARRIVAL)?;
+        set.register(shutdown.wake.fd(), READABLE, SHUTDOWN)?;
+        set.register(changed.fd(), READABLE, RESCHEDULE)?;
+        set.register(timer.as_raw_fd(), READABLE, TIME_LIMIT)?;
+        Ok(Self { set, changed, timer, listener, recent: AtomicBool::new(false), watching: AtomicBool::new(false) })
+    }
+
+    pub(super) fn notify_failure(&self) {
+        while let Err(error) = self.set.ring() {
+            if error.kind() != io::ErrorKind::Interrupted { return; }
+        }
+    }
+
+    pub(super) fn sampled(&self) -> bool { self.recent.load(Ordering::Acquire) }
+
+    /// Only admission samples activity. Avoid writing to shared cache lines
+    /// when a sweep leaves the previous observation unchanged.
+    pub(super) fn sample_activity(&self, active: bool) {
+        if self.sampled() != active { self.recent.store(active, Ordering::Release); }
+    }
+
+    /// Called under the publishing slot or room lock. The first publication
+    /// after a scan starts leaves a pending signal until the next scan.
+    pub(super) fn reschedule(&self) -> io::Result<()> {
+        if self.watching.load(Ordering::Acquire) && self.watching.swap(false, Ordering::AcqRel) {
+            self.changed.notify()?;
+        }
+        Ok(())
+    }
+
+    /// Called only after a short listener poll times out. Return an arrival
+    /// hint and whether admission can skip its stale, pre-wait sweep.
+    pub(super) fn wait(&self, pool: &crate::pool::Pool, added: &mut bool) -> io::Result<(bool, bool)> {
+        pool.sweep(Instant::try_now()?)?;
+        if self.sampled() { return Ok((false, false)); }
+        let empty = pool.idle();
+        self.changed.drain()?;
+        let delay = if empty {
+            // No worker holds a lease. Only admission can make the pool busy.
+            pool.hint_worker(self.listener, added)?;
+            Duration::ZERO
+        } else {
+            // Arm before scanning. Under the same slot lock either the scan
+            // sees a park or the worker sees the arm. The eventfd covers
+            // publication during the scan and immediately before epoll_wait.
+            self.watching.store(true, Ordering::Release);
+            let start = Instant::try_now()?;
+            let next = pool.next_check(start, self);
+            if self.sampled() {
+                self.watching.store(false, Ordering::Release);
+                return Ok((false, false));
+            }
+            match next {
+                Some(left) => {
+                    let elapsed = Instant::try_now()?.duration_since(start);
+                    // A zero timer disarms the descriptor. Already due
+                    // deadlines must still cause a wake.
+                    left.checked_sub(elapsed).unwrap_or(Duration::ZERO).max(Duration::from_micros(1))
+                }
+                None => Duration::ZERO,
+            }
+        };
+        crate::suspend::arm_timer(&self.timer, delay)?;
+        let report = self.set.wait();
+        self.watching.store(false, Ordering::Release);
+        match report? {
+            Some(ARRIVAL) => Ok((true, empty)),
+            Some(TIME_LIMIT) | Some(BELL) => {
+                pool.sweep(Instant::try_now()?)?;
+                Ok((false, false))
+            }
+            _ => Ok((false, false)),
+        }
+    }
+}
+
+/// Reusable eventfd notification for admission and the HTTP/2 worker mailbox.
 /// A worker publishes its completion before ringing. The single owner
 /// drains the eventfd and mailbox, then rearms its one-shot interest. A ring
 /// between drain and rearm remains readable, so no completion wake is lost.
@@ -152,6 +297,15 @@ impl Wake {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()), // already readable
             Err(error) => Err(error),
             _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    fn notify(&self) -> io::Result<()> {
+        loop {
+            match self.ring() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                other => return other,
+            }
         }
     }
 
@@ -337,7 +491,7 @@ fn a_full_close_keeps_the_tokens_of_other_registrations() {
     readiness.arm(fd, token).unwrap();
     assert_eq!(readiness.wait_for(1000).unwrap(), Some(token));
     readiness.arm_lasting(fd, 10).unwrap();
-    assert_eq!(readiness.wait().unwrap(), Some(10 | ENDED_TOKEN));
+    assert_eq!(readiness.wait_for_http1_test(1000).unwrap(), Some(10 | ENDED_TOKEN));
 }
 
 #[test]
@@ -396,4 +550,53 @@ fn writable_interest_is_one_shot_and_can_return_to_readability() {
     readiness.arm_socket(fd, 3, true, false).unwrap();
     assert_eq!(readiness.wait().unwrap(), Some(3));
     assert_eq!(readiness.look().unwrap(), None);
+}
+
+#[test]
+fn shutdown_wakes_multiple_listeners_and_outlives_each_wait() {
+    let shutdown = Shutdown::new().unwrap();
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first = AdmissionWait::new(a.as_raw_fd(), &shutdown).unwrap();
+    let second = AdmissionWait::new(b.as_raw_fd(), &shutdown).unwrap();
+    let _peer = TcpStream::connect(a.local_addr().unwrap()).unwrap();
+    assert!(shutdown.wait(&a).unwrap());
+    assert_eq!(first.set.wait_for(500).unwrap(), Some(ARRIVAL));
+    assert!(a.accept().is_ok());
+    first.notify_failure();
+    assert_eq!(first.set.wait_for(500).unwrap(), Some(BELL));
+    assert_eq!(second.set.look().unwrap(), None);
+    assert!(!shutdown.is_stopped());
+    shutdown.stop().unwrap();
+    assert!(shutdown.is_stopped());
+    assert_eq!(second.set.wait_for(500).unwrap(), Some(SHUTDOWN));
+    assert!(shutdown.wait(&b).unwrap());
+    shutdown.stop().unwrap();
+    assert!(shutdown.wait(&a).unwrap());
+    let late = AdmissionWait::new(b.as_raw_fd(), &shutdown).unwrap();
+    assert_eq!(late.set.wait_for(500).unwrap(), Some(SHUTDOWN));
+}
+
+#[test]
+fn a_reschedule_does_not_consume_the_stop_signal() {
+    let shutdown = Shutdown::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let wait = AdmissionWait::new(listener.as_raw_fd(), &shutdown).unwrap();
+    wait.reschedule().unwrap();
+    assert_eq!(wait.set.look().unwrap(), None);
+    for _ in 0..2 {
+        wait.watching.store(true, Ordering::Release);
+        wait.reschedule().unwrap();
+        wait.reschedule().unwrap();
+        assert_eq!(wait.set.wait_for(500).unwrap(), Some(RESCHEDULE));
+        wait.changed.drain().unwrap();
+        assert_eq!(wait.set.look().unwrap(), None);
+    }
+    crate::suspend::arm_timer(&wait.timer, Duration::from_millis(1)).unwrap();
+    assert_eq!(wait.set.wait_for(1000).unwrap(), Some(TIME_LIMIT));
+    crate::suspend::arm_timer(&wait.timer, Duration::ZERO).unwrap();
+    assert_eq!(wait.set.look().unwrap(), None);
+    shutdown.stop().unwrap();
+    wait.changed.drain().unwrap();
+    assert_eq!(wait.set.wait_for(500).unwrap(), Some(SHUTDOWN));
 }

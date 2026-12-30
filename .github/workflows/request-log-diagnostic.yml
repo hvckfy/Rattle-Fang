@@ -66,10 +66,22 @@ jobs:
           test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
           go test benchmarks/client/main.go benchmarks/client/main_test.go
           go build -trimpath -o "$RUNNER_TEMP/request-log-bin/client" benchmarks/client/main.go
+      - name: Create an isolated loopback namespace
+        run: |
+          sudo ip netns add request-log
+          sudo ip -n request-log link set lo up
       - name: Run alternating disabled and enabled log sink samples
         run: |
-          python3 -I benchmarks/request_log/run.py --server "$RUNNER_TEMP/request-log-bin/server" \
-            --client "$RUNNER_TEMP/request-log-bin/client" --output "$RUNNER_TEMP/request-log-output"
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/request-log --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/request_log/run.py --server "$RUNNER_TEMP/request-log-bin/server" \
+              --client "$RUNNER_TEMP/request-log-bin/client" --output "$RUNNER_TEMP/request-log-output"
+      - name: Run alternating samples without and with a CORS policy
+        run: |
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/request-log --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/request_log/run.py --arm cors --server "$RUNNER_TEMP/request-log-bin/server" \
+              --client "$RUNNER_TEMP/request-log-bin/client" --output "$RUNNER_TEMP/request-log-output/cors"
       - name: Retain structured comparisons and raw logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

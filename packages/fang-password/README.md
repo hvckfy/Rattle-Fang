@@ -82,6 +82,18 @@ create an unbounded number of instances. Admission is per gate, not a
 process-global guarantee. The logical algorithm allotment is not process
 RSS, provider allocation instrumentation or an absolute time bound.
 
+### Memory between operations
+
+OpenSSL allocates the 19 MiB work area of each operation with `malloc`. With
+glibc, the shim returns that area to the kernel when the operation ends, so
+idle threads do not keep one each. To do this it sets two process-wide
+allocator parameters before `main`: `M_MMAP_THRESHOLD` to 19,456 KiB and
+`M_TRIM_THRESHOLD` to twice that. These are the values that glibc itself
+selects after it frees the first work area. A program that links the package
+therefore keeps smaller allocations in its arenas from the start, and
+`MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_` have no effect in it.
+Each operation maps fresh pages. Other C libraries keep their own policy.
+
 ## Dedicated bounded worker owner
 
 `PasswordWorkers::new(WorkerConfig { workers, queue_capacity,

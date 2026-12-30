@@ -60,3 +60,30 @@ rattle_binary(
     tags = ["manual"],
     visibility = ["//visibility:private"],
 )
+
+# Private, strict optimized executable used only by the measured comparison.
+rattle_binary(
+    name = "batch_benchmark",
+    root = "benchmark.rt",
+    srcs = ["benchmark.rt"],
+    deps = ["@fang_uuid_random//:fang_uuid_random", "@fang_uuid//:fang_uuid", "@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = [
+        "fang_tls_openssl::ffi::fang_crypto_hmac_sha256",
+        "fang_tls_openssl::ffi::fang_crypto_random_fill",
+        "fang_tls_openssl::ffi::fang_crypto_constant_time_eq",
+        "fang_tls_openssl::ffi::fang_crypto_cleanse",
+        "fang_tls_openssl::ffi::fang_tls_open",
+        "fang_tls_openssl::ffi::fang_tls_read",
+        "fang_tls_openssl::ffi::fang_tls_write",
+        "fang_tls_openssl::ffi::fang_tls_close",
+        "fang_tls_openssl::ffi::fang_crypto_sha256",
+        "fang_tls_openssl::ffi::fang_crypto_pbkdf2_sha256",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+    o3 = True,
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+

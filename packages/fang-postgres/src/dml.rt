@@ -78,7 +78,7 @@ fn delete_prefix(tag: &[u8]) -> bool
 }
 
 #[total]
-fn decimal_count(digits: &[u8]) -> Option<u64>
+pub(crate) fn decimal_count(digits: &[u8]) -> Option<u64>
     ensures { result ≡ specs.dml_decimal_count digits.now }
 {
     if !decimal_width(digits.len()) { return None; }

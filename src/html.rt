@@ -1,3 +1,5 @@
+mod escaping;
+
 use crate::{ApplicationError, BODY_LIMIT};
 
 /// Escape UTF-8 bytes for ordinary HTML text, bounded at 65,536 output bytes.
@@ -5,26 +7,7 @@ use crate::{ApplicationError, BODY_LIMIT};
 /// This is not safe for attributes, URLs, scripts, styles, comments, raw-text
 /// elements, or use as a full template engine.
 pub fn escape_html_text(bytes: &[u8]) -> Result<Vec<u8>, ApplicationError> {
-    if bytes.len() > BODY_LIMIT { return Err(ApplicationError::BadRequest); }
-    std::str::from_utf8(bytes).map_err(|_| ApplicationError::BadRequest)?;
-    let mut out = Vec::new();
-    for &b in bytes {
-        let entity: &[u8] = match b {
-            b'&' => b"&amp;",
-            b'<' => b"&lt;",
-            b'>' => b"&gt;",
-            b'"' => b"&quot;",
-            b'\'' => b"&#x27;",
-            _ => {
-                if out.len() == BODY_LIMIT { return Err(ApplicationError::BadRequest); }
-                out.push(b);
-                continue;
-            }
-        };
-        if entity.len() > BODY_LIMIT - out.len() { return Err(ApplicationError::BadRequest); }
-        out.extend_from_slice(entity);
-    }
-    Ok(out)
+    escaping::escape(bytes, BODY_LIMIT).ok_or(ApplicationError::BadRequest)
 }
 
 #[test]
@@ -40,7 +23,28 @@ fn escapes_entities_and_preserves_other_utf8() {
     assert_eq!(escape_html_text(mixed).unwrap().as_slice(), expected);
     assert_eq!(escape_html_text(b"&amp; &lt; &#x27;").unwrap().as_slice(),
         b"&amp;amp; &amp;lt; &amp;#x27;");
-    assert!(matches!(escape_html_text(b"\xf0\x90"), Err(ApplicationError::BadRequest)));
+}
+
+#[test]
+fn every_ascii_byte_is_kept_or_spelled_as_its_entity() {
+    for byte in 0u8..128 {
+        let kept = [byte];
+        let expected: &[u8] = match byte {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&#x27;",
+            _ => &kept,
+        };
+        assert_eq!(escape_html_text(&kept).unwrap().as_slice(), expected);
+    }
+}
+
+#[test]
+fn invalid_utf8_is_rejected() {
+    let invalid: &[&[u8]] = &[b"\x80", b"\xf0\x90", b"\xc0\xbc", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xe4<\x96", b"<b>\xff"];
+    for &bytes in invalid { assert!(matches!(escape_html_text(bytes), Err(ApplicationError::BadRequest))); }
 }
 
 #[test]
@@ -55,4 +59,21 @@ fn output_is_bounded_by_body_limit() {
     assert!(matches!(escape_html_text(&expanded), Err(ApplicationError::BadRequest)));
     let oversized = vec![b'x'; BODY_LIMIT + 1];
     assert!(matches!(escape_html_text(&oversized), Err(ApplicationError::BadRequest)));
+}
+
+#[test]
+fn expansion_is_bounded_for_each_entity_width() {
+    let widths: &[(u8, usize)] = &[(b'<', 4), (b'>', 4), (b'&', 5), (b'"', 6), (b'\'', 6)];
+    for &(byte, width) in widths {
+        let count = BODY_LIMIT / width;
+        let mut text = vec![byte; count];
+        assert_eq!(escape_html_text(&text).unwrap().len(), count * width);
+        text.push(byte);
+        assert!(matches!(escape_html_text(&text), Err(ApplicationError::BadRequest)));
+    }
+    let mut multibyte = vec![b'x'; BODY_LIMIT - 3];
+    multibyte.extend_from_slice(b"\xe4\xb8\x96");
+    assert_eq!(escape_html_text(&multibyte).unwrap(), multibyte);
+    multibyte[0] = b'<';
+    assert!(matches!(escape_html_text(&multibyte), Err(ApplicationError::BadRequest)));
 }

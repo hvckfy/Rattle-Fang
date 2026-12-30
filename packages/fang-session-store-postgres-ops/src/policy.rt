@@ -1,0 +1,37 @@
+#![dialect(Rattle)]
+
+// Pure production-called scalar checks; not PostgreSQL/clock/transaction proofs.
+#[total]
+pub(super) fn identity_bytes(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 63) }
+{ if n == 0 { false } else { n <= 63 } }
+
+#[total]
+pub(super) fn one_row(n: usize) -> bool
+    ensures { result ≡ eqb n 1 }
+{ n == 1 }
+
+#[total]
+pub(super) fn positive_oid(value: u64) -> bool
+    ensures { result ≡ (ltb 0 value && leb value 4294967295) }
+{ value > 0 && value <= 4294967295 }
+
+#[total]
+pub(super) fn positive_bigint(value: u64) -> bool
+    ensures { result ≡ (ltb 0 value && leb value 9223372036854775807) }
+{ value > 0 && value <= 9223372036854775807 }
+
+#[total]
+pub(super) fn same_number(a: u64,b: u64) -> bool
+    ensures { result ≡ eqb a b }
+{ a == b }
+
+#[total]
+pub(super) fn same_scope(tenant: u64, account: u64, observed_tenant: u64, observed_account: u64) -> bool
+    ensures { result ≡ (eqb tenant observed_tenant && eqb account observed_account) }
+{ tenant == observed_tenant && account == observed_account }
+
+#[total]
+pub(super) fn ordered_floor(now: u64, floor: u64) -> bool
+    ensures { result ≡ (leb floor now && leb now 9223372036854775807) }
+{ now >= floor && now <= 9223372036854775807 }

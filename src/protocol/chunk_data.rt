@@ -1,7 +1,30 @@
 #![dialect(Rattle)]
 
 use std::vec::Vec;
-use super::ChunkState;
+use super::{ChunkState, Chunks};
+
+impl Chunks {
+    /// Consume only the payload prefix that fits. The following CR still belongs to push.
+    #[total]
+    pub(crate) fn take_payload(&mut self, available: usize) -> usize
+        ensures {
+            let left = elim self.old.state as (λ _. ℕ) [ types.protocol-ChunkState.Data n ↦ n | _ ↦ 0 ] in
+            (result ≡ min left available) ×
+            (self.new.state ≡ cond (eqb result 0) self.old.state
+                (cond (eqb result left) types.DataCr (types.protocol-ChunkState.Data (left - result))))
+        }
+        ensures framing {
+            (self.new.line ≡ self.old.line) × (self.new.overhead ≡ self.old.overhead)
+                × (self.new.overhead_limit ≡ self.old.overhead_limit)
+        }
+    {
+        let ChunkState::Data(left) = self.state else { return 0; };
+        let count = left.min(available);
+        if count == 0 { return 0; }
+        self.state = if count == left { ChunkState::DataCr } else { ChunkState::Data(left - count) };
+        count
+    }
+}
 
 #[total]
 pub(super) fn consume(body: &mut Vec<u8>, left: usize, byte: u8) -> Option<usize>

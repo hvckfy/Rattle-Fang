@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -32,6 +33,9 @@ const (
 	phaseMessages = 65536
 	httpCount = 4096
 	ioTimeout = 5 * time.Second
+	shutdownTimeout = 10 * time.Second
+	closeGoingAway = 1001
+	closeTooBig = 1009
 )
 
 type ws struct {
@@ -126,6 +130,41 @@ func (s *ws) exchange(op, expected byte, payload []byte) error {
 	if err != nil { return err }
 	if got != expected || !bytes.Equal(data, payload) { return errors.New("incorrect echo or pong") }
 	return nil
+}
+
+func abrupt(err error) bool {
+	return errors.Is(err,io.EOF) || errors.Is(err,io.ErrUnexpectedEOF) || errors.Is(err,net.ErrClosed) ||
+		errors.Is(err,syscall.ECONNRESET) || errors.Is(err,syscall.EPIPE)
+}
+
+type closeResult int
+
+const (
+	closeInvalid closeResult = iota
+	closeExpected
+	closeAbrupt
+)
+
+// classifyClose judges what receive returned where the server must end the session.
+// A Close frame needs the expected code and may add a reason in valid UTF-8.
+func classifyClose(op byte, data []byte, err error, code uint16) closeResult {
+	switch {
+	case err != nil && abrupt(err):
+		return closeAbrupt
+	case err == nil && op == 8 && len(data) >= 2 && binary.BigEndian.Uint16(data) == code && utf8.Valid(data[2:]):
+		return closeExpected
+	default:
+		return closeInvalid
+	}
+}
+
+// awaitShutdown observes how the server ends one idle session, and acknowledges a valid Close.
+func (s *ws) awaitShutdown(timeout time.Duration) closeResult {
+	_ = s.conn.SetDeadline(time.Now().Add(timeout))
+	op, data, err := s.receive()
+	result := classifyClose(op, data, err, closeGoingAway)
+	if result == closeExpected { _ = s.send(8, data[:2]) }
+	return result
 }
 
 func httpProbe(port int) error {
@@ -256,6 +295,7 @@ type report struct {
 	OversizeCloseCode uint16
 	OversizeResult string
 	OverflowStatus int
+	ShutdownObserved bool
 	ShutdownGoingAway int
 	ShutdownAbrupt int
 	ShutdownInvalid int
@@ -306,11 +346,6 @@ func timed(pid, ticks, serverCPUs, clientCPUs, expected int, name string, work f
 	return p,nil
 }
 
-func abrupt(err error) bool {
-	return errors.Is(err,io.EOF) || errors.Is(err,io.ErrUnexpectedEOF) || errors.Is(err,net.ErrClosed) ||
-		errors.Is(err,syscall.ECONNRESET) || errors.Is(err,syscall.EPIPE)
-}
-
 func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (rep report, err error) {
 	rep = report{Status: "failed", Sessions: clients}
 	if err = httpProbe(port); err != nil { return rep,err }
@@ -331,12 +366,13 @@ func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (r
 	_ = check.send(2,bytes.Repeat([]byte{0xa5},maxMessage+1))
 	op,data,err := check.receive()
 	check.conn.Close()
-	if err != nil && abrupt(err) {
+	switch classifyClose(op,data,err,closeTooBig) {
+	case closeAbrupt:
 		rep.OversizeResult = "abrupt"
-	} else if err == nil && op == 8 && len(data)>=2 && binary.BigEndian.Uint16(data[:2]) == 1009 {
-		rep.OversizeCloseCode = 1009
+	case closeExpected:
+		rep.OversizeCloseCode = closeTooBig
 		rep.OversizeResult = "1009"
-	} else {
+	default:
 		return rep,fmt.Errorf("oversized frame was not rejected: op=%d bytes=%d error=%v",op,len(data),err)
 	}
 	// Let the previous connection release its admission slot.
@@ -425,23 +461,16 @@ func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (r
 	if _,err:=io.ReadFull(os.Stdin,signal[:]);err!=nil { return rep,err }
 	shutdownStart:=time.Now()
 	// Record server close frames and abrupt closes separately. Ack close where possible.
-	results:=make([]int,clients)
+	results:=make([]closeResult,clients)
 	parallel(clients,clients,func(i int)([]int64,error) {
-		s:=sockets[i]
-		_ = s.conn.SetDeadline(time.Now().Add(10*time.Second))
-		op,data,err:=s.receive()
-		if err!=nil {
-			if abrupt(err) { results[i]=2 } else { results[i]=3 }
-		} else if op==8 && bytes.Equal(data,[]byte{3,233}) {
-			results[i]=1
-			_ = s.send(8,data)
-		} else { results[i]=3 }
-		s.conn.Close()
+		results[i]=sockets[i].awaitShutdown(shutdownTimeout)
+		sockets[i].conn.Close()
 		return nil,nil
 	})
 	rep.ShutdownSeconds=time.Since(shutdownStart).Seconds()
+	rep.ShutdownObserved=true
 	for _,result:=range results {
-		switch result {case 1:rep.ShutdownGoingAway++;case 2:rep.ShutdownAbrupt++;default:rep.ShutdownInvalid++}
+		switch result {case closeExpected:rep.ShutdownGoingAway++;case closeAbrupt:rep.ShutdownAbrupt++;default:rep.ShutdownInvalid++}
 	}
 	if rep.ShutdownInvalid!=0 { return rep,errors.New("invalid shutdown frame or timeout") }
 	rep.Status="passed"

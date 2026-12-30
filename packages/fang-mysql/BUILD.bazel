@@ -26,3 +26,15 @@ rattle_binary(
     foreign_stack = 524288,
     fallback = False,
 )
+
+rattle_binary(
+    name = "peer_test",
+    root = "tests/peer.rt",
+    srcs = ["tests/peer.rt"],
+    proofs = [],
+    deps = [":fang_mysql", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)

@@ -4,6 +4,8 @@
 use fang_protobuf::{Error as WireError, Reader, Writer, MAX_MESSAGE_BYTES};
 use std::io;
 
+mod names;
+
 #[derive(Debug)]
 enum Problem {
     Wire(WireError),
@@ -34,10 +36,10 @@ fn identifier(name: &str) -> bool {
     true
 }
 
-fn qualified(package: &str, name: &str) -> Answer<String> {
+fn qualified(scope: &str, name: &str) -> Answer<String> {
     if !identifier(name) { return fail("invalid descriptor identifier"); }
-    if package.len() + name.len() >= 512 { return fail("qualified name exceeds schema limit"); }
-    if package.is_empty() { Ok(name.to_string()) } else { Ok(format!("{}.{}", package, name)) }
+    let Some(full) = names::join(scope, name) else { return fail("qualified name exceeds schema limit"); };
+    Ok(full)
 }
 
 // Escape underscores before adding separators, so different full names cannot
@@ -414,40 +416,51 @@ fn encode_field(f: &Member) -> Answer<String> {
     Ok(format!("if {} {{ writer.{}({}, {})?; }}", test, method, f.number, name))
 }
 
+// A message is resolved once all messages that it refers to are. `users` lists
+// who refers to each message, once per reference, and `unresolved` counts the
+// references that each message makes. This follows a reference at most once.
+fn acyclic(users: &[Vec<usize>], mut unresolved: Vec<usize>) -> bool {
+    let mut ready = Vec::new();
+    for (i, count) in unresolved.iter().enumerate() {
+        if *count == 0 { ready.push(i); }
+    }
+    let mut resolved = 0;
+    while let Some(message) = ready.pop() {
+        resolved += 1;
+        for user in &users[message] {
+            unresolved[*user] -= 1;
+            if unresolved[*user] == 0 { ready.push(*user); }
+        }
+    }
+    resolved == users.len()
+}
+
 fn validate(schema: &Schema) -> Answer<()> {
+    let mut users: Vec<Vec<usize>> = Vec::new();
+    for _ in &schema.messages { users.push(Vec::new()); }
+    let mut unresolved = Vec::new();
     for (i, m) in schema.messages.iter().enumerate() {
         for (j, other) in schema.messages.iter().enumerate() {
             if i != j && m.name == other.name { return fail("duplicate message type"); }
         }
+        let mut references = 0usize;
         for f in &m.fields {
             if f.kind == 11 {
                 let target = referenced(&f.type_name)?;
-                if !schema.messages.iter().any(|m| m.name == target) { return fail("unknown imported message type"); }
+                let Some(used) = schema.messages.iter().position(|m| m.name == target) else {
+                    return fail("unknown imported message type");
+                };
+                users[used].push(i);
+                references += 1;
             } else if f.kind == 14 {
                 let target = referenced(&f.type_name)?;
                 if !schema.enums.iter().any(|e| e.name == target) { return fail("unknown imported enum type"); }
             }
         }
+        unresolved.push(references);
     }
-    // Reject recursive graphs, including repeated recursive messages. This
-    // limits generated value layout and call graphs without boxing machinery.
-    let mut resolved: Vec<String> = Vec::new();
-    for _ in 0..schema.messages.len() {
-        let before = resolved.len();
-        for m in &schema.messages {
-            if resolved.iter().any(|n| n == &m.name) { continue; }
-            let mut ready = true;
-            for f in &m.fields {
-                if f.kind == 11 {
-                    let target = referenced(&f.type_name)?;
-                    if !resolved.iter().any(|n| *n == target) { ready = false; }
-                }
-            }
-            if ready { resolved.push(m.name.clone()); }
-        }
-        if resolved.len() == schema.messages.len() || resolved.len() == before { break; }
-    }
-    if resolved.len() != schema.messages.len() { return fail("recursive messages are unsupported"); }
+    // Generated values nest without boxes, and their codecs call each other.
+    if !acyclic(&users, unresolved) { return fail("recursive messages are unsupported"); }
     for (i, e) in schema.enums.iter().enumerate() {
         for (j, other) in schema.enums.iter().enumerate() {
             if i != j && e.name == other.name { return fail("duplicate enum type"); }

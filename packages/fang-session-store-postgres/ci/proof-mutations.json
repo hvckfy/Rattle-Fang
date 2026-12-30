@@ -1,0 +1,98 @@
+{
+  "schema": 1,
+  "status": "source-only finite planned exact hosted proof controls; no run or result",
+  "source": "src/policy.rt",
+  "source_sha256": "9481995a7190e92d1f29428fe0035cb8e46c3bed4eb5be21086e79cdbdae2555",
+  "owners": [
+    "//:fang_session_store_postgres",
+    "//:fang_session_store_postgres.tests"
+  ],
+  "mutants": [
+    {
+      "index": 0,
+      "function": "identity_bytes",
+      "old": "{ if n == 0 { false } else { n <= 63 } }",
+      "replacement": "{ if n == 0 { true } else { n <= 63 } }",
+      "sha256": "15b06df621ec042aad1da0c750410cf78994a2fbd005e67ef9e16cfc9d73c539"
+    },
+    {
+      "index": 1,
+      "function": "identity_bytes",
+      "old": "{ if n == 0 { false } else { n <= 63 } }",
+      "replacement": "{ if n == 0 { false } else { n < 63 } }",
+      "sha256": "efe81a36bf50543d96bb00a9cd1fa3bcc3c94b0d03424617e396b0ddaa173106"
+    },
+    {
+      "index": 2,
+      "function": "one_row",
+      "old": "{ n == 1 }",
+      "replacement": "{ n <= 1 }",
+      "sha256": "7939d78f6f575d7fce045279fa9fcf9afdcd075eb7ae46ed44c842f828d216bd"
+    },
+    {
+      "index": 3,
+      "function": "one_row",
+      "old": "{ n == 1 }",
+      "replacement": "{ n == 2 }",
+      "sha256": "c03892685b1eba9ce36e8e034784daa91102559f84e7ff4f3bffc2142d918bc5"
+    },
+    {
+      "index": 4,
+      "function": "positive_oid",
+      "old": "{ value > 0 && value <= 4294967295 }",
+      "replacement": "{ value >= 0 && value <= 4294967295 }",
+      "sha256": "4ee19431f8d2b166a78f5f8af4b103706b2b61a51952f327531a76926094e102"
+    },
+    {
+      "index": 5,
+      "function": "positive_oid",
+      "old": "{ value > 0 && value <= 4294967295 }",
+      "replacement": "{ value > 0 && value < 4294967295 }",
+      "sha256": "3d9bd9f43847c974e1e5a0e9041755b7e1903a89878ca6de2c2ca3be2cd6ecb1"
+    },
+    {
+      "index": 6,
+      "function": "positive_installation",
+      "old": "{ value > 0 && value <= 9223372036854775807 }",
+      "replacement": "{ value >= 0 && value <= 9223372036854775807 }",
+      "sha256": "1321f067b7e9db107751a41fe205c01bb9e6be1d1cbc17580b58952cfc767713"
+    },
+    {
+      "index": 7,
+      "function": "positive_installation",
+      "old": "{ value > 0 && value <= 9223372036854775807 }",
+      "replacement": "{ value > 0 && value < 9223372036854775807 }",
+      "sha256": "ae236b6e8b229f369f9c50badc167047b974e202d5f7fdb564514637036c0b38"
+    },
+    {
+      "index": 8,
+      "function": "same_oid",
+      "old": "{ a == b }",
+      "replacement": "{ a <= b }",
+      "sha256": "cd0557db7f9bb0ddf9ce54b5f608fb7cc139e320fcf31c0542a37baef9ed7e25"
+    },
+    {
+      "index": 9,
+      "function": "same_oid",
+      "old": "{ a == b }",
+      "replacement": "{ a != b }",
+      "sha256": "83ec5f75332360871ddb37ca402798e14d2bc8e913c1832c44ab99bf45e8e44c"
+    }
+  ],
+  "equivalent": [
+    {
+      "index": 0,
+      "function": "identity_bytes",
+      "old": "{ if n == 0 { false } else { n <= 63 } }",
+      "replacement": "{ n != 0 && n <= 63 }",
+      "sha256": "c4ad83ef5d41254d39a1d5dda0a75e51a203f5a3577be83dcb99f26f0cfac507"
+    },
+    {
+      "index": 1,
+      "function": "same_oid",
+      "old": "{ a == b }",
+      "replacement": "{ b == a }",
+      "sha256": "91ecd749dde9920bc0eec2af5e0dbca1b25df672a0692de3fbffcbd290ed18a8"
+    }
+  ]
+}
