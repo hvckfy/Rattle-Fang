@@ -8,7 +8,7 @@ mod query;
 pub use crate::wire::{BodyKind, Header, Method, Request, ResponseHead,
     MAX_BODY, MAX_FIELDS, MAX_HEAD, MAX_LINE, MAX_TRAILERS};
 pub use crate::client::{Connection, Connector, Origin, Lease, Pool, RequestWriter, Response, TcpConnector, TcpTransport, TimedTransport, Timeouts};
-pub use crate::query::encode_query_pairs;
+pub use crate::query::{encode_path_segment, encode_query_pairs};
 
 /// Fixed diagnostics; no request, header, URL or peer bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

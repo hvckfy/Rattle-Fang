@@ -1,8 +1,9 @@
-//! Canonical, bounded form-style query pair encoding. No URI or request construction.
+//! Canonical, bounded query-pair and path-segment encoding. No URI or request construction.
 use crate::Error;
 
 const QUERY_PAIR_LIMIT: usize = 32;
-const QUERY_BYTE_LIMIT: usize = 2048;
+// Both component budgets are bounded by the current request-target ceiling.
+const COMPONENT_BYTE_LIMIT: usize = 2048;
 const HEX: &[u8] = b"0123456789ABCDEF";
 
 fn unreserved(byte: u8) -> bool {
@@ -46,7 +47,7 @@ fn append_component(output: &mut Vec<u8>, bytes: &[u8]) {
 /// separator and escape. The caller budgets its complete target separately.
 /// Errors return no partial document and retain no submitted bytes.
 pub fn encode_query_pairs(pairs: &[(&[u8], &[u8])], limit: usize) -> Result<Vec<u8>, Error> {
-    if limit > QUERY_BYTE_LIMIT || pairs.len() > QUERY_PAIR_LIMIT { return Err(Error::Limit); }
+    if limit > COMPONENT_BYTE_LIMIT || pairs.len() > QUERY_PAIR_LIMIT { return Err(Error::Limit); }
 
     let mut total = 0usize;
     for (index, &(name, value)) in pairs.iter().enumerate() {
@@ -70,6 +71,88 @@ pub fn encode_query_pairs(pairs: &[(&[u8], &[u8])], limit: usize) -> Result<Vec<
         append_component(&mut output, value);
     }
     Ok(output)
+}
+
+/// Encode one nonempty decoded UTF-8 path segment, without separators, a
+/// path, origin or request. The accepted domain deliberately excludes slash,
+/// backslash, percent, exact "." and "..", C0 and DEL bytes. It is narrower
+/// than Fang's inbound capture domain. Unreserved ASCII is unchanged; every
+/// other admitted byte uses an uppercase percent escape. No decoding or
+/// normalization takes place. The caller budgets the complete target and
+/// owns its use; this is not a guarantee of peer path normalization.
+/// Return no partial output if the exact encoded size exceeds the caller's
+/// limit (at most 2,048), or if the input is refused.
+pub fn encode_path_segment(decoded: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if limit > COMPONENT_BYTE_LIMIT || decoded.len() > limit { return Err(Error::Limit); }
+    if decoded.is_empty() || decoded == b"." || decoded == b".."
+        || decoded.iter().any(|byte| matches!(*byte, b'/' | b'\\' | b'%')) {
+        return Err(Error::Input);
+    }
+    let length = component_length(decoded, limit)?;
+    let mut output = Vec::with_capacity(length);
+    append_component(&mut output, decoded);
+    Ok(output)
+}
+
+#[test]
+fn canonical_path_segment_bytes_and_exact_budget() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"AZaz09-._~", b"AZaz09-._~"),
+        (b"a..b", b"a..b"),
+        (b".hidden", b".hidden"),
+        (b"ordinary text+", b"ordinary%20text%2B"),
+        (b"!$&'()*+,;=:@?#", b"%21%24%26%27%28%29%2A%2B%2C%3B%3D%3A%40%3F%23"),
+        (b"\xc3\xa9\xf0\x9f\x98\x80", b"%C3%A9%F0%9F%98%80"),
+    ];
+    for &(decoded, expected) in cases {
+        assert_eq!(encode_path_segment(decoded, 2048).unwrap().as_slice(), expected);
+        assert_eq!(encode_path_segment(decoded, expected.len()).unwrap().as_slice(), expected);
+        assert!(matches!(encode_path_segment(decoded, expected.len() - 1), Err(Error::Limit)));
+    }
+}
+
+#[test]
+fn ambiguous_or_invalid_path_segments_return_no_output() {
+    let invalid: &[&[u8]] = &[
+        b"", b".", b"..", b"/", b"a/b", b"\\", b"a\\b", b"%", b"%20", b"a%b",
+        b"\xff", b"\xc3", b"\xc0\x80", b"\xed\xa0\x80", b"\x00", b"\t", b"\n", b"\r", b"\x1f", b"\x7f",
+    ];
+    for &segment in invalid {
+        assert!(matches!(encode_path_segment(segment, 2048), Err(Error::Input)));
+    }
+    assert!(matches!(encode_path_segment(b"", 0), Err(Error::Input)));
+    assert!(matches!(encode_path_segment(b"a", 0), Err(Error::Limit)));
+    assert!(matches!(encode_path_segment(b"a", 2049), Err(Error::Limit)));
+    assert_eq!(encode_path_segment(b"plain", 5).unwrap().as_slice(), b"plain");
+}
+
+#[test]
+fn path_segment_limit_charges_every_escape() {
+    let raw = vec![b'a'; 2048];
+    assert_eq!(encode_path_segment(&raw, 2048).unwrap().as_slice(), raw.as_slice());
+    assert!(matches!(encode_path_segment(&raw, 2047), Err(Error::Limit)));
+    let over = vec![b'a'; 2049];
+    assert!(matches!(encode_path_segment(&over, 2048), Err(Error::Limit)));
+
+    let mut expanded = vec![b' '; 682];
+    expanded.extend_from_slice(b"ok");
+    let encoded = encode_path_segment(&expanded, 2048).unwrap();
+    assert_eq!(encoded.len(), 2048);
+    for i in 0..682 {
+        let start = i * 3;
+        assert_eq!(&encoded[start..start + 3], b"%20");
+    }
+    assert_eq!(&encoded[2046..], b"ok");
+    assert!(matches!(encode_path_segment(&expanded, 2047), Err(Error::Limit)));
+    expanded.push(b'z');
+    assert!(matches!(encode_path_segment(&expanded, 2048), Err(Error::Limit)));
+}
+
+// The stricter path policy does not narrow the existing query domain.
+#[test]
+fn path_refusal_is_not_query_refusal() {
+    let pairs: &[(&[u8], &[u8])] = &[(b"slash", b"/\\%"), (b"dots", b"..")];
+    assert_eq!(encode_query_pairs(pairs, 2048).unwrap().as_slice(), b"slash=%2F%5C%25&dots=..");
 }
 
 #[test]
