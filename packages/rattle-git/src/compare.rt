@@ -57,10 +57,22 @@ impl Repository<'_> {
     }
 
     pub(crate) fn verify_pair(&self, base: &str, head: &str) -> Result<(String, String), Error> {
-        if !validate::oid(base, self.width) || !validate::oid(head, self.width) {
+        if !validate::oid(base, self.width) { return Err(Error::InvalidInput); }
+        // Preserve the original left-to-right error order on invalid pairs.
+        if !validate::oid(head, self.width) {
+            self.verify_commit(base)?;
             return Err(Error::InvalidInput);
         }
-        let (left, right) = self.resolve_two(&format!("{}^{{commit}}", base), &format!("{}^{{commit}}", head))?;
+        let pair = self.resolve_two(&format!("{}^{{commit}}", base), &format!("{}^{{commit}}", head));
+        let (left, right) = match pair {
+            Ok(ids) => ids,
+            Err(Error::Git) => {
+                // A missing second object can suppress the first peeled ID.
+                self.verify_commit(base)?;
+                return Err(Error::Git);
+            }
+            Err(error) => return Err(error),
+        };
         // Peeling an annotated tag is not permission to use its target.
         if !left.as_bytes().eq_ignore_ascii_case(base.as_bytes()) ||
             !right.as_bytes().eq_ignore_ascii_case(head.as_bytes()) {

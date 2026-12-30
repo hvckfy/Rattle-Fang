@@ -4,6 +4,22 @@ use crate::{Commit, Entry, Error, MAX_COMMITS, MAX_ENTRIES, MAX_REFS, Reference,
 
 pub const MAX_SNAPSHOT_ROWS: usize = 16_384;
 
+// A peeled tag can hide behind a failed, malformed or oversized log.
+// Never start another child after a transport or cleanup failure.
+fn needs_tip_check(error: Error) -> bool {
+    matches!(error, Error::Git | Error::InvalidData | Error::Truncated)
+}
+
+#[test]
+fn history_process_failures_are_terminal() {
+    for error in [Error::Spawn, Error::Io, Error::Cancelled, Error::Timeout, Error::Cleanup] {
+        assert!(!needs_tip_check(error));
+    }
+    for error in [Error::Git, Error::InvalidData, Error::Truncated] {
+        assert!(needs_tip_check(error));
+    }
+}
+
 pub struct Listing<T> {
     rows: Vec<T>,
     cursor: usize,
@@ -43,12 +59,11 @@ impl Repository<'_> {
     pub fn log_pages(&self, tip: &str) -> Result<Listing<Commit>, Error> {
         if !crate::validate::oid(tip, self.width) { return Err(Error::InvalidInput); }
         // A nonempty single-tip log includes its starting commit first.
-        // An annotated tag resolves to a different object. For an empty,
-        // malformed or oversized log preserve commit error precedence.
+        // An annotated tag resolves to a different object.
         let history = match self.history(tip, MAX_SNAPSHOT_ROWS) {
             Ok(rows) => rows,
             Err(error) => {
-                self.verify_commit(tip)?;
+                if needs_tip_check(error) { self.verify_commit(tip)?; }
                 return Err(error);
             }
         };

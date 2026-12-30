@@ -88,7 +88,9 @@ def check_repo(base, algorithm, fixture, inventory):
     tree = git(repo, "mktree", "-z", data=prefix + b"\xff\0")
     run("encoding", git(repo, "commit-tree", tree, "-m", "Invalid name"), first)
     tree = git(repo, "mktree", "-z")
-    run("truncated", git(repo, "commit-tree", tree, data=b"x" * (1 << 20)))
+    oversized = git(repo, "commit-tree", tree, data=b"x" * (1 << 20))
+    git(repo, "tag", "-a", "oversized", "-m", "Oversized history", oversized)
+    run("truncated", oversized, git(repo, "rev-parse", "refs/tags/oversized"))
     parents = []
     for number in range(103):
         commit = git(repo, "commit-tree", tree, "-m", f"Commit {number}", *parents)

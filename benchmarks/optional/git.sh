@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Keep the reference checkout and all Git objects inside this disposable runner.
 set -euo pipefail
+# Temporary benchmark workspaces live outside the checkout's .bazelversion.
+export USE_BAZEL_VERSION=9.3.1
 pin=4619a1422b8c93291a7da035fead59bb277fcddf
 ref="$RUNNER_TEMP/forge-git"
 git init -q "$ref"

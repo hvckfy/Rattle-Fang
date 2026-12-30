@@ -69,6 +69,11 @@ fn compare(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
     let missing = "a".repeat(tip.len());
     assert_eq!(repo.diff(&missing, tip, 0), Err(Error::Git));
     assert_eq!(repo.is_ancestor(tip, &missing), Err(Error::Git));
+    // Both inputs fail. The first commit's error takes precedence.
+    assert_eq!(repo.diff(&missing, "main", 0), Err(Error::Git));
+    assert_eq!(repo.diff(tag, &missing, 0), Err(Error::InvalidInput));
+    assert_eq!(repo.is_ancestor(&missing, "main"), Err(Error::Git));
+    assert_eq!(repo.is_ancestor(tag, &missing), Err(Error::InvalidInput));
     assert!(matches!(repo.log_pages(&missing), Err(Error::Git)));
     assert_eq!(repo.archive_zip(tag), Err(Error::InvalidInput));
     assert!(repo.archive_zip(tip).unwrap().starts_with(b"PK\x03\x04"));
@@ -195,7 +200,12 @@ fn main() {
             pages(&repo, &id);
         }
         "wide" => assert!(matches!(repo.tree_pages(&id, ""), Err(Error::Truncated))),
-        "truncated" => assert_eq!(repo.log(&id, 1), Err(Error::Truncated)),
+        "truncated" => {
+            let tag = std::env::args().nth(4).unwrap();
+            assert_eq!(repo.log(&id, 1), Err(Error::Truncated));
+            assert!(matches!(repo.log_pages(&id), Err(Error::Truncated)));
+            assert!(matches!(repo.log_pages(&tag), Err(Error::InvalidInput)));
+        }
         "large-patch" => {
             let first = std::env::args().nth(4).unwrap();
             let large = repo.diff(&first, &id, 16).unwrap();
