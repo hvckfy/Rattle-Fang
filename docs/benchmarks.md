@@ -91,7 +91,7 @@ A second run repeats three `2+2` keep-alive cells and adds a second copy of each
 - **Requests per second:** Fang serves 5% to 12% fewer, although its server CPU per request is 17% to 20% lower. Three of the six intervals include zero. The first run, in the table above, shows a clear difference only with 16 clients and none with 1,024.
 - **The server is not the limit:** Fang uses 49% to 58% of its two CPUs and Axum 65% to 79%.
 - **The load generator is the probable limit:** a request to Fang costs the client process 7% to 16% more CPU time. The client load is nearly the same for both servers, so fewer requests fit into it. With 64 clients it is above 90%, which marks a [client-limited sample](#fixed-rate-matrix) in the fixed-rate matrix. With 16 and 256 clients it is 75% to 89%.
-- **Probable reason:** the workers of Fang sleep and wake more often, with 0.62 to 0.83 context switches per request against 0.22 to 0.31. Replies then reach the client one at a time, and each one can wake it. The run measures the switches and the client CPU, but does not prove that one causes the other.
+- **Reason:** not proven. The workers of Fang sleep more often, with 0.62 to 0.83 context switches per request against 0.22 to 0.31, so a send of the client has to wake a worker more often. [Hosted traces](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174283089) with 16 clients at a fixed rate of 65% show 0.69 such wakes per request with Fang and 0.19 with Axum, and 6.1 against 5.2 µs for the send. The client itself does not wake more often there: it sleeps 28% less often with Fang.
 - **P99:** no clear difference. Every interval of Fang includes zero, and the second copy of Axum is 33% above the first with 64 clients. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) tracks P99 with two CPUs each. Hosted runs at a fixed rate show a higher P99 of Fang [in the tested 65% and 80% cells](#16-clients-with-two-cpus-each).
 
 ### Handlers that wait 1 ms
@@ -907,6 +907,44 @@ The benchmark keeps its Go client. Two other questions need other cells, and nei
 - **Latency at low load:** offer a low rate, and leave out samples that the client limits.
 
 **Limits:** no request failed. In the 80% cell, 3 of 160 Axum samples and no sample of this Fang revision miss the offered rate. A second method, the mean over the runners with Student's t, gives +23% (+6 to +43) for P99 at 65% and +7% (-9 to +27) at 80%, which is not clear. For reused connections at 80%, both methods give +11%. The [report](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174283089) has more cells and a second copy of Fang that shows the noise. The [retained data](https://github.com/yusuff84/Rattle-Fang/actions/runs/52447491822/artifacts/18114626691) of run [52447491822](https://github.com/yusuff84/Rattle-Fang/actions/runs/52447491822) has every sample and the script that makes the tables, until 2027-03-29.
+
+### Server and client on different cores
+
+Select `matrix=apart` to compare Fang with Axum while the request generator cannot take CPU time from the server:
+
+```sh
+gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matrix=apart
+```
+
+**CPUs.** The server gets one thread of a physical core, and the other thread of this core stays idle. The client gets the other cores. On the usual hosted runner with two cores of two threads, this is one CPU for the server and two for the client. The `single` placement of the fixed-rate matrix has three client CPUs, but one of them is a thread of the server's core.
+
+**Load.** 16, 64, 256 and 1,024 clients send `GET /plaintext` at 50%, 65% and 80% of the unpaced throughput of the slower server. The schedule is that of the [fixed-rate matrix](#fixed-rate-matrix). Six repetitions run Fang, a second copy of the same Fang binary and Axum in each of the six orders once.
+
+**What it measures.** With `-arrivals`, the client asks the kernel for the time at which each response reached its socket (`SO_TIMESTAMPNS`). Each sample has three latencies:
+
+- **Server time:** from the send of a request until its response is in the socket of the client. It leaves out late sends and the wait until the client reads the response.
+- **Scheduled:** from the due time, for a client without any delay of its own. A slow response also delays the next request of its client here, which the server time alone would hide. The connect counts too.
+- **Whole:** from the due time until the client has read the response, like the latency of the fixed-rate matrix.
+
+The time of the send comes from the wall clock, like the time of the kernel. A sample is rejected if this clock moves by more than 0.1% of the elapsed time against the monotonic clock, or if a response has no receive time.
+
+**When to trust it.** One run is one runner. Download `apart-results.json` of several runs of the same commit and pool them:
+
+```sh
+python3 -I benchmarks/apart.py pool --output summary.md run-*/apart-results.json
+```
+
+The summary states whether each of these checks passes. Do not use its numbers if one does not:
+
+| Check | Limit |
+| --- | --- |
+| The client is not the limit | At most 5% of the samples of a cell fail, miss the rate or have a client that uses at least 90% of its CPUs. |
+| Two copies of one binary do not differ | The mean change of P99 of the server time is at most 5% in each cell. |
+| A known loss is visible | The [control server](../benchmarks/slow_server.rt) loses 10 µs on each request, or 200 µs on every 50th. The first must raise P50 by 9 to 13 µs. The second must put P99 195 to 240 µs above the P50 without a loss. |
+| The receive times do not change the load | With and without them, P50 of the whole latency differs by at most 5% and P99 by at most 10%. |
+| The result repeats | At least 8 runners with two CPU models. Where the interval of Fang against Axum excludes zero, at least three quarters of the runners agree on the direction. |
+
+**Limits.** The server has one CPU, so this comparison does not show how the servers scale over several. The kernel stamps a response when the server sends it over loopback, so the time of a real network is not included.
 
 ### Axum
 
