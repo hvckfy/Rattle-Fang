@@ -70,8 +70,10 @@ record separators. The first exceeded limit refuses the entire listing.
 The page maximum is 100 commits, 1,024 refs or 4,096 children.
 Requesting zero or exceeding the maximum fails without advancing.
 A final short page consumes the remainder. Later calls return empty slices.
-Listing trees and refs starts one process, history starts two including
-commit verification. In-memory continuation starts none.
+Each successful listing starts one process. A history capture compares
+the first returned commit with the requested ID. A failed capture can
+run a second command to distinguish an invalid tip from a listing error.
+In-memory continuation starts no processes.
 
 ## Compare commits
 
@@ -104,7 +106,13 @@ contains raw unified diff bytes, potentially non-UTF-8, with Git's notices
 for binary differences. It omits binary payloads. `Patch::Truncated`
 retains the complete summary and discards all patch bytes. An unchanged
 pair produces an empty complete patch even with budget zero.
-An ancestry query uses three Git processes and a full diff uses four.
+An ancestry query and an ordinary full diff each use two Git processes
+after opening. One command resolves both commit expressions, preserving
+order and checking each full ID against the caller's input. The diff
+command returns NUL-delimited numstat records and the raw patch together.
+The combined capture permits at most 1 MiB plus one section separator and
+the patch budget. On overflow a separate bounded numstat query must succeed
+before the caller receives a truncated-patch result.
 
 `archive_zip(commit)` verifies the immutable commit and returns up to
 8 MiB of ZIP bytes under `source-<first eight hex digits>/`. Git applies

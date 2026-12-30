@@ -41,8 +41,19 @@ impl Repository<'_> {
     }
 
     pub fn log_pages(&self, tip: &str) -> Result<Listing<Commit>, Error> {
-        let oid = self.verify_commit(tip)?;
-        let history = self.history(&oid, MAX_SNAPSHOT_ROWS)?;
+        if !crate::validate::oid(tip, self.width) { return Err(Error::InvalidInput); }
+        // A nonempty single-tip log includes its starting commit first.
+        // An annotated tag resolves to a different object. For an empty,
+        // malformed or oversized log preserve commit error precedence.
+        let history = match self.history(tip, MAX_SNAPSHOT_ROWS) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.verify_commit(tip)?;
+                return Err(error);
+            }
+        };
+        let first = history.commits.first().ok_or(Error::InvalidData)?;
+        if !first.oid.as_bytes().eq_ignore_ascii_case(tip.as_bytes()) { return Err(Error::InvalidInput); }
         if history.has_more { return Err(Error::Limit); }
         Ok(Listing::new(history.commits, MAX_COMMITS))
     }

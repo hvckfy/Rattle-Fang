@@ -47,9 +47,37 @@ impl Repository<'_> {
         Ok(id)
     }
 
+    // Both arguments start with a full-width hex ID. Require two complete
+    // records in the requested order, even when both inputs are the same.
+    fn resolve_two(&self, first: &str, second: &str) -> Result<(String, String), Error> {
+        let data = self.git(&["rev-parse", "--revs-only", first, second, "--"], 2 * (self.width + 1))?;
+        if data.len() != 2 * (self.width + 1) { return Err(Error::Git); }
+        let (a, b) = data.split_at(self.width + 1);
+        Ok((decode::oid(decode::line(a)?, self.width)?, decode::oid(decode::line(b)?, self.width)?))
+    }
+
+    pub(crate) fn verify_pair(&self, base: &str, head: &str) -> Result<(String, String), Error> {
+        if !validate::oid(base, self.width) || !validate::oid(head, self.width) {
+            return Err(Error::InvalidInput);
+        }
+        let (left, right) = self.resolve_two(&format!("{}^{{commit}}", base), &format!("{}^{{commit}}", head))?;
+        // Peeling an annotated tag is not permission to use its target.
+        if !left.as_bytes().eq_ignore_ascii_case(base.as_bytes()) ||
+            !right.as_bytes().eq_ignore_ascii_case(head.as_bytes()) {
+            return Err(Error::InvalidInput);
+        }
+        Ok((left, right))
+    }
+
+    pub(crate) fn verified_tree(&self, tip: &str) -> Result<String, Error> {
+        if !validate::oid(tip, self.width) { return Err(Error::InvalidInput); }
+        let (commit, tree) = self.resolve_two(&format!("{}^{{commit}}", tip), &format!("{}^{{tree}}", tip))?;
+        if !commit.as_bytes().eq_ignore_ascii_case(tip.as_bytes()) { return Err(Error::InvalidInput); }
+        Ok(tree)
+    }
+
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Error> {
-        let left = self.verify_commit(ancestor)?;
-        let right = self.verify_commit(descendant)?;
+        let (left, right) = self.verify_pair(ancestor, descendant)?;
         self.ancestor_pair(&left, &right)
     }
 
@@ -66,21 +94,33 @@ impl Repository<'_> {
     /// return a patch prefix that could be mistaken for an applicable change.
     pub fn diff(&self, base: &str, head: &str, patch_bytes: usize) -> Result<Diff, Error> {
         if patch_bytes > MAX_LIST_BYTES { return Err(Error::Limit); }
-        let left = self.verify_commit(base)?;
-        let right = self.verify_commit(head)?;
-        let raw = self.git(&[
+        let (left, right) = self.verify_pair(base, head)?;
+        // With renames disabled a numstat pathname is never empty. Its last
+        // NUL and Git's -z section separator delimit the opaque patch bytes.
+        let raw = match self.git(&[
             "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
-            "--ignore-submodules=none", "--numstat", "-z", &left, &right, "--",
-        ], MAX_LIST_BYTES)?;
-        let changes = decode::changes(&raw)?;
-        let patch = match self.git(&[
-            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
-            "--ignore-submodules=none", "--patch", &left, &right, "--",
-        ], patch_bytes) {
-            Ok(data) => Patch::Complete(data),
-            Err(Error::Truncated) => Patch::Truncated,
+            "--ignore-submodules=none", "--numstat", "-z", "--patch", &left, &right, "--",
+        ], MAX_LIST_BYTES + 1 + patch_bytes) {
+            Ok(data) => data,
+            Err(Error::Truncated) => {
+                // A short combined capture cannot prove a complete summary.
+                // If the summary fits, the patch necessarily exceeded its cap.
+                let summary = self.git(&[
+                    "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+                    "--ignore-submodules=none", "--numstat", "-z", &left, &right, "--",
+                ], MAX_LIST_BYTES)?;
+                return Ok(Diff { changes: decode::changes(&summary)?, patch: Patch::Truncated });
+            }
             Err(error) => return Err(error),
         };
+        if raw.is_empty() { return Ok(Diff { changes: Vec::new(), patch: Patch::Complete(Vec::new()) }); }
+        let mut end = 1;
+        while end < raw.len() && (raw[end - 1] != 0 || raw[end] != 0) { end += 1; }
+        if end > MAX_LIST_BYTES { return Err(Error::Truncated); }
+        if end == raw.len() { return Err(Error::InvalidData); }
+        let changes = decode::changes(&raw[..end])?;
+        let bytes = &raw[end + 1..];
+        let patch = if bytes.len() > patch_bytes { Patch::Truncated } else { Patch::Complete(bytes.to_vec()) };
         Ok(Diff { changes, patch })
     }
 }

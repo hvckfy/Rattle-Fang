@@ -76,6 +76,9 @@ def check_repo(base, algorithm, fixture, inventory):
     git(repo, "replace", tip, first)
     run("snapshot", first, tip, tag)
     run("compare", first, tip, tag)
+    large = git(repo, "hash-object", "-w", "--stdin", data=b"x" * (1 << 20))
+    tree = git(repo, "mktree", "-z", data=f"100644 blob {large}\tpayload\0".encode())
+    run("large-patch", git(repo, "commit-tree", tree, "-m", "Large patch"), first)
     line = subprocess.check_output([inventory, repo, "main"], timeout=20, text=True)
     assert line == f"{tip} entries=6 recent=2 more=false\n"
     git(repo, "update-ref", "refs/heads/main", first, tip)

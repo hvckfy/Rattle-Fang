@@ -61,6 +61,15 @@ fn snapshot(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
 fn compare(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
     assert_eq!(repo.verify_commit(first).unwrap().as_str(), first);
     assert_eq!(repo.verify_commit(tag), Err(Error::InvalidInput));
+    assert!(matches!(repo.log_pages(tag), Err(Error::InvalidInput)));
+    assert!(matches!(repo.log_pages("main"), Err(Error::InvalidInput)));
+    assert_eq!(repo.diff(tag, tip, 0), Err(Error::InvalidInput));
+    assert_eq!(repo.diff(tip, tag, 0), Err(Error::InvalidInput));
+    assert_eq!(repo.is_ancestor(first, tag), Err(Error::InvalidInput));
+    let missing = "a".repeat(tip.len());
+    assert_eq!(repo.diff(&missing, tip, 0), Err(Error::Git));
+    assert_eq!(repo.is_ancestor(tip, &missing), Err(Error::Git));
+    assert!(matches!(repo.log_pages(&missing), Err(Error::Git)));
     assert_eq!(repo.archive_zip(tag), Err(Error::InvalidInput));
     assert!(repo.archive_zip(tip).unwrap().starts_with(b"PK\x03\x04"));
     assert_eq!(repo.verify_commit("main"), Err(Error::InvalidInput));
@@ -85,6 +94,8 @@ fn compare(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
     let small = repo.diff(first, tip, bytes.len() - 1).unwrap();
     assert_eq!(small.patch, Patch::Truncated);
     assert_eq!(small.changes, full.changes);
+    let omitted = repo.diff(first, tip, 0).unwrap();
+    assert_eq!(omitted, small);
     let mut tags = repo.tag_pages().unwrap();
     assert_eq!(tags.next_page(1).unwrap()[0].oid.as_str(), tag);
     assert!(tags.next_page(1).unwrap().is_empty());
@@ -185,6 +196,14 @@ fn main() {
         }
         "wide" => assert!(matches!(repo.tree_pages(&id, ""), Err(Error::Truncated))),
         "truncated" => assert_eq!(repo.log(&id, 1), Err(Error::Truncated)),
+        "large-patch" => {
+            let first = std::env::args().nth(4).unwrap();
+            let large = repo.diff(&first, &id, 16).unwrap();
+            assert_eq!(large.patch, Patch::Truncated);
+            assert_eq!(large.changes.len(), 1);
+            assert_eq!(large.changes[0].path.as_str(), "payload");
+            assert_eq!(large.changes[0].delta, Delta::Lines { added: 1, removed: 1 });
+        }
         "encoding" => {
             assert_eq!(repo.tree(&id, ""), Err(Error::InvalidData));
             assert_eq!(repo.diff(&std::env::args().nth(4).unwrap(), &id, 100), Err(Error::InvalidData));
