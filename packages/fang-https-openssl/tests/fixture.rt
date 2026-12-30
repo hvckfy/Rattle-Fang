@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use fang::{App, ApplicationError, BodyError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status,
-    Shutdown, StreamWriter};
+    Shutdown, StreamOptions, StreamWriter};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, Outcome};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -149,8 +149,9 @@ fn main() -> io::Result<()> {
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
     if count == 0 || count > 100 || args.next_bytes().is_some() ||
         !matches!(mode.as_str(), "single" | "persistent" | "streams" | "cancel" | "accept-cancel" |
-            "body-deadlines" | "producer-results" | "shutdown" | "handshake-cancel") ||
+            "body-deadlines" | "producer-results" | "fixed" | "shutdown" | "handshake-cancel") ||
         (mode.as_str() == "handshake-cancel" && count != 4) ||
+        (mode.as_str() == "fixed" && count != 7) ||
         (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -246,6 +247,30 @@ fn main() -> io::Result<()> {
             }
             Response::new(Status::Ok, body).ok_or(ApplicationError::Internal)
         })?;
+    app.get(b"/fixed", |req: &Request, _: &mut RequestValues| {
+        let case = req.raw_query().unwrap_or(b"").to_vec();
+        let size = if case.as_slice() == b"empty" { 0 } else { 4 };
+        let idle_timeout = if case.as_slice() == b"idle" { Some(Duration::from_millis(150)) } else { None };
+        let options = StreamOptions { content_length: Some(size), idle_timeout, ..StreamOptions::default() };
+        Response::stream_with(Status::Created, options, move |w: &mut StreamWriter| {
+            if size == 0 { return Err("failed after empty payload"); }
+            w.write(b"\0a")?;
+            match case.as_slice() {
+                b"short" => return Ok(()),
+                b"over" => return w.write(b"xyz"),
+                b"idle" => thread::sleep(Duration::from_millis(300)),
+                _ => (),
+            }
+            w.write(b"\xffb")?;
+            if case.as_slice() == b"late" { return Err("failed after full payload"); }
+            Ok(())
+        }).map_err(|_| ApplicationError::Internal)
+    })?;
+    app.head(b"/fixed", |_: &Request, _: &mut RequestValues| {
+        let options = StreamOptions { content_length: Some(4), ..StreamOptions::default() };
+        Response::stream_with(Status::Created, options, |_| panic!("HEAD ran a fixed producer"))
+            .map_err(|_| ApplicationError::Internal)
+    })?;
     let producer_state = Arc::new(AtomicUsize::new(PRODUCER_NOT_RUN));
     let success_observer = producer_state.clone();
     app.get(b"/write-stream", move |_: &Request, _: &mut RequestValues| {
@@ -360,6 +385,14 @@ fn main() -> io::Result<()> {
         }
         await_descriptor_check(b"BODY_DEADLINES_FDS_READY\n")?;
         println!("isolated body deadlines passed");
+        return Ok(());
+    }
+    if mode.as_str() == "fixed" {
+        for index in 0..7 {
+            let expected = if index < 2 { Outcome::Served } else { Outcome::ExchangeFailed };
+            assert_eq!(server.serve_one_with_stop(&router, &stop)?, expected);
+        }
+        println!("fixed stream outcomes passed");
         return Ok(());
     }
     if mode.as_str() == "producer-results" {

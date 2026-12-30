@@ -496,6 +496,23 @@ def exercise_body_deadlines(f):
     check_final_fds(f, baseline)
 
 
+def exercise_fixed(f):
+    prefix = b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: "
+    full = prefix + b"4\r\n\r\n"
+    tail = b" HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n"
+    assert f.request(b"GET /fixed" + tail)[0] == full + b"\0a\xffb"
+    assert f.request(b"HEAD /fixed" + tail)[0] == full
+    for case, expected in ((b"empty", prefix + b"0\r\n\r\n"), (b"late", full + b"\0a\xffb"),
+                           (b"short", full + b"\0a"), (b"over", full + b"\0a"), (b"idle", full + b"\0a")):
+        with open_tls(f) as tls, tls.makefile("rb") as reader:
+            tls.sendall(b"GET /fixed?" + case + tail)
+            assert reader.read(len(expected)) == expected, case
+            try:
+                assert reader.read(1) == b"", "additional data after failed producer"
+            except (ssl.SSLEOFError, ConnectionResetError):
+                pass
+
+
 def exercise_producer_results(f):
     # The server handles just these two connections in order and asserts
     # each marker and serve outcome directly, before exiting successfully.
@@ -666,7 +683,7 @@ def main(executable):
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
-                            ("body-deadlines", 2), ("producer-results", 2),
+                            ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7),
                             ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
@@ -685,6 +702,8 @@ def main(executable):
                     exercise_streams(f)
                 elif mode == "body-deadlines":
                     exercise_body_deadlines(f)
+                elif mode == "fixed":
+                    exercise_fixed(f)
                 elif mode == "producer-results":
                     exercise_producer_results(f)
                 elif mode == "cancel":
@@ -704,6 +723,8 @@ def main(executable):
                 assert process.returncode == 0
                 if mode == "body-deadlines":
                     assert output.count("isolated body deadlines passed") == 1, "missing body-deadline fixture completion"
+                if mode == "fixed":
+                    assert output.count("fixed stream outcomes passed") == 1, output
                 if mode == "cancel":
                     assert output.count("cancelled") == 2, output
                 if mode == "accept-cancel":

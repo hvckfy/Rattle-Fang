@@ -11,6 +11,10 @@ Fang is experimental, its API is unstable, and it is not production-ready. This 
 
 The audited source baseline is [c9698e00d12d4fac2ae2ff7b6764bbd44e7b50b4](https://github.com/hvckfy/Rattle-Fang/tree/c9698e00d12d4fac2ae2ff7b6764bbd44e7b50b4). The named functional helpers and proof files below were also checked on exact [3940fba0369e02903afc6f233d429991dba9bbaa](https://github.com/hvckfy/Rattle-Fang/tree/3940fba0369e02903afc6f233d429991dba9bbaa), with identical helper/spec/proof blobs at the audit baseline. The [exchange job 158183441209](https://github.com/hvckfy/Rattle-Fang/actions/runs/51212738249/job/158183441209) (attempt 1) checked the Fang contracts and theorem, checked the protocol-test verdict and executed `//:protocol_test` and `//tests:exchange_loopback_test` successfully. The [separate consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51212738249/job/158183441249) also passed. This is exact historical verification, not a claim that every later checkout or every called component has the same verdict.
 
+## Stream outcomes
+
+[StreamOptions](../src/stream.rt) applies to native HTTP/1 and the optional HTTPS streaming driver. [Native wire cases](../src/stream_tests.rt), [fragmented writes](../src/buffered_transport_tests.rt) and an [independent TLS client](../packages/fang-https-openssl/tests/https_integration.py) exercise finite sequences. A fully received declared payload remains complete on the wire after a late handler failure. The server still fails that terminal exchange. The [deadline and cancellation rules](DESIGN.md#streaming-and-server-sent-events) rely on a monotonic clock and transports honoring their timeout. No proof of producer termination, peer delivery or scheduling latency is claimed.
+
 ## Production-linked functional contracts
 
 The definitions are in the linked source; [specs/Lib.antt](../specs/Lib.antt), [proofs/Lib.antt](../proofs/Lib.antt) and [proofs/Invariants.antt](../proofs/Invariants.antt) supply specifications, tactics and loop invariants. All rows use the exact hosted evidence above. No new unchecked axioms are added to these native helpers.
