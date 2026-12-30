@@ -62,6 +62,29 @@ def populate(repo):
     return first, tip, tag, old
 
 
+def check_diff_at(repo, fixture, first, tip):
+    # Keep the replacement ref installed. The consumer must ignore it and
+    # inherited Git environment variables, including a bogus object store.
+    def diff(option, base, head):
+        return subprocess.check_output(
+            ["git", "-C", repo, "diff", "--no-ext-diff", "--no-textconv",
+             "--no-color", "--no-renames", "--ignore-submodules=none",
+             *option, base, head, "--"],
+            env=dict(ENV, GIT_NO_REPLACE_OBJECTS="1"), timeout=20,
+        )
+
+    for base, head in ((first, tip), (tip, first), (first, first)):
+        summary = diff(("--numstat", "-z"), base, head)
+        patch = diff(("--patch",), base, head)
+        for limit in sorted({0, max(0, len(patch) - 1), len(patch)}):
+            output = subprocess.check_output(
+                [fixture, "diff-at", repo, base.upper(), head, str(limit)], timeout=20,
+                env=dict(ENV, GIT_DIR="/unrelated", GIT_OBJECT_DIRECTORY="/unrelated"),
+            )
+            tail = b"C" + patch if len(patch) <= limit else b"T"
+            assert output == summary + b"\0" + tail, (base, head, limit)
+
+
 def check_repo(base, algorithm, fixture, inventory):
     repo = repository(base, algorithm)
 
@@ -76,6 +99,7 @@ def check_repo(base, algorithm, fixture, inventory):
     git(repo, "replace", tip, first)
     run("snapshot", first, tip, tag)
     run("compare", first, tip, tag)
+    check_diff_at(repo, fixture, first, tip)
     large = git(repo, "hash-object", "-w", "--stdin", data=b"x" * (1 << 20))
     tree = git(repo, "mktree", "-z", data=f"100644 blob {large}\tpayload\0".encode())
     run("large-patch", git(repo, "commit-tree", tree, "-m", "Large patch"), first)
@@ -88,6 +112,7 @@ def check_repo(base, algorithm, fixture, inventory):
     tree = git(repo, "mktree", "-z", data=prefix + b"\xff\0")
     run("encoding", git(repo, "commit-tree", tree, "-m", "Invalid name"), first)
     tree = git(repo, "mktree", "-z")
+    empty = git(repo, "commit-tree", tree, "-m", "Empty")
     oversized = git(repo, "commit-tree", tree, data=b"x" * (1 << 20))
     git(repo, "tag", "-a", "oversized", "-m", "Oversized history", oversized)
     run("truncated", oversized, git(repo, "rev-parse", "refs/tags/oversized"))
@@ -103,10 +128,11 @@ def check_repo(base, algorithm, fixture, inventory):
             git(repo, "update-ref", "refs/heads/last", first)
         listing = b"".join(prefix + f"{i}\0".encode() for i in range(count))
         tree = git(repo, "mktree", "-z", data=listing)
-        run(mode, git(repo, "commit-tree", tree, "-m", "Wide"))
-    listing = b"".join(prefix + f"{i:0200d}\0".encode() for i in range(5000))
+        run(mode, git(repo, "commit-tree", tree, "-m", "Wide"), empty)
+    # Keep within the row cap but exceed 1 MiB even for numstat alone.
+    listing = b"".join(prefix + f"{i:0252d}\0".encode() for i in range(4096))
     tree = git(repo, "mktree", "-z", data=listing)
-    run("wide", git(repo, "commit-tree", tree, "-m", "Byte overflow"))
+    run("wide", git(repo, "commit-tree", tree, "-m", "Byte overflow"), empty)
 
 
 def check_writes(base, algorithm, fixture):
@@ -139,7 +165,7 @@ def check_writes(base, algorithm, fixture):
     # Git's legacy symlink spelling stores a full ref relative to the Git
     # directory, even when the target is packed and has no loose file.
     (repo / "refs/heads/symlink").symlink_to("refs/heads/main")
-    subprocess.run([fixture, "alias", repo, tip, before], env=ENV, check=True, timeout=30)
+    subprocess.run([fixture, "alias", repo, tip, before, tip.upper()], env=ENV, check=True, timeout=30)
     assert git(repo, "symbolic-ref", "refs/heads/alias") == "refs/heads/main"
     assert git(repo, "symbolic-ref", "refs/heads/symlink") == "refs/heads/main"
     assert git(repo, "symbolic-ref", "--no-recurse", "refs/heads/dangling") == "refs/heads/absent"
@@ -190,8 +216,8 @@ def blocked_open(base, fixture):
     git(base, "init", "--bare", "--template=", repo)
     (repo / "config").rename(repo / "saved")
     os.mkfifo(repo / "config")
-    flag = base / "stop"
-    for mode in ("cancel", "timeout"):
+    for mode in ("cancel", "cancel-diff", "timeout"):
+        flag = base / mode
         with subprocess.Popen([fixture, mode, repo, flag]) as process:
             children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
             deadline = time.monotonic() + 5
@@ -200,7 +226,7 @@ def blocked_open(base, fixture):
                     process.kill()
                     raise AssertionError("Git did not start")
                 time.sleep(0.005)
-            if mode == "cancel":
+            if mode in ("cancel", "cancel-diff"):
                 flag.touch()
             assert process.wait(timeout=15) == 0
             assert not Path("/proc", child).exists()

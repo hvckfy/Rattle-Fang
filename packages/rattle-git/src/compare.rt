@@ -2,6 +2,7 @@
 
 use crate::{Error, MAX_LIST_BYTES, Repository, decode, process, validate};
 use rattle_process::ExitStatus;
+use std::sync::atomic::AtomicBool;
 
 pub const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -29,7 +30,16 @@ pub struct Diff {
     pub patch: Patch,
 }
 
-impl Repository<'_> {
+// A pair of complete records in input order, including for equal IDs.
+fn pair_records(data: &[u8], width: usize) -> Result<(String, String), Error> {
+    let size = 2 * (width + 1);
+    if data.len() > size { return Err(Error::Truncated); }
+    if data.len() != size { return Err(Error::Git); }
+    let (a, b) = data.split_at(width + 1);
+    Ok((decode::oid(decode::line(a)?, width)?, decode::oid(decode::line(b)?, width)?))
+}
+
+impl<'a> Repository<'a> {
     /// ZIP of a caller-authorized commit. No extraction or host path lookup.
     pub fn archive_zip(&self, commit: &str) -> Result<Vec<u8>, Error> {
         let id = self.verify_commit(commit)?;
@@ -47,13 +57,9 @@ impl Repository<'_> {
         Ok(id)
     }
 
-    // Both arguments start with a full-width hex ID. Require two complete
-    // records in the requested order, even when both inputs are the same.
     fn resolve_two(&self, first: &str, second: &str) -> Result<(String, String), Error> {
         let data = self.git(&["rev-parse", "--revs-only", first, second, "--"], 2 * (self.width + 1))?;
-        if data.len() != 2 * (self.width + 1) { return Err(Error::Git); }
-        let (a, b) = data.split_at(self.width + 1);
-        Ok((decode::oid(decode::line(a)?, self.width)?, decode::oid(decode::line(b)?, self.width)?))
+        pair_records(&data, self.width)
     }
 
     pub(crate) fn verify_pair(&self, base: &str, head: &str) -> Result<(String, String), Error> {
@@ -64,6 +70,11 @@ impl Repository<'_> {
             return Err(Error::InvalidInput);
         }
         let pair = self.resolve_two(&format!("{}^{{commit}}", base), &format!("{}^{{commit}}", head));
+        self.checked_pair(base, head, pair)
+    }
+
+    fn checked_pair(&self, base: &str, head: &str, pair: Result<(String, String), Error>)
+        -> Result<(String, String), Error> {
         let (left, right) = match pair {
             Ok(ids) => ids,
             Err(Error::Git) => {
@@ -107,11 +118,57 @@ impl Repository<'_> {
     pub fn diff(&self, base: &str, head: &str, patch_bytes: usize) -> Result<Diff, Error> {
         if patch_bytes > MAX_LIST_BYTES { return Err(Error::Limit); }
         let (left, right) = self.verify_pair(base, head)?;
+        self.diff_verified(&left, &right, patch_bytes)
+    }
+
+    /// One comparison without a retained repository handle. Apply the same
+    /// path, storage format, commit identity and output limits as open + diff.
+    pub fn diff_at(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: &str, patch_bytes: usize)
+        -> Result<Diff, Error> {
+        // Never send unchecked revision syntax to Git. Ineligible pairs still
+        // observe open errors first and then the original left-to-right checks.
+        if patch_bytes > MAX_LIST_BYTES || !matches!(base.len(), 40 | 64)
+            || !validate::oid(base, base.len()) || !validate::oid(head, base.len()) {
+            return Self::open_with_stop(path, stop)?.diff(base, head, patch_bytes);
+        }
+        validate::directory(path)?;
+        let first = format!("{}^{{commit}}", base);
+        let second = format!("{}^{{commit}}", head);
+        let args = ["rev-parse", "--is-bare-repository", "--show-object-format",
+            "--revs-only", first.as_str(), second.as_str(), "--"];
+        let max_output = b"false\nsha256\n".len() + 2 * (64 + 1);
+        let data = match process::run(path, stop, &args, max_output) {
+            Ok(data) => data,
+            Err(Error::Git) => {
+                // A failed resolution can suppress the repository preamble
+                // or an earlier tag. Recover the first error, never a diff.
+                Self::open_with_stop(path, stop)?.verify_commit(base)?;
+                return Err(Error::Git);
+            }
+            Err(error) => return Err(error),
+        };
+        let (width, ids) = if let Some(ids) = data.strip_prefix(b"true\nsha1\n") {
+            (40, ids)
+        } else if let Some(ids) = data.strip_prefix(b"true\nsha256\n") {
+            (64, ids)
+        } else if data.starts_with(b"false\nsha1\n") || data.starts_with(b"false\nsha256\n") {
+            return Err(Error::NotBare);
+        } else {
+            return Err(Error::InvalidData);
+        };
+        // A 40-digit argument can resolve as an abbreviation in SHA-256 storage.
+        if width != base.len() { return Err(Error::InvalidInput); }
+        let repo = Self { path, stop, width };
+        let (left, right) = repo.checked_pair(base, head, pair_records(ids, width))?;
+        repo.diff_verified(&left, &right, patch_bytes)
+    }
+
+    fn diff_verified(&self, left: &str, right: &str, patch_bytes: usize) -> Result<Diff, Error> {
         // With renames disabled a numstat pathname is never empty. Its last
         // NUL and Git's -z section separator delimit the opaque patch bytes.
         let raw = match self.git(&[
             "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
-            "--ignore-submodules=none", "--numstat", "-z", "--patch", &left, &right, "--",
+            "--ignore-submodules=none", "--numstat", "-z", "--patch", left, right, "--",
         ], MAX_LIST_BYTES + 1 + patch_bytes) {
             Ok(data) => data,
             Err(Error::Truncated) => {
@@ -119,7 +176,7 @@ impl Repository<'_> {
                 // If the summary fits, the patch necessarily exceeded its cap.
                 let summary = self.git(&[
                     "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
-                    "--ignore-submodules=none", "--numstat", "-z", &left, &right, "--",
+                    "--ignore-submodules=none", "--numstat", "-z", left, right, "--",
                 ], MAX_LIST_BYTES)?;
                 return Ok(Diff { changes: decode::changes(&summary)?, patch: Patch::Truncated });
             }

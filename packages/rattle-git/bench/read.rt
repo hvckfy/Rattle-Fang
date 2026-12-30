@@ -50,6 +50,10 @@ fn verify_fixture(source: &str, method: &str, path: &str, tip: &str, base: &str)
         }
     } else {
         assert!(source == "package");
+        if method == "diff" {
+            std::io::stdout().write_all(&one_diff(path, base, tip)).unwrap();
+            return;
+        }
         let repo = Repository::open(path).unwrap();
         match method {
             "tree-pages" => {
@@ -82,10 +86,6 @@ fn verify_fixture(source: &str, method: &str, path: &str, tip: &str, base: &str)
                 }
             },
             "zip" => std::io::stdout().write_all(&repo.archive_zip(tip).unwrap()).unwrap(),
-            "diff" => match repo.diff(base, tip, MAX_LIST_BYTES).unwrap().patch {
-                Patch::Complete(data) => std::io::stdout().write_all(&data).unwrap(),
-                Patch::Truncated => panic!("unexpected truncated patch"),
-            },
             "tree" => {
                 let rows = repo.tree(tip, "").unwrap();
                 println!("{}", rows.len());
@@ -138,7 +138,15 @@ fn forge(path: &str, method: &str, tip: &str, base: &str) -> usize {
     }
 }
 
+fn one_diff(path: &str, base: &str, tip: &str) -> Vec<u8> {
+    match Repository::diff_at(path, None, base, tip, MAX_LIST_BYTES).unwrap().patch {
+        Patch::Complete(data) => data,
+        Patch::Truncated => panic!("unexpected truncated patch"),
+    }
+}
+
 fn package(path: &str, method: &str, tip: &str, base: &str) -> usize {
+    if method == "diff" { return one_diff(path, base, tip).len(); }
     let repo = Repository::open(path).unwrap();
     let signer = Signature { name: "example", email: "example@users.rattleforge.invalid", unix_seconds: 1700000000 };
     match method {
@@ -164,10 +172,6 @@ fn package(path: &str, method: &str, tip: &str, base: &str) -> usize {
         }
         "blob" => repo.blob(tip, "limit").unwrap().len(),
         "zip" => repo.archive_zip(tip).unwrap().len(),
-        "diff" => match repo.diff(base, tip, MAX_LIST_BYTES).unwrap().patch {
-            Patch::Complete(data) => data.len(),
-            Patch::Truncated => panic!("unexpected truncated patch"),
-        },
         "edit" => {
             let meta = CommitInfo { author: signer, committer: signer, message: "Edit payload" };
             repo.edit("bench", Some(base), &[Edit::Replace { path: "payload", data: b"updated\n" }], &meta).unwrap();

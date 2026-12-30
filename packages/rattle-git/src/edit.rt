@@ -166,7 +166,7 @@ impl Repository<'_> {
             Some(parent) => self.commit_tree(&tree, &[parent], info)?,
             None => self.commit_tree(&tree, &[], info)?,
         };
-        self.publish(&target, expected, Some(&commit), None, info.committer)?;
+        self.publish_reviewed(&target, expected, Some(&commit), None, info.committer)?;
         Ok(commit)
     }
 
@@ -178,8 +178,7 @@ impl Repository<'_> {
         let destination = Target::Branch(target.branch).full()?;
         let origin = Target::Branch(source.branch).full()?;
         if destination == origin { return Err(Error::InvalidInput.into()); }
-        let (left, right) = self.verify_pair(target.oid, source.oid)?;
-        self.expect_pair(&destination, &left, &origin, &right)?;
+        let (left, right) = self.review_merge(&destination, target.oid, &origin, source.oid)?;
         let next = match mode {
             MergeMode::FastForward => {
                 if left == right || !self.ancestor_pair(&left, &right)? { return Err(WriteError::Conflict); }
@@ -199,7 +198,8 @@ impl Repository<'_> {
                 }
             }
         };
-        self.publish(&destination, Some(&left), Some(&next), Some((origin.as_str(), right.as_str())), info.committer)?;
+        self.publish_reviewed(&destination, Some(&left), Some(&next),
+            Some((origin.as_str(), right.as_str())), info.committer)?;
         Ok(next)
     }
 }

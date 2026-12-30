@@ -148,8 +148,14 @@ fn reviewed_refs(repo: &Repository<'_>, before: &str, old: &str) {
     let prefix = Tip { branch: "partial", oid: old };
     assert_eq!(repo.merge(target, prefix, MergeMode::FastForward, &meta), Err(WriteError::Stale));
     assert_eq!(repo.delete_ref(Target::Branch("partial"), old, meta.committer), Err(WriteError::Stale));
+    let bad = Tip { branch: "a-source", oid: "not-an-id" };
+    assert_eq!(repo.merge(stale, bad, MergeMode::FastForward, &meta), Err(invalid));
+    let wrong = Tip { branch: "a-source", oid: before };
+    assert_eq!(repo.merge(target, wrong, MergeMode::FastForward, &meta), Err(WriteError::Stale));
     assert_eq!(repo.resolve("z-destination").unwrap().as_str(), before);
-    assert_eq!(repo.merge(target, source, MergeMode::FastForward, &meta).unwrap().as_str(), old);
+    let upper = std::env::args().nth(5).unwrap();
+    let upper_source = Tip { branch: "a-source", oid: upper.as_str() };
+    assert_eq!(repo.merge(target, upper_source, MergeMode::FastForward, &meta).unwrap().as_str(), old);
 }
 
 pub fn publication(repo: &Repository<'_>, mode: &str, old: &str) {

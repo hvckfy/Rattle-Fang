@@ -114,6 +114,16 @@ The combined capture permits at most 1 MiB plus one section separator and
 the patch budget. On overflow a separate bounded numstat query must succeed
 before the caller receives a truncated-patch result.
 
+For a single comparison with known commit IDs, call
+`Repository::diff_at(path, None, &base, &head, 64 * 1024)?` directly.
+Pass `Some(&stop)` to cancel during either command. The first Git process
+reports bare status, storage format and both commit IDs. The second runs
+the same bounded diff as above. This saves one process on the ordinary
+path compared with opening a repository for one diff. Nothing is cached.
+The directory must remain stable throughout the call. A malformed pair,
+unresolved commit or excessive budget can require separate checks to
+preserve the error order of `open_with_stop` followed by `diff`.
+
 `archive_zip(commit)` verifies the immutable commit and returns up to
 8 MiB of ZIP bytes under `source-<first eight hex digits>/`. Git applies
 its archive attributes. Overflow yields `Truncated` with no partial ZIP.
@@ -175,6 +185,11 @@ repo.delete_ref(Target::Branch("topic"), &head, reviewer)?;
   destination first. The merge output budget is 1 MiB, including conflict
   records. Already integrated tips are refused. Both modes check both
   original IDs under Git's ref locks and update only the destination.
+  The merge preflight reads the two full ref names, direct flags, object
+  types and IDs together. Only two exact direct commit matches qualify.
+  Other listings take the ordered object and ref checks. The final
+  transaction compares both IDs even on the fast path. Keep branch refs
+  direct throughout the operation, including for concurrent writers.
 
 ### Recover from write failures
 
@@ -274,7 +289,9 @@ graph, then builds an isolated consumer per process revision. The
 [repositories](tests/repositories.py) cover both hash widths, moved refs,
 annotated tags, binary data, missing objects, 103 commits, 1,025 branches,
 4,097 tree entries, patch boundaries, invalid encodings, listing overflow,
-timeouts and live cancellation. The same fixture creates new bare repositories,
+timeouts and live cancellation. Separate Git numstat and patch queries
+check `diff_at` byte for byte in both directions and on equal IDs.
+The same fixture creates new bare repositories,
 checks object integrity independently, races two writers, holds a competing
 lock, rejects stale deletes, preserves binary edits and exercises both merge
 modes and content conflicts.

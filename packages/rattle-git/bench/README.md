@@ -8,6 +8,10 @@ commits fetched. `FORGE` must point to a local RattleForge checkout
 containing `4619a1422b8c93291a7da035fead59bb277fcddf`. Set `BASE_REVISION`
 to the pinned value in [compare.py](compare.py).
 
+The Forge comparison uses `Repository::diff_at` for one-shot diffs in
+both its byte check and timed calls. The package revision comparison
+keeps the original consumer and uses `open` plus `diff` on both revisions.
+
 ```sh
 python3 -IB packages/rattle-git/bench/test_bench_report.py
 python3 -IB packages/rattle-git/bench/compare.py "$FORGE" \
@@ -43,3 +47,55 @@ writes schema-1 JSON. Compare paired elapsed times by format, operation
 and round within this run. Timing includes process startup and repository
 open with potentially warm filesystem caches. A faster synthetic operation
 alone does not establish a service speedup.
+
+## Repeated reads in one process
+
+Run [warm.py](warm.py) separately on the same hosted Ubuntu 24.04 setup.
+Use a committed Fang checkout with the baseline revision in its history,
+the same `FORGE` directory and the pinned setup-rattle environment above.
+The [reader](warm.rt) uses the baseline consumer and build files, the
+current committed package sources and rattle-process `84a64e1`. All three
+paths share one optimized executable.
+
+```sh
+export USE_BAZEL_VERSION=9.3.1
+python3 -IB packages/rattle-git/bench/test_warm.py
+timeout 30m python3 -IB packages/rattle-git/bench/warm.py "$FORGE" \
+  --raw warm.csv --raw-json warm.json > warm-summary.csv
+```
+
+One process per object format performs all three rounds on the same small
+SHA-1 or SHA-256 repository as the extended cold comparison. Each round
+includes 100 triples for each of five operations. The order of operations
+rotates by round. Each operation uses all six adapter orders 50 times
+across the three rounds.
+
+| Arm | Work inside each interval |
+| --- | --- |
+| `forge` | Call the stateless RattleForge adapter |
+| `open` | Open a package repository and read through it |
+| `reuse` | Read through one package repository opened before warmup |
+
+Each arm reads the root tree, the two-commit history with a limit of ten,
+four branches, the one-MiB zero blob and a complete patch between the same
+two commits. Each arm first runs every operation once outside the sample
+set. After every read the consumer checks all returned rows or bytes
+against the fixture records, zero bytes or direct Git patch. The package
+also verifies commit IDs and computes a structured change summary for
+`diff`. Use the `open` and `reuse` arms to isolate the repeated opening cost.
+
+The timer measures wall time from dispatch through the read returning.
+Process startup, fixture checks, result destruction and sample output are
+outside the interval. Each read still starts Git children. The filesystem
+cache can stay warm. Reuse assumes a stable trusted repository path and
+configuration for the lifetime of the handle.
+
+The raw CSV contains 9,000 observations in execution order with zero-based
+round, triple and position and elapsed nanoseconds. The JSON includes those
+observations, revisions, oracle and executable digests, and one opening
+duration per format in `open_once_ns`. Treat that single duration as setup
+information. The 90 summary rows report median, nearest-rank p99 and
+population standard deviation in milliseconds for each format, operation,
+round and arm. Each p99 is the second slowest of 100 observations and can
+vary with runner noise. Compare arms within this run. The separate cold
+comparison includes consumer startup and exit.
