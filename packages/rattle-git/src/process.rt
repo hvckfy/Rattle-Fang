@@ -75,6 +75,14 @@ fn abort(child: &mut Child) -> Result<(), Error> {
 
 pub(crate) fn run(path: &str, stop: Option<&AtomicBool>, args: &[&str], limit: usize)
     -> Result<Vec<u8>, Error> {
+    match outcome(path, stop, args, limit)? {
+        (ExitStatus::Exited(0), data) => Ok(data),
+        _ => Err(Error::Git),
+    }
+}
+
+pub(crate) fn outcome(path: &str, stop: Option<&AtomicBool>, args: &[&str], limit: usize)
+    -> Result<(ExitStatus, Vec<u8>), Error> {
     check_stop(stop)?;
     let deadline = now()?.checked_add(Duration::from_secs(CHILD_TIMEOUT_SECS)).ok_or(Error::Io)?;
     let mut output = Buffer::new(Keep::Head(limit));
@@ -89,8 +97,5 @@ pub(crate) fn run(path: &str, stop: Option<&AtomicBool>, args: &[&str], limit: u
     check_stop(stop)?;
     if now()? >= deadline { return Err(Error::Timeout); }
     if output.total() > output.bytes().len() as u64 { return Err(Error::Truncated); }
-    match status {
-        ExitStatus::Exited(0) => Ok(output.into_bytes()),
-        _ => Err(Error::Git),
-    }
+    Ok((status, output.into_bytes()))
 }

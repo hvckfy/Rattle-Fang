@@ -41,6 +41,71 @@ fn inventory(path: &str, branch: &str) -> Result<(usize, usize, bool), Error> {
 }
 ```
 
+## Page a captured listing
+
+Use `branch_pages()`, `tag_pages()`, `tree_pages(id, path)` or
+`log_pages(commit)` when a listing can exceed one page. Resolve the name
+once and keep the returned ID. Each listing owns its rows. The next call
+borrows a slice without starting another process or copying records.
+
+```rust
+let tip = repo.resolve("main")?;
+let mut listing = repo.log_pages(&tip)?;
+while listing.remaining() != 0 {
+    let page = listing.next_page(25)?;
+    println!("{} commits", page.len());
+}
+```
+
+Paging preserves bytewise refname order, Git tree order and Git's default
+reverse chronological log traversal including merged histories. Ref
+enumeration captures one Git invocation. Concurrent writers can race that
+invocation, so there is no transactional snapshot across refs. Once
+captured, even deleted or moved refs cannot change subsequent pages.
+New captures are separate snapshots. Keep the listing in memory for the
+duration of the traversal. No client-supplied offset or cursor is required.
+
+Each snapshot accepts at most 16,384 rows and 1 MiB of Git output, including
+record separators. The first exceeded limit refuses the entire listing.
+The page maximum is 100 commits, 1,024 refs or 4,096 children.
+Requesting zero or exceeding the maximum fails without advancing.
+A final short page consumes the remainder. Later calls return empty slices.
+Listing trees and refs starts one process, history starts two including
+commit verification. In-memory continuation starts none.
+
+## Compare commits
+
+```rust
+let base = repo.resolve("main")?;
+let head = repo.resolve("topic")?;
+let can_advance = repo.is_ancestor(&base, &head)?;
+let comparison = repo.diff(&base, &head, 64 * 1024)?;
+for change in &comparison.changes {
+    println!("{} {:?}", change.path, change.delta);
+}
+```
+
+`verify_commit` requires a full ID of the repository's width and
+returns the lowercase commit ID. A tag object itself fails this check.
+Use `resolve_tag` to peel a named tag first. `is_ancestor` includes
+equality. Only Git's predicate exit 1 denotes false. Both comparisons
+verify both inputs and use only those immutable objects.
+
+`diff` compares the supplied trees directly. The summary contains up
+to 4,096 literal UTF-8 paths in 1 MiB of NUL-delimited numstat output.
+It reports `Delta::Binary` according to Git's classification or
+`Delta::Lines` with added and removed counts. Unsupported path encodings
+fail with `InvalidData`. Summary overflow returns `Limit` or `Truncated`
+without partial rows. Renames appear as deletion and addition. External
+diff programs, text conversion and color are disabled.
+
+The independent patch budget is 0 through 1 MiB. `Patch::Complete`
+contains raw unified diff bytes, potentially non-UTF-8, with Git's notices
+for binary differences. It omits binary payloads. `Patch::Truncated`
+retains the complete summary and discards all patch bytes. An unchanged
+pair produces an empty complete patch even with budget zero.
+An ancestry query uses three Git processes and a full diff uses four.
+
 ## Ownership and limits
 
 * Choose a trusted, authorized absolute path of at most 4,095 bytes. Keep
@@ -90,9 +155,7 @@ fn inventory(path: &str, branch: &str) -> Result<(usize, usize, bool), Error> {
 | Cleanup | Group signalling or child reaping failed, inspect the host |
 
 Stderr is discarded. Errors carry no paths or diagnostics. The caller owns
-authorization, transport policy, pushes and accounting. Future comparisons
-should take two immutable IDs. Edits and atomic updates require separate
-write APIs with expected old IDs and explicit uncertain-outcome handling.
+authorization, transport policy, pushes and accounting.
 
 ## Linux runner scenarios
 
@@ -108,7 +171,8 @@ python3 bench/compare.py /path/to/RattleForge
 The [matrix](tests/compatibility.py) queries the ordinary Fang dependency
 graph, then builds an isolated consumer per process revision. The
 [repositories](tests/repositories.py) cover both hash widths, moved refs,
-annotated tags, binary data, missing objects, exact and excessive limits,
+annotated tags, binary data, missing objects, 103 commits, 1,025 branches,
+4,097 tree entries, patch boundaries, invalid encodings, listing overflow,
 timeouts and live cancellation. The [comparison](bench/compare.py) runs 200
 alternating pairs per operation against each identical two-commit repository.
 It measures a fresh consumer process per operation, including the package's

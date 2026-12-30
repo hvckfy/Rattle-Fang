@@ -1,0 +1,49 @@
+//! An owned, bounded listing. Paging never reopens Git or reads a live ref.
+
+use crate::{Commit, Entry, Error, MAX_COMMITS, MAX_ENTRIES, MAX_REFS, Reference, Repository};
+
+pub const MAX_SNAPSHOT_ROWS: usize = 16_384;
+
+pub struct Listing<T> {
+    rows: Vec<T>,
+    cursor: usize,
+    page_limit: usize,
+}
+
+impl<T> Listing<T> {
+    fn new(rows: Vec<T>, page_limit: usize) -> Self {
+        Self { rows, cursor: 0, page_limit }
+    }
+
+    pub fn remaining(&self) -> usize { self.rows.len() - self.cursor }
+
+    /// The empty slice means end of listing. Invalid requests never advance.
+    pub fn next_page(&mut self, count: usize) -> Result<&[T], Error> {
+        if count == 0 { return Err(Error::InvalidInput); }
+        if count > self.page_limit { return Err(Error::Limit); }
+        let start = self.cursor;
+        self.cursor += count.min(self.remaining());
+        Ok(&self.rows[start..self.cursor])
+    }
+}
+
+impl Repository<'_> {
+    pub fn branch_pages(&self) -> Result<Listing<Reference>, Error> {
+        Ok(Listing::new(self.refs("refs/heads/", MAX_SNAPSHOT_ROWS)?, MAX_REFS))
+    }
+
+    pub fn tag_pages(&self) -> Result<Listing<Reference>, Error> {
+        Ok(Listing::new(self.refs("refs/tags/", MAX_SNAPSHOT_ROWS)?, MAX_REFS))
+    }
+
+    pub fn tree_pages(&self, oid: &str, path: &str) -> Result<Listing<Entry>, Error> {
+        Ok(Listing::new(self.children(oid, path, MAX_SNAPSHOT_ROWS)?, MAX_ENTRIES))
+    }
+
+    pub fn log_pages(&self, tip: &str) -> Result<Listing<Commit>, Error> {
+        let oid = self.verify_commit(tip)?;
+        let history = self.history(&oid, MAX_SNAPSHOT_ROWS)?;
+        if history.has_more { return Err(Error::Limit); }
+        Ok(Listing::new(history.commits, MAX_COMMITS))
+    }
+}

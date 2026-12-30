@@ -75,6 +75,7 @@ def check_repo(base, algorithm, fixture, inventory):
     first, tip, tag, old = populate(repo)
     git(repo, "replace", tip, first)
     run("snapshot", first, tip, tag)
+    run("compare", first, tip, tag)
     line = subprocess.check_output([inventory, repo, "main"], timeout=20, text=True)
     assert line == f"{tip} entries=6 recent=2 more=false\n"
     git(repo, "update-ref", "refs/heads/main", first, tip)
@@ -82,9 +83,14 @@ def check_repo(base, algorithm, fixture, inventory):
 
     prefix = f"100644 blob {old}\t".encode()
     tree = git(repo, "mktree", "-z", data=prefix + b"\xff\0")
-    run("encoding", git(repo, "commit-tree", tree, "-m", "Invalid name"))
+    run("encoding", git(repo, "commit-tree", tree, "-m", "Invalid name"), first)
     tree = git(repo, "mktree", "-z")
     run("truncated", git(repo, "commit-tree", tree, data=b"x" * (1 << 20)))
+    parents = []
+    for number in range(103):
+        commit = git(repo, "commit-tree", tree, "-m", f"Commit {number}", *parents)
+        parents = ["-p", commit]
+    run("history", commit)
     updates = "".join(f"create refs/heads/x{i} {first}\n" for i in range(1022))
     git(repo, "update-ref", "--stdin", data=updates.encode())
     for count, mode in ((4096, "exact"), (4097, "over")):
@@ -93,6 +99,9 @@ def check_repo(base, algorithm, fixture, inventory):
         listing = b"".join(prefix + f"{i}\0".encode() for i in range(count))
         tree = git(repo, "mktree", "-z", data=listing)
         run(mode, git(repo, "commit-tree", tree, "-m", "Wide"))
+    listing = b"".join(prefix + f"{i:0200d}\0".encode() for i in range(5000))
+    tree = git(repo, "mktree", "-z", data=listing)
+    run("wide", git(repo, "commit-tree", tree, "-m", "Byte overflow"))
 
 
 def blocked_open(base, fixture):
