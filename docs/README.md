@@ -22,6 +22,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 
 | Document | Contents |
 | --- | --- |
+| [Optional package measurements](../benchmarks/optional/README.md) | Reproduce matched package comparisons and inspect the available paired observations. |
 | [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
 | [Built with Fang](BUILT_WITH_FANG.md) | Matched application workloads for RattleForge and Fang-Atuin, with exact inputs and measurement limits. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
@@ -84,7 +85,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [Static endpoint selection](../packages/fang-discovery/README.md) | Optional numerical endpoint validation, bounded unique static membership and Ready-only round robin; no DNS, identity verification or network operation. Candidate pending exact hosted checks. |
 | [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |
 | [RabbitMQ](../packages/fang-rabbitmq/README.md) and [TLS](../packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, confirms and mandatory returns, manual acknowledgements, explicit recovery; optional authenticated TLS. |
-| [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts, HTTP/1 persistence and streaming over TLS. |
+| [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts, HTTP/1 persistence, admitted completions and [binary streams](DESIGN.md#nonblocking-binary-streams) over TLS. |
 | [Shared OpenSSL backend](../packages/fang-openssl-backend/README.md) | Optional native provider that secure and integrity packages select: private OpenSSL 3.5.10 by default or explicit system compatibility; not a dependency of core. |
 
 ### Manage identity and sessions

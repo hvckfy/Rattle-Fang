@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+//! A bounded raw body and a strict single-file multipart/form-data profile.
+//! The caller decides whether to commit only after parsing reaches body EOF.
+use fang::{ApplicationError, BodyReader, Request};
+use fang_files::{Error, Staged, Uploads};
+use fang_files_linux::{Draft, Root};
+
+const BUFFER: usize = 8192;
+const PART_HEADER: usize = 1024;
+
+fn failure(error: Error) -> ApplicationError {
+    match error {
+        Error::Busy => ApplicationError::ServiceUnavailable,
+        Error::Limit | Error::Incomplete | Error::Invalid => ApplicationError::BadRequest,
+        _ => ApplicationError::Internal,
+    }
+}
+
+fn receive(request: &Request, body: &mut BodyReader, out: &mut [u8]) -> Result<usize, ApplicationError> {
+    if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+    body.read(out).map_err(|_| ApplicationError::BadRequest)
+}
+
+fn finish<'a>(request: &Request, item: fang_files::Upload<Draft<'a>, ()>)
+    -> Result<Staged<Draft<'a>>, ApplicationError> {
+    let staged = item.finish().map_err(failure)?;
+    if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+    Ok(staged)
+}
+
+/// The application sets both the route's wire budget and the Uploads payload cap.
+pub fn stage_body<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Request, body: &mut BodyReader)
+    -> Result<Staged<Draft<'a>>, ApplicationError> {
+    let mut item = root.begin(uploads, id, None, ()).map_err(failure)?;
+    let mut block = [0; BUFFER];
+    loop {
+        let n = receive(request, body, &mut block)?;
+        if n == 0 { return finish(request, item); }
+        item = item.append(&block[..n]).map_err(failure)?;
+    }
+}
+
+fn boundary(request: &Request) -> Result<Vec<u8>, ApplicationError> {
+    let fields = request.header_values(b"Content-Type");
+    let prefix = b"multipart/form-data; boundary=";
+    if fields.len() != 1 || !fields[0].starts_with(prefix) { return Err(ApplicationError::BadRequest); }
+    let value = &fields[0][prefix.len()..];
+    if value.is_empty() || value.len() > 70 ||
+        !value.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
+        return Err(ApplicationError::BadRequest);
+    }
+    Ok(value.to_vec())
+}
+
+fn header(request: &Request, body: &mut BodyReader, boundary: &[u8]) -> Result<(), ApplicationError> {
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() == PART_HEADER || receive(request, body, &mut byte)? == 0 {
+            return Err(ApplicationError::BadRequest);
+        }
+        head.push(byte[0]);
+    }
+    let mut prefix = b"--".to_vec();
+    prefix.extend_from_slice(boundary);
+    prefix.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
+    if !head.starts_with(&prefix) { return Err(ApplicationError::BadRequest); }
+    let rest = &head[prefix.len()..];
+    let end = rest.iter().position(|b| *b == b'"').ok_or(ApplicationError::BadRequest)?;
+    // Untrusted display text is validated and discarded. No storage lookup uses it.
+    if end == 0 || end > 256 || !rest[..end].iter().all(|b| *b >= 32 && *b <= 126 && *b != b'\\') {
+        return Err(ApplicationError::BadRequest);
+    }
+    let tail = &rest[end + 1..];
+    if tail != b"\r\n\r\n" && tail != b"\r\nContent-Type: application/octet-stream\r\n\r\n" {
+        return Err(ApplicationError::BadRequest);
+    }
+    Ok(())
+}
+
+fn find(input: &[u8], marker: &[u8]) -> Option<usize> {
+    if input.len() < marker.len() { return None; }
+    for i in 0..=input.len() - marker.len() {
+        if input[i] == b'\r' && input[i..].starts_with(marker) { return Some(i); }
+    }
+    None
+}
+
+/// Admit exactly one file field and its final CRLF. Any extra part, malformed
+/// closing boundary, epilogue or read failure drops the anonymous inode.
+pub fn stage_part<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Request, body: &mut BodyReader)
+    -> Result<Staged<Draft<'a>>, ApplicationError> {
+    let boundary = boundary(request)?;
+    let mut item = root.begin(uploads, id, None, ()).map_err(failure)?;
+    header(request, body, &boundary)?;
+    let mut marker = b"\r\n--".to_vec();
+    marker.extend_from_slice(&boundary);
+    let mut pending = Vec::with_capacity(BUFFER + marker.len() + 4);
+    let mut block = [0; BUFFER];
+    loop {
+        let n = receive(request, body, &mut block)?;
+        pending.extend_from_slice(&block[..n]);
+        if let Some(position) = find(&pending, &marker) {
+            let tail = &pending[position + marker.len()..];
+            if !b"--\r\n".starts_with(tail) { return Err(ApplicationError::BadRequest); }
+            if n == 0 {
+                if tail != b"--\r\n" { return Err(ApplicationError::BadRequest); }
+                item = item.append(&pending[..position]).map_err(failure)?;
+                return finish(request, item);
+            }
+            if position > 0 {
+                item = item.append(&pending[..position]).map_err(failure)?;
+                pending = pending[position..].to_vec();
+            }
+        } else {
+            if n == 0 { return Err(ApplicationError::BadRequest); }
+            // Keep every possible prefix of a delimiter across chunk boundaries.
+            if pending.len() >= marker.len() {
+                let ready = pending.len() - (marker.len() - 1);
+                item = item.append(&pending[..ready]).map_err(failure)?;
+                let retained = pending[ready..].to_vec();
+                pending.clear();
+                pending.extend_from_slice(&retained);
+            }
+        }
+    }
+}

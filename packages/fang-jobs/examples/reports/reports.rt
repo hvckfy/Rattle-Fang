@@ -1,6 +1,9 @@
 #![dialect(Rust)]
 
 //! A report coordinator and simulated remote workers. Use a fresh database.
+mod eligibility;
+mod platforms;
+
 use fang_jobs::{Config, Lease, Outcome, State};
 use fang_jobs_sqlite::{cancel, claim, complete, enqueue, install, renew, retry, status, Error};
 use fang_sqlite::{Connection, Value};
@@ -98,4 +101,10 @@ fn main() {
     assert_eq!(db.query("SELECT job_id,lines FROM reports", &[]).unwrap(),
         vec![vec![Value::Integer(id), Value::Integer(2)]]);
     assert!(take(&mut db, worker).unwrap().is_none());
+
+    let mut tx = db.transaction().unwrap();
+    fang_jobs_sqlite::forget(&mut tx, revoked).unwrap();
+    tx.commit().unwrap();
+    let mut peer = Connection::file(&path, 5000).unwrap();
+    platforms::exercise(&mut db, &mut peer);
 }

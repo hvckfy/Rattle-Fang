@@ -6,7 +6,28 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [HTTP authentication and roles](packages/fang-auth/README.md) accept application verifiers for Basic and Bearer credentials. [Resilience policies](packages/fang-resilience/README.md) support explicit circuit breaking, retry admission and concurrency limits. See [#215](https://github.com/hvckfy/Rattle-Fang/issues/215) and [#384](https://github.com/hvckfy/Rattle-Fang/issues/384).
+
+- The optional [MCP package](packages/fang-mcp/README.md) serves a bounded stateless HTTP catalog. The [developer example](tools/fang-dev-mcp/README.md) exposes read-only metadata on loopback. See [#472](https://github.com/hvckfy/Rattle-Fang/issues/472).
+
+- The [Linux storage adapter](packages/fang-files/linux/README.md) supports confined selection and staged publication on explicitly supported filesystems. [HTTP file routes](packages/fang-files/http/README.md) serve bounded assets and single byte ranges. See [#110](https://github.com/hvckfy/Rattle-Fang/issues/110), [#122](https://github.com/hvckfy/Rattle-Fang/issues/122) and [#123](https://github.com/hvckfy/Rattle-Fang/issues/123).
+
+- [Git operations](packages/rattle-git/README.md) add bounded paging, comparisons, edits and guarded ref updates. [SQLite job leases](packages/fang-jobs/README.md) allow an application-selected job and expected attempt. See [#740](https://github.com/hvckfy/Rattle-Fang/issues/740), [#746](https://github.com/hvckfy/Rattle-Fang/issues/746) and [#745](https://github.com/hvckfy/Rattle-Fang/issues/745).
+
+- Optional packages add a [structured TOML subset](packages/fang-config/STRUCTURED.md), [weighted round robin](packages/fang-discovery/weighted/README.md) and [MySQL and MariaDB statement plans](packages/fang-sql/mysql/README.md). See [#741](https://github.com/hvckfy/Rattle-Fang/issues/741), [#742](https://github.com/hvckfy/Rattle-Fang/issues/742) and [#743](https://github.com/hvckfy/Rattle-Fang/issues/743).
+
 - [Secure PostgreSQL readiness](packages/fang-postgres-secure/README.md#check-database-readiness-before-serving) adds an explicit single-session catalogue probe with bounded expected identities, optional dedicated-login restrictions, TLS observation, sanitized refusals and a shared timeout with cooperative cancellation. It retires the checked-out lease on every exit and adds no query to ordinary paths. See [#674](https://github.com/hvckfy/Rattle-Fang/issues/674).
+
+- Applications can select `Status::PartialContent` for a 206 response with an explicit range. Exhaustive matches on `Status` need a new arm. See [#218](https://github.com/hvckfy/Rattle-Fang/issues/218).
+
+- `JsonQuoted::new` and `JsonBuffer::quoted` reuse canonical UTF-8 string encoding within the destination document limit. See [#672](https://github.com/hvckfy/Rattle-Fang/issues/672).
+
+- `Request::indexed_json` preserves document errors and reports a valid JSON document over the index limit without a second parse. See [#672](https://github.com/hvckfy/Rattle-Fang/issues/672).
+- [Binary routes](docs/DESIGN.md#nonblocking-binary-streams) incrementally read HTTP/1.1 request bodies and produce terminal responses over plaintext or optional HTTPS. The opt-in owner supports backpressure, cancellation, independent deadlines and admitted completions. See [#690](https://github.com/hvckfy/Rattle-Fang/issues/690).
+
+- The optional [HTTPS readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion) supports the existing bounded completion sender, independent TLS retries and sequential reuse. See [#633](https://github.com/hvckfy/Rattle-Fang/issues/633).
+
+- [`Response::stream_with`](docs/DESIGN.md#streaming-and-server-sent-events) selects an HTTP status, optional exact payload size, idle and total write deadlines and cooperative cancellation for native HTTP/1.1 and optional HTTPS. See [#691](https://github.com/hvckfy/Rattle-Fang/issues/691).
 
 - `Request::matches_if_none_match` offers an explicit application query for selected-representation GET/HEAD conditions, with bounded weak entity-tag list and wildcard comparison. Applications still choose the response status and metadata; ordinary unopted requests, other preconditions, Range and filesystem behavior are unchanged. See [conditional response selection](docs/DESIGN.md#conditional-response-selection) and [#108](https://github.com/hvckfy/Rattle-Fang/issues/108).
 

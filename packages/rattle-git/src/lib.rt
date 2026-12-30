@@ -3,9 +3,18 @@
 //! Local bare repositories. The caller authorizes the repository and every
 //! snapshot. Object IDs are immutable addresses, never access grants.
 
+mod compare;
 mod decode;
+mod edit;
+mod pages;
 mod process;
+mod publish;
 mod validate;
+
+pub use crate::compare::{Change, Delta, Diff, MAX_ARCHIVE_BYTES, Patch};
+pub use crate::edit::{Edit, MAX_EDITS, MergeMode, Tip};
+pub use crate::pages::{Listing, MAX_SNAPSHOT_ROWS};
+pub use crate::publish::{CommitInfo, ObjectFormat, Signature, Target, WriteError};
 
 use std::sync::atomic::AtomicBool;
 
@@ -88,21 +97,21 @@ impl<'a> Repository<'a> {
         process::run(self.path, self.stop, args, bytes)
     }
 
-    fn refs(&self, prefix: &str) -> Result<Vec<Reference>, Error> {
-        let count = format!("--count={}", MAX_REFS + 1);
+    fn refs(&self, prefix: &str, limit: usize) -> Result<Vec<Reference>, Error> {
+        let count = format!("--count={}", limit + 1);
         let data = self.git(&[
             "for-each-ref", "--sort=refname", count.as_str(),
             "--format=%(objectname)%00%(refname)", prefix,
         ], MAX_LIST_BYTES)?;
-        decode::refs(&data, self.width, prefix)
+        decode::refs(&data, self.width, prefix, limit)
     }
 
     pub fn branches(&self) -> Result<Vec<Reference>, Error> {
-        self.refs("refs/heads/")
+        self.refs("refs/heads/", MAX_REFS)
     }
 
     pub fn tags(&self) -> Result<Vec<Reference>, Error> {
-        self.refs("refs/tags/")
+        self.refs("refs/tags/", MAX_REFS)
     }
 
     fn lookup(&self, prefix: &str, name: &str) -> Result<String, Error> {
@@ -127,6 +136,10 @@ impl<'a> Repository<'a> {
     pub fn log(&self, oid: &str, count: usize) -> Result<History, Error> {
         if !validate::oid(oid, self.width) || count == 0 { return Err(Error::InvalidInput); }
         if count > MAX_COMMITS { return Err(Error::Limit); }
+        self.history(oid, count)
+    }
+
+    fn history(&self, oid: &str, count: usize) -> Result<History, Error> {
         let max_count = format!("--max-count={}", count + 1);
         let data = self.git(&[
             "log", "--no-patch", "--no-notes", "--no-show-signature", "--encoding=UTF-8",
@@ -142,10 +155,14 @@ impl<'a> Repository<'a> {
 
     /// A blank path selects the root. Paths are literal Git object lookups.
     pub fn tree(&self, oid: &str, path: &str) -> Result<Vec<Entry>, Error> {
+        self.children(oid, path, MAX_ENTRIES)
+    }
+
+    fn children(&self, oid: &str, path: &str, limit: usize) -> Result<Vec<Entry>, Error> {
         if !validate::oid(oid, self.width) { return Err(Error::InvalidInput); }
         let spec = if path.is_empty() { oid.to_string() } else { self.object(oid, path)? };
         let data = self.git(&["ls-tree", "--full-tree", "-z", spec.as_str()], MAX_LIST_BYTES)?;
-        decode::entries(&data, self.width)
+        decode::entries(&data, self.width, limit)
     }
 
     /// Size-check before requesting binary content. A symlink returns target bytes.

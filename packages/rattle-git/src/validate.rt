@@ -2,7 +2,7 @@ use crate::Error;
 use std::fs;
 
 const MAX_NAME_BYTES: usize = 1024;
-const MAX_PATH_BYTES: usize = 4095;
+pub(crate) const MAX_PATH_BYTES: usize = 4095;
 
 pub(crate) fn oid(value: &str, width: usize) -> bool {
     let bytes = value.as_bytes();
