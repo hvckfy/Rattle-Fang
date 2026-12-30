@@ -706,6 +706,28 @@ impl CompletionFields {
         Ok(())
     }
 
+    fn challenge_value(&self) -> &'static [u8] {
+        match self.challenge {
+            CompletionChallenge::Bearer => b"Bearer",
+            CompletionChallenge::Token => b"Token",
+        }
+    }
+
+    // Run after the last post-handler, before accepting an early response.
+    // Response::add_header already excludes duplicate field names.
+    pub(super) fn check_early(&self, response: &mut Response) -> Result<(), ApplicationError> {
+        if response.reason != b"401 Unauthorized" { return Ok(()); }
+        let name = b"WWW-Authenticate";
+        let value = self.challenge_value();
+        for (field, current) in &response.headers {
+            if field.eq_ignore_ascii_case(name) {
+                if current.eq_ignore_ascii_case(value) { return Ok(()); }
+                return Err(ApplicationError::Internal);
+            }
+        }
+        response.add_header(name, value).map_err(|_| ApplicationError::Internal)
+    }
+
     fn fits(&self, fields: usize, bytes: usize, name: &[u8], value: &[u8]) -> bool {
         let Some(cost) = name.len().checked_add(value.len()).and_then(|n| n.checked_add(4)) else { return false; };
         crate::pool::completion_metadata_fits(fields, bytes, self.headers.len(), self.bytes, cost)
@@ -764,10 +786,7 @@ impl Response {
         let mut response = Self::new(status, Vec::new())?;
         if challenge {
             let name = b"WWW-Authenticate";
-            let value: &[u8] = match policy.challenge {
-                CompletionChallenge::Bearer => b"Bearer",
-                CompletionChallenge::Token => b"Token",
-            };
+            let value = policy.challenge_value();
             if !policy.fits(0, 0, name, value) { return None; }
             response.add_header(name, value).ok()?;
         }

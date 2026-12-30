@@ -316,13 +316,18 @@ or supply the challenge and a slice of name/value pairs with
 `add_pattern_with_completion_policy`. Registration copies bounded printable
 fields and refuses duplicates and reserved fields. The route selected by
 the compiled matcher owns these values. They apply to its admitted result,
-early middleware reply and dispatch error. CORS preflight still precedes route
-selection. Request parsing failures and unrelated routes receive no such fields.
+early middleware reply and dispatch error. For an early 401 the router checks
+the response after the last post-handler. It adds a missing challenge, keeps
+one matching scheme (case insensitive), and rejects any other value with an
+internal error. CORS preflight still precedes route selection. Request parsing
+failures and unrelated routes receive no such fields.
 
 The [independent consumer](../tests/consumer/completion_example.rt) checks
 Atuin-Version and X-Clacks-Overhead on the wire and tries to override them.
 The [composed listener fixture](../packages/fang-https-openssl/tests/https_integration.py)
 checks delayed browser redirects, heartbeat progress and binary admission.
+The [stock CLI fixture](../tests/completion-atuin/README.md) exercises the
+version and challenge fields with an unmodified Atuin 18.29.0 client.
 These cover HTTP behavior. Database leases, authentication and the complete
 Atuin client protocol remain the application's responsibility.
 

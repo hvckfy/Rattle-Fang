@@ -344,6 +344,7 @@ impl Entry {
             while let Some(finalize) = posts.pop() {
                 finalize(request, &mut values, &mut response).map_err(ErrorClass::Typed)?;
             }
+            policy.check_early(&mut response).map_err(ErrorClass::Typed)?;
             return Ok(CompletionRun::Response(response));
         }
         if !posts.is_empty() || !body.has_ended() || body.failure().is_some() || request.upgrade
@@ -794,10 +795,16 @@ impl Router {
         protocol::handler_response(version, &draft, request.method(), reuse).ok_or(ApplicationError::Internal)
     }
 
-    pub(super) fn binary_head(&self, request: &Request, version: protocol::Version, status: Status,
-        length: Option<usize>, stream: &mut dyn BinaryStream) -> Result<Vec<u8>, ApplicationError> {
-        let mut headers = protocol::BinaryHeaders::new(status)?;
-        stream.headers(&mut headers)?;
+    #[inline(never)]
+    pub(super) fn binary_failure(&self, request: &Request, version: protocol::Version, class: ErrorClass,
+        limit: usize) -> Result<Vec<u8>, ApplicationError> {
+        let DispatchOutcome::Response(Outcome::Terminal(response)) = self.answer_failure(request, class, limit)?
+            else { return Err(ApplicationError::Internal) };
+        protocol::handler_response(version, &response, request.method(), false).ok_or(ApplicationError::Internal)
+    }
+
+    pub(super) fn binary_head(&self, request: &Request, version: protocol::Version,
+        length: Option<usize>, headers: protocol::BinaryHeaders) -> Result<Vec<u8>, ApplicationError> {
         let mut draft = headers.finish(length)?;
         self.add_optional_fields(request, &mut draft)?;
         Ok(protocol::stream_head(version, &draft, request.method() == b"HEAD", length))
@@ -1061,6 +1068,35 @@ fn completion_policy_follows_the_winning_route_even_on_refusal() {
     assert!(wire.starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
     assert!(wire.windows(18).any(|line| line == b"X-Route: literal\r\n"));
     assert!(!wire.windows(7).any(|line| line == b"pattern"));
+
+    fn early(_: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+        Ok(Response::new(Status::Unauthorized, Vec::new()))
+    }
+    fn finalize(request: &Request, _: &mut RequestValues, response: &mut Response) -> Result<(), ApplicationError> {
+        response.add_header(b"X-Post", b"once").map_err(|_| ApplicationError::Internal)?;
+        if request.path() == b"/missing" { return Ok(()); }
+        let scheme: &[u8] = if request.path() == b"/match" { b"Token" } else { b"Bearer" };
+        response.add_header(b"WWW-Authenticate", scheme).map_err(|_| ApplicationError::Internal)
+    }
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_cors(Cors::new());
+    builder.add_pattern_with_completion_policy(b"GET", b"/:id", 1,
+        CompletionChallenge::Token, &[(b"X-Route", b"fixed")], never,
+        &[ContextLayer { pre: Some(early), post: Some(finalize) }]).unwrap();
+    let router = builder.build().unwrap();
+    let requests: &[&[u8]] = &[b"GET /missing HTTP/1.0\r\n\r\n", b"GET /match HTTP/1.0\r\n\r\n"];
+    for &request in requests {
+        let wire = crate::testing::exchange(&router, request).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 401 Unauthorized\r\n"));
+        for &line in &[&b"X-Route: fixed\r\n"[..], &b"WWW-Authenticate: Token\r\n"[..],
+            &b"X-Post: once\r\n"[..], &b"Vary: Origin\r\n"[..]] {
+            assert_eq!(wire.windows(line.len()).filter(|item| *item == line).count(), 1);
+        }
+    }
+    let wire = crate::testing::exchange(&router, b"GET /conflict HTTP/1.0\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 500 Internal Server Error\r\n"));
+    assert!(!wire.windows(16).any(|line| line == b"WWW-Authenticate"));
+    assert!(wire.windows(16).any(|line| line == b"X-Route: fixed\r\n"));
 }
 
 #[test]

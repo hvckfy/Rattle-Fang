@@ -2,7 +2,8 @@
 //! controls admission independently of sending any or all of an upload.
 use super::{ApplicationError, BinaryAdmission, BinaryProgress, BinaryReply, BinarySignal,
     BinaryStream, BodyLimits, ReadyHttpTransport, ReadyStep, Response, Status};
-use crate::{run_ready_http1, ReadyHttpConfig, RouterBuilder, ServerConfig};
+use crate::{run_ready_http1, BinaryHeaders, Cors, ErrorClass, ErrorHandlers, ReadyHttpConfig,
+    RouterBuilder, ServerConfig, StreamOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -27,12 +28,16 @@ impl Drop for Stop<'_> {
 struct ShortWrites {
     socket: TcpStream,
     retry: bool,
+    gate: Arc<Gate>,
 }
 
 impl ReadyHttpTransport for ShortWrites {
     fn socket(&self) -> &TcpStream { &self.socket }
     fn try_handshake(&mut self) -> io::Result<ReadyStep> { self.socket.try_handshake() }
-    fn try_read(&mut self, data: &mut [u8]) -> io::Result<ReadyStep> { self.socket.try_read(data) }
+    fn try_read(&mut self, data: &mut [u8]) -> io::Result<ReadyStep> {
+        self.gate.reads.fetch_add(1, Ordering::AcqRel);
+        self.socket.try_read(data)
+    }
     fn try_write(&mut self, data: &[u8]) -> io::Result<ReadyStep> {
         self.retry = !self.retry;
         if !self.retry { return Ok(ReadyStep::Write); }
@@ -45,9 +50,15 @@ struct Gate {
     pending: Mutex<Option<BinarySignal>>,
     started: AtomicUsize,
     consumed: AtomicUsize,
+    reads: AtomicUsize,
 }
 
 impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { pending: Mutex::new(None), started: AtomicUsize::new(0),
+            consumed: AtomicUsize::new(0), reads: AtomicUsize::new(0) })
+    }
+
     fn pending(&self) -> BinarySignal {
         let start = Instant::now();
         loop {
@@ -101,8 +112,91 @@ impl BinaryStream for Echo {
     }
 }
 
+// A deliberately misbehaving callback can cancel its own lease or return
+// after its budget. Neither case may start a fresh error response.
+struct Fault {
+    phase: Vec<u8>,
+    signal: BinarySignal,
+    gate: Arc<Gate>,
+}
+
+impl BinaryStream for Fault {
+    fn work_timeout(&self) -> Option<Duration> {
+        if matches!(self.phase.as_slice(), b"slow-policy" | b"slow-headers") {
+            Some(Duration::from_millis(150))
+        } else {
+            Some(Duration::from_secs(5))
+        }
+    }
+
+    fn admit(&mut self) -> Result<BinaryAdmission, ApplicationError> {
+        if matches!(self.phase.as_slice(), b"admit" | b"slow-policy") {
+            return Err(ApplicationError::BadRequest);
+        }
+        Ok(BinaryAdmission::Accept)
+    }
+
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        self.gate.consumed.fetch_add(1, Ordering::AcqRel);
+        match self.phase.as_slice() {
+            b"cancel" => assert!(self.signal.cancel().unwrap()),
+            b"late" => thread::sleep(Duration::from_millis(400)),
+            b"consume" => (),
+            _ => return Ok(BinaryProgress::Bytes(data.len())),
+        }
+        Err(ApplicationError::BadRequest)
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        if self.phase.as_slice() == b"reply" { return Err(ApplicationError::BadRequest); }
+        Ok(BinaryReply::Stream(Status::Ok, StreamOptions::default()))
+    }
+
+    fn headers(&mut self, headers: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        headers.add_header(b"X-Discard", b"private").unwrap();
+        match self.phase.as_slice() {
+            b"headers" => return Err(ApplicationError::BadRequest),
+            b"poison" => assert!(headers.add_header(b"Connection", b"close").is_err()),
+            b"cancel-headers" => assert!(self.signal.cancel().unwrap()),
+            b"slow-headers" => thread::sleep(Duration::from_millis(250)),
+            _ => panic!("unexpected header callback"),
+        }
+        Ok(())
+    }
+
+    fn produce(&mut self, _: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        panic!("failed transfer must not start producing bytes")
+    }
+}
+
+fn exercise_errors<F: FnOnce(SocketAddr, &Gate)>(test: F) {
+    let gate = Gate::new();
+    let state = gate.clone();
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_cors(Cors::new().allow_origin(b"https://app.test").unwrap());
+    builder.set_error_handlers(ErrorHandlers { not_found: None, method_not_allowed: None,
+        on_error: Some(|request, class, response| {
+            assert!(matches!(class, ErrorClass::Typed(ApplicationError::BadRequest)));
+            let phase = request.param(b"phase").unwrap();
+            assert!(matches!(phase, b"factory" | b"admit" | b"consume" | b"reply" | b"headers" | b"slow-policy"));
+            if phase == b"slow-policy" { thread::sleep(Duration::from_millis(250)); }
+            response.add_header(b"X-Phase", phase).unwrap();
+            Some(())
+        }),
+    });
+    let limits = BodyLimits { bytes: 1, time: Duration::from_millis(300) };
+    builder.add_pattern_with_binary(b"POST", b"/error/:phase", limits, move |request, _, signal| {
+        let phase = request.param(b"phase").unwrap();
+        state.started.fetch_add(1, Ordering::AcqRel);
+        *state.pending.lock().unwrap() = Some(signal.clone());
+        if phase == b"factory" { return Err(ApplicationError::BadRequest); }
+        Ok(Fault { phase: phase.to_vec(), signal, gate: state.clone() })
+    }, &[]).unwrap();
+    run(builder, gate, test);
+}
+
 fn exercise<F: FnOnce(SocketAddr, &Gate)>(test: F) {
-    let gate = Arc::new(Gate { pending: Mutex::new(None), started: AtomicUsize::new(0), consumed: AtomicUsize::new(0) });
+    let gate = Gate::new();
     let state = gate.clone();
     let mut builder = RouterBuilder::new(&[]);
     let limits = BodyLimits { bytes: 3, time: Duration::from_secs(5) };
@@ -119,6 +213,10 @@ fn exercise<F: FnOnce(SocketAddr, &Gate)>(test: F) {
             denial, data: Vec::new() })
     }, &[]).unwrap();
     builder.add_pattern(b"POST", b"/text", |_| panic!("unexpected buffered dispatch"), &[]).unwrap();
+    run(builder, gate, test);
+}
+
+fn run<F: FnOnce(SocketAddr, &Gate)>(builder: RouterBuilder, gate: Arc<Gate>, test: F) {
     let router = builder.build().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -129,7 +227,7 @@ fn exercise<F: FnOnce(SocketAddr, &Gate)>(test: F) {
             let settings = ReadyHttpConfig { connections: 4, max_requests: 2,
                 handshake_timeout: Duration::from_secs(2), completion: None };
             run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), settings,
-                |socket| Ok(ShortWrites { socket, retry: false }))
+                |socket| Ok(ShortWrites { socket, retry: false, gate: gate.clone() }))
         });
         test(address, &gate);
         drop(guard);
@@ -157,14 +255,33 @@ fn final_bytes(mut client: TcpStream, expected: &[u8]) {
     assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0);
 }
 
-fn release(client: &mut TcpStream, gate: &Gate, consumed: usize) -> BinarySignal {
+fn fault_request(address: SocketAddr, gate: &Gate, phase: &str, expected: &[u8]) {
+    let head = format!("POST /error/{} HTTP/1.1\r\nHost:x\r\nOrigin: https://app.test\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", phase);
+    let mut client = send(address, head.as_bytes());
     let signal = gate.pending();
+    if !matches!(phase, "factory" | "admit" | "slow-policy") {
+        expect_bytes(&mut client, INTERIM);
+        client.write_all(b"x").unwrap();
+    }
+    final_bytes(client, expected);
+    cancelled(signal);
+}
+
+fn release(client: &mut TcpStream, gate: &Gate, consumed: usize) -> BinarySignal {
+    release_with_input(client, gate, consumed, b"")
+}
+
+fn release_with_input(client: &mut TcpStream, gate: &Gate, consumed: usize, input: &[u8]) -> BinarySignal {
+    let signal = gate.pending();
+    let reads = gate.reads.load(Ordering::Acquire);
+    if !input.is_empty() { client.write_all(input).unwrap(); }
     client.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
     match client.read(&mut [0u8; 1]) {
         Err(e) => assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
         Ok(_) => panic!("sent or closed before the admission decision"),
     }
     client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(gate.reads.load(Ordering::Acquire), reads);
     assert_eq!(gate.consumed.load(Ordering::Acquire), consumed);
     assert!(signal.notify().unwrap());
     signal
@@ -191,6 +308,15 @@ fn waiting_fixed_then_eager_chunked_preserves_both_messages_and_sends_one_interi
 
 #[test]
 fn eager_fixed_prefix_waits_for_admission_and_is_echoed_once() {
+    // Send the whole body only after the factory and first admission call.
+    // No bytes were available for the head reader to fetch in advance.
+    exercise(|address, gate| {
+        let mut client = send(address, FIXED);
+        release_with_input(&mut client, gate, 0, b"abc");
+        expect_bytes(&mut client, INTERIM);
+        expect_bytes(&mut client, b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+        assert_eq!(gate.consumed.load(Ordering::Acquire), 3);
+    });
     exercise(|address, gate| {
         let mut input = FIXED.to_vec();
         input.extend_from_slice(b"\0\xff");
@@ -213,6 +339,16 @@ fn denial_and_saturation_are_final_before_any_body_bytes() {
         release(&mut client, gate, 0);
         final_bytes(client, b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         assert_eq!(gate.consumed.load(Ordering::Acquire), 0);
+    });
+    exercise_errors(|address, gate| {
+        for phase in ["factory", "admit", "consume", "reply", "headers"] {
+            let expected = format!("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nX-Phase: {}\r\nAccess-Control-Allow-Origin: https://app.test\r\nVary: Origin\r\nContent-Length: 12\r\n\r\nBad Request\n", phase);
+            fault_request(address, gate, phase, expected.as_bytes());
+        }
+        // A poisoned response draft bypasses the callback error policy.
+        fault_request(address, gate, "poison", b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n");
+        assert_eq!(gate.started.load(Ordering::Acquire), 6);
+        assert_eq!(gate.consumed.load(Ordering::Acquire), 4);
     });
 }
 
@@ -274,6 +410,13 @@ fn expiry_during_pending_admission_and_disconnect_after_interim_cancel_the_lease
         drop(client);
         cancelled(signal);
         assert_eq!(gate.consumed.load(Ordering::Acquire), 0);
+    });
+    exercise_errors(|address, gate| {
+        for phase in ["cancel", "late", "cancel-headers", "slow-headers", "slow-policy"] {
+            fault_request(address, gate, phase, b"");
+        }
+        assert_eq!(gate.started.load(Ordering::Acquire), 5);
+        assert_eq!(gate.consumed.load(Ordering::Acquire), 4);
     });
 }
 
