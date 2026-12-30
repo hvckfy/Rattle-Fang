@@ -1,6 +1,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <malloc.h>
+#include <pthread.h>
 #include <openssl/opensslv.h>
 
 uint32_t fang_password_argon2id_atuin(const uint8_t *, size_t,
@@ -11,6 +13,32 @@ uint32_t fang_password_argon2id_atuin(const uint8_t *, size_t,
 static int zeroed(const uint8_t *bytes, size_t n) {
     for (size_t i = 0; i < n; ++i) if (bytes[i] != 0) return 0;
     return 1;
+}
+
+#define WORK_AREA_BYTES (19456u * 1024u)
+
+/* Hash more than once: glibc maps the first work area in any case. */
+static void *hash_on_thread(void *status) {
+    uint8_t salt[16] = {0}, tag[32];
+    for (int i = 0; i < 3; ++i) {
+        *(uint32_t *)status = fang_password_argon2id_atuin(NULL, 0, salt, 16, tag, 32);
+        if (*(uint32_t *)status != 0) break;
+    }
+    return NULL;
+}
+
+/* No arena may keep a work area after the hashes return. */
+static int work_areas_are_returned(void) {
+#if defined(__GLIBC__)
+    pthread_t threads[4];
+    uint32_t status[4];
+    for (int i = 0; i < 4; ++i) CHECK(pthread_create(&threads[i], NULL, hash_on_thread, &status[i]) == 0);
+    for (int i = 0; i < 4; ++i) CHECK(pthread_join(threads[i], NULL) == 0);
+    for (int i = 0; i < 4; ++i) CHECK(status[i] == 0);
+    CHECK(mallinfo2().arena < WORK_AREA_BYTES);
+    CHECK(mallinfo2().hblkhd < WORK_AREA_BYTES);
+#endif
+    return 0;
 }
 
 int main(void) {
@@ -43,6 +71,8 @@ int main(void) {
         CHECK(memcmp(first + 1, second, 32) == 0);
         CHECK(fang_password_argon2id_atuin(password, 1, salt, 16, second, 32) == 0);
         CHECK(memcmp(first + 1, second, 32) != 0);
+        int line = work_areas_are_returned();
+        if (line != 0) return line;
     } else {
         CHECK(status == 2 && zeroed(first + 1, 32));
     }

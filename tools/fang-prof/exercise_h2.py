@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Profile the existing cleartext HTTP/2 wire fixture in distinct stream units."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
 from pathlib import Path
 import platform
-import selectors
 import statistics
 import subprocess
 import time
@@ -48,15 +46,12 @@ def load(port, cpus):
                     raise RuntimeError("invalid multiplex response")
                 durations.append(duration)
         return durations
-    start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=ex.CLIENTS) as pool:
-        futures = [pool.submit(client) for _ in range(ex.CLIENTS)]
-        times = sorted(n for future in futures for n in future.result())
-    elapsed = time.monotonic() - start
+    results, elapsed = ex.timed_load(client, ex.CLIENTS)
+    times = [n for result in results for n in result]
     streams = len(times) * STREAMS_PER_BATCH
     return {"connections": len(times), "completed_streams": streams, "multiplex_batches": len(times),
             "elapsed_seconds": elapsed, "streams_per_second_including_connections": streams / elapsed,
-            "batch_p99_ns": times[(len(times) * 99 + 99) // 100 - 1]}
+            "batch_p99_ns": ex.p99(times)}
 
 
 def ping(conn, opaque):
@@ -225,14 +220,7 @@ def run(binary, core, target, directory, placement_name, placement):
             with ex.affinity(placement["server"]):
                 process = subprocess.Popen([str(binary)] + (["--trace-all"] if target else []),
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=10):
-                    raise RuntimeError("H2 fixture failed to announce readiness")
-                ready = process.stdout.readline().decode().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid H2 fixture readiness")
-            port = int(ready[1])
+            port = ex.read_ready_port(process)
             initial_affinity = ex.verify_server_affinity(process.pid, placement["server"])
             if target:
                 result = targeted(port, process)
@@ -263,9 +251,7 @@ def run(binary, core, target, directory, placement_name, placement):
             if process.returncode:
                 raise RuntimeError("H2 fixture failed")
         finally:
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait()
+            ex.close_fixture(process)
     timeline = ex.parse_timeline(stdout.decode())
     stages = ex.parse_stages(stdout.decode(), "CORE_STAGE", ex.CORE_NAMES)
     if core:

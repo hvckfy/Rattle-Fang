@@ -1,0 +1,28 @@
+#![dialect(Rattle)]
+
+//! Full names of descriptors.
+
+/// A full name is shorter than this many bytes.
+const FULL_NAME_LIMIT: usize = 512;
+
+/// The full name of `name` in `scope`, which is a package or an enclosing message and may be empty.
+/// `None` if that name, with its separator, reaches the limit.
+#[total]
+pub(crate) fn join(scope: &str, name: &str) -> Option<String>
+    ensures {
+        elim result [
+            Some full ↦ (full ≡ specs.full_name scope.now name.now) × (length full < 512)
+          | None ↦ 512 ≤ length (specs.full_name scope.now name.now)
+        ]
+    }
+{
+    let prefix = if scope.is_empty() { 0 } else { scope.len() + 1 };
+    if prefix >= FULL_NAME_LIMIT || name.len() >= FULL_NAME_LIMIT - prefix { return None; }
+    let mut full = String::with_capacity(prefix + name.len());
+    if !scope.is_empty() {
+        full.push_str(scope);
+        full.push('.');
+    }
+    full.push_str(name);
+    Some(full)
+}

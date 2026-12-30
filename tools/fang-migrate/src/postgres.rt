@@ -2,7 +2,7 @@
 //! Existing history is checked before any target DDL. Plan uses a readonly
 //! repeatable snapshot and never creates metadata or takes the writer lock.
 use super::{Error, Manifest, Migration, HEADER};
-use fang_postgres::{Field, Parameter, QueryResult, Session, Transport, TransactionStatus};
+use fang_postgres::{DmlPolicy, Field, Parameter, QueryResult, Session, Transport, TransactionStatus};
 
 const PRESENT: &str = "SELECT pg_catalog.to_regclass('public.__fang_migrations') IS NOT NULL";
 const HISTORY: &str = "SELECT version, digest FROM public.__fang_migrations ORDER BY version LIMIT 65";
@@ -12,8 +12,24 @@ const APPEND: &str = "INSERT INTO public.__fang_migrations(version,digest) VALUE
 // to one database. Metadata names never come from the manifest.
 const LOCK: &str = "SELECT pg_catalog.pg_try_advisory_xact_lock(1178685005, 1)";
 
+/// Read inside the open transaction. A reply that ends it is refused.
 fn query<T: Transport>(db: &mut Session<T>, sql: &str, params: &[Parameter<'_>]) -> Result<QueryResult,Error> {
-    db.query(sql,params).map_err(|_|Error::Backend)
+    let result=db.query(sql,params).map_err(|_|Error::Backend)?;
+    if db.transaction_status()==Some(TransactionStatus::InTransaction) { Ok(result) } else { Err(Error::Backend) }
+}
+
+/// Require the exact completion tag and transaction state.
+fn command<T:Transport>(db:&mut Session<T>, sql:&str, tag:&[u8], expected:TransactionStatus) -> Result<(),Error> {
+    db.query_command(sql,&[],tag,expected).map_err(|_|Error::Backend)?;
+    Ok(())
+}
+
+/// Record one migration. INSERT 0 0, for example from a trigger that suppresses
+/// the row, keeps the session synchronized for a rollback.
+fn record<T:Transport>(db:&mut Session<T>, version:i32, digest:&[u8]) -> Result<(),Error> {
+    let inserted=db.query_dml(APPEND,&[Parameter::I32(version),Parameter::Bytes(digest)],
+        DmlPolicy::InsertOne,TransactionStatus::InTransaction).map_err(|_|Error::Backend)?;
+    if inserted.affected_rows==1 { Ok(()) } else { Err(Error::Backend) }
 }
 
 fn flag(result: &QueryResult) -> Result<bool,Error> {
@@ -37,8 +53,8 @@ fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) 
     // Do not inherit a stale repeatable-read writer snapshot from the session.
     let mode=if write { "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE" }
         else { "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY" };
-    query(db,mode,&[])?;
-    query(db,"SET LOCAL search_path TO pg_catalog",&[])?;
+    command(db,mode,b"SET",TransactionStatus::InTransaction)?;
+    command(db,"SET LOCAL search_path TO pg_catalog",b"SET",TransactionStatus::InTransaction)?;
     if write && !flag(&query(db,LOCK,&[])?)? { return Err(Error::Busy); }
     let exists=flag(&query(db,PRESENT,&[])?)?;
     let history=if exists { query(db,HISTORY,&[])?.rows } else { Vec::new() };
@@ -54,12 +70,12 @@ fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) 
         }
         digests.push(hash);
     }
-    if write && !exists { query(db,CREATE,&[])?; }
+    if write && !exists { command(db,CREATE,b"CREATE TABLE",TransactionStatus::InTransaction)?; }
     let mut pending=Vec::new();
     for (i,m) in manifest.entries.iter().enumerate().skip(history.len()) {
         if write {
-            query(db,&m.ddl(),&[])?;
-            query(db,APPEND,&[Parameter::I32(m.version),Parameter::Bytes(&digests[i])])?;
+            command(db,&m.ddl(),m.command_tag(),TransactionStatus::InTransaction)?;
+            record(db,m.version,&digests[i])?;
         }
         pending.push(m.version);
     }
@@ -68,11 +84,18 @@ fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) 
 
 fn transaction<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) -> Result<Vec<i32>,Error> {
     if db.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::State); }
-    db.begin().map_err(|_|Error::Backend)?;
-    match process(db,manifest,write) {
-        Ok(ids) => { db.commit().map_err(|_|Error::Backend)?; Ok(ids) },
-        Err(e) => { db.rollback().map_err(|_|Error::Backend)?; Err(e) },
-    }
+    let result=command(db,"BEGIN",b"BEGIN",TransactionStatus::InTransaction)
+        .and_then(|_|process(db,manifest,write));
+    let finished=match (&result,db.transaction_status()) {
+        (Ok(_),Some(TransactionStatus::InTransaction)) => command(db,"COMMIT",b"COMMIT",TransactionStatus::Idle),
+        (Err(_),Some(TransactionStatus::InTransaction | TransactionStatus::Failed)) =>
+            command(db,"ROLLBACK",b"ROLLBACK",TransactionStatus::Idle),
+        _=>Err(Error::Backend),
+    };
+    // Without an exact COMMIT or ROLLBACK acknowledgement the outcome is
+    // unconfirmed. Send nothing more on this session, not even a rollback.
+    if finished.is_err() { db.retire(); return Err(Error::Backend); }
+    result
 }
 
 /// Return pending ordinals without mutating the database. A later apply rechecks.
@@ -80,8 +103,10 @@ pub fn plan<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>) -> Result<V
     transaction(db,manifest,false)
 }
 
-/// Explicit apply; returns ordinals only after the commit is acknowledged.
-/// A transport loss during commit leaves its outcome unknown: reconnect and plan.
+/// Explicit apply; returns ordinals only after an exact COMMIT acknowledgement.
+/// After an error, an Idle session has received an exact ROLLBACK acknowledgement.
+/// A closed session leaves the outcome unconfirmed: open a new one and plan.
+/// Nothing is retried.
 pub fn apply<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>) -> Result<Vec<i32>,Error> {
     transaction(db,manifest,true)
 }

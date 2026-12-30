@@ -13,11 +13,11 @@ const MAX_IDENTITY_BYTES: usize = 63;
 const MAX_REQUEST_BYTES: usize = 2 * MAX_FRAME_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Type { Bool, I32, I64, Text, Bytes }
+pub enum Type { Bool, I32, I64, Text, Bytes, Uuid }
 
 impl Type {
     fn oid(self) -> u32 {
-        match self { Self::Bool => 16, Self::I32 => 23, Self::I64 => 20, Self::Text => 25, Self::Bytes => 17 }
+        match self { Self::Bool => 16, Self::I32 => 23, Self::I64 => 20, Self::Text => 25, Self::Bytes => 17, Self::Uuid => 2950 }
     }
 }
 
@@ -30,14 +30,15 @@ pub enum Parameter<'a> {
     I64(i64),
     Text(&'a str),
     Bytes(&'a [u8]),
+    Uuid([u8; 16]),
 }
 
 impl Parameter<'_> {
-    fn kind(&self) -> Type {
+    pub(crate) fn kind(&self) -> Type {
         match self {
             Self::Null(t) => *t, Self::Bool(_) => Type::Bool,
             Self::I32(_) => Type::I32, Self::I64(_) => Type::I64,
-            Self::Text(_) => Type::Text, Self::Bytes(_) => Type::Bytes,
+            Self::Text(_) => Type::Text, Self::Bytes(_) => Type::Bytes, Self::Uuid(_) => Type::Uuid,
         }
     }
 
@@ -52,6 +53,7 @@ impl Parameter<'_> {
                 value(out, v.as_bytes())
             }
             Self::Bytes(v) => value(out, v),
+            Self::Uuid(v) => value(out, v),
         }
     }
 }
@@ -80,6 +82,7 @@ pub enum Field {
     I64(i64),
     Text(Vec<u8>),
     Bytes(Vec<u8>),
+    Uuid([u8; 16]),
     /// Unsupported binary output type; consult the column OID before decoding.
     Raw(Vec<u8>),
 }
@@ -144,30 +147,81 @@ pub(crate) fn startup(user: &str, database: &str) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-pub(crate) fn request(sql: &str, parameters: &[Parameter<'_>]) -> Result<Vec<u8>, Error> {
+pub(crate) fn validate(sql: &str, parameters: &[Parameter<'_>]) -> Result<(), Error> {
     if sql.is_empty() || sql.len() > MAX_SQL_BYTES || parameters.len() > MAX_PARAMETERS {
         return Err(Error::Limit);
     }
+    if sql.as_bytes().contains(&0) { return Err(Error::InvalidInput); }
+    Ok(())
+}
+
+pub(crate) fn request(sql: &str, parameters: &[Parameter<'_>]) -> Result<Vec<u8>, Error> {
+    statement(sql, parameters, b"", false, false)
+}
+
+// A replacement closes the old server-side name in the same round trip.
+// A hit starts at Bind. Always describe the actual portal, including on hits.
+pub(crate) fn statement(sql: &str, parameters: &[Parameter<'_>], name: &[u8], hit: bool,
+    replace: bool) -> Result<Vec<u8>, Error> {
+    validate(sql, parameters)?;
     let mut out = Vec::new();
-    let mut parse = vec![0]; // unnamed prepared statement
+    if replace {
+        let mut close = vec![b'S'];
+        cstring(&mut close, name)?;
+        append_frame(&mut out, b'C', &close)?;
+    }
+    if !hit { parse_statement(&mut out, sql, parameters, name)?; }
+    bind_execute(&mut out, parameters, name)?;
+    append_frame(&mut out, b'S', b"")?;
+    Ok(out)
+}
+
+fn parse_statement(out: &mut Vec<u8>, sql: &str, parameters: &[Parameter<'_>], name: &[u8]) -> Result<(), Error> {
+    let mut parse = Vec::new();
+    cstring(&mut parse, name)?;
     cstring(&mut parse, sql.as_bytes())?;
     push_u16(&mut parse, parameters.len() as u16);
     for p in parameters { push_u32(&mut parse, p.kind().oid()); }
-    append_frame(&mut out, b'P', &parse)?;
+    append_frame(out, b'P', &parse)
+}
 
-    let mut bind = vec![0, 0]; // unnamed portal and prepared statement
+fn bind_execute(out: &mut Vec<u8>, parameters: &[Parameter<'_>], name: &[u8]) -> Result<(), Error> {
+    if parameters.len() > MAX_PARAMETERS { return Err(Error::Limit); }
+    let mut bind = vec![0]; // unnamed portal
+    cstring(&mut bind, name)?;
     if parameters.is_empty() { push_u16(&mut bind, 0); }
-    else { push_u16(&mut bind, 1); push_u16(&mut bind, 1); } // binary parameter format
+    else { push_u16(&mut bind, 1); push_u16(&mut bind, 1); }
     push_u16(&mut bind, parameters.len() as u16);
     for p in parameters { p.encode(&mut bind)?; }
     push_u16(&mut bind, 1);
-    push_u16(&mut bind, 1); // binary result format, all columns
-    append_frame(&mut out, b'B', &bind)?;
+    push_u16(&mut bind, 1);
+    append_frame(out, b'B', &bind)?;
+    append_frame(out, b'D', b"P\0")?;
+    let mut execute = [0u8; 5];
+    execute[1..].copy_from_slice(&((MAX_ROWS + 1) as u32).to_be_bytes());
+    append_frame(out, b'E', &execute)
+}
 
-    append_frame(&mut out, b'D', b"P\0")?; // describe the portal
-    let mut execute = vec![0];
-    push_u32(&mut execute, (MAX_ROWS + 1) as u32);
-    append_frame(&mut out, b'E', &execute)?;
+pub const MAX_BATCH: usize = 100;
+
+pub(crate) fn batch(sql: &str, rows: &[&[Parameter<'_>]]) -> Result<Vec<u8>, Error> {
+    if rows.is_empty() || rows.len() > MAX_BATCH { return Err(Error::Limit); }
+    let first = rows[0];
+    validate(sql, first)?;
+    // Reject obvious command mixups before any write. The caller still
+    // supplies trusted single-row SQL, as with query_dml.
+    if !sql.as_bytes().starts_with(b"INSERT ") || sql.as_bytes().contains(&b';') {
+        return Err(Error::InvalidInput);
+    }
+    let mut out = Vec::new();
+    parse_statement(&mut out, sql, first, b"")?;
+    for row in rows {
+        if row.len() != first.len() { return Err(Error::InvalidInput); }
+        for (param, original) in row.iter().zip(first.iter()) {
+            if param.kind() != original.kind() { return Err(Error::InvalidInput); }
+        }
+        bind_execute(&mut out, row, b"")?;
+    }
     append_frame(&mut out, b'S', b"")?;
     Ok(out)
 }
@@ -278,7 +332,7 @@ pub(crate) fn columns(body: &[u8]) -> Result<Vec<Column>, Error> {
     let mut c = Cursor::new(body);
     let count = c.u16()? as usize;
     if count > MAX_COLUMNS { return Err(Error::Limit); }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let name = c.cstring()?.to_vec();
         c.u32()?; // relation OID
@@ -293,48 +347,111 @@ pub(crate) fn columns(body: &[u8]) -> Result<Vec<Column>, Error> {
     Ok(out)
 }
 
-fn field(oid: u32, bytes: &[u8]) -> Result<Field, Error> {
+/// Variable-width fields borrow the current DataRow only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldRef<'a> {
+    Null,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    Text(&'a [u8]),
+    Bytes(&'a [u8]),
+    Uuid([u8; 16]),
+    Raw(&'a [u8]),
+}
+
+impl FieldRef<'_> {
+    pub fn into_owned(self) -> Field {
+        match self {
+            Self::Null => Field::Null,
+            Self::Bool(n) => Field::Bool(n),
+            Self::I32(n) => Field::I32(n),
+            Self::I64(n) => Field::I64(n),
+            Self::Uuid(id) => Field::Uuid(id),
+            Self::Text(bytes) => Field::Text(bytes.to_vec()),
+            Self::Bytes(bytes) => Field::Bytes(bytes.to_vec()),
+            Self::Raw(bytes) => Field::Raw(bytes.to_vec()),
+        }
+    }
+}
+
+fn field(oid: u32, bytes: &[u8]) -> Result<FieldRef<'_>, Error> {
     match oid {
         16 => {
             if bytes.len() != 1 || bytes[0] > 1 { return Err(Error::Protocol); }
-            Ok(Field::Bool(bytes[0] == 1))
+            Ok(FieldRef::Bool(bytes[0] == 1))
         }
         23 => {
             if bytes.len() != 4 { return Err(Error::Protocol); }
-            Ok(Field::I32(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+            Ok(FieldRef::I32(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
         }
         20 => {
             if bytes.len() != 8 { return Err(Error::Protocol); }
-            Ok(Field::I64(i64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])))
+            Ok(FieldRef::I64(i64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])))
         }
         25 | 1043 => {
             if bytes.contains(&0) || str::from_utf8(bytes).is_err() { return Err(Error::Protocol); }
-            Ok(Field::Text(bytes.to_vec()))
+            Ok(FieldRef::Text(bytes))
         }
-        17 => Ok(Field::Bytes(bytes.to_vec())),
-        _ => Ok(Field::Raw(bytes.to_vec())),
+        2950 => {
+            if bytes.len() != 16 { return Err(Error::Protocol); }
+            let mut uuid = [0; 16];
+            uuid.copy_from_slice(bytes);
+            Ok(FieldRef::Uuid(uuid))
+        }
+        17 => Ok(FieldRef::Bytes(bytes)),
+        _ => Ok(FieldRef::Raw(bytes)),
     }
+}
+
+fn decode<'a, F: FnMut(FieldRef<'a>)>(body: &'a [u8], columns: &[Column], mut push: F) -> Result<(), Error> {
+    let mut c = Cursor::new(body);
+    if c.u16()? as usize != columns.len() { return Err(Error::Protocol); }
+    for column in columns {
+        let size = c.u32()?;
+        if size == u32::MAX { push(FieldRef::Null); }
+        else {
+            if size as usize > MAX_FRAME_BYTES { return Err(Error::Limit); }
+            push(field(column.oid, c.take(size as usize)?)?);
+        }
+    }
+    c.finish()
 }
 
 pub(crate) fn row(body: &[u8], columns: &[Column]) -> Result<Vec<Field>, Error> {
-    let mut c = Cursor::new(body);
-    if c.u16()? as usize != columns.len() { return Err(Error::Protocol); }
-    let mut fields = Vec::new();
-    for column in columns {
-        let size = c.u32()?;
-        if size == u32::MAX { fields.push(Field::Null); }
-        else {
-            if size as usize > MAX_FRAME_BYTES { return Err(Error::Limit); }
-            fields.push(field(column.oid, c.take(size as usize)?)?);
-        }
-    }
-    c.finish()?;
+    let mut fields = Vec::with_capacity(columns.len());
+    decode(body, columns, |value| fields.push(value.into_owned()))?;
     Ok(fields)
 }
 
-pub(crate) fn command(body: &[u8]) -> Result<Vec<u8>, Error> {
+// Keep field borrows inside one frame. Reuse stack space for each callback
+// and initialize only a small array for the common narrow projections.
+pub(crate) fn visit_row<'a, F: FnMut(&[Column], &[FieldRef<'_>]) -> Result<(), Error>>(
+    body: &'a [u8], columns: &[Column], visit: &mut F,
+) -> Result<(), Error> {
+    if columns.len() <= 8 {
+        let mut fields = [FieldRef::Null; 8];
+        fill_row(body, columns, &mut fields)?;
+        visit(columns, &fields[..columns.len()])
+    } else {
+        let mut fields = [FieldRef::Null; MAX_COLUMNS];
+        fill_row(body, columns, &mut fields)?;
+        visit(columns, &fields[..columns.len()])
+    }
+}
+
+fn fill_row<'a>(body: &'a [u8], columns: &[Column], fields: &mut [FieldRef<'a>]) -> Result<(), Error> {
+    if columns.len() > fields.len() { return Err(Error::Limit); }
+    let mut index = 0;
+    decode(body, columns, |value| {
+        fields[index] = value;
+        index += 1;
+    })
+}
+
+pub(crate) fn command(body: &[u8]) -> Result<&[u8], Error> {
     let mut c = Cursor::new(body);
-    let name = c.cstring()?.to_vec();
+    let name = c.cstring()?;
     c.finish()?;
     if name.is_empty() { return Err(Error::Protocol); }
     Ok(name)
@@ -394,4 +511,66 @@ fn exact_extended_request() {
     assert_eq!(c.u32(), Ok(4));
     assert_eq!(c.finish(), Ok(()));
     assert_eq!(request("SELECT\0", &[]), Err(Error::InvalidInput));
+}
+
+#[test]
+fn binary_uuid_and_borrowed_fields_are_exact() {
+    let id = *b"0123456789abcdef";
+    assert_eq!(Parameter::Uuid(id).kind().oid(), 2950);
+    assert_eq!(Parameter::Null(Type::Uuid).kind().oid(), 2950);
+    let mut encoded = Vec::new();
+    Parameter::Uuid(id).encode(&mut encoded).unwrap();
+    assert_eq!(encoded.as_slice(), b"\0\0\0\x100123456789abcdef");
+    assert_eq!(field(2950, &id), Ok(FieldRef::Uuid(id)));
+    assert_eq!(field(2950, &[0; 15]), Err(Error::Protocol));
+    assert_eq!(field(2950, &[0; 17]), Err(Error::Protocol));
+    let cols = vec![Column { name: vec![], oid: 25 }, Column { name: vec![], oid: 17 }];
+    let data = b"\0\x02\0\0\0\x01x\0\0\0\x02\0y";
+    let mut calls = 0;
+    let mut visit = |_: &[Column], fields: &[FieldRef<'_>]| {
+        calls += 1;
+        assert_eq!(fields, &[FieldRef::Text(b"x"), FieldRef::Bytes(b"\0y")][..]);
+        Ok(())
+    };
+    visit_row(data, &cols, &mut visit).unwrap();
+    assert_eq!(visit_row(b"\0\x02\0\0\0\x01\xff\xff\xff\xff\xff", &cols, &mut visit), Err(Error::Protocol));
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn borrowed_fields_are_published_only_after_the_complete_row() {
+    for width in [0usize, 8, 9, MAX_COLUMNS, MAX_COLUMNS + 1] {
+        let mut columns = Vec::new();
+        let mut body = (width as u16).to_be_bytes().to_vec();
+        for _ in 0..width {
+            columns.push(Column { name: vec![], oid: 23 });
+            body.extend_from_slice(&u32::MAX.to_be_bytes());
+        }
+        let mut calls = 0;
+        let mut visit = |_: &[Column], fields: &[FieldRef<'_>]| {
+            calls += 1;
+            assert_eq!(fields.len(), width);
+            assert!(fields.iter().all(|f| *f == FieldRef::Null));
+            Ok(())
+        };
+        if width > MAX_COLUMNS {
+            assert_eq!(visit_row(&body, &columns, &mut visit), Err(Error::Limit));
+            assert_eq!(calls, 0);
+        } else {
+            visit_row(&body, &columns, &mut visit).unwrap();
+            body.push(0);
+            assert_eq!(visit_row(&body, &columns, &mut visit), Err(Error::Protocol));
+            assert_eq!(calls, 1);
+        }
+    }
+}
+
+#[test]
+fn batch_rejects_mixed_signatures_and_oversize_input() {
+    let row: &[Parameter<'_>] = &[Parameter::I32(1)];
+    assert_eq!(batch("COMMIT", &[row]), Err(Error::InvalidInput));
+    assert_eq!(batch("INSERT", &[]), Err(Error::Limit));
+    assert_eq!(batch("INSERT", &[row; MAX_BATCH + 1]), Err(Error::Limit));
+    assert_eq!(batch("INSERT INTO t VALUES ($1)", &[row, &[Parameter::I64(1)]]), Err(Error::InvalidInput));
+    assert_eq!(batch("INSERT INTO t VALUES ($1)", &[row, &[]]), Err(Error::InvalidInput));
 }

@@ -1,0 +1,52 @@
+-- Escaped text stays UTF-8, holds no markup byte as itself, and is never shorter than its source.
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Text.Str use following, is_utf8, passes
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.fang.specs.Html use amp, apos, bounded, escaped, gt, inert, lt, quot
+from RattleGenerated.Prelude use Some
+from native.Bool use eqb
+from native.List use length, lengths
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, sym, ◌≡◌
+from text.TextBytes use bytes
+
+-- The numbers in the specification spell the entities.
+pub entities_are_spelled :
+    (amp ≡ bytes "&amp;") × (lt ≡ bytes "&lt;") × (gt ≡ bytes "&gt;") × (quot ≡ bytes "&quot;") × (apos ≡ bytes "&#x27;")
+entities_are_spelled = (refl, refl, refl, refl, refl)
+
+pub escaped_is_no_shorter : (text : List ℕ) → length text ≤ length (escaped text)
+escaped_is_no_shorter [] = grind
+escaped_is_no_shorter (byte ∷ rest) = grind (escaped_is_no_shorter rest, lengths)
+
+pub escaped_is_inert : (text : List ℕ) → inert (escaped text) ≡ true
+escaped_is_inert [] = refl
+escaped_is_inert (byte ∷ rest) = grind (escaped_is_inert rest)
+
+-- Between characters, the byte before doesn't matter.
+passes_afresh : (text : List ℕ) (previous : ℕ) → passes text 0 previous ≡ is_utf8 text
+passes_afresh [] _ = refl
+passes_afresh (_ ∷ _) _ = refl
+
+escaped_passes : (text : List ℕ) (count previous : ℕ)
+    → passes text count previous ≡ true
+    → passes (escaped text) count previous ≡ true
+escaped_passes [] _ _ valid = valid
+escaped_passes (byte ∷ rest) count previous valid =
+    grind (escaped_passes rest (cond (eqb count 0) (following byte) (count - 1)) byte,
+        passes_afresh (escaped rest) byte, passes_afresh (escaped rest) 59)
+
+pub escaped_is_utf8 : (text : List ℕ) → IsUtf8 text → IsUtf8 (escaped text)
+escaped_is_utf8 text valid = test_out (escaped text) (escaped_passes text 0 0 (test_in valid))
+
+-- What an accepted text yields, under any cap.
+pub accepted_text_is_escaped : (cap : ℕ) (text result : List ℕ)
+    → IsUtf8 text
+    → bounded cap text ≡ Some result
+    → (result ≡ escaped text) × (length result ≤ cap) × (inert result ≡ true) × IsUtf8 result
+accepted_text_is_escaped cap text result valid accepted =
+    let same : result ≡ escaped text = grind only accepted in
+    let fits : length result ≤ cap = grind only accepted in
+    (same, fits, grind only (same, escaped_is_inert text), subst IsUtf8 (sym same) (escaped_is_utf8 text valid))

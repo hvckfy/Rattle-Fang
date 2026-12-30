@@ -1,0 +1,73 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Batch operation codec contracts", "version": "1"},
+  "paths": {
+    "/batch/history": {
+      "get": {
+        "operationId": "historyBatch",
+        "responses": {"200": {
+          "description": "Most recent entry",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Entry"}
+          }}
+        }}
+      }
+    },
+    "/batch": {
+      "post": {
+        "operationId": "writeBatch",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Batch"}
+          }}
+        },
+        "responses": {"200": {
+          "description": "Entry written",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Entry"}
+          }}
+        }}
+      },
+      "get": {
+        "operationId": "readBatch",
+        "responses": {"200": {
+          "description": "Current batch",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Batch"}
+          }}
+        }}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Entry": {
+        "type": "object",
+        "properties": {
+          "text": {"type": "string"},
+          "flags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 1},
+          "empty": {"$ref": "#/components/schemas/Empty"}
+        },
+        "required": ["text", "empty"],
+        "additionalProperties": false
+      },
+      "Empty": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "Batch": {
+        "type": "object",
+        "properties": {
+          "zero": {"type": "array", "items": {"$ref": "#/components/schemas/Entry"}, "maxItems": 0},
+          "rows": {"type": "array", "items": {"$ref": "#/components/schemas/Entry"}, "maxItems": 2},
+          "more": {"type": "array", "items": {"$ref": "#/components/schemas/Empty"}, "maxItems": 256},
+          "direct": {"$ref": "#/components/schemas/Entry"}
+        },
+        "required": ["rows"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

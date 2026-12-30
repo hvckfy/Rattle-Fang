@@ -74,9 +74,8 @@ CRASH_LINE = LINE_PREFIX + (
     r"(?:INFO:[ \t]*)?(?:fatal\b|panic(?:ked)?\b|thread .+ panicked\b|internal (?:compiler )?error\b"
     r"|segmentation fault\b|killed\b|traceback \(most recent call last\):|exception in thread\b)"
 )
-# Exact native inventory of this root revision: the independently observed
-# 293 existing root cases plus the 15 completion/route/ownership cases.
-# Adding or removing a root native test requires an intentional update.
+# Keep the exact root test names in sorted order. Update the independent
+# count in shard_gate.py when adding or removing a native test.
 NATIVE_NAMES = (
     "fang::a_full_send_buffer_does_not_change_the_response",
     "fang::body_budget::a_growing_reservation_doubles_up_to_the_body_limit",
@@ -86,25 +85,37 @@ NATIVE_NAMES = (
     "fang::body_reader::a_reader_reports_why_a_body_ended_early",
     "fang::body_reader::a_reader_returns_a_complete_body_in_parts",
     "fang::body_reader::a_reader_returns_the_body_and_leaves_the_next_message",
+    "fang::body_reader::chunked_reads_stop_at_the_limit_and_the_first_error",
     "fang::buffered_body_respects_both_slice_boundaries",
     "fang::buffered_transport_tests::buffered_transport_does_not_invoke_streaming_callbacks",
     "fang::buffered_transport_tests::buffered_transport_preserves_router_body_and_head_semantics",
     "fang::buffered_transport_tests::buffered_transport_rejects_invalid_counts_and_upgrade",
     "fang::buffered_transport_tests::buffered_transport_reports_only_the_handler_deadline",
+    "fang::buffered_transport_tests::chunked_fills_preserve_the_body_and_following_request_at_the_limit",
+    "fang::buffered_transport_tests::chunked_reservation_stops_before_the_first_unfunded_byte",
     "fang::buffered_transport_tests::repeated_transport_does_not_dispatch_after_stop",
+    "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_empty_request_values",
     "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_its_own_deadline",
     "fang::buffered_transport_tests::repeated_transport_preserves_pipeline_and_closes_at_limit",
     "fang::buffered_transport_tests::repeated_transport_rejects_unsupported_routes_and_pipeline",
+    "fang::buffered_transport_tests::streaming_transport_handles_partial_io_and_a_terminal_producer",
+    "fang::buffered_transport_tests::streaming_transport_rejects_bad_writes_and_never_terminates_a_failed_stream",
     "fang::closed_admission_after_write_preserves_response_with_kernel_tail",
     "fang::closed_admission_before_chunked_dispatch_leaves_next_request_unread",
     "fang::closed_admission_before_followup_body_read_leaves_body_suffix_unread",
     "fang::closed_admission_before_followup_head_refill_leaves_head_suffix_unread",
     "fang::complete_but_late_write_is_terminal_not_incomplete",
     "fang::complete_request_leaves_only_the_next_message_in_the_connection_buffer",
+    "fang::context::tests::a_full_store_rejects_a_new_type_and_keeps_every_value",
+    "fang::context::tests::an_empty_store_has_no_value",
+    "fang::context::tests::replacement_in_a_full_store_changes_one_value",
+    "fang::context::tests::replacement_leaves_room_for_the_last_type",
     "fang::cors::builder_rejects_invalid_and_conflicting_policies",
     "fang::cors::largest_accepted_preflight_fits_response_metadata",
     "fang::cors::list_values_are_bounded_including_separators",
+    "fang::cors::origin_answer_needs_the_only_listed_origin",
     "fang::cors::origin_syntax_follows_browser_serialization",
+    "fang::cors::requested_names_split_at_commas_and_skip_empty_members",
     "fang::deadline_includes_elapsed_time",
     "fang::held_open_peer_cannot_extend_terminal_drain",
     "fang::held_open_pipeline_stops_discard_at_exact_byte_ceiling",
@@ -121,6 +132,9 @@ NATIVE_NAMES = (
     "fang::hpack::tests::outbound_never_indexes_sensitive_fields",
     "fang::hpack::tests::partial_block_failure_discards_context_and_stays_poisoned",
     "fang::html::escapes_entities_and_preserves_other_utf8",
+    "fang::html::every_ascii_byte_is_kept_or_spelled_as_its_entity",
+    "fang::html::expansion_is_bounded_for_each_entity_width",
+    "fang::html::invalid_utf8_is_rejected",
     "fang::html::output_is_bounded_by_body_limit",
     "fang::http2_fields::authority_is_genuinely_normalized_and_rejects_ambiguous_values",
     "fang::http2_fields::buffered_response_maps_status_headers_body_and_head",
@@ -150,7 +164,9 @@ NATIVE_NAMES = (
     "fang::http2_session::absolute_stream_deadline_does_not_extend_on_data_progress",
     "fang::http2_session::cancelled_callback_retains_global_budget_until_completion_drops",
     "fang::http2_session::context_observes_cancellation_and_deadline_without_owning_socket",
+    "fang::http2_session::data_during_early_rejection_restores_only_connection_credit",
     "fang::http2_session::early_response_is_included_in_goaway_before_or_after_first_write",
+    "fang::http2_session::excess_stream_credit_is_fatal_only_while_receiving",
     "fang::http2_session::expect_is_answered_without_body_and_then_stream_cancelled",
     "fang::http2_session::foreign_and_replaced_session_completions_never_publish",
     "fang::http2_session::goaway_last_dispatched_and_new_headers_are_not_routed",
@@ -161,6 +177,7 @@ NATIVE_NAMES = (
     "fang::http2_session::preface_headers_data_router_and_partial_output_are_connected",
     "fang::http2_session::queued_work_cancelled_or_expired_before_callback_never_invokes_handler",
     "fang::http2_session::refused_stream_still_updates_hpack_context_for_later_admitted_stream",
+    "fang::http2_session::remote_end_cancels_only_unwritten_stream_updates",
     "fang::http2_session::reset_after_partial_header_finishes_cursor_but_never_sends_body",
     "fang::http2_session::reset_after_trailing_header_start_finishes_selected_wire_only",
     "fang::http2_session::response_trailers_follow_body_and_are_not_flow_controlled",
@@ -172,19 +189,28 @@ NATIVE_NAMES = (
     "fang::http2_session::zero_peer_hpack_table_is_updated_at_every_response_block_start",
     "fang::http2_state::connection_and_stream_receive_credit_are_independent",
     "fang::http2_state::control_and_stream_rate_buckets_bound_abuse",
+    "fang::http2_state::depleted_connection_blocks_other_streams_until_credit_arrives",
+    "fang::http2_state::exhausted_stream_charges_only_the_connection_on_error",
     "fang::http2_state::first_settings_and_duplicate_settings_are_applied_in_wire_order",
     "fang::http2_state::goaway_freezes_last_processed_and_refuses_new_work",
     "fang::http2_state::headers_trailers_and_dispatch_lifecycle",
+    "fang::http2_state::later_settings_in_the_same_frame_cannot_revive_a_refunded_selection",
+    "fang::http2_state::padding_and_discard_credit_survive_stream_shutdown_once",
     "fang::http2_state::pending_headers_after_local_abort_discard_without_second_reset",
+    "fang::http2_state::refundable_stream_bytes_count_towards_both_overflow_checks",
     "fang::http2_state::reserved_control_positions_cannot_be_consumed_by_normal_work",
     "fang::http2_state::send_window_negative_zero_terminal_and_fair_stream_progress",
     "fang::http2_state::settings_ack_requires_a_completed_local_write",
     "fang::http2_state::settings_reduction_refunds_unstarted_data_before_any_write",
+    "fang::http2_state::settings_reduction_tracks_updates_and_commit_across_stream_removal",
     "fang::http2_state::skipped_ids_cannot_open_but_raced_closed_frames_can_be_discarded",
     "fang::http2_state::streams_and_global_admission_are_bounded_and_monotonic",
     "fang::http2_state::unstarted_and_partial_selected_frames_have_distinct_reset_accounting",
     "fang::http2_state::window_overflow_error_scope_and_closed_updates",
     "fang::input_error::collected_errors_are_bounded",
+    "fang::input_error::first_errors_are_kept_in_order",
+    "fang::input_error::only_rules_are_unprocessable",
+    "fang::input_error::unusual_paths_are_escaped_or_refused",
     "fang::json::admission_arithmetic_never_wraps_or_spends_the_closer",
     "fang::json::depth_counts_empty_and_nonempty_containers",
     "fang::json::explicit_document_limits_and_quote_expansion",
@@ -205,8 +231,11 @@ NATIVE_NAMES = (
     "fang::json_record::nested_output_keeps_the_document_limits",
     "fang::json_record::nested_values_make_one_valid_document",
     "fang::json_record::numbers_are_written_without_loss",
+    "fang::json_record::record_error_responses_have_exact_status_and_body",
     "fang::json_record::record_errors_separate_missing_duplicate_and_wrong_fields",
     "fang::json_record::record_fields_decode_to_owned_values",
+    "fang::json_record::single_buffer_matches_legacy_and_discards_large_storage",
+    "fang::json_record::single_buffer_reserves_every_closer_and_rejects_partial_output",
     "fang::json_record::writer_keeps_order_and_reads_back",
     "fang::json_record::writer_limit_covers_the_complete_document",
     "fang::json_tree::explicit_tree_budget_retains_index_and_depth_limits",
@@ -217,6 +246,8 @@ NATIVE_NAMES = (
     "fang::mime::documented_extensions_ignore_ascii_case",
     "fang::mime::only_the_last_extension_is_considered",
     "fang::mime::unmatched_names_use_the_binary_fallback",
+    "fang::only_a_followup_that_waits_spends_its_read_budget",
+    "fang::only_a_response_that_waits_spends_its_write_budget",
     "fang::only_a_silent_client_that_announced_its_last_request_is_closed_at_once",
     "fang::pool::a_close_that_comes_with_a_request_frees_the_slot",
     "fang::pool::a_drain_waits_for_a_connection_that_returns_to_its_slot",
@@ -239,6 +270,7 @@ NATIVE_NAMES = (
     "fang::pool::completion::tests::actual_pool_completion_ready_busy_delete_failure_and_terminal_turn",
     "fang::pool::completion::tests::actual_pool_completion_stop_serializes_blocked_ready_and_claimed_publications",
     "fang::pool::completion::tests::busy_receiver_preserves_real_oneshot_wake_until_rearm",
+    "fang::pool::completion::tests::owned_completion_checks_capacity_draft_and_cancellation",
     "fang::pool::completion::tests::producer_abandonment_rings_without_fake_ready_body",
     "fang::pool::deferred_source_at_last_live_turn_retires_without_invoking_callback",
     "fang::pool::exhausted_slot_is_empty_but_never_reused",
@@ -254,10 +286,12 @@ NATIVE_NAMES = (
     "fang::pool::fatal_release_excludes_first_requests",
     "fang::pool::finishing_a_last_turn_does_not_store_a_linger_in_reusable_room",
     "fang::pool::graceful_release_excludes_first_requests",
+    "fang::pool::idle_listener_hints_wake_once_and_never_claim_a_lease",
     "fang::pool::late_report_does_not_reach_the_next_connection_of_a_slot",
     "fang::pool::lingering_ends_at_the_time_and_byte_limits",
     "fang::pool::readiness_identity_preserves_the_raw_layout_and_refuses_exhaustion",
     "fang::pool::requests_behind_a_full_buffer_are_served",
+    "fang::pool::scheduled_check_covers_first_read_and_followup_wait",
     "fang::pool::suspend_refuses_before_reserving_the_terminal_turn",
     "fang::pool::workers_take_turns_only_while_more_are_busy_than_cpus",
     "fang::protocol::a_decided_head_refuses_further_bytes",
@@ -310,6 +344,7 @@ NATIVE_NAMES = (
     "fang::protocol::multipart::part_metadata_bounds_are_exact",
     "fang::protocol::nosniff_requires_one_free_field_and_its_full_wire_size",
     "fang::protocol::parser_stops_at_the_first_complete_head",
+    "fang::protocol::payload_prefix_stops_before_framing_at_every_split",
     "fang::protocol::query_decoding_is_ordered_and_byte_oriented",
     "fang::protocol::query_limits_count_pairs_not_empty_segments",
     "fang::protocol::query_u64_converts_one_decoded_value",
@@ -328,8 +363,10 @@ NATIVE_NAMES = (
     "fang::readiness::a_full_close_keeps_the_tokens_of_other_registrations",
     "fang::readiness::a_lasting_registration_reports_every_arrival",
     "fang::readiness::a_registration_reports_once_until_it_is_armed_again",
+    "fang::readiness::a_reschedule_does_not_consume_the_stop_signal",
     "fang::readiness::only_lasting_registrations_report_an_end",
     "fang::readiness::reusable_wake_remains_readable_across_drain_rearm_race",
+    "fang::readiness::shutdown_wakes_multiple_listeners_and_outlives_each_wait",
     "fang::readiness::socket_calls_never_wait_or_raise_a_signal",
     "fang::readiness::writable_interest_is_one_shot_and_can_return_to_readability",
     "fang::referrer_policy::every_policy_has_its_specified_token",
@@ -338,6 +375,7 @@ NATIVE_NAMES = (
     "fang::routing::completion_route_without_fixed_capability_never_runs_producer",
     "fang::routing::each_optional_policy_alone_reaches_an_ordinary_response",
     "fang::routing::pattern_grammar_and_conflicts",
+    "fang::server::a_completion_route_that_never_fits_stops_startup",
     "fang::server::accept_reports_invalid_descriptor_after_poll_hint",
     "fang::server::adaptive_growth_serves_more_waiting_handlers_than_minimum",
     "fang::server::completion_route_actual_wire_precedence_and_one_worker_progress",
@@ -357,6 +395,7 @@ NATIVE_NAMES = (
     "fang::server::spurious_poll_wake_backs_off_before_polling_again",
     "fang::server::stop_ends_a_shortage",
     "fang::server::teardown_serializes_listener_release_and_queued_dispatch",
+    "fang::server::waits_share_one_count_and_hold_one_descriptor_each",
     "fang::server::websocket_upgrade_parks_sessions_and_preserves_http_capacity",
     "fang::stopped_idle_worker_does_not_start_a_followup_head_or_body_read",
     "fang::stream::nonreading_peer_fills_socket_then_releases_only_worker",
@@ -366,8 +405,13 @@ NATIVE_NAMES = (
     "fang::stream_tests::unsupported_suppressed_and_replaced_producers_never_run",
     "fang::terminal_drain_progress_does_not_restart_total_budget",
     "fang::terminal_response_survives_kernel_buffered_pipeline_tail",
+    "fang::text_input::conversions_read_the_whole_value",
+    "fang::text_input::lookup_counts_exact_names_in_order",
+    "fang::text_input::repeated_names_are_refused_without_their_values",
     "fang::text_input::text_conversions_name_the_field",
+    "fang::trusted_proxies::a_network_matches_exactly_its_leading_bits",
     "fang::trusted_proxies::client_is_the_nearest_untrusted_hop",
+    "fang::trusted_proxies::every_short_field_list_follows_the_walk",
     "fang::trusted_proxies::invalid_networks_are_rejected",
     "fang::trusted_proxies::networks_match_whole_prefixes",
     "fang::websocket::close_payloads",
@@ -937,14 +981,21 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt")
-LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Invariants.antt")
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt",
+                       "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
+                       "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
+                       "specs/Whitespace.antt")
+LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
+                     "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
+                     "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
+                     "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt", "src/pool/completion.rt",
-                     "src/routing.rt", "src/cors.rt", "src/server.rt")
+                     "src/routing.rt", "src/cors.rt", "src/server.rt",
+                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt",
+                     "src/protocol/whitespace.rt", "src/trusted_proxies.rt", "src/trusted_proxies/policy.rt")
 
 
 def local_antt_sources(name):
@@ -3108,9 +3159,9 @@ def check_graph_data(graph):
 
         # The pinned root globs all local specs and proofs. Bind exactly the
         # named files of the current root to source artifact IDs, not just
-        # Lib.antt. Contracts read all three specs; the three Fang theorem
-        # actions read all four proofs. Only the nonlinked test theorem
-        # additionally reads the three original specs, via --spec.
+        # Lib.antt. Contracts read all the specs; the three Fang theorem
+        # actions read all the proofs. Only the nonlinked test theorem
+        # additionally reads the original specs, via --spec.
         expected = local_antt_sources(name)
         named_by_flag = {}
         local_ids = set()

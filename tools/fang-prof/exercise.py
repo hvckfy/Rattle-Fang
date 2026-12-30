@@ -47,6 +47,19 @@ def expected(workload):
     return value.to_bytes(8, "little")
 
 
+def timed_load(client, clients):
+    """Run `client` in each thread and stop the clock after the last one, before anything is sorted."""
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=clients) as executor:
+        results = [future.result() for future in [executor.submit(client) for _ in range(clients)]]
+    return results, time.monotonic() - start
+
+
+def p99(values):
+    ordered = sorted(values)
+    return ordered[(len(ordered) * 99 + 99) // 100 - 1]
+
+
 def load(port, workload, client_cpus, payload):
     def client():
         if set(os.sched_getaffinity(0)) != set(client_cpus):
@@ -66,14 +79,11 @@ def load(port, workload, client_cpus, payload):
         finally:
             connection.close()
         return durations
-    start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=CLIENTS) as executor:
-        futures = [executor.submit(client) for _ in range(CLIENTS)]
-        durations = sorted(n for future in futures for n in future.result())
-    elapsed = time.monotonic() - start
+    results, elapsed = timed_load(client, CLIENTS)
+    durations = [n for result in results for n in result]
     return {"requests": len(durations), "elapsed_seconds": elapsed,
             "requests_per_second": len(durations) / elapsed,
-            "p99_ns": durations[(len(durations) * 99 + 99) // 100 - 1]}
+            "p99_ns": p99(durations)}
 
 
 def parse_stages(stdout, prefix, names):
@@ -102,6 +112,11 @@ CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_
               'tls_reserve', 'tls_reserve_refused', 'tls_permit_hold', 'tls_accept_wait', 'tls_accept_call', 'tls_accept_poll', 'tls_accept_sleep', 'tls_connection', 'tls_context_new', 'tls_context_dispose', 'tls_reload', 'tls_context_lock', 'tls_session_create', 'tls_handshake_call', 'tls_handshake_ok', 'tls_handshake_error', 'tls_read_call', 'tls_read_eof', 'tls_read_error', 'tls_write_call', 'tls_write_error', 'tls_shutdown_call', 'tls_shutdown_ok', 'tls_shutdown_error', 'tls_close_ffi', 'tls_socket_drop', 'tls_outcome_served', 'tls_outcome_rejected', 'tls_outcome_exchange_failed', 'tls_outcome_cancelled', 'tls_exchange', 'tls_idle_read', 'tls_body_copy', 'h2_terminal_trailer_written',
               'grpc_dispatch', 'grpc_header_check', 'grpc_method_lookup', 'grpc_method_reject', 'grpc_media_reject', 'grpc_header_budget_reject', 'grpc_admission', 'grpc_admission_error', 'grpc_timeout_parse', 'grpc_metadata', 'grpc_metadata_field', 'grpc_check', 'grpc_deadline_observed', 'grpc_cancel_observed', 'grpc_clock_error', 'grpc_envelope_decode', 'grpc_decode_error', 'grpc_payload_borrow', 'grpc_handler', 'grpc_envelope_encode', 'grpc_encode_error', 'grpc_envelope_copy', 'grpc_draft', 'grpc_draft_ok', 'grpc_draft_deadline', 'grpc_draft_cancelled', 'grpc_draft_error', 'grpc_proto_decode', 'grpc_proto_encode')
 
+PRE_WAIT_VOCABULARY = frozenset(CORE_NAMES)
+WAIT_NAMES = ("timer_create", "timer_arm", "timer_read", "claim_slot_lock",
+              "take_room_lock", "join_watch_lock", "leave_watch_lock", "deferred_reserve",
+              "deferred_refund", "timer_resume_drop")
+CORE_NAMES += WAIT_NAMES
 WS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("ws_"))
 # These shared wrappers can run under either ownership context.
 WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "park", "release", "finish",
@@ -109,16 +124,16 @@ WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "p
 H2_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("h2_"))
 H2_COMPLETION_POLICY = "h2_completion_attempt_v2"
 H2_SOCKET_CORRELATION_POLICY = "h2_connection_socket_observation_v1"
-H2_SOCKET_STAGE_MAP_SHA256 = "cb26a6606963dd07d73aa99accc6525dd972259c07d4f4058618f0f4f22ca417"
+H2_SOCKET_STAGE_MAP_SHA256 = "3371831c77dc71f363f2b3e638c94b4809c6f9405f0b1d18d18905e50d631f0e"
 H2_SOCKET_PEEK_STAGE = 17
 TLS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("tls_"))
 GRPC_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("grpc_"))
 GRPC_H2_ADDITION = frozenset(("h2_terminal_trailer_written",))
-PRE_GRPC_VOCABULARY = frozenset(CORE_NAMES) - GRPC_NAMES - GRPC_H2_ADDITION
+PRE_GRPC_VOCABULARY = PRE_WAIT_VOCABULARY - GRPC_NAMES - GRPC_H2_ADDITION
 PRE_TLS_VOCABULARY = PRE_GRPC_VOCABULARY - TLS_NAMES
 # Exact known eight-field vocabularies from the deferred-only and WebSocket
 # releases. Earlier shapes without completion disposition are not this format.
-LEGACY_CORE_NAMES = tuple(name for name in CORE_NAMES if name not in H2_NAMES | TLS_NAMES | GRPC_NAMES)
+LEGACY_CORE_NAMES = tuple(name for name in CORE_NAMES if name in PRE_TLS_VOCABULARY - H2_NAMES)
 LEGACY_HTTP_DEFERRED_NAMES = tuple(name for name in LEGACY_CORE_NAMES if name not in WS_NAMES)
 LEGACY_VOCABULARIES = (frozenset(LEGACY_HTTP_DEFERRED_NAMES), frozenset(LEGACY_CORE_NAMES))
 H2_STREAM_ONLY = frozenset(("h2_body_copy", "h2_ready", "h2_work_take", "h2_queue_wait", "h2_worker_run",
@@ -201,10 +216,14 @@ def parse_logical(stdout):
 
 
 def trace_distribution(events):
-    values = sorted(event["duration_ns"] for event in events)
+    return {**duration_distribution(event["duration_ns"] for event in events),
+            "correlated_count": sum(event["correlation"] is not None for event in events)}
+
+
+def duration_distribution(durations):
+    values = sorted(durations)
     count = len(values)
-    result = {"count": count, "total_ns": sum(values),
-              "correlated_count": sum(event["correlation"] is not None for event in events)}
+    result = {"count": count, "total_ns": sum(values)}
     for label, per_mille in (("p50_ns", 500), ("p95_ns", 950), ("p99_ns", 990), ("p999_ns", 999)):
         result[label] = values[(count * per_mille + 999) // 1000 - 1] if count else None
     return result
@@ -326,7 +345,7 @@ def parse_timeline(stdout):
     legacy = vocabulary in LEGACY_VOCABULARIES
     previous = vocabulary == PRE_TLS_VOCABULARY
     previous_tls = vocabulary == PRE_GRPC_VOCABULARY
-    current = vocabulary == frozenset(CORE_NAMES)
+    current = vocabulary in (PRE_WAIT_VOCABULARY, frozenset(CORE_NAMES))
     if (not (legacy or previous or previous_tls or current) or set(names) != set(range(len(names)))
             or (legacy and row_width not in (None, 8))
             or ((current or previous or previous_tls) and row_width not in (None, 9))
@@ -458,6 +477,34 @@ def correlation_key(event):
 
 def span_end(event):
     return event["start_ns"] + event["duration_ns"]
+
+
+def timer_lateness(timeline, delay_ns):
+    """Bound timer lateness using the userspace interval containing settime."""
+    events = {}
+    for event in timeline["events"]:
+        name = event["stage"]
+        key = correlation_key(event)
+        if key is not None and name in ("timer_arm", "timer_read", "deferred_callback"):
+            group = events.setdefault(key, {})
+            if name in group:
+                raise ValueError("duplicate timer operation in request")
+            group[name] = event
+    bounds = []
+    for group in events.values():
+        if len(group) != 3:
+            continue
+        arm, read, callback = (group[k] for k in ("timer_arm", "timer_read", "deferred_callback"))
+        if span_end(arm) > read["start_ns"] or span_end(read) > callback["start_ns"]:
+            raise ValueError("inconsistent deferred timer order")
+        # A timer can fire while the worker is still inside settime. Clamp
+        # only the lower bound. Never report a missing observation as zero.
+        upper = callback["start_ns"] - arm["start_ns"] - delay_ns
+        if upper < 0:
+            raise ValueError("callback before requested timer delay")
+        bounds.append((max(0, upper - arm["duration_ns"]), upper))
+    return {key: duration_distribution(pair[i] for pair in bounds)
+            for i, key in enumerate(("lower", "upper"))}
 
 
 def validate_deferred_correlation(timeline, expect_terminal=False, expect_pipeline=False):
@@ -600,6 +647,64 @@ def cpu_model():
     return None
 
 
+def read_ready_port(process, timeout=10):
+    """Consume only the first line so communicate() still sees every report."""
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        if process.poll() is not None:
+            raise RuntimeError("fixture exited before readiness")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError("fixture readiness timed out")
+        return left
+
+    record = bytearray()
+    fd = process.stdout.fileno()
+    blocking = os.get_blocking(fd)
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        os.set_blocking(fd, False)
+        try:
+            while len(record) < len(b"READY 65535\r\n"):
+                if not selector.select(remaining()):
+                    raise RuntimeError("fixture readiness timed out")
+                try:
+                    byte = os.read(fd, 1)
+                except BlockingIOError:
+                    continue
+                if not byte:
+                    raise RuntimeError("incomplete fixture readiness at EOF")
+                record.extend(byte)
+                if byte == b"\n":
+                    break
+            else:
+                raise RuntimeError("fixture readiness record too long")
+        finally:
+            os.set_blocking(fd, blocking)
+    digits = record[len(b"READY "):-1].removesuffix(b"\r")
+    if not record.startswith(b"READY ") or not 1 <= len(digits) <= 5 or not digits.isdigit():
+        raise RuntimeError("invalid fixture readiness record")
+    port = int(digits)
+    if not 1 <= port <= 65535:
+        raise RuntimeError("invalid fixture port")
+    remaining()
+    return port
+
+
+def close_fixture(process):
+    if process is None:
+        return
+    try:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+    finally:
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+
+
 def one(binary, workload, instrumented, mode, directory, placement_name, placement, core=False):
     with affinity(placement["client"]):
         return run_one(binary, workload, instrumented, mode, directory, placement_name, placement, core)
@@ -616,14 +721,7 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
             with affinity(placement["server"]):
                 server = subprocess.Popen([str(binary)] + (["--instrument"] if instrumented else []),
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
-            with selectors.DefaultSelector() as selector:
-                selector.register(server.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=10):
-                    raise RuntimeError("server failed to announce readiness")
-                ready = server.stdout.readline().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid readiness line")
-            port = int(ready[1])
+            port = read_ready_port(server)
             initial_affinity = verify_server_affinity(server.pid, placement["server"])
             start_ticks = prof.stat_fields(prof.bounded_text(Path("/proc") / str(server.pid) / "stat", 65536))["start_ticks"]
             schedstats_initial = prof.schedstats_state(Path("/proc"))
@@ -662,9 +760,7 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
             if observer is not None and observer.poll() is None:
                 observer.kill()
                 observer.wait()
-            if server is not None and server.poll() is None:
-                server.kill()
-                server.wait()
+            close_fixture(server)
     stages = parse_stages(stdout, "STAGE", ("wait_handler", "cpu_handler", "response_buffer_handler", "deferred_initial_handler"))
     core_stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
     timeline = parse_timeline(stdout)
@@ -689,6 +785,10 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
         if workload == "defer":
             assert core_stages["deferred_wait"]["calls"] == CLIENTS * PER_CLIENT
             assert core_stages["deferred_callback"]["calls"] == CLIENTS * PER_CLIENT
+            for name in ("timer_create", "timer_arm", "timer_read", "timer_resume_drop",
+                         "deferred_reserve", "deferred_refund"):
+                assert core_stages[name]["calls"] == CLIENTS * PER_CLIENT, core_stages[name]
+            result["timer_lateness_ns"] = timer_lateness(timeline, 20_000_000)
             result["deferred_correlation"] = validate_deferred_correlation(timeline)
         else:
             assert core_stages["deferred_wait"]["calls"] == 0
@@ -791,14 +891,7 @@ def run_deferred_lifecycle(binary, directory, placement_name, placement):
             with affinity(placement["server"]):
                 server = subprocess.Popen([str(binary), "--trace-all"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=err, text=True)
-            with selectors.DefaultSelector() as selector:
-                selector.register(server.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=10):
-                    raise RuntimeError("deferred fixture failed to announce readiness")
-                ready = server.stdout.readline().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid deferred fixture readiness")
-            port = int(ready[1])
+            port = read_ready_port(server)
             initial_affinity = verify_server_affinity(server.pid, placement["server"])
             for _ in range(PIPELINED_DEFERRED):
                 with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
@@ -843,9 +936,7 @@ def run_deferred_lifecycle(binary, directory, placement_name, placement):
         finally:
             for conn in pending:
                 conn.close()
-            if server is not None and server.poll() is None:
-                server.kill()
-                server.wait()
+            close_fixture(server)
     timeline = parse_timeline(stdout)
     stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
     assert timeline is not None and set(stages) == set(CORE_NAMES)
@@ -885,6 +976,41 @@ def elf_capabilities(binary):
             "function_symbol_entries": sum(" FUNC " in line for line in symbols.splitlines()) if symbols is not None else None,
             "call_stack_fidelity": "not established; section presence is not an unwind verification",
             "source_line_or_inlining_fidelity": "not established; no source-level attribution"}
+
+
+def write_fixture_elf_oracle(binary_arg, binary, digest, output):
+    # The existing hosted invocation selects this canonical Bazel output.
+    # Do not extend the diagnostic to the isolated instrumented or an
+    # alternate user-selected executable. All normal reports are already saved.
+    try:
+        if (binary_arg != Path("bazel-bin/profile_fixture")
+                or Path.cwd().resolve() != Path(__file__).resolve().parent):
+            return
+        selected = Path("bazel-bin/profile_fixture")
+        if selected.is_symlink() or not selected.is_file() or selected.resolve(strict=True) != binary:
+            report = {"schema_version": 1, "scope": "owned_profile_fixture_static_tables",
+                      "status": "unavailable", "reason": "canonical_fixture"}
+        else:
+            spec = importlib.util.spec_from_file_location(
+                "elf_profile_oracle", Path(__file__).resolve().with_name("elf_profile_oracle.py"))
+            if spec is None or spec.loader is None:
+                raise ValueError("oracle source unavailable")
+            oracle = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(oracle)
+            report = oracle.inspect_owned_fixture(binary, digest)
+    except Exception:
+        report = {"schema_version": 1, "scope": "owned_profile_fixture_static_tables",
+                  "status": "unavailable", "reason": "diagnostic_refused"}
+    try:
+        # Optional separate receipt; never change the normal comparison schema.
+        with (output / "compiled-layout-oracle.json").open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    except Exception:
+        # Even a receipt-write failure cannot change ordinary acceptance.
+        try:
+            print("Compiled ELF oracle receipt unavailable")
+        except Exception:
+            pass
 
 
 def memory_value(row, source, name):
@@ -986,6 +1112,18 @@ def comparison_markdown(report):
                     complete = sum(entry["complete"] for entry in entries)
                     lines.append(f"| {name} | {calls} | {size} | {dropped} | {complete}/{len(entries)} |")
             traces = [row["timeline"] for row in rows if row["timeline"] is not None]
+            timer_rows = [row for row in rows if "timer_lateness_ns" in row]
+            if timer_rows:
+                lines += ["", "#### Timer callback lateness", "",
+                          "Bounds from the arm call and callback start for the 20 ms fixture. "
+                          "Only complete, correlated arm/read/callback triples contribute.", "",
+                          "| Repetition | Retained | P50 lower (µs) | P50 upper (µs) | P99 lower (µs) | P99 upper (µs) |",
+                          "| --- | ---: | ---: | ---: | ---: | ---: |"]
+                for row in timer_rows:
+                    bounds = row["timer_lateness_ns"]
+                    values = [display(bounds[k][q], 1000, 3) for q in ("p50_ns", "p99_ns")
+                              for k in ("lower", "upper")]
+                    lines.append(f"| {row['repetition']} | {bounds['lower']['count']} | " + " | ".join(values) + " |")
             if traces:
                 lines += ["", "#### Retained timeline distribution", "",
                           "Nearest-rank percentiles across retained spans, not exclusive CPU. "
@@ -1112,6 +1250,7 @@ def main():
     (args.output / "comparison.md").write_text(comparison_markdown(summary))
     print(json.dumps({"comparison_by_placement": summary["comparison_by_placement"], "elf": summary["elf"],
                       "perf_event_paranoid": paranoid}, indent=2))
+    write_fixture_elf_oracle(args.binary, binary, summary["binary_sha256"], args.output)
 
 
 if __name__ == "__main__":
