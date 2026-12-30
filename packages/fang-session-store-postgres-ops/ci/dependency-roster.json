@@ -134,7 +134,7 @@
     {
       "path": "packages/fang-openssl-backend/provenance/verify-source.sh",
       "mode": "100755",
-      "sha": "a7302e65a9c0a74a45aa9922073944c65dda290d"
+      "sha": "29308b145df176e4d3950b6808f9dda9ce54a3d1"
     },
     {
       "path": "packages/fang-openssl-backend/source_repository.bzl",
