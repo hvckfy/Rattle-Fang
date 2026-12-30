@@ -1,15 +1,23 @@
 name: Fang package integration
 on:
   workflow_dispatch:
-  push:
-    branches: ['work/combined-next']
+    inputs:
+      profiles:
+        description: JSON array of integration profiles
+        type: string
+        default: '["core","https","git","config","discovery","auth","mcp","mysql","files"]'
+  workflow_call:
+    inputs:
+      profiles:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: optional-integration-${{ github.ref }}
-  cancel-in-progress: true
+  group: optional-integration-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   inventory:
@@ -41,7 +49,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        profile: [core, https, git, config, discovery, auth, mcp, mysql, files]
+        profile: ${{ fromJSON(inputs.profiles) }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
