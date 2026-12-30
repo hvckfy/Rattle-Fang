@@ -1,4 +1,7 @@
 name: Fang optional crypto provider
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test/fang-packages-all'
+      && 'Fang · 15 optional packages' || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
   pull_request:
@@ -88,3 +91,10 @@ jobs:
       - name: Run independent version-pinned consumer
         working-directory: packages/fang-crypto/consumer
         run: timeout 60s bazel-bin/consumer
+
+  # This workflow is already registered for dispatch on the default branch.
+  # Only an explicit manual run on the combined candidate invokes the suite.
+  package-suite:
+    name: Optional packages
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test/fang-packages-all'
+    uses: ./.github/workflows/fang-package-suite.yml
