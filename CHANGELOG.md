@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- `Request::indexed_json` preserves document errors and reports a valid JSON document over the index limit without a second parse. See [#672](https://github.com/hvckfy/Rattle-Fang/issues/672).
+
 - `Request::matches_if_none_match` offers an explicit application query for selected-representation GET/HEAD conditions, with bounded weak entity-tag list and wildcard comparison. Applications still choose the response status and metadata; ordinary unopted requests, other preconditions, Range and filesystem behavior are unchanged. See [conditional response selection](docs/DESIGN.md#conditional-response-selection) and [#108](https://github.com/hvckfy/Rattle-Fang/issues/108).
 
 - The experimental [AES-256-GCM target](packages/fang-crypto/aes_gcm/README.md) supports authenticated small records with detached fields. See [#735](https://github.com/hvckfy/Rattle-Fang/issues/735).

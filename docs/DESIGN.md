@@ -345,6 +345,20 @@ There is no asynchronous queue or compression. Writes block on the socket; `flus
 
 The standalone codecs also accept an explicit immutable `JsonLimits`: `JsonLimits::new(max_bytes)` returns `Some` for ceilings from 2 through 67,108,864 encoded bytes, inclusive, and `None` otherwise. `JsonLimits::standard()` selects the existing 65,536-byte default. `JsonText::parse_with_limits(bytes, limits)`, `JsonTree::parse_with_limits(bytes, limits)`, and `quote_json_string_with_limits(bytes, limits)` use that explicit encoded-document ceiling. All old entry points retain their 64 KiB limit; depth, indexed value count, root field lookup, grammar, UTF-8 and duplicate policy are unchanged. The tree uses the same one-pass document index. A validated child slice cannot exceed its original document, but accessing or decoding it is not an allocation reservation. The HTTP helpers `Request::json_with_limits(limits)`, `Request::json_object_with_limits(limits)` and `Request::json_tree_with_limits(limits)` perform the same media check and apply an explicit document ceiling to an already admitted buffered request. `Response::json_with_limits(status, body, limits)` validates owned JSON bytes without reformatting, and `Response::json_string_with_limits(status, value, limits)` checks the same ceiling after quoting. Both retain the same forbidden-content statuses and media type. Set the HTTP/1 listener's `request_body_limit` and `response_body_limit` to cover the intended codec ceiling; transport still enforces the request cap before dispatch and the response cap on callback output. A lower codec limit rejects a document even when the transport permits it. The optional concurrent `request_body_budget` limits held request body reservations, not JSON indexes, decoded values, paths, writers or responses. A larger codec ceiling does not configure the server automatically. The cleartext HTTP/2 pilot retains its existing 64 KiB body limits; its aggregate reservation and unavailable reader-route behavior are unchanged. No larger HTTP/2 or streaming JSON support is implied. Application quotas and available memory remain necessary.
 
+For an application that needs distinct rejection categories, use
+`request.indexed_json(limits)`. Match `JsonIndexError::Document(error)` to
+propagate the original `JsonError` for media type, size, UTF-8, syntax or
+depth. Map `JsonIndexError::IndexFull` to the application record limit.
+The parser stops appending nodes at 8,192 values and finishes validating
+the suffix in the same pass. Invalid tails keep their document error.
+Only a complete index reaches application code. Field lookup, duplicate
+detection and application alias precedence remain separate. Existing
+`json_tree_with_limits` keeps its generic document error and early exit.
+
+For output, use `JsonWriter` for flat records and `JsonBuffer` for nested
+pages and envelopes. Both validate strings. Retain the application's own
+schema, record count limits and field ordering during migration.
+
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root restriction and a status that cannot carry content (204, 205 or 304). A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
 
 ### JSON string responses

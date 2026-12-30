@@ -13,7 +13,7 @@ use self::head_lines::{Lines, Step};
 use self::whitespace::ows;
 pub(crate) use self::whitespace::trim_ows;
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
-    JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
+    JsonIndexError, JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -269,6 +269,15 @@ impl Request {
     pub fn json_tree_with_limits(&self, limits: JsonLimits) -> Result<JsonTree<'_>, InputError> {
         if !self.has_media_type(b"application/json") { return Err(unreadable()); }
         JsonTree::parse_with_limits(self.body(), limits).map_err(|_| unreadable())
+    }
+
+    /// Index an admitted request without retrying rejected input. A valid
+    /// document over 8,192 values returns IndexFull, never a partial tree.
+    pub fn indexed_json(&self, limits: JsonLimits) -> Result<JsonTree<'_>, JsonIndexError> {
+        if !self.has_media_type(b"application/json") {
+            return Err(JsonIndexError::Document(JsonError::MediaType));
+        }
+        JsonTree::checked_index(self.body(), limits)
     }
 
     fn has_media_type(&self, expected: &[u8]) -> bool {
@@ -3204,4 +3213,37 @@ fn completion_metadata_combined_bounds_and_final_status_wire() {
         assert!(!response.completion_owned(b"x".to_vec()));
         assert!(response.completion_content_type(&fields, b"text/plain").is_err());
     }
+}
+
+#[test]
+fn indexed_json_preserves_document_errors_after_index_exhaustion() {
+    let limits = JsonLimits::standard();
+    let mut request = Request::from_line(b"POST", b"/");
+    request.body = b"[0".to_vec();
+    for _ in 1..8191 { request.body.extend_from_slice(b",0"); }
+    request.body.push(b']');
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::MediaType))));
+    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    assert_eq!(request.indexed_json(limits).unwrap().root().items().unwrap().len(), 8191);
+    request.body.pop();
+    request.body.extend_from_slice(b",0]");
+    let exact = JsonLimits::new(request.body.len()).unwrap();
+    let short = JsonLimits::new(request.body.len() - 1).unwrap();
+    assert!(matches!(request.indexed_json(exact), Err(JsonIndexError::IndexFull)));
+    assert!(matches!(request.indexed_json(short), Err(JsonIndexError::Document(JsonError::TooLarge))));
+    assert!(matches!(request.json_tree_with_limits(exact), Err(e) if e.kind() == InputErrorKind::Document));
+    request.body.push(b'!');
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
+    request.body.pop();
+    request.body.pop();
+    request.body.extend_from_slice(b",[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[");
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::TooDeep))));
+    request.body = vec![0xff];
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
+    request.body = br#"{"params":{"name":1,"\u006eame":2}}"#.to_vec();
+    let tree = request.indexed_json(limits).unwrap();
+    let params = tree.root().field("params").unwrap();
+    assert!(matches!(params.field("name"), Err(e) if e.kind() == InputErrorKind::Duplicate));
+    request.headers.push((b"content-type".to_vec(), b"application/json".to_vec()));
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::MediaType))));
 }
