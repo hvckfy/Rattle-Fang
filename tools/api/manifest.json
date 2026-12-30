@@ -8312,6 +8312,113 @@
       "path": "fang::testing",
       "scope": "experimental_testing"
     },
+    "reachable::crate::RequestReads|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "struct RequestReads < 'a , T >",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::RequestReads",
+      "path": "reachable::crate::RequestReads",
+      "scope": "reachable_declaration"
+    },
+    "reachable::crate::RequestReads|trait_impl|impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >": {
+      "attributes": [],
+      "bindings": {
+        "BufferedHttpTransport": "crate::BufferedHttpTransport",
+        "RequestReads": "crate::RequestReads"
+      },
+      "declaration": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::RequestReads",
+      "path": "reachable::crate::RequestReads",
+      "scope": "reachable_declaration"
+    },
+    "reachable::crate::RequestReads|trait_impl|impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >::read_with_timeout|method": {
+      "attributes": [],
+      "bindings": {
+        "BufferedHttpTransport": "crate::BufferedHttpTransport",
+        "Duration": "std::time::Duration",
+        "RequestReads": "crate::RequestReads",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T > ; fn read_with_timeout ( & mut self , data : & mut [ u8 ] , timeout : Duration ) -> io :: Result < usize >",
+      "details": {
+        "impl_header": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::RequestReads",
+      "path": "reachable::crate::RequestReads::read_with_timeout",
+      "scope": "reachable_declaration"
+    },
+    "reachable::crate::RequestReads|trait_impl|impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >::write_with_timeout|method": {
+      "attributes": [],
+      "bindings": {
+        "BufferedHttpTransport": "crate::BufferedHttpTransport",
+        "Duration": "std::time::Duration",
+        "RequestReads": "crate::RequestReads",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T > ; fn write_with_timeout ( & mut self , data : & [ u8 ] , timeout : Duration ) -> io :: Result < usize >",
+      "details": {
+        "impl_header": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::RequestReads",
+      "path": "reachable::crate::RequestReads::write_with_timeout",
+      "scope": "reachable_declaration"
+    },
+    "trait_impl::fang::BufferedHttpTransport for RequestReads|trait_impl|impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >": {
+      "attributes": [],
+      "bindings": {
+        "BufferedHttpTransport": "crate::BufferedHttpTransport",
+        "RequestReads": "crate::RequestReads"
+      },
+      "declaration": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::BufferedHttpTransport",
+      "path": "trait_impl::fang::BufferedHttpTransport for RequestReads",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BufferedHttpTransport for RequestReads|trait_impl|impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >::read_with_timeout|method": {
+      "attributes": [],
+      "bindings": {
+        "BufferedHttpTransport": "crate::BufferedHttpTransport",
+        "Duration": "std::time::Duration",
+        "RequestReads": "crate::RequestReads",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T > ; fn read_with_timeout ( & mut self , data : & mut [ u8 ] , timeout : Duration ) -> io :: Result < usize >",
+      "details": {
+        "impl_header": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::BufferedHttpTransport",
+      "path": "trait_impl::fang::BufferedHttpTransport for RequestReads::read_with_timeout",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BufferedHttpTransport for RequestReads|trait_impl|impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >::write_with_timeout|method": {
+      "attributes": [],
+      "bindings": {
+        "BufferedHttpTransport": "crate::BufferedHttpTransport",
+        "Duration": "std::time::Duration",
+        "RequestReads": "crate::RequestReads",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T > ; fn write_with_timeout ( & mut self , data : & [ u8 ] , timeout : Duration ) -> io :: Result < usize >",
+      "details": {
+        "impl_header": "impl < T : BufferedHttpTransport > BufferedHttpTransport for RequestReads < '_ , T >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::BufferedHttpTransport",
+      "path": "trait_impl::fang::BufferedHttpTransport for RequestReads::write_with_timeout",
+      "scope": "reachable_trait_implementation"
+    },
     "trait_impl::fang::BufferedHttpTransport for std::net::TcpStream|trait_impl|impl BufferedHttpTransport for TcpStream": {
       "attributes": [],
       "bindings": {
