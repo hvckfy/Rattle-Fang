@@ -1,7 +1,7 @@
 # JSON page measurements
 
 [Timing run 52787448966, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52787448966)
-at [c9e20a2](https://github.com/hvckfy/Rattle-Fang/commit/c9e20a2c6ed7a50b2e2e138590abf296cc0a2357)
+using the [recorded checkout](runs.csv)
 on Ubuntu 24.04 x86-64, AMD EPYC 9V74. The JSON profile completed.
 Other profiles in the same workflow are independent.
 A [separate Linux job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52795147349)

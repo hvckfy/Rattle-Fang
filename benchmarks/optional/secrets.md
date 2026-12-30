@@ -1,7 +1,7 @@
 # Cost of owning a 96-byte secret
 
 [Run 52794561580, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52794561580)
-at [5400bee](https://github.com/hvckfy/Rattle-Fang/commit/5400bee48a895e37a5a406030daa0b50b5be7713)
+using the [recorded checkout](runs.csv)
 on Ubuntu 24.04 x86-64, AMD EPYC 7763.
 
 [Both paths](../../packages/fang-secrets/bench/storage.rt) copy synthetic input,

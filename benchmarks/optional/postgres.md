@@ -1,6 +1,6 @@
 # PostgreSQL transaction cost
 
-[Hosted run 52787448966, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52787448966) on [c9e20a2](https://github.com/hvckfy/Rattle-Fang/commit/c9e20a2c6ed7a50b2e2e138590abf296cc0a2357).
+[Hosted run 52787448966, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52787448966) on the [recorded checkout](runs.csv).
 Only the successful PostgreSQL job supplies these results. The [fixture](../../packages/fang-postgres/tests/transaction_bench.rt)
 ran on one Ubuntu 24.04 x86-64 VM with an AMD EPYC 7763 and a disposable
 PostgreSQL 17.6 container. [Runner and database configuration](run.sh).

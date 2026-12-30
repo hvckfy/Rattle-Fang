@@ -1,7 +1,7 @@
 # Cold Git adapters
 
 [Hosted observations](https://github.com/hvckfy/Rattle-Fang/actions/runs/52791191127/job/163404586231)
-on Fang `b6f5a3266b2c4987f995f5ea6fb2111de7e93914`,
+on the [recorded Fang checkout](runs.csv),
 RattleForge `4619a1422b8c93291a7da035fead59bb277fcddf`,
 rattle-process `84a64e1be1fd0897bc4f53e2bfee215a895a7823`,
 Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Git 2.56.1.

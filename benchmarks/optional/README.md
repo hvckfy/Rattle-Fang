@@ -8,6 +8,8 @@ a two-hour deadline. It records the checkout, compiler and VM in
 `measurements-<profile>-<run>-<attempt>` with a 30-day lifetime.
 Check the job result and completion record before using any samples.
 Failed and interrupted runs can contain partial observations.
+[Run identities](runs.csv) preserve the revision, Git tree and Rattle pin
+from the first two lines of each reported job’s inputs.txt.
 
 | Profile | Workload | Scope |
 | --- | --- | --- |

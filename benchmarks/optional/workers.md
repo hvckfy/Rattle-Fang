@@ -1,7 +1,7 @@
 # Worker admission and queue wait
 
 [Hosted run 52791191127, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52791191127)
-at [b6f5a32](https://github.com/hvckfy/Rattle-Fang/commit/b6f5a3266b2c4987f995f5ea6fb2111de7e93914)
+using the [recorded checkout](runs.csv)
 on Ubuntu 24.04 x86-64, AMD EPYC 9V45.
 
 The [fixture](../../packages/fang-workers/bench/main.rt) uses eight workers

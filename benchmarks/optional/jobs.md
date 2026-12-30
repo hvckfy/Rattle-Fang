@@ -1,7 +1,7 @@
 # SQLite job coordination
 
 [Hosted run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52794907345/job/163417410078)
-at `78f37a203401754750e80117aced869273323402`, Ubuntu 24.04 image
+on the [recorded checkout](runs.csv), Ubuntu 24.04 image
 20261129.29.1, Linux 7.0.0-1020-azure x86-64, four logical CPUs,
 Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`.
 The [raw observations](jobs.jsonl) cover 36 successful timed runs,
