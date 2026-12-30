@@ -50,3 +50,5 @@ cannot detect every concurrent mutation or guarantee a deadline on storage.
 Run during startup, outside request workers. Synthetic Rattle and native
 fixture targets are provided. Hosted verification and deployment tests remain
 pending. No existing application is switched to this policy.
+
+See the [calibrated heap requests and copy timings](../../benchmarks/optional/secrets.md) for a synthetic 96-byte input.

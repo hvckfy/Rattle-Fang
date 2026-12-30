@@ -14,7 +14,7 @@ Failed and interrupted runs can contain partial observations.
 | [postgres](postgres.md) | Explicit transaction commands and managed transactions | Single active client, identical SQL, 1 or 100 connection leases |
 | [workers](workers.md) | Local FIFO and executor | Equivalent synthetic offers with one millisecond of work, fixed 8 workers and 32 queue slots |
 | [jobs](../../packages/fang-jobs/README.md) | SQLite leases on fresh databases | Homogeneous and mixed queues with 1, 4 and 16 workers |
-| [secrets](../../packages/fang-secrets/bench/main.rt) | Local array and owned storage | Synthetic 96-byte buffers, a separate calibrated Rattle allocation observation |
+| [secrets](secrets.md) | Local array and owned storage | Synthetic 96-byte buffers, a separate calibrated Rattle allocation observation |
 | [allocations](../json-page/ALLOCATIONS.md) | Calibrated Rattle heap observations | Five JSON page modes with borrowed and copied controls |
 | [quoted](../json-page/QUOTED.md) | Repeated and one-off canonical strings | Separate initial preparation from reuse |
 | [json](json.md) | Nested writer, bounded buffer and fixed-layout writer | Output-only, independent canonical byte oracle |
