@@ -400,6 +400,8 @@ def scheduled_rows():
                          raw_evidence=dict(readiness={}, measurement=dict(latency_sha256=f"{index:064x}"),
                                            warmup=dict(latency_sha256=f"{1000 + index:064x}")),
                          tcp_delta=dict.fromkeys(tcp.TCP_COUNTERS, 2)))
+        if clients == 1024:
+            rows[-1]["descriptor_budget"] = dict(minimum=8192, driver_soft=10240, server_soft=8192)
         for phase in tcp.phases(clients):
             rows[-1]["raw_evidence"][phase]["sha256"] = hashlib.sha256(synthetic_phase_bytes(rows[-1], phase)).hexdigest()
     return rows
@@ -475,6 +477,23 @@ class ReplayTests(unittest.TestCase):
                                    ("cgroup:[1]", "cgroup:[2]")):
             with self.subTest(expected=expected, observed=observed), self.assertRaises(ValueError):
                 tcp.check_cgroup_namespace(expected, observed)
+
+    def test_descriptor_limits_match_the_driver_and_allow_unlimited(self):
+        meta = metadata()
+        tcp.check_descriptor_budget(dict(clients=256), meta)
+        budget = dict(minimum=8192, driver_soft=10240, server_soft=8192)
+        for limit in (8192, run.resource.RLIM_INFINITY, -1):
+            host = dict(meta, open_file_limit=limit)
+            tcp.check_metadata(host)
+            tcp.check_descriptor_budget(dict(clients=1024, descriptor_budget=dict(
+                budget, driver_soft=limit, server_soft=limit)), host)
+        for value in (None, True, 8192.0, -2, 0, 8191):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "open file limit"):
+                tcp.check_metadata(dict(meta, open_file_limit=value))
+        for bad in (None, {}, dict(budget, minimum=4096), dict(budget, driver_soft=8192),
+                    dict(budget, driver_soft=10240.0), dict(budget, server_soft=8191), dict(budget, server_soft=None)):
+            with self.subTest(budget=bad), self.assertRaisesRegex(ValueError, "descriptor budget"):
+                tcp.check_descriptor_budget(dict(clients=1024, descriptor_budget=bad), meta)
 
     def test_metadata_and_host_configuration_do_not_mix(self):
         meta = metadata()
@@ -603,6 +622,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(tcp.recompute(report, path.parent), comparison)
             self.assertIn("Controlled new-TCP runs", tcp.combine([path], [expected], [archive]))
             for name, corrupt in (
+                    ("driver limit", lambda r: r["samples"][0]["descriptor_budget"].update(driver_soft=8192)),
                     ("metrics", lambda r: r["samples"][17]["metrics"].update(p99_ms=10)),
                     ("order", lambda r: r["samples"][17]["order"].update(position=99)),
                     ("hash", lambda r: r["samples"][17]["raw_evidence"]["measurement"].update(latency_sha256="wrong")),
