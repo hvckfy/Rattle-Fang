@@ -379,7 +379,8 @@ static void drive(struct loop *loop) {
         if (!loop->pending) break;
         int64_t wake = loop->earliest_timeout;
         if (loop->queued && loop->queue[0]->due < wake) wake = loop->queue[0]->due;
-        int64_t wait = wake > time ? wake - time : 0;
+        // A spinning loop never sleeps. The server does not pay for its wake-up.
+        int64_t wait = !loop->run->cfg->spin && wake > time ? wake - time : 0;
         struct timespec delay = {wait / SECOND, wait % SECOND};
         int n = epoll_pwait2(loop->poll, events, EVENTS, &delay, NULL);
         if (n < 0 && errno != EINTR) fatal("epoll_pwait2");
