@@ -55,6 +55,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- `fang_protoc` 0.1.0 counts the dot between a scope and a name in the bound of fewer than 512 bytes on full names. It now rejects a message, enum or service whose full name has exactly 512 bytes, which it accepted before. See [its README](tools/fang-protoc/README.md#scope-and-limits) and [#587](https://github.com/hvckfy/Rattle-Fang/issues/587).
+
 - The optional `fang_http_client` 0.1.0 [query-pair encoder](packages/fang-http-client/README.md#encode-decoded-query-pairs) adds pure canonical encoding of up to 32 decoded UTF-8 name/value pairs with a caller-selected encoded limit at most 2,048 bytes. It preserves pair order and duplicates, refuses invalid or oversized input, and leaves complete-target composition and transport to the caller. See [#710](https://github.com/hvckfy/Rattle-Fang/issues/710).
 
 - The optional [SQLite row decoder](packages/fang-sqlite/README.md#decode-a-typed-result-row) checks exact width, storage class and NULL when mapping materialized result rows. Text and blobs borrow from the row. See [#389](https://github.com/hvckfy/Rattle-Fang/issues/389).
