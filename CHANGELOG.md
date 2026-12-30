@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- The experimental [file adapter](packages/fang-files/README.md) provides bounded staging, explicit publication and snapshot downloads. See [#733](https://github.com/hvckfy/Rattle-Fang/issues/733).
+
 - The optional [incremental SHA-256 target](packages/fang-crypto/sha256/README.md) accepts bounded chunks and an explicit total byte budget. See [#692](https://github.com/hvckfy/Rattle-Fang/issues/692).
 
 - [fang-secrets](packages/fang-secrets/README.md) adds an experimental owned buffer and explicit Linux startup file policy. See [#670](https://github.com/hvckfy/Rattle-Fang/issues/670).
