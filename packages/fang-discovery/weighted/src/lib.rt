@@ -78,7 +78,8 @@ impl WeightedEndpoints {
         let mut total = 0i64;
         let mut best = 0i64;
         let mut winner = None;
-        for (index, slot) in self.slots.iter_mut().enumerate() {
+        for index in 0..self.slots.len() {
+            let slot = &mut self.slots[index];
             if slot.health != Health::Ready { continue; }
             total += slot.weight;
             slot.score += slot.weight;
@@ -87,7 +88,7 @@ impl WeightedEndpoints {
                 best = slot.score;
             }
         }
-        let selected = self.slots.get_mut(winner?)?;
+        let selected = &mut self.slots[winner?];
         selected.score -= total;
         Some(selected.endpoint)
     }
