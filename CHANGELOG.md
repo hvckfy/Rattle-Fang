@@ -6,6 +6,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- Request headers support borrowed first, unique and presence queries. [Incremental multipart](docs/DESIGN.md#multipart-form-data) emits bounded part events. [Single ranges](docs/DESIGN.md#select-a-single-byte-range) work with an application-supplied size and validator. See [#774](https://github.com/hvckfy/Rattle-Fang/issues/774), [#775](https://github.com/hvckfy/Rattle-Fang/issues/775) and [#776](https://github.com/hvckfy/Rattle-Fang/issues/776).
+- [Readiness routes](docs/DESIGN.md#nonblocking-binary-streams) support pending admission, separate work deadlines, validated representation headers and HTTP/1.1 upload preflight. [Owned completions](docs/ASYNC_HANDLERS.md#route-owned-application-fields) support protected fields, 401 profiles, local redirects and cookies. See [#765](https://github.com/hvckfy/Rattle-Fang/issues/765), [#140](https://github.com/hvckfy/Rattle-Fang/issues/140) and [#508](https://github.com/hvckfy/Rattle-Fang/issues/508).
+- Optional packages expose [bounded Basic extraction](packages/fang-auth/README.md) and [owned concurrency permits](packages/fang-resilience/ADMISSION.md). See [#763](https://github.com/hvckfy/Rattle-Fang/issues/763) and [#764](https://github.com/hvckfy/Rattle-Fang/issues/764).
+
 - [HTTP authentication and roles](packages/fang-auth/README.md) accept application verifiers for Basic and Bearer credentials. [Resilience policies](packages/fang-resilience/README.md) support explicit circuit breaking, retry admission and concurrency limits. See [#215](https://github.com/hvckfy/Rattle-Fang/issues/215) and [#384](https://github.com/hvckfy/Rattle-Fang/issues/384).
 
 - The optional [MCP package](packages/fang-mcp/README.md) serves a bounded stateless HTTP catalog. The [developer example](tools/fang-dev-mcp/README.md) exposes read-only metadata on loopback. See [#472](https://github.com/hvckfy/Rattle-Fang/issues/472).
@@ -66,6 +70,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - This changelog is new. [Versions and compatibility](docs/VERSIONING.md#changelog) defines which changes need an entry and what each group contains, the contribution workflow asks each pull request for the entry or for the reason that none is needed, and the documentation workflow checks the structure of this file against the version that `MODULE.bazel` declares. See [#222](https://github.com/hvckfy/Rattle-Fang/issues/222).
 
 ### Changed
+
+- [Stream and SSE producers](docs/DESIGN.md#streaming-and-server-sent-events) accept move-only `FnOnce` closures. Existing `Fn` producers still work. The file and process adapters move their resources into the producer directly. See [#773](https://github.com/hvckfy/Rattle-Fang/issues/773).
 
 - The [HTTP/1 benchmarks](docs/benchmarks.md#fixed-rate-matrix) use one Linux C generator with epoll and built-in JSON POST support. Fixed-rate results separate kernel arrival from client processing and avoid forced closes on partial final connections. Compare measurements only within the same generator and schedule.
 

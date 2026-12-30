@@ -65,6 +65,9 @@ The hosted Linux build checks Rattle contracts and proofs. The [evidence matrix]
 
 ### Requests and responses
 
+- Use `Request::unique_header` for singleton fields, `header` for the first value and `has_header` for presence. These queries borrow request data. The [event parser](docs/DESIGN.md#multipart-form-data) delivers file parts incrementally. [Byte ranges](docs/DESIGN.md#select-a-single-byte-range) operate on a supplied representation length and strong validator.
+- [Binary routes](docs/DESIGN.md#nonblocking-binary-streams) can decide admission before accepting payload, answer `100-continue` and attach validated stream metadata. [Completion routes](docs/ASYNC_HANDLERS.md#route-owned-application-fields) can choose a local 303 and set cookies after background work.
+
 - HTTP/1.0 and HTTP/1.1 bounded framing; fixed-length and bounded chunked requests, configurable body limits and shared allocation budget, opt-in persistence and in-order pipelining.
 - Owned `App`, exact and compiled method/path routing, raw path captures, nested groups, route modules (`Routes`) mounted below a prefix with `App::mount` or nested with `Routes::mount`, synchronous scoped middleware, request-local typed values, configurable application errors and response policies.
 - [`JsonBuffer`](docs/DESIGN.md#write-nested-json-in-one-buffer) writes nested objects and arrays directly into one vector. Use `JsonStringRef` to borrow checked UTF-8 or `JsonQuoted` to reuse an owned encoding. [`CompletionSender::set_body_owned`](docs/ASYNC_HANDLERS.md#owned-result-completion) accepts a finished vector within the route cap.
@@ -116,7 +119,7 @@ The independent experimental modules below are available from the default-branch
 | [Linux storage](packages/fang-files/linux/README.md) and [HTTP file routes](packages/fang-files/http/README.md) | Optional native adapter with strict directory ownership, numerical IDs, explicit publication, GET, HEAD and single byte ranges. |
 | [Repository operations](packages/rattle-git/README.md) | Bounded Git CLI pagination, diffs, conditional writes and merges. Applications own authorization and branch policy. |
 | [SQLite job leases](packages/fang-jobs/README.md) | Conditional claim by ID and expected attempt in the caller's transaction. |
-| [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, bounded concurrency and idempotent retry admission. The application owns the transport, cancellation and backoff. |
+| [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, [owned count permits](packages/fang-resilience/ADMISSION.md) and idempotent retry admission. The application owns the transport, cancellation and backoff. |
 | [Bounded configuration](packages/fang-config/README.md) | Flat and [structured TOML](packages/fang-config/STRUCTURED.md) parsing, typed defaults, file, environment and explicit overrides with an opt-in caller-supplied secret reader. |
 | [Git Smart HTTP](packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. [HTTP and HTTPS checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934802). |
 | [Process response streams](packages/fang-process-stream/README.md) | Optional synchronous adapter for prepared child stdout with admission ownership, a deadline and total byte limits. [HTTP and HTTPS checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934639). |
