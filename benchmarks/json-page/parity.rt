@@ -114,36 +114,59 @@ impl FixedPage {
     }
 }
 
+type PageEncoder = fn(&PageInput, JsonLimits) -> Result<Vec<u8>, JsonError>;
+
+fn encoder(arm: &[u8]) -> Result<PageEncoder, JsonError> {
+    match arm {
+        b"fixed" => Ok(fixed_page),
+        b"nested" => Ok(nested_page),
+        b"buffer" => Ok(buffer_page),
+        _ => Err(JsonError::Invalid),
+    }
+}
+
 fn fresh_page(input: &PageInput, limits: JsonLimits, arm: &[u8]) -> Result<Vec<u8>, JsonError> {
+    let encode = encoder(arm)?;
+    encode(input, limits)
+}
+
+fn page_hint(input: &PageInput, limits: JsonLimits) -> Result<usize, JsonError> {
     let count = input.rows.len();
     if count > MAX_PAGE_ROWS || limits.max_bytes() > MAX_DOCUMENT_BYTES { return Err(JsonError::TooLarge); }
-    let hint = reserve(count, false).min(limits.max_bytes());
-    if arm == b"fixed" {
-        let mut page = FixedPage { out: Vec::with_capacity(hint), limits };
-        page.put(b"[")?;
-        for (i, row) in input.rows.iter().enumerate() {
-            page.push_row(row, &input.fixture.fields(i))?;
-        }
-        page.put(b"]")?;
-        return Ok(page.out);
+    Ok(reserve(count, false).min(limits.max_bytes()))
+}
+
+fn fixed_page(input: &PageInput, limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
+    let hint = page_hint(input, limits)?;
+    let mut page = FixedPage { out: Vec::with_capacity(hint), limits };
+    page.put(b"[")?;
+    for (i, row) in input.rows.iter().enumerate() {
+        page.push_row(row, &input.fixture.fields(i))?;
     }
-    if arm == b"nested" {
-        let mut page = JsonArray::with_limits(limits);
-        for (i, row) in input.rows.iter().enumerate() {
-            let fields = input.fixture.fields(i);
-            check_limits(row, &fields)?;
-            for field in &fields[3..] { checked_plain(field)?; }
-            let host = JsonWriter::with_limits(limits).string("id", &row.host)?.string("name", b"")?;
-            let data = JsonWriter::with_limits(limits).string("data", fields[5])?
-                .string("content_encryption_key", fields[6])?;
-            let record = JsonWriter::with_limits(limits).string("id", &row.id)?
-                .integer("idx", row.idx)?.object("host", host)?.integer("timestamp", row.timestamp)?
-                .string("version", fields[3])?.string("tag", fields[4])?.object("data", data)?;
-            page = page.object(record)?;
-        }
-        return Ok(page.finish());
+    page.put(b"]")?;
+    Ok(page.out)
+}
+
+fn nested_page(input: &PageInput, limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
+    page_hint(input, limits)?;
+    let mut page = JsonArray::with_limits(limits);
+    for (i, row) in input.rows.iter().enumerate() {
+        let fields = input.fixture.fields(i);
+        check_limits(row, &fields)?;
+        for field in &fields[3..] { checked_plain(field)?; }
+        let host = JsonWriter::with_limits(limits).string("id", &row.host)?.string("name", b"")?;
+        let data = JsonWriter::with_limits(limits).string("data", fields[5])?
+            .string("content_encryption_key", fields[6])?;
+        let record = JsonWriter::with_limits(limits).string("id", &row.id)?
+            .integer("idx", row.idx)?.object("host", host)?.integer("timestamp", row.timestamp)?
+            .string("version", fields[3])?.string("tag", fields[4])?.object("data", data)?;
+        page = page.object(record)?;
     }
-    if arm != b"buffer" { return Err(JsonError::Invalid); }
+    Ok(page.finish())
+}
+
+fn buffer_page(input: &PageInput, limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
+    let hint = page_hint(input, limits)?;
     JsonBuffer::write_array(limits, hint, input.rows.len(), |page, i| {
         let row = &input.rows[i];
         let fields = input.fixture.fields(i);
@@ -220,8 +243,10 @@ fn main() -> io::Result<()> {
     let input = PageInput::new(profile == b"page-escaped", rows);
     let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
     let expected = fresh_page(&input, limits, b"nested").unwrap();
+    // Dispatch by CLI name once, outside both timing loops.
+    let encode = encoder(&arm).unwrap();
     if emit {
-        let bytes = fresh_page(&input, limits, &arm).unwrap();
+        let bytes = encode(&input, limits).unwrap();
         assert_eq!(bytes, expected);
         println!("{}", std::str::from_utf8(&bytes).unwrap());
         println!("{} {}", bytes.len(), bytes.capacity());
@@ -232,7 +257,7 @@ fn main() -> io::Result<()> {
     if rows == 0 {
         measure(512, || {
             for _ in 0..EMPTY_BATCH {
-                let bytes = fresh_page(&input, limits, &arm).unwrap();
+                let bytes = encode(&input, limits).unwrap();
                 assert_eq!(bytes, expected);
             }
             EMPTY_BATCH * expected.len()
@@ -240,7 +265,7 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     measure(512, || {
-        let bytes = fresh_page(&input, limits, &arm).unwrap();
+        let bytes = encode(&input, limits).unwrap();
         assert_eq!(bytes, expected);
         bytes.len()
     });
