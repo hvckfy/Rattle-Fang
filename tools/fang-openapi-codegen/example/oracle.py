@@ -1226,6 +1226,77 @@ for old, new in (
         raise AssertionError("malformed combined fixture replacement did not apply")
     reject_combined(invalid)
 
+# Buffered adapters are explicit and use the exact combined profile.
+# Both reference-array and scalar-only model decoder branches produce
+# independently fixed expected source and are compiled by the consumer.
+BUFFERED_MODE = "--literal-buffered-adapters"
+buffered_expected = (HERE / "literal-buffered-adapters.expected.rt.txt").read_bytes()
+buffered_scalar_expected = (HERE / "literal-buffered-scalar.expected.rt.txt").read_bytes()
+
+
+def accept_buffered(data):
+    return accept(data, BUFFERED_MODE)
+
+
+def reject_buffered(data):
+    reject(data, BUFFERED_MODE)
+
+
+for fixture, expected in (
+    (combined_fixture, buffered_expected),
+    (mixed_fixture, buffered_scalar_expected),
+):
+    if accept_buffered(fixture) != expected or accept_buffered(fixture) != expected:
+        raise AssertionError("fixed buffered adapter source mismatch")
+    if accept_buffered(encode(reverse_members(json.loads(fixture)))) != expected:
+        raise AssertionError("buffered adapter source changed under member reordering")
+
+for standalone in (FIXTURE, codec_fixture, array_fixture, reference_fixture, reference_array_fixture):
+    reject_buffered(standalone)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE):
+    reject(combined_fixture, old_mode, BUFFERED_MODE)
+    reject(combined_fixture, BUFFERED_MODE, old_mode)
+reject(combined_fixture, BUFFERED_MODE, BUFFERED_MODE)
+if b"pub fn from_request(" in accept_combined(combined_fixture):
+    raise AssertionError("prior combined profile emitted implicit adapters")
+if b"pub fn to_response(" in accept_combined(combined_fixture):
+    raise AssertionError("prior combined profile emitted implicit responses")
+if b"fn decode_value(root: &JsonValue<'_>)" not in buffered_scalar_expected:
+    raise AssertionError("scalar-only adapter source lacks shared nested decoder")
+
+padded_buffered = combined_fixture + b" " * (65536 - len(combined_fixture))
+if accept_buffered(padded_buffered) != buffered_expected:
+    raise AssertionError("exact adapter input cap did not retain the same source")
+reject_buffered(padded_buffered + b" ")
+eight_adapters = accept_buffered(counted_combined(4, False))
+if eight_adapters.count(b"pub fn from_request(") != 8 or eight_adapters.count(b"pub fn to_response(") != 8:
+    raise AssertionError("adapter operation limit lost or duplicated declarations")
+reject_buffered(counted_combined(4, True))
+reject_buffered(encode(wide_combined))
+accept_buffered(encode(bounded_combined))
+
+# Unsupported constraints or an invalid later operation/unused schema
+# remain whole-document failures; adapters cannot silently omit them.
+for change in (
+    lambda doc: doc["paths"].clear(),
+    lambda doc: doc["paths"]["/batch/history"]["get"].__setitem__("operationId", "writeBatch"),
+    lambda doc: doc["paths"]["/batch/history"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/batch"]["get"].update({"requestBody": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"]).__setitem__("required", False),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"])["content"].update({"text/plain": {}}),
+    lambda doc: post_response_media(doc["paths"]["/batch/history"]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"]["/batch/history"]["get"]["responses"].update({"204": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].update({"security": []}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["components"]["schemas"]["Batch"]["properties"]["rows"].pop("maxItems"),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"missing": ref("Missing")})}),
+    lambda doc: doc["components"]["schemas"].update(reference_array_bound(127)),
+):
+    invalid = copy.deepcopy(combined_document)
+    change(invalid)
+    reject_buffered(encode(invalid))
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -1272,4 +1343,12 @@ actual = accept_combined(combined_fixture)
 if actual != combined_expected:
     raise AssertionError("combined literal codec source changed after qualification")
 (generated / "literal_json_codecs.rt").write_bytes(actual)
+actual = accept_buffered(combined_fixture)
+if actual != buffered_expected:
+    raise AssertionError("buffered source changed after qualification")
+(generated / "literal_buffered_adapters.rt").write_bytes(actual)
+actual = accept_buffered(mixed_fixture)
+if actual != buffered_scalar_expected:
+    raise AssertionError("buffered scalar source changed after qualification")
+(generated / "literal_buffered_scalar.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
