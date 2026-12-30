@@ -277,11 +277,8 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
             let available = (input.end - input.next).min(held.room(request.body.len()));
             let count = chunks.take_payload(available);
             if count != 0 {
-                // Keep a short first fill from setting an odd capacity that doubles past the reservation.
-                let used = request.body.len();
-                if count > request.body.capacity() - used {
-                    let target = (used + count).next_power_of_two();
-                    request.body.reserve_exact((target - used).min(held.room(used)));
+                if count > request.body.capacity() - request.body.len() {
+                    reserve_chunk_capacity(&mut request.body, held, count);
                 }
                 request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);
                 input.next += count;
@@ -296,6 +293,14 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
             }
         }
     }
+}
+
+// Keep a short first fill from setting an odd capacity that doubles past the reservation.
+#[inline(never)]
+fn reserve_chunk_capacity(body: &mut Vec<u8>, held: &Reservation, count: usize) {
+    let used = body.len();
+    let target = (used + count).next_power_of_two();
+    body.reserve_exact((target - used).min(held.room(used)));
 }
 
 fn chunk_rejection(error: protocol::ChunkError, request: &Request) -> Progress {
