@@ -80,9 +80,10 @@ static bool flags(struct config *cfg, int argc, char **argv, struct inputs *in) 
         if (!size || size >= sizeof(name)) return false;
         memcpy(name, arg, size);
         name[size] = '\0';
-        if (!strcmp(name, "trace")) {
-            if (!equal || !strcmp(equal + 1, "true") || !strcmp(equal + 1, "1")) cfg->trace = true;
-            else if (!strcmp(equal + 1, "false") || !strcmp(equal + 1, "0")) cfg->trace = false;
+        bool *flag = !strcmp(name, "trace") ? &cfg->trace : !strcmp(name, "spin") ? &cfg->spin : NULL;
+        if (flag) {
+            if (!equal || !strcmp(equal + 1, "true") || !strcmp(equal + 1, "1")) *flag = true;
+            else if (!strcmp(equal + 1, "false") || !strcmp(equal + 1, "0")) *flag = false;
             else return false;
             continue;
         }

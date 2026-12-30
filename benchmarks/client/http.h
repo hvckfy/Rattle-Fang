@@ -18,7 +18,7 @@ struct request {
 struct config {
     int port, clients, requests, batch, rate;
     int64_t stagger_ns;
-    bool trace, mixed, profile;
+    bool trace, spin, mixed, profile;
     struct request variants[2][2];  // workload, close_after
     char *profile_response;
 };

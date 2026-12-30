@@ -701,6 +701,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         command.extend(["-stagger", f"{diagnostic['stagger_ms']}ms"])
         if "rate" in diagnostic:
             command.extend(["-rate", str(diagnostic["rate"])])
+        if diagnostic.get("spin"):
+            command.append("-spin")
         if diagnostic.get("open_phase"):
             options = diagnostic["open_phase"]
             command.extend(["-open", options["open"], "-reconnect", options["reconnect"]])
@@ -833,6 +835,7 @@ def server_command(binary, diagnostic):
             command.append(f"--wait-ms={diagnostic['wait_ms']}")
         if diagnostic.get("mixed"):
             command.append("--mixed")
+        command.extend(diagnostic.get("server_options", ()))
     return command
 
 

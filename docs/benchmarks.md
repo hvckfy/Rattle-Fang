@@ -91,7 +91,7 @@ A second run repeats three `2+2` keep-alive cells and adds a second copy of each
 - **Requests per second:** Fang serves 5% to 12% fewer, although its server CPU per request is 17% to 20% lower. Three of the six intervals include zero. The first run, in the table above, shows a clear difference only with 16 clients and none with 1,024.
 - **The server is not the limit:** Fang uses 49% to 58% of its two CPUs and Axum 65% to 79%.
 - **The load generator is the probable limit:** a request to Fang costs the client process 7% to 16% more CPU time. The client load is nearly the same for both servers, so fewer requests fit into it. With 64 clients it is above 90%, which marks a [client-limited sample](#fixed-rate-matrix) in the fixed-rate matrix. With 16 and 256 clients it is 75% to 89%.
-- **Probable reason:** the workers of Fang sleep and wake more often, with 0.62 to 0.83 context switches per request against 0.22 to 0.31. Replies then reach the client one at a time, and each one can wake it. The run measures the switches and the client CPU, but does not prove that one causes the other.
+- **Reason:** not proven. The workers of Fang sleep more often, with 0.62 to 0.83 context switches per request against 0.22 to 0.31, so a send of the client has to wake a worker more often. [Hosted traces](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174283089) with 16 clients at a fixed rate of 65% show 0.69 such wakes per request with Fang and 0.19 with Axum, and 6.1 against 5.2 µs for the send. The client itself does not wake more often there: it sleeps 28% less often with Fang.
 - **P99:** no clear difference. Every interval of Fang includes zero, and the second copy of Axum is 33% above the first with 64 clients. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) tracks P99 with two CPUs each. Hosted runs at a fixed rate show a higher P99 of Fang [in the tested 65% and 80% cells](#16-clients-with-two-cpus-each).
 
 ### Handlers that wait 1 ms
@@ -970,6 +970,54 @@ The tables above use the historical Go generator. Two questions remain open.
 - **Latency at low load:** offer a low rate, and leave out samples that the client limits.
 
 **Limits:** no request failed. In the 80% cell, 3 of 160 Axum samples and no sample of this Fang revision miss the offered rate. A second method, the mean over the runners with Student's t, gives +23% (+6 to +43) for P99 at 65% and +7% (-9 to +27) at 80%, which is not clear. For reused connections at 80%, both methods give +11%. The [report](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174283089) has more cells and a second copy of Fang that shows the noise. The [retained data](https://github.com/yusuff84/Rattle-Fang/actions/runs/52447491822/artifacts/18114626691) of run [52447491822](https://github.com/yusuff84/Rattle-Fang/actions/runs/52447491822) has every sample and the script that makes the tables, until 2027-03-29.
+
+### Server and client on different cores
+
+Select `matrix=apart` to compare Fang with Axum while the request generator cannot take CPU time from the server:
+
+```sh
+gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matrix=apart
+```
+
+**CPUs.** The server and the client get different physical cores. The hosted runners have two cores of two threads:
+
+| Server CPUs | Server | Client | Load |
+| ---: | --- | --- | --- |
+| 1 | One thread of a core; the other thread stays idle | Both threads of the other core | 50%, 65% and 80% |
+| 2 | Both threads of a core | Both threads of the other core | 50% and 65% |
+
+The `single` placement of the [fixed-rate matrix](#fixed-rate-matrix) also has one server CPU, but there the client uses the other thread of the server's core. The harness keeps itself, the server and the client off the idle thread. Other processes of the runner can still use it, so each sample records how long it was busy.
+
+**Load.** 16, 64, 256 and 1,024 clients send `GET /plaintext` at a share of the unpaced throughput of the slower server. The schedule is that of the fixed-rate matrix. Twelve repetitions run Fang, a second copy of the same Fang binary and Axum in each of the six orders twice. A pause of the virtual machine can multiply P99 of a single sample, so each runner counts with the median of its paired changes. The summary then gives the mean over the runners with a 95% interval.
+
+**The client.** This comparison runs the common [Linux client](../benchmarks/client/main.c) with `-spin`. Its loops then poll their sockets without sleeping, so the server does not pay for waking them, as with a client on another machine. The client always uses all CPU time of its core. Its schedule, reconnects and checks are those of the fixed-rate matrix.
+
+**What it measures.** Over loopback, the kernel takes the [receive time](#fixed-rate-matrix) of a response when the send of the server reaches the device, just before it puts the response into the socket of the client. Each sample has three latencies:
+
+- **Server time:** `wire_ns`, from the send of a request until this receive time. It leaves out late sends and the wait until the client reads the response.
+- **Scheduled:** from the due time, for a client without any delay of its own. A slow response also delays the next request of its client here, which the server time alone would hide. The connect counts too.
+- **Whole:** from the due time until the client has read the response, like the latency of the fixed-rate matrix.
+
+**When to trust it.** One run is one runner. Download `fang-apart-results-<attempt>` of 8 to 16 runs of the same commit and pool them:
+
+```sh
+python3 -I benchmarks/apart.py pool --output summary.md run-*/apart-results.json
+```
+
+The summary has one table for each number of server CPUs and states whether these checks pass. Do not use a table if one of its checks does not:
+
+| Check | Limit |
+| --- | --- |
+| The client is not the limit | At most 5% of the samples of a cell fail, miss the rate or have the `late-sends` mark of the fixed-rate matrix. P99 of the late sends does not differ between Fang and Axum by more than 10% and half of the time between two requests, with an interval that excludes zero. |
+| Two copies of one binary do not differ | The change of P99 of the server time is at most 5% as the mean over all cells. In each cell, the half-width of its interval is at most 10 percentage points. |
+| The result repeats | 8 to 16 runners with at least two CPU models. Where the interval of Fang against Axum excludes zero, at least three quarters of the runners agree on the direction. |
+| A known loss is visible | The [control server](../benchmarks/slow_server.rt) loses 10 µs on each request, or 200 µs on every 50th. The first must raise P50 by 9 to 13 µs. The second must put P99 195 to 240 µs above the P50 without a loss. |
+
+The last check runs with one server CPU and counts for both tables.
+
+The client always asks for receive times at a fixed rate. In a [trial with an earlier client that never sleeps](https://github.com/hvckfy/Rattle-Fang/actions/runs/52781973708), they changed P50 of the whole latency by -0.2% and P99 by -6.8%.
+
+**Limits.** The order of the servers can differ between one and two server CPUs, and neither shows how they scale over more. The time of a real network is not included.
 
 ### Axum
 
