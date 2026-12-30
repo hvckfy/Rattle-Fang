@@ -5,12 +5,13 @@ for Forge versus the package. For a package change, run the following
 on one approved Linux runner with Python 3.12, Git, strace, Bazel and
 the pinned Rattle setup. Start at the Fang repository root with both
 commits fetched. `FORGE` must point to a local RattleForge checkout
-containing `4619a1422b8c93291a7da035fead59bb277fcddf`.
+containing `4619a1422b8c93291a7da035fead59bb277fcddf`. Set `BASE_REVISION`
+to the pinned value in [compare.py](compare.py).
 
 ```sh
 python3 -IB packages/rattle-git/bench/test_bench_report.py
 python3 -IB packages/rattle-git/bench/compare.py "$FORGE" \
-  --base-revision f16de548f1004beed0155d31c906d2d727037dfe \
+  --base-revision "$BASE_REVISION" \
   --rounds 2 --samples 100 --raw pairs.csv --raw-json pairs.json \
   > summary.csv 2> build-and-metadata.log
 ```

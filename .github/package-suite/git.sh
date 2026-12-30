@@ -26,6 +26,7 @@ show_foreign_verdict() {
 }
 
 run_repository_cases() {
+    suite_test "$@" //:direct_refs_test
     suite_build "$@" @rattle_git//:rattle_git //:fixture //:inventory
     show_foreign_verdict fixture process
     show_foreign_verdict inventory process

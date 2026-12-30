@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 
 # Only the libc bindings in the two pinned process modules are trusted.
 PROCESS_AXIOMS = [
@@ -18,6 +18,15 @@ PROCESS_AXIOMS = [
     "rattle_process::ffi::posix_spawnattr_setsigmask",
     "rattle_process::ffi::waitpid",
 ]
+
+rattle_test(
+    name = "direct_refs_test",
+    crate = "@rattle_git//:rattle_git",
+    cc_deps = [],
+    axioms = PROCESS_AXIOMS,
+    foreign_stack = 524288,
+    fallback = False,
+)
 
 rattle_binary(
     name = "inventory",

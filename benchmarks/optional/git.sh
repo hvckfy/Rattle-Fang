@@ -19,6 +19,19 @@ sudo apt-get -qq update
 sudo apt-get -qq install --no-install-recommends strace
 strace --version >> "$OUT/inputs.txt"
 python3 -IB packages/rattle-git/bench/test_bench_report.py
+if [[ $1 == git-cost ]]; then
+    bash .github/package-suite/git.sh 730
+    before=f16de548f1004beed0155d31c906d2d727037dfe
+    git merge-base --is-ancestor "$before" HEAD
+    timeout 70m python3 -IB packages/rattle-git/bench/compare.py "$ref" \
+        --base-revision "$before" --raw "$OUT/pairs.csv" --raw-json "$OUT/paired.json" --rounds 2 --samples 100 \
+        > "$OUT/summary.csv" 2> >(tee "$OUT/compare.log" >&2)
+    test -s "$OUT/pairs.csv"
+    test -s "$OUT/summary.csv"
+    test -s "$OUT/paired.json"
+    (cd "$OUT" && sha256sum pairs.csv paired.json summary.csv > samples.sha256)
+    exit 0
+fi
 timeout 70m python3 -I -B packages/rattle-git/bench/compare.py "$ref" \
     --raw "$OUT/pairs.csv" --raw-json "$OUT/paired.json" --rounds 2 --samples 100 > "$OUT/summary.csv"
 test -s "$OUT/pairs.csv"
