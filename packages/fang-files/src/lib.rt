@@ -2,6 +2,7 @@
 
 //! Bound the lifetime of an application-owned unpublished object.
 mod download;
+pub mod ranges;
 pub use self::download::{Download, Request, Snapshot, Window};
 #[cfg(test)]
 mod tests;

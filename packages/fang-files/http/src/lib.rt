@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+
+//! Explicit literal routes over a private immutable Linux publication tree.
+mod upload;
+pub use upload::{stage_body, stage_part};
+
+use fang::{ApplicationError, Request, Response, Status, mime_type_for_name};
+use fang_files::{Download, Error, Request as Method, Snapshot};
+use fang_files::ranges::{select, Selection};
+use fang_files_linux::Root;
+
+pub const MAX_RESPONSE_BYTES: usize = 65_536;
+
+/// The application promises never to reuse this object ID for different
+/// bytes at this URL. A replacement must have a new ID and a new Asset.
+pub struct Asset {
+    route: Vec<u8>,
+    id: u64,
+    limit: usize,
+    tag: String,
+}
+
+impl Asset {
+    /// Configure one literal URL. The public path supplies only the MIME hint.
+    pub fn new(path: &[u8], id: u64, limit: usize) -> Result<Self, Error> {
+        if id == 0 || limit > MAX_RESPONSE_BYTES || path.len() < 2 || path.len() > 256 ||
+            path[0] != b'/' { return Err(Error::Invalid); }
+        for piece in path[1..].split(|b| *b == b'/') {
+            if piece.is_empty() || piece == b"." || piece == b".." ||
+                !piece.iter().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b)) {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(Self { route: path.to_vec(), id, limit, tag: format!("\"object-{}\"", id) })
+    }
+
+    pub fn respond(&self, root: &Root, request: &Request) -> Result<Response, ApplicationError> {
+        if request.path() != self.route.as_slice() { return Err(ApplicationError::NotFound); }
+        let method = match request.method() {
+            b"GET" => Method::Get,
+            b"HEAD" => Method::Head,
+            _ => return Err(ApplicationError::NotFound),
+        };
+        let version = root.snapshot(self.id).map_err(|_| ApplicationError::NotFound)?;
+        let total = version.length().ok_or(ApplicationError::Internal)?;
+        let tag = self.tag.as_bytes();
+        if request.matches_if_none_match(tag).map_err(|_| ApplicationError::Internal)? {
+            let response = Response::new(Status::NotModified, Vec::new()).ok_or(ApplicationError::Internal)?;
+            return self.metadata(response, None);
+        }
+        let ranges = request.header_values(b"Range");
+        let conditions = request.header_values(b"If-Range");
+        let selection = select(method, total, &ranges, &conditions, tag);
+        let (status, window, content_range) = match selection {
+            Selection::Unsatisfiable => {
+                let status = Status::from_code(416).ok_or(ApplicationError::Internal)?;
+                let response = Response::new(status, Vec::new()).ok_or(ApplicationError::Internal)?;
+                return self.metadata(response, Some(format!("bytes */{}", total)));
+            }
+            Selection::Partial(window) => {
+                let last = window.start + (window.bytes - 1);
+                (Status::PartialContent, Some(window), Some(format!("bytes {}-{}/{}", window.start, last, total)))
+            }
+            Selection::Full => (Status::Ok, None, None),
+        };
+        let mut reader = Download::new(version, method, window, self.limit as u64)
+            .map_err(|_| ApplicationError::NotFound)?;
+        let length = reader.content_length().ok_or(ApplicationError::Internal)? as usize;
+        let mime = mime_type_for_name(&self.route);
+        if method == Method::Head {
+            let mut response = Response::binary(status, mime, Vec::new())?;
+            response.head_length(length).map_err(|_| ApplicationError::Internal)?;
+            return self.metadata(response, content_range);
+        }
+        let mut body = vec![0u8; length];
+        let mut used = 0;
+        while used < length {
+            if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+            let n = reader.read(&mut body[used..]).map_err(|_| ApplicationError::Internal)?;
+            if n == 0 { return Err(ApplicationError::Internal); }
+            used += n;
+        }
+        let response = Response::binary(status, mime, body)?;
+        self.metadata(response, content_range)
+    }
+
+    fn metadata(&self, mut response: Response, content_range: Option<String>) -> Result<Response, ApplicationError> {
+        response.add_header(b"ETag", self.tag.as_bytes()).map_err(|_| ApplicationError::Internal)?;
+        response.add_header(b"Accept-Ranges", b"bytes").map_err(|_| ApplicationError::Internal)?;
+        response.add_header(b"Cache-Control", b"no-transform").map_err(|_| ApplicationError::Internal)?;
+        response.add_header(b"X-Content-Type-Options", b"nosniff").map_err(|_| ApplicationError::Internal)?;
+        if let Some(value) = content_range {
+            response.add_header(b"Content-Range", value.as_bytes()).map_err(|_| ApplicationError::Internal)?;
+        }
+        Ok(response)
+    }
+}
