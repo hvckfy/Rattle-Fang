@@ -3,7 +3,8 @@ import itertools
 import json
 import math
 import os
-import re
+import importlib.util
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -57,20 +58,30 @@ def secrets(exe, arm, case):
     return sample
 
 
-def allocations(exe, arm):
-    # Subtract process startup with the same argument count and binary.
-    totals = []
-    for count in (11000, 21000):
-        result = subprocess.run(["valgrind", "--tool=memcheck", "--leak-check=no",
-                                 "--error-exitcode=77", exe, arm, str(count)],
-                                text=True, capture_output=True, timeout=100, check=True)
-        m = re.search(r"total heap usage: ([\d,]+) allocs, [\d,]+ frees, ([\d,]+) bytes allocated",
-                      result.stderr)
-        if not m:
-            raise RuntimeError("no allocator observation")
-        totals.append([int(s.replace(",", "")) for s in m.groups()])
-    calls, size = [(y-x)/10000 for x, y in zip(*totals)]
-    return dict(arm=arm, totals=totals, calls_per_op=calls, bytes_per_op=size)
+def allocations(exe):
+    helper = Path(__file__).resolve().parents[1] / "sync/measure.py"
+    spec = importlib.util.spec_from_file_location("sync_measure", helper)
+    meter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(meter)
+    binary = str(Path(exe).with_name("sync_allocations").resolve())
+    meter.calibrate(binary)
+    readings = []
+    for arm in ("local", "owned"):
+        totals = []
+        for count in (8, 16):
+            raw = subprocess.check_output(meter.debugger([binary, arm, str(count)]),
+                                          timeout=90)
+            counters = meter.counts(raw)
+            totals.append(counters)
+            calls = sum(counters[::2])
+            size = sum(counters[1::2])
+            # Owned storage adds a sentinel byte to the 96-byte value.
+            expected = (count, count*97) if arm == "owned" else (0, 0)
+            if (calls, size) != expected:
+                raise RuntimeError(f"unexpected Rattle heap requests: {arm} {count} {counters}")
+        readings.append(dict(arm=arm, requests=totals, counts=[8, 16],
+                             calls_per_op=calls/count, bytes_per_op=size/count))
+    return readings
 
 
 def main(name, exe):
@@ -96,10 +107,7 @@ def main(name, exe):
             if matched and matched[0] != matched[1]:
                 raise RuntimeError(f"protocol mismatch {case} {matched}")
     if name == "secrets":
-        readings = [allocations(exe, arm) for arm in arms]
-        if readings[1]["calls_per_op"] < 1:
-            raise RuntimeError("owned buffer calibration missing")
-        print(json.dumps(dict(allocations=readings)))
+        print(json.dumps(dict(profiler="rattle-heap", allocations=allocations(exe))))
     print(json.dumps(dict(complete=True, rows=len(cases)*12)))
 
 

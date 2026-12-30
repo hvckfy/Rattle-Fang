@@ -33,12 +33,27 @@ rattle_test(
 rattle_binary(
     name = "buffer_bench",
     root = "bench/main.rt",
-    srcs = ["bench/main.rt"],
+    srcs = ["bench/main.rt", "bench/storage.rt"],
     deps = [":fang_secrets", "@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
     cc_deps = [],
     axioms = ["fang_tls_openssl::ffi::*", "fang_secrets::ffi::fang_secret_read_private"],
     foreign_stack = 524288,
     fallback = False,
     o3 = True,
+    tags = ["manual"],
+)
+
+# Keep the marker name expected by benchmarks/sync/allocations.py.
+rattle_binary(
+    name = "sync_allocations",
+    root = "bench/counted.rt",
+    srcs = ["bench/counted.rt", "bench/storage.rt"],
+    deps = [":fang_secrets", "@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*", "fang_secrets::ffi::fang_secret_read_private"],
+    foreign_stack = 524288,
+    fallback = False,
+    fuel = 0,
+    const_eval = True,
     tags = ["manual"],
 )

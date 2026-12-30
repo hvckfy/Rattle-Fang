@@ -33,9 +33,13 @@ case "$1" in
         target=executor_bench ;;
     secrets)
         cd packages/fang-secrets
-        sudo apt-get -qq update
-        sudo apt-get -qq install --no-install-recommends valgrind
-        valgrind --version >> "$OUT/inputs.txt"
+        if ! command -v gdb; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install --no-install-recommends gdb
+        fi
+        gdb --version >> "$OUT/inputs.txt"
+        suite_build //:sync_allocations
+        sha256sum bazel-bin/sync_allocations > "$OUT/counted.sha256"
         target=buffer_bench ;;
     postgres)
         cd packages/fang-postgres
