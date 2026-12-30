@@ -178,25 +178,29 @@ Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu
 
 ### Optional package integration
 
-The [hosted package run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394) passed all 18 package jobs and both HMAC provider jobs on [138d538](https://github.com/hvckfy/Rattle-Fang/commit/138d5383fe201a5f723e470c9daa3877cbd1a5bf). The result applies to that candidate. The [suite inventory](.github/package-suite/README.md) lists the targets. Package notes written before the run describe the scope of each candidate. The following items remain after integration.
+The [hosted package run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394) passed all 18 package jobs and both HMAC provider jobs on [138d538](https://github.com/hvckfy/Rattle-Fang/commit/138d5383fe201a5f723e470c9daa3877cbd1a5bf). The result applies to that candidate. The [suite inventory](.github/package-suite/README.md) lists the targets. Package notes written before the run describe the scope of each candidate. The table separates that run from subsequent work. See the [package measurement record](benchmarks/optional/README.md) for individual results and remaining gaps.
 
 | Package and original issue | Covered by the run | Follow-up work |
 | --- | --- | --- |
 | [OTLP metrics #387](packages/fang-otel/metrics/README.md) | Explicit observations and a pinned collector | Connect request instrumentation to #213 and measure enabled and disabled overhead. |
-| [Discovery #388](packages/fang-discovery/ttl/README.md) | TTL, refresh and stale policy for approved endpoints | Add bounded A/AAAA/SRV discovery, an independent DNS fixture and endpoint identity verification before integration with #288. |
-| [SQL #391](packages/fang-sql/README.md) | Builder tests and SQLite binding | Prove parameter order over the supported statement tree and exercise the builder against PostgreSQL. |
+| [Discovery #388](packages/fang-discovery/ttl/README.md) | TTL, refresh and stale policy for approved endpoints | See the [weighted selection costs](benchmarks/optional/discovery.md) for #742. DNS and endpoint identity verification remain separate work for #288. |
+| [SQL #391](packages/fang-sql/README.md) | Builder tests and SQLite binding | See the [MySQL and MariaDB adapter comparison](benchmarks/optional/mysql.md) for #743. Prove parameter order over the supported statement tree and exercise the builder against PostgreSQL. |
 | [UUID #464](packages/fang-uuid/README.md) | Generation, JSON, PostgreSQL, MySQL, MariaDB and SQLite roundtrips | Extend path-filtered checks to all adapters. Keep application clock integration separate. |
-| [Configuration #465](packages/fang-config/README.md) | Flat TOML, typed layers and explicit secret sources | Evaluate the wider TOML domain, library options and independent oracle, run mutation checks and track consumer adoption. |
-| [PostgreSQL #668](packages/fang-postgres/README.md) | Single-lease transactions, peer and backend scenarios | Run lifecycle proof controls and compare exchanges, resets, cache hits, CPU and p99 with direct APIs at pool sizes 1 and 100. |
-| [Workers #669](packages/fang-workers/README.md) | Executor admission, cancellation and HTTP completion | Compare the Atuin queue at 1, 4 and 16 concurrent clients, including saturation, latency and resource use. |
-| [Secret buffers #670](packages/fang-secrets/README.md) | Ownership and Linux private-file policy | Verify target mount policies at adoption. Compare allocations before replacing per-request buffers. |
+| [Configuration #465](packages/fang-config/README.md) | Flat TOML, typed layers and explicit secret sources | The [structured subset](packages/fang-config/STRUCTURED.md) passed the [independent TOML comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/52795767771/job/163420353087) for #741. Track consumer adoption separately. |
+| [PostgreSQL #668](packages/fang-postgres/README.md) | Single-lease transactions, peer and backend scenarios | See the [paired lease results](benchmarks/optional/postgres.md) at capacities 1 and 100. Keep lifecycle proof controls separate. |
+| [Workers #669](packages/fang-workers/README.md) | Executor admission, cancellation and HTTP completion | See [1, 4 and 16 client results](benchmarks/optional/workers.md). Follow up on lock retries under sustained saturation before application adoption. |
+| [Secret buffers #670](packages/fang-secrets/README.md) | Ownership and Linux private-file policy | Verify target mount policies at adoption. Consider the [measured extra allocation](benchmarks/optional/secrets.md) before replacing request-local arrays. |
 | [SHA-256 #692](packages/fang-crypto/sha256/README.md) | Incremental digest fixtures and import ledger | Retain provider review before downstream adoption. |
-| [Git reads #730](packages/rattle-git/README.md) | Repositories with both process pins | Compare tree, log and blob reads with RattleForge for process count, CPU, p99 and RSS. |
-| [Process streams #731](packages/fang-process-stream/README.md) | Synchronous HTTP and HTTPS fixtures | Measure slow downloads and unrelated request latency. Non-blocking support belongs to #690. |
-| [Git Smart HTTP #732](packages/fang-git-http/README.md) | Real Git over HTTP and HTTPS | Compare throughput, server and child CPU and RSS, and concurrent request latency with RattleForge. |
-| [Files #733](packages/fang-files/README.md) | Staging and snapshots with an independent consumer | Integrate rooted filesystem support (#110, #122), HTTP ranges and concurrent cancellation. Measure disk transfers at 100 MiB and 5 GiB. |
-| [Jobs #734](packages/fang-jobs/README.md) | Leases, SQLite and restart recovery | Compare claim and renewal latency, throughput, contention and recovery at multiple worker counts. |
+| [Git reads #730](packages/rattle-git/README.md) | Repositories with both process pins | See the [cold comparisons](benchmarks/optional/git-debian.md) and [repository reuse measurements](benchmarks/optional/git-warm.md). Application timings remain separate. |
+| [Process streams #731](packages/fang-process-stream/README.md) | Synchronous HTTP and HTTPS fixtures | See [process transfers and concurrent request latency](benchmarks/optional/transport.md). The non-blocking binary routes have separate coverage. |
+| [Git Smart HTTP #732](packages/fang-git-http/README.md) | Real Git over HTTP and HTTPS | See [archive and mirror comparisons with RattleForge](benchmarks/optional/git-http.md), including CPU, RSS and concurrent request latency. |
+| [Files #733](packages/fang-files/README.md) | Staging and snapshots with an independent consumer | Review the [Linux adapter](packages/fang-files/linux/README.md) and [single-range consumer](packages/fang-files/http/README.md) independently of the official runtime contract. See [paired memory and disk transfers](benchmarks/optional/files.md) at 100 MiB and 5 GiB. |
+| [Jobs #734](packages/fang-jobs/README.md) | Leases, SQLite and restart recovery | See [SQLite lease results](benchmarks/optional/jobs.md) for FIFO and eligible selection. Keep the application comparison separate. |
 | [AES-GCM #735](packages/fang-crypto/aes_gcm/README.md) | Detached authenticated records and import ledger | Review the provider boundary and compare CPU and allocations with the RattleForge adapter. |
+
+### HTTP/1 transfer qualification
+
+[#691](https://github.com/hvckfy/Rattle-Fang/issues/691), [#633](https://github.com/hvckfy/Rattle-Fang/issues/633) and [#690](https://github.com/hvckfy/Rattle-Fang/issues/690) cover [response metadata and binary routes](docs/DESIGN.md#nonblocking-binary-streams) and the [HTTPS readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion). Review the [paired HTTP and HTTPS results](benchmarks/optional/transport.md), [earlier ordinary-path budget](benchmarks/optional/ordinary.md) and [measurement procedure](docs/benchmarks.md#http1-readiness-comparison) separately. The Debian results do not certify a hosted workflow identity or downstream adoption.
 
 ### Permanent formal verification track
 

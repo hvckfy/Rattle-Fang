@@ -53,4 +53,46 @@ The caller supplies circuit-health classification separately from replay status.
 
 A passive `snapshot()` returns current observed circuit state, physical in-flight count, observed retry tokens and bounded saturating endpoint counters. It retains no request paths, endpoint names, payloads, exception strings or user labels, and invokes no application callbacks under the mutex. Applications may export these counters separately. The counters are not an atomic global snapshot across multiple endpoint indices.
 
+`PolicySet::visit_metrics` copies one snapshot per endpoint, releases the
+mutex and calls the exporter in ascending index order. The visitor runs
+synchronously on the calling thread. Keep export work bounded. For example,
+sum the current number of physical attempts across at most 64 endpoints.
+
+```rust
+let mut active = 0u64;
+policies.visit_metrics(|_, sample| {
+    active += sample.in_flight as u64;
+});
+```
+
+The [timer, replay and retry-time contracts](src/math.rt) distinguish an
+expired probe window from an expired cooldown, specify every combination
+of operation safety, observed health and replay classification, and admit
+a retry start only strictly before the deadline. The [loopback example](example/main.rt)
+holds a real connection across an outage and starts recovery on another
+thread. A delayed success from the previous generation releases its slot.
+The next caller must still be refused until the single live probe finishes.
+The independent [peer](tests/peer.py) expects exactly nine requests,
+including one ambiguous write. The metrics visitor checks the same total
+and zero outstanding permits.
+
 Production code calls small total Rattle scalar transitions for capacity reservation/release, capped addition, probe quota, nonnegative remaining time and checked absolute deadline arithmetic. Two further contracts cover the actual guard that excludes stale tickets from circuit-state changes and the threshold decision used for opening and recovery. They specify those decisions, not the entire mutable state machine. The pure state machine's deterministic fixtures cover threshold/reset, stale completion, half-open probes and expiry, token refill/bounds, clock failure and replay/jitter rules. The separately linked consumer and real loopback peer check actual downstream EOF, timeout, circuit state/recovery, exact wire request counts, bounded replay and a coordinated concurrent bulkhead. Proof-enabled builds and the demonstrated scalar contracts do not prove the entire state machine, mutex/OS behavior, remote execution, fairness, transport deadlines or a no-overhead claim for an enabled policy. There are no changes to Fang's default runtime path or mandatory dependencies. Exact hosted results must be reviewed before claiming verification.
+
+## Measure healthy-call overhead
+
+On the pinned GitHub Ubuntu runner, from `example`, use
+
+```sh
+bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:policy_overhead
+timeout 60s ./bazel-bin/policy_overhead > "$RUNNER_TEMP/policy-overhead.csv"
+```
+
+The [paired measurement](example/overhead.rt) runs one warmup then ten
+alternating pairs in one optimized binary. Each arm performs 100,000
+calls to the same non-inlined atomic increment on a single thread. Both arms check each returned counter value. The enabled arm wraps each increment
+in a fresh five-second operation with bulkhead, circuit and successful
+completion, without retries. The disabled arm bypasses policy calls.
+Divide elapsed nanoseconds by operations for each row and retain the
+individual pairs with the runner image and commit. Network, contention,
+service latency and retry costs are outside this measurement.
+The [Debian comparison](../../benchmarks/optional/resilience.md) reports paired elapsed time for this local operation.

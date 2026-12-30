@@ -191,6 +191,7 @@ pass its executable to [bench/compare.py](bench/compare.py). Each of 1, 4 or
 slots. Steady clients wait for each completion. Saturated clients offer
 without waiting. Each handler sleeps for one millisecond. The CSV records
 completed jobs per second including drain, p99 submission-to-handler wait,
-whole-process CPU milliseconds, peak RSS in KiB and refusals. This comparison
+whole-process CPU milliseconds, peak RSS in KiB, queue refusals and lock retries. Both arms retry only
+a busy admission lock, retaining the original timestamp. This comparison
 models the local queue mechanism without Atuin's HTTP, SQL or password work.
-No measurements are available.
+See [the paired worker measurements](../../benchmarks/optional/workers.md) for admission, queue waits and refusals.

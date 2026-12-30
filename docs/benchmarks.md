@@ -226,6 +226,24 @@ Only version 1 of this measurement has a budget and decides the check. Its repor
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
+## HTTP/1 readiness comparison
+
+The [Debian HTTP/1 transfer comparison](../benchmarks/optional/transport.md)
+records five paired rounds across plaintext and TLS. It includes the
+synchronous control and the opt-in readiness and fixed-length modes.
+The narrower two-slot fixture below isolates deferred HTTPS completion.
+
+Build `//:https_fixture` from the baseline and candidate in separate worktrees, using the same pinned Rattle toolchain, optimization settings and OpenSSL provider. Set `BASE_FIXTURE` and `CANDIDATE_FIXTURE` to their absolute executable paths and supply the matching full Git revisions. Run from the candidate's `packages/fang-https-openssl` on an otherwise idle Linux host.
+
+```sh
+timeout 240 python3 -B tests/ready_compare.py "$BASE_FIXTURE" "$CANDIDATE_FIXTURE" \
+    "$BASE_COMMIT" "$CANDIDATE_COMMIT" --rounds 5
+```
+
+The [driver](../packages/fang-https-openssl/tests/ready_compare.py) alternates order and shares disposable credentials across all cases. With two TLS slots, one request stays open until the client releases it. The baseline uses its existing synchronous SSE gate. The candidate runs the same short-request workload with one pending completion or a paused binary producer. Two warmups precede 96 sequential new TLS connections per sample. Each timed request validates the exact same seven-byte health response. The gate and release are outside the timed interval. Failures invalidate the sample.
+
+Each record includes requests/s, P50/P95/P99 in microseconds, errors, server CPU microseconds per request from the stable Linux thread set's `schedstat` and process high-water RSS in KiB. Retain all rounds and report the dispersion, host, CPU allocation, revisions and provider. The timed client includes SSL context setup, connection establishment, validation and close. A 96-request P99 is the slowest observation. High-water memory includes startup. The held APIs differ and the test measures progress of unrelated work. It cannot establish sustained bulk throughput, arbitrary callback fairness or a real-network latency bound. Run the existing ordinary HTTP throughput and hot-path policy checks separately.
+
 ## Sync operations
 
 Choose the comparison that matches the change you plan to make.

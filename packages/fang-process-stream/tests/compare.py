@@ -28,7 +28,7 @@ def child_memory(pid):
     for path in Path(f"/proc/{pid}/task").glob("*/children"):
         try:
             children.update(path.read_text().split())
-        except ProcessLookupError:
+        except (FileNotFoundError, ProcessLookupError):
             pass
     total = 0
     for child in children:
@@ -42,24 +42,49 @@ def child_memory(pid):
 def measure(pid, run, probe):
     before = cpu(pid)
     start = time.monotonic()
-    latencies, peak_children = [], 0
+    samples = []
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(run)
         while not future.done():
-            peak_children = max(peak_children, child_memory(pid))
+            peak = child_memory(pid)
             sent = time.monotonic()
             probe()
-            latencies.append(time.monotonic() - sent)
+            samples.append((sent, time.monotonic() - sent, peak))
             time.sleep(0.01)
         size, digest, end = future.result()
     elapsed = end - start
     server, children = (a - b for a, b in zip(cpu(pid), before))
+    # A client can perform validation after the transfer. Exclude probes
+    # launched during this tail, especially on short mirror clones.
+    latencies = [duration for sent, duration, _ in samples if sent < end]
+    peak_children = max((peak for sent, _, peak in samples if sent < end and peak), default=None)
     if not latencies:
         raise RuntimeError("workload too short for concurrent probes")
     return dict(bytes=size, digest=digest, seconds=elapsed, mib_per_second=size / elapsed / 2**20,
                 server_cpu_seconds=server, reaped_child_cpu_seconds=children,
                 server_peak_kib=memory(pid, "VmHWM"), sampled_direct_children_peak_kib=peak_children,
                 small_requests=len(latencies), p99_ms=1000 * sorted(latencies)[math.ceil(.99 * len(latencies)) - 1])
+
+
+def download(pid, url, health, rate, context=None):
+    def run():
+        digest = hashlib.sha256()
+        count = 0
+        start = time.monotonic()
+        with urlopen(url, context=context, timeout=30) as data:
+            while chunk := data.read(65536):
+                digest.update(chunk)
+                count += len(chunk)
+                if rate is not None:
+                    target = count / (rate * 2**20)
+                    time.sleep(max(0, target - (time.monotonic() - start)))
+        return count, digest.hexdigest(), time.monotonic()
+
+    def probe():
+        with urlopen(health, context=context, timeout=5) as data:
+            assert len(data.read(4097)) <= 4096
+
+    return measure(int(pid), run, probe)
 
 
 def main():
@@ -72,25 +97,8 @@ def main():
     context = ssl.create_default_context(cafile=args.ca)
     results = {}
     for name in ("before", "after"):
-        pid, download, health = getattr(args, name)
-
-        def run():
-            digest = hashlib.sha256()
-            count = 0
-            start = time.monotonic()
-            with urlopen(download, context=context, timeout=30) as data:
-                while chunk := data.read(65536):
-                    digest.update(chunk)
-                    count += len(chunk)
-                    target = count / (args.mib_per_second * 2**20)
-                    time.sleep(max(0, target - (time.monotonic() - start)))
-            return count, digest.hexdigest(), time.monotonic()
-
-        def probe():
-            with urlopen(health, context=context, timeout=5) as data:
-                assert len(data.read(4097)) <= 4096
-
-        results[name] = measure(int(pid), run, probe)
+        pid, url, health = getattr(args, name)
+        results[name] = download(pid, url, health, args.mib_per_second, context)
     if not results["before"]["bytes"] or results["before"]["digest"] != results["after"]["digest"]:
         raise RuntimeError("different or empty payloads")
     print(json.dumps(results, indent=2))

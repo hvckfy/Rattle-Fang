@@ -1,7 +1,7 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, CompletionFields, PolicyFieldSink, Request, Response, Status};
 use crate::pool::{CompletionAdmission, completion};
-use crate::{CompletionConfig, CompletionSender};
+use crate::{BinarySignal, BinaryStream, CompletionConfig, CompletionSender};
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,11 +66,17 @@ type OwnedHandler = Box<dyn Fn(&Request, &mut RequestValues) -> Result<Response,
 type ReadingHandler = Box<dyn Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
 type CompletionHandler = Box<dyn Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static>;
 
+type BinaryHandler = Box<dyn Fn(&Request, &mut RequestValues, BinarySignal)
+    -> Result<Box<dyn BinaryStream>, ApplicationError> + Send + Sync + 'static>;
+
+pub(super) enum BinaryStart { Early(Response), Running(Box<dyn BinaryStream>) }
+
 enum Handler {
     Legacy(LegacyHandler),
     Context(OwnedHandler, Vec<ContextMiddleware>),
     Reading(ReadingHandler, BodyLimits),
     Completion(CompletionHandler, usize),
+    Binary(BinaryHandler, BodyLimits),
 }
 
 /// An exact method-and-path route with a synchronous handler.
@@ -149,7 +155,7 @@ fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues
             f(request, values).map_err(ErrorClass::Typed)
         },
         Handler::Reading(f, _) => f(request, values, body).map_err(ErrorClass::Typed),
-        Handler::Completion(_, _) => Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)),
+        Handler::Completion(_, _) | Handler::Binary(_, _) => Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)),
     }
 }
 
@@ -491,9 +497,25 @@ impl RouterBuilder {
         self.add_reader(method, &[], pattern, limits, Box::new(handler), &[])
     }
 
+    /// Register an HTTP/1.1 binary route for run_ready_http1. The callback
+    /// sees the parsed request head and an empty body after pre middleware.
+    /// It must return promptly. Contextual posts require a synchronous draft
+    /// and therefore prevent admission. Each stream has one bounded I/O slot.
+    pub fn add_pattern_with_binary<F, S>(&mut self, method: &[u8], pattern: &[u8], limits: BodyLimits,
+        handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, BinarySignal) -> Result<S, ApplicationError> + Send + Sync + 'static,
+        S: BinaryStream + 'static {
+        if !limits.are_valid() { return Err("invalid binary body limits"); }
+        let start = move |request: &Request, values: &mut RequestValues, signal: BinarySignal|
+            -> Result<Box<dyn BinaryStream>, ApplicationError> {
+            Ok(Box::new(handler(request, values, signal)?))
+        };
+        self.add(method, &[], pattern, Handler::Binary(Box::new(start), limits), &[], &[], layers, false)
+    }
+
     /// Register a buffered request route whose handler submits one move-only
     /// completion to an external bounded coordinator and returns immediately.
-    /// Only Server::run_concurrent_with_completion issues the producer.
+    /// Only run_concurrent_with_completion and run_ready_http1 with a configured issuer grant a producer.
     /// Actual matched pre middleware executes first; an early response is
     /// ordinary. Entered contextual post middleware is unsupported on an
     /// admitted completion and rejects before the producer is issued.
@@ -704,6 +726,59 @@ impl Router {
             }
         }
         winner
+    }
+
+    // Look up binary routes only in the opt-in readiness driver. Their
+    // callbacks never execute on a synchronous listener or on HTTP/2.
+    pub(super) fn binary_limits(&self, request: &Request) -> Option<BodyLimits> {
+        if self.cors.is_some() && cors::is_preflight(request) { return None; }
+        match &self.winner(request)?.handler {
+            Handler::Binary(_, limits) => Some(*limits),
+            _ => None,
+        }
+    }
+
+    pub(super) fn start_binary(&self, request: &mut Request, signal: BinarySignal)
+        -> Result<BinaryStart, ApplicationError> {
+        if self.proxies.is_some() { self.resolve_client(request); }
+        let entry = self.winner(request).ok_or(ApplicationError::Internal)?;
+        let Handler::Binary(handler, _) = &entry.handler else { return Err(ApplicationError::Internal) };
+        let mut captures = Vec::new();
+        entry.matches(request.path(), Some(&mut captures));
+        request.captures = captures;
+        let mut values = RequestValues::new();
+        let mut posts = Vec::new();
+        let typed = |error| match error {
+            ErrorClass::Legacy => ApplicationError::Internal,
+            ErrorClass::Typed(error) => error,
+        };
+        let early = match enter(&self.global, request, &mut values, &mut posts).map_err(typed)? {
+            None => enter(&entry.middleware, request, &mut values, &mut posts).map_err(typed)?,
+            response => response,
+        };
+        if let Some(mut response) = early {
+            while let Some(post) = posts.pop() { post(request, &mut values, &mut response)?; }
+            return Ok(BinaryStart::Early(response));
+        }
+        if !posts.is_empty() { return Err(ApplicationError::ServiceUnavailable); }
+        Ok(BinaryStart::Running(handler(request, &mut values, signal)?))
+    }
+
+    pub(super) fn binary_buffered(&self, request: &Request, version: protocol::Version, response: Response,
+        reuse: bool, cap: usize) -> Result<Vec<u8>, ApplicationError> {
+        if response.producer.is_some() || response.deferred.is_some() || response.upgrade.is_some() {
+            return Err(ApplicationError::Internal);
+        }
+        let mut draft = response.within_limit(cap).map_err(|_| ApplicationError::Internal)?;
+        self.add_optional_fields(request, &mut draft)?;
+        protocol::handler_response(version, &draft, request.method(), reuse).ok_or(ApplicationError::Internal)
+    }
+
+    pub(super) fn binary_head(&self, request: &Request, version: protocol::Version, status: Status,
+        length: Option<usize>) -> Result<Vec<u8>, ApplicationError> {
+        let mut draft = Response::binary(status, b"application/octet-stream", Vec::new())?;
+        self.add_optional_fields(request, &mut draft)?;
+        Ok(protocol::stream_head(version, &draft, request.method() == b"HEAD", length))
     }
 
     /// Limits of the body if the matched handler reads it in parts.
