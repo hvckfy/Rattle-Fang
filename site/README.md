@@ -17,6 +17,7 @@ directory before every dev/build run, using known route IDs:
 | `README.md` | `/` (splash landing page) |
 | `docs/README.md` | `/docs/` |
 | `docs/GETTING_STARTED.md` | `/getting-started/` |
+| `docs/PACKAGE_EXTENSIONS.md` | `/package-extensions/` |
 | `docs/ERROR_HANDLING.md` | `/error-handling/` |
 | `docs/FORM_INPUT.md` | `/form-input/` |
 | `docs/ROUTE_GROUPS.md` | `/route-groups/` |
