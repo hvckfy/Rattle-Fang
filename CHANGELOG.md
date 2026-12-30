@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [Secure PostgreSQL readiness](packages/fang-postgres-secure/README.md#check-database-readiness-before-serving) adds an explicit single-session catalogue probe with bounded expected identities, optional dedicated-login restrictions, TLS observation, sanitized refusals and a shared timeout with cooperative cancellation. It retires the checked-out lease on every exit and adds no query to ordinary paths. See [#674](https://github.com/hvckfy/Rattle-Fang/issues/674).
+
 - Applications can select `Status::PartialContent` for a 206 response with an explicit range. Exhaustive matches on `Status` need a new arm. See [#218](https://github.com/hvckfy/Rattle-Fang/issues/218).
 
 - `Request::indexed_json` preserves document errors and reports a valid JSON document over the index limit without a second parse. See [#672](https://github.com/hvckfy/Rattle-Fang/issues/672).

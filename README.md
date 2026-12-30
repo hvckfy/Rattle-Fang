@@ -101,7 +101,7 @@ The independent experimental modules below are available from the default-branch
 | Module | Scope |
 | --- | --- |
 | [Redis / Valkey](packages/fang-redis/README.md) and [TLS](packages/fang-redis/tls/README.md) | Bounded RESP2 commands, authentication, pipeline, connection pool; optional authenticated TLS. |
-| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Binary UUID, owned or borrowed rows, counted DML, transaction-scoped insert batches, audited typed writes, exchange timing, TLS buffering and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256. |
+| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Binary UUID, owned or borrowed rows, counted DML, transaction-scoped insert batches, audited typed writes, exchange timing, TLS buffering and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256 with [explicit startup readiness](packages/fang-postgres-secure/README.md#check-database-readiness-before-serving). |
 | [MySQL statement plans](packages/fang-sql/mysql/README.md) | Typed binding for the supported common SQL builder operations on MySQL and MariaDB. |
 | [MySQL / MariaDB](packages/fang-mysql/README.md) | Bounded server-prepared binary values/NULLs, transactions and pool; verified TLS required, caching_sha2_password only (MariaDB compatibility plugin opt-in). |
 | [SQLite row model generator](packages/fang-sqlite/tools/row-codegen/README.md) | Offline model and positional decoder generation from a versioned result-column snapshot; no queries or live schema access. |
