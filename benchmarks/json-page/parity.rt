@@ -8,6 +8,7 @@ const MAX_LABEL_BYTES: usize = 1024;
 const MAX_DATA_BYTES: usize = 32768;
 const MAX_KEY_BYTES: usize = 8192;
 const MAX_PAGE_ROWS: usize = 128;
+const EMPTY_BATCH: usize = 16;
 
 struct RowMetadata {
     id: [u8; 36],
@@ -206,7 +207,7 @@ fn main() -> io::Result<()> {
     if kind == b"verify" {
         assert!(args.next_bytes().is_none());
         verify_fresh_pages();
-        println!("VERIFIED");
+        println!("VERIFIED {}", EMPTY_BATCH);
         return Ok(());
     }
     let emit = kind == b"emit";
@@ -225,6 +226,18 @@ fn main() -> io::Result<()> {
         assert_eq!(bytes, expected);
         println!("{}", std::str::from_utf8(&bytes).unwrap());
         println!("{} {}", bytes.len(), bytes.capacity());
+        return Ok(());
+    }
+    // On virtualized clocks a single [] can finish within one tick.
+    // Keep a separate batch latency for this control only.
+    if rows == 0 {
+        measure(512, || {
+            for _ in 0..EMPTY_BATCH {
+                let bytes = fresh_page(&input, limits, &arm).unwrap();
+                assert_eq!(bytes, expected);
+            }
+            EMPTY_BATCH * expected.len()
+        });
         return Ok(());
     }
     measure(512, || {

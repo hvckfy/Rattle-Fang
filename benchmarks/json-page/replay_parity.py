@@ -86,14 +86,15 @@ def replay(raw, binary_sha256=None, samples_sha256=None):
                 row["operations"] == OPERATIONS, "sample")
         require(tuple(row[k] for k in ("kind", "rows", "pair", "position", "arm")) == key, "sample order")
         kind, size, pair, _, arm = key
+        require(row["documents_per_operation"] == (16 if size == 0 else 1), "batch size")
         samples[kind, size, pair, arm] = verify_sample(row, affinity)
     return samples
 
 
 def write_csv(samples, output):
     writer = csv.writer(output, lineterminator="\n")
-    writer.writerow(["kind", "rows", "arm", "median_cpu_ns_per_doc", "median_docs_per_s",
-                     "median_p99_ns", "median_peak_rss_kib", "median_paired_cpu_ratio_vs_fixed",
+    writer.writerow(["kind", "rows", "arm", "documents_per_operation", "median_cpu_ns_per_doc", "median_docs_per_s",
+                     "median_p99_ns_per_operation", "median_peak_rss_kib", "median_paired_cpu_ratio_vs_fixed",
                      "median_paired_rate_ratio_vs_fixed", "median_paired_p99_ratio_vs_fixed",
                      *[f"pair_{pair}_cpu_ratio_vs_fixed" for pair in range(PAIRS)]])
     for kind, size in CELLS:
@@ -102,8 +103,11 @@ def write_csv(samples, output):
             rows = [samples[kind, size, pair, arm] for pair in range(PAIRS)]
             keys = ("cpu_ns_per_op", "ops_per_s", "p99_ns", "peak_rss_kib")
             medians = [median(row[key] for row in rows) for key in keys]
+            batch = 16 if size == 0 else 1
+            medians[0] /= batch
+            medians[1] *= batch
             ratios = [[row[key]/base[key] for row, base in zip(rows, fixed, strict=True)] for key in keys[:3]]
-            writer.writerow([kind, size, arm, *medians, *map(median, ratios), *ratios[0]])
+            writer.writerow([kind, size, arm, batch, *medians, *map(median, ratios), *ratios[0]])
 
 
 if __name__ == "__main__":
