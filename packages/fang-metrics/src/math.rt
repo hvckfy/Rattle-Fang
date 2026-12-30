@@ -1,0 +1,47 @@
+#![dialect(Rattle)]
+
+use crate::{MAX_ROUTE_IDS, MAX_SERIES};
+
+// Scalar calls from the actual reducer. These contracts do not prove the
+// complete mutable histogram, registration or observation loop.
+
+#[total]
+pub(super) fn series_count(count: usize) -> bool
+    ensures { result ≡ leb count types.MAX_SERIES }
+{ count <= MAX_SERIES }
+
+#[total]
+pub(super) fn route_valid(route: usize) -> bool
+    ensures { result ≡ ltb route types.MAX_ROUTE_IDS }
+{ route < MAX_ROUTE_IDS }
+
+#[total]
+pub(super) fn status_valid(status: u16) -> bool
+    ensures { result ≡ (leb 100 status && leb status 599) }
+{ status >= 100 && status <= 599 }
+
+#[total]
+pub(super) fn class_valid(class: u16) -> bool
+    ensures { result ≡ (leb 1 class && leb class 5) }
+{ class >= 1 && class <= 5 }
+
+#[total]
+pub(super) fn status_class(status: u16) -> u16
+    ensures { result ≡ status / 100 }
+{ status / 100 }
+
+#[total]
+pub(super) fn includes(duration: u64, boundary: u64) -> bool
+    ensures { result ≡ leb duration boundary }
+{ duration <= boundary }
+
+// Widen first, then refuse any unrepresentable result. The contract is
+// the same exact mathematical addition boundary used by the independent
+// optional resilience package's checked deadline.
+#[total]
+pub(super) fn checked_add(value: u64, increment: u64) -> Option<u64>
+    ensures { result ≡ cond (leb (value + increment) 18446744073709551615) (Some (value + increment)) None }
+{
+    let sum = (value as u128) + (increment as u128);
+    if sum > u64::MAX as u128 { None } else { Some(sum as u64) }
+}

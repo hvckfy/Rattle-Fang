@@ -1,0 +1,54 @@
+name: Fang metrics package
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-metrics/**'
+      - '.github/workflows/fang-metrics.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-metrics/**'
+      - '.github/workflows/fang-metrics.yml'
+      - '.bazelversion'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Metrics native and independent consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact candidate checkout
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build the package and independent consumer
+        working-directory: packages/fang-metrics
+        run: |
+          set -euo pipefail
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_metrics //:metrics_consumer
+      - name: Run bounded native metrics tests
+        working-directory: packages/fang-metrics
+        run: bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:metrics_test
+      - name: Run the independent public consumer
+        working-directory: packages/fang-metrics
+        run: timeout 30s ./bazel-bin/metrics_consumer

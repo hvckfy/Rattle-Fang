@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn bounded_registration_and_status_classes() {
+    assert_eq!(SeriesKey::new(MAX_ROUTE_IDS, Method::Get, 200).err(), Some(Error::Route));
+    assert_eq!(SeriesKey::new(0, Method::Get, 99).err(), Some(Error::Status));
+    assert_eq!(SeriesKey::new(0, Method::Get, 600).err(), Some(Error::Status));
+    let first = SeriesKey::new(0, Method::Other, 100).unwrap();
+    let last = SeriesKey::new(MAX_ROUTE_IDS - 1, Method::Trace, 599).unwrap();
+    assert_eq!(first.route(), 0);
+    assert_eq!(first.method(), Method::Other);
+    assert_eq!(first.status(), 100);
+    assert_eq!(first.status_class(), 1);
+    assert_eq!(last.route(), MAX_ROUTE_IDS - 1);
+    assert_eq!(last.method(), Method::Trace);
+    assert_eq!(last.status(), 599);
+    assert_eq!(last.status_class(), 5);
+    for (status, class) in [(199u16, 1u16), (200, 2), (299, 2),
+        (300, 3), (399, 3), (400, 4), (499, 4), (500, 5)] {
+        assert_eq!(SeriesKey::new(0, Method::Get, status).unwrap().status_class(), class);
+    }
+
+    let empty = Reducer::new(&[]).unwrap();
+    assert_eq!(empty.series().len(), 0);
+    assert!(empty.get(first).is_none());
+    assert_eq!(empty.status_class_count(3), Ok(0));
+    assert_eq!(empty.status_class_count(0), Err(Error::StatusClass));
+    assert_eq!(empty.status_class_count(6), Err(Error::StatusClass));
+    assert_eq!(Reducer::new(&[first, first]).err(), Some(Error::DuplicateSeries));
+
+    let mut keys = Vec::new();
+    for route in 0usize..MAX_ROUTE_IDS {
+        keys.push(SeriesKey::new(route, Method::Get, 200).unwrap());
+    }
+    let full = Reducer::new(keys.as_slice()).unwrap();
+    assert_eq!(full.series().len(), MAX_SERIES);
+    for route in 0usize..MAX_ROUTE_IDS {
+        assert_eq!(full.series()[route].key().route(), route);
+        assert_eq!(full.series()[route].count(), 0);
+    }
+    keys.push(SeriesKey::new(0, Method::Head, 200).unwrap());
+    assert_eq!(Reducer::new(keys.as_slice()).err(), Some(Error::SeriesLimit));
+}
+
+#[test]
+fn every_finite_boundary_is_inclusive() {
+    assert_eq!(FINITE_BUCKETS_US, [5_000, 10_000, 25_000, 50_000, 100_000,
+        250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000]);
+    for index in 0usize..11 {
+        let bound = FINITE_BUCKETS_US[index];
+        let mut histogram = Histogram::new();
+        histogram.observe(bound - 1).unwrap();
+        histogram.observe(bound).unwrap();
+        histogram.observe(bound + 1).unwrap();
+        let snapshot = histogram.snapshot().unwrap();
+        assert_eq!(snapshot.count(), 3);
+        assert_eq!(snapshot.positive_infinity_count(), 3);
+        assert_eq!(snapshot.sum_us(), bound * 3);
+        for slot in 0usize..11 {
+            let expected = if slot < index { 0 } else if slot == index { 2 } else { 3 };
+            assert_eq!(snapshot.finite_counts()[slot], expected);
+        }
+    }
+
+    let mut histogram = Histogram::new();
+    histogram.observe(0).unwrap();
+    let snapshot = histogram.snapshot().unwrap();
+    assert_eq!(snapshot.finite_counts(), &[1; 11]);
+    assert_eq!(snapshot.sum_us(), 0);
+}
+
+#[test]
+fn checked_addition_production_helper_edges() {
+    assert_eq!(math::checked_add(0, 0), Some(0));
+    assert_eq!(math::checked_add(u64::MAX - 1, 1), Some(u64::MAX));
+    assert_eq!(math::checked_add(u64::MAX, 0), Some(u64::MAX));
+    assert_eq!(math::checked_add(1, u64::MAX), None);
+    assert_eq!(math::checked_add(u64::MAX, u64::MAX), None);
+}
+
+#[test]
+fn fixed_series_and_overflow_refusals_leave_state_unchanged() {
+    let a = SeriesKey::new(1, Method::Get, 200).unwrap();
+    let b = SeriesKey::new(1, Method::Head, 200).unwrap();
+    let unknown = SeriesKey::new(1, Method::Get, 201).unwrap();
+    let mut reducer = Reducer::new(&[a, b]).unwrap();
+    reducer.observe(a, u64::MAX).unwrap();
+    let before = reducer.get(a).unwrap().snapshot().unwrap();
+    assert_eq!(before.count(), 1);
+    assert_eq!(before.sum_us(), u64::MAX);
+    assert_eq!(before.finite_counts(), &[0; 11]);
+    assert_eq!(reducer.observe(a, 1), Err(Error::Overflow));
+    assert_eq!(reducer.observe(unknown, 0), Err(Error::UnknownSeries));
+    assert_eq!(reducer.get(a).unwrap().snapshot().unwrap(), before);
+    assert_eq!(reducer.get(b).unwrap().count(), 0);
+    assert_eq!(reducer.series().len(), 2);
+
+    reducer.observe(a, 0).unwrap();
+    let next = reducer.get(a).unwrap().snapshot().unwrap();
+    assert_eq!(next.count(), 2);
+    assert_eq!(next.sum_us(), u64::MAX);
+    assert_eq!(next.finite_counts(), &[1; 11]);
+    assert_eq!(next.positive_infinity_count(), 2);
+    assert_eq!(reducer.observe(a, 1), Err(Error::Overflow));
+    assert_eq!(reducer.get(a).unwrap().snapshot().unwrap(), next);
+
+    // Test-only representation of a reachable count boundary. Public callers
+    // cannot write these fields or change a registered series.
+    reducer.series[0].histogram.count = u64::MAX;
+    reducer.series[0].histogram.sum_us = 0;
+    reducer.series[0].histogram.bins = [0; 12];
+    reducer.series[0].histogram.bins[0] = u64::MAX;
+    let saturated = reducer.get(a).unwrap().snapshot().unwrap();
+    assert_eq!(reducer.observe(a, 0), Err(Error::Overflow));
+    assert_eq!(reducer.get(a).unwrap().snapshot().unwrap(), saturated);
+    reducer.observe(b, 0).unwrap();
+    assert_eq!(reducer.status_class_count(2), Err(Error::Overflow));
+    assert_eq!(reducer.get(b).unwrap().count(), 1);
+}
+
+#[test]
+fn inconsistent_private_bins_refuse_snapshot() {
+    let mut histogram = Histogram::new();
+    histogram.bins[0] = 1;
+    assert_eq!(histogram.snapshot().err(), Some(Error::Invariant));
+    histogram.bins[0] = u64::MAX;
+    histogram.bins[1] = 1;
+    assert_eq!(histogram.snapshot().err(), Some(Error::Invariant));
+}
