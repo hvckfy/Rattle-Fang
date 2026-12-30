@@ -1,0 +1,126 @@
+{
+  "schema": 1,
+  "status": "source-only planned finite exact hosted proof controls; no run or result",
+  "source": "src/policy.rt",
+  "source_sha256": "a1e455d1e222dbd84c7cfe27fd157f5d3fc237f084ce78334c4d8d80b0e711e8",
+  "owners": [
+    "//:fang_session_store_postgres_ops",
+    "//:fang_session_store_postgres_ops.tests"
+  ],
+  "mutants": [
+    {
+      "function": "identity_bytes",
+      "old": "{ if n == 0 { false } else { n <= 63 } }",
+      "replacement": "{ if n == 0 { true } else { n <= 63 } }",
+      "index": 0,
+      "sha256": "b6819cdd33b1a424749a325f85cad7616180c8148acc8c41446d4c4047af5721"
+    },
+    {
+      "function": "identity_bytes",
+      "old": "{ if n == 0 { false } else { n <= 63 } }",
+      "replacement": "{ if n == 0 { false } else { n < 63 } }",
+      "index": 1,
+      "sha256": "bb40e63760da0edaa91d00be567abcbf8f23d54bfc7f54190c7a498ed20d73d3"
+    },
+    {
+      "function": "one_row",
+      "old": "{ n == 1 }",
+      "replacement": "{ n <= 1 }",
+      "index": 2,
+      "sha256": "5cce157cec4a26de56c3e07c6003fad464d5587b8bbcf60067bfe939f737f665"
+    },
+    {
+      "function": "one_row",
+      "old": "{ n == 1 }",
+      "replacement": "{ n == 2 }",
+      "index": 3,
+      "sha256": "b8ef8227efb4f845133f3421232b3c358256c9dce7c4c567c4d0172d8f358d5d"
+    },
+    {
+      "function": "positive_oid",
+      "old": "{ value > 0 && value <= 4294967295 }",
+      "replacement": "{ value >= 0 && value <= 4294967295 }",
+      "index": 4,
+      "sha256": "656778874cf01464b1c6e71a994efd8d181c3708bbef53e7f6ab164250675d40"
+    },
+    {
+      "function": "positive_oid",
+      "old": "{ value > 0 && value <= 4294967295 }",
+      "replacement": "{ value > 0 && value < 4294967295 }",
+      "index": 5,
+      "sha256": "c89e11606821b64903837f585f5540eb9d6739459909c7ff668a56c472f31f71"
+    },
+    {
+      "function": "positive_bigint",
+      "old": "{ value > 0 && value <= 9223372036854775807 }",
+      "replacement": "{ value >= 0 && value <= 9223372036854775807 }",
+      "index": 6,
+      "sha256": "f828d302a51a8fbea90256bc8b9149eb3c30d89446e7701c388af78daefa2c2e"
+    },
+    {
+      "function": "positive_bigint",
+      "old": "{ value > 0 && value <= 9223372036854775807 }",
+      "replacement": "{ value > 0 && value < 9223372036854775807 }",
+      "index": 7,
+      "sha256": "2a813b65c8c943ab1acc23861a86483961f124032d89aec2b09ad9f45b77ad21"
+    },
+    {
+      "function": "same_number",
+      "old": "{ a == b }",
+      "replacement": "{ a <= b }",
+      "index": 8,
+      "sha256": "2e085d32f34ceae5ffc2e310faf0465be28e7fb5715863c7ff3d201ded1063af"
+    },
+    {
+      "function": "same_number",
+      "old": "{ a == b }",
+      "replacement": "{ a != b }",
+      "index": 9,
+      "sha256": "9177cef57dfa7cba81184394356150f449fed139d5bb71e3a43027d1e6489c23"
+    },
+    {
+      "function": "same_scope",
+      "old": "{ tenant == observed_tenant && account == observed_account }",
+      "replacement": "{ tenant == observed_tenant || account == observed_account }",
+      "index": 10,
+      "sha256": "07586e8b8272e7134cc20c49708ba021cfee1ea015c22cdac88bf2eb804ea6e8"
+    },
+    {
+      "function": "same_scope",
+      "old": "{ tenant == observed_tenant && account == observed_account }",
+      "replacement": "{ account == observed_account }",
+      "index": 11,
+      "sha256": "4127cea0dbbb00e9514ec29e2cc9d7e3c17f42ad14a5a518e66e2cc0836d03e2"
+    },
+    {
+      "function": "ordered_floor",
+      "old": "{ now >= floor && now <= 9223372036854775807 }",
+      "replacement": "{ now > floor && now <= 9223372036854775807 }",
+      "index": 12,
+      "sha256": "fb23fc8e1d9c5124d4feca182b140fbc6fb2a87a87e448ce7b8b522d3174466c"
+    },
+    {
+      "function": "ordered_floor",
+      "old": "{ now >= floor && now <= 9223372036854775807 }",
+      "replacement": "{ now >= floor }",
+      "index": 13,
+      "sha256": "d847edf66c783a7666511441030b8d0cc0733564d0c58359477ba56ffaabe0f7"
+    }
+  ],
+  "equivalent": [
+    {
+      "index": 0,
+      "function": "same_scope",
+      "old": "{ tenant == observed_tenant && account == observed_account }",
+      "replacement": "{ account == observed_account && tenant == observed_tenant }",
+      "sha256": "87331f6d39dfddcf4b4ad60058c4db8a473f766cd10d2ff96e27f3d86321011e"
+    },
+    {
+      "index": 1,
+      "function": "ordered_floor",
+      "old": "{ now >= floor && now <= 9223372036854775807 }",
+      "replacement": "{ now <= 9223372036854775807 && floor <= now }",
+      "sha256": "3d60a5bfcb508e77248c01a4823088e0d112a98d20009d54ddbc26d0c4ebf948"
+    }
+  ]
+}

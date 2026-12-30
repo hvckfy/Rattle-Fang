@@ -1,0 +1,417 @@
+//! A scripted PostgreSQL peer. It answers each complete extended-query request
+//! by its SQL text, delivers one byte per read, accepts five per write and checks
+//! that each call gets the session's configured timeout.
+use super::*;
+use fang_postgres::{AuthResponse, Authenticator, Session, TransactionStatus, Transport};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MANIFEST: &str = "fang-migrate-v1\n1 create t a i32\n2 add t b text\n3 add t c bool\n";
+const IN_TRANSACTION: u8 = b'T';
+const IDLE: u8 = b'I';
+const FAILED: u8 = b'E';
+const PARSED: &[u8] = b"1\0\0\0\x042\0\0\0\x04";
+/// Not the driver's 60-second maximum, so that a fixed limit is noticed.
+const LIMIT_SECONDS: u64 = 50;
+const SYNC: &[u8] = b"S\0\0\0\x04";
+
+fn frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn complete(out: &mut Vec<u8>, command: &str) {
+    let mut body = command.as_bytes().to_vec();
+    body.push(0);
+    frame(out, b'C', &body);
+}
+
+/// NoData, CommandComplete and ReadyForQuery.
+fn acknowledged(command: &str, status: u8) -> Vec<u8> {
+    let mut out = PARSED.to_vec();
+    frame(&mut out, b'n', b"");
+    complete(&mut out, command);
+    frame(&mut out, b'Z', &[status]);
+    out
+}
+
+/// A row description, binary rows, CommandComplete and ReadyForQuery.
+fn selected(oids: &[u32], rows: &[Vec<Vec<u8>>], command: &str, status: u8) -> Vec<u8> {
+    let mut out = PARSED.to_vec();
+    let mut columns = (oids.len() as u16).to_be_bytes().to_vec();
+    for oid in oids {
+        columns.extend_from_slice(b"c\0\0\0\0\0\0\0");
+        columns.extend_from_slice(&oid.to_be_bytes());
+        columns.extend_from_slice(b"\0\0\0\0\0\0\0\x01");
+    }
+    frame(&mut out, b'T', &columns);
+    for row in rows {
+        let mut body = (row.len() as u16).to_be_bytes().to_vec();
+        for value in row {
+            body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            body.extend_from_slice(value);
+        }
+        frame(&mut out, b'D', &body);
+    }
+    complete(&mut out, command);
+    frame(&mut out, b'Z', &[status]);
+    out
+}
+
+fn flag(value: bool, status: u8) -> Vec<u8> {
+    selected(&[16], &[vec![vec![value as u8]]], "SELECT 1", status)
+}
+
+fn sql_error(status: u8) -> Vec<u8> {
+    let mut out = PARSED.to_vec();
+    frame(&mut out, b'n', b"");
+    frame(&mut out, b'E', b"SERROR\0VERROR\0C23503\0Mrefused\0\0");
+    frame(&mut out, b'Z', &[status]);
+    out
+}
+
+struct Server {
+    /// Stored history rows, or None without a history table.
+    history: Option<Vec<(i32, Vec<u8>)>>,
+    lock: bool,
+    /// Replaces the reply to statements with this prefix.
+    faulty: Option<(&'static str, Vec<u8>)>,
+    /// Replaces the ROLLBACK reply.
+    rollback: Vec<u8>,
+    request: Vec<u8>,
+    reply: Vec<u8>,
+    delivered: usize,
+    statements: Vec<String>,
+}
+
+impl Server {
+    fn new(history: Option<Vec<(i32, Vec<u8>)>>) -> Self {
+        Self {
+            history,
+            lock: true,
+            faulty: None,
+            rollback: acknowledged("ROLLBACK", IDLE),
+            request: Vec::new(),
+            reply: b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I".to_vec(),
+            delivered: 0,
+            statements: Vec::new(),
+        }
+    }
+
+    fn failing(prefix: &'static str, reply: Vec<u8>) -> Self {
+        let mut server = Self::new(None);
+        server.faulty = Some((prefix, reply));
+        server
+    }
+
+    fn receive(&mut self, bytes: &[u8]) {
+        self.request.extend_from_slice(bytes);
+        if !self.request.ends_with(SYNC) { return; }
+        let request = std::mem::take(&mut self.request);
+        // The unnamed Parse frame starts with a five-byte header and an empty name.
+        assert_eq!(request[0], b'P');
+        let mut end = 6;
+        while request[end] != 0 { end += 1; }
+        let sql = std::str::from_utf8(&request[6..end]).unwrap().to_string();
+        let reply = self.answer(&sql, &request);
+        self.reply.extend_from_slice(&reply);
+        self.statements.push(sql);
+    }
+
+    fn answer(&self, sql: &str, request: &[u8]) -> Vec<u8> {
+        if let Some((prefix, reply)) = &self.faulty {
+            if sql.starts_with(*prefix) { return reply.clone(); }
+        }
+        if sql == "BEGIN" { return acknowledged("BEGIN", IN_TRANSACTION); }
+        if sql == "ROLLBACK" { return self.rollback.clone(); }
+        if sql == "COMMIT" { return acknowledged("COMMIT", IDLE); }
+        if sql.starts_with("SET ") { return acknowledged("SET", IN_TRANSACTION); }
+        if sql.starts_with("CREATE TABLE ") { return acknowledged("CREATE TABLE", IN_TRANSACTION); }
+        if sql.starts_with("ALTER TABLE ") { return acknowledged("ALTER TABLE", IN_TRANSACTION); }
+        if sql.starts_with("INSERT ") { return acknowledged("INSERT 0 1", IN_TRANSACTION); }
+        if sql.starts_with("SELECT pg_catalog.pg_try_advisory") { return flag(self.lock, IN_TRANSACTION); }
+        if sql.starts_with("SELECT pg_catalog.to_regclass") { return flag(self.history.is_some(), IN_TRANSACTION); }
+        if sql.starts_with("SELECT pg_catalog.sha256") {
+            return selected(&[17], &[vec![digest(hashed_version(request))]], "SELECT 1", IN_TRANSACTION);
+        }
+        assert!(sql.starts_with("SELECT version, digest"));
+        let mut rows = Vec::new();
+        for (version, stored) in self.history.as_ref().unwrap() {
+            rows.push(vec![version.to_be_bytes().to_vec(), stored.clone()]);
+        }
+        selected(&[23, 17], &rows, "SELECT", IN_TRANSACTION)
+    }
+
+    fn count(&self, prefix: &str) -> usize {
+        self.statements.iter().filter(|sql| sql.starts_with(prefix)).count()
+    }
+
+    fn hashes(&self) -> usize { self.count("SELECT pg_catalog.sha256") }
+}
+
+/// A stand-in digest: any injective function of the single-digit ordinal.
+fn digest(version: u8) -> Vec<u8> { vec![version; 32] }
+
+/// The ordinal digit that follows the header in the bound digest parameter.
+fn hashed_version(request: &[u8]) -> u8 {
+    let prefix = b"fang-migrate-v1\n";
+    let mut start = 0;
+    while !request[start..].starts_with(prefix) { start += 1; }
+    request[start + prefix.len()] - b'0'
+}
+
+fn applied(count: u8) -> Vec<(i32, Vec<u8>)> {
+    let mut rows = Vec::new();
+    for version in 1..=count { rows.push((version as i32, digest(version))); }
+    rows
+}
+
+struct Peer(Arc<Mutex<Server>>);
+
+fn check_timeout(timeout: Duration) {
+    assert!(timeout <= Duration::from_secs(LIMIT_SECONDS) && timeout.as_secs() >= LIMIT_SECONDS - 10);
+}
+
+impl Transport for Peer {
+    fn read_with_timeout(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        check_timeout(timeout);
+        let mut server = self.0.lock().unwrap();
+        if buffer.is_empty() || server.delivered == server.reply.len() { return Ok(0); }
+        buffer[0] = server.reply[server.delivered];
+        server.delivered += 1;
+        Ok(1)
+    }
+
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize> {
+        check_timeout(timeout);
+        let count = bytes.len().min(5);
+        self.0.lock().unwrap().receive(&bytes[..count]);
+        Ok(count)
+    }
+}
+
+struct Trust;
+
+impl Authenticator for Trust {
+    fn respond(&mut self, _: &[u8]) -> Result<AuthResponse, fang_postgres::Error> { Ok(AuthResponse::Complete) }
+}
+
+fn connect(server: Server) -> (Session<Peer>, Arc<Mutex<Server>>) {
+    let server = Arc::new(Mutex::new(server));
+    let limit = Duration::from_secs(LIMIT_SECONDS);
+    let session = Session::authenticate(Peer(server.clone()), "u", "d", &mut Trust, limit, limit).unwrap();
+    server.lock().unwrap().request.clear(); // the startup message
+    (session, server)
+}
+
+/// Apply once and expect a closed session after `last`, with nothing sent later.
+fn refused(server: Server, last: &str) {
+    let manifest = Manifest::parse(MANIFEST).unwrap();
+    let (mut db, server) = connect(server);
+    assert_eq!(apply(&mut db, &manifest), Err(Error::Backend));
+    assert_eq!(db.transaction_status(), None);
+    let sent = server.lock().unwrap().statements.len();
+    assert_eq!(apply(&mut db, &manifest), Err(Error::State));
+    let server = server.lock().unwrap();
+    assert_eq!(server.statements.len(), sent);
+    assert!(server.statements[sent - 1].starts_with(last));
+}
+
+#[test]
+fn plan_reports_pending_migrations_without_writing() {
+    let manifest = Manifest::parse(MANIFEST).unwrap();
+    for (history, pending) in [
+        (None, vec![1, 2, 3]),
+        (Some(applied(0)), vec![1, 2, 3]),
+        (Some(applied(1)), vec![2, 3]),
+        (Some(applied(3)), vec![]),
+    ] {
+        let (mut db, server) = connect(Server::new(history));
+        assert_eq!(plan(&mut db, &manifest), Ok(pending));
+        assert_eq!(db.transaction_status(), Some(TransactionStatus::Idle));
+        let server = server.lock().unwrap();
+        assert_eq!(server.count("COMMIT"), 1);
+        for write in ["CREATE", "ALTER", "INSERT", "SELECT pg_catalog.pg_try_advisory"] {
+            assert_eq!(server.count(write), 0);
+        }
+    }
+}
+
+#[test]
+fn history_must_match_the_manifest_prefix() {
+    let manifest = Manifest::parse(MANIFEST).unwrap();
+    let mut swapped = applied(2);
+    swapped.swap(0, 1);
+    for history in [
+        vec![(2, digest(2))],
+        vec![(1, digest(1)), (3, digest(3))],
+        vec![(1, digest(2))],
+        vec![(1, vec![1; 31])],
+        vec![(1, digest(1)), (2, digest(1))],
+        swapped,
+        applied(4),
+    ] {
+        for write in [false, true] {
+            let (mut db, server) = connect(Server::new(Some(history.clone())));
+            let result = if write { apply(&mut db, &manifest) } else { plan(&mut db, &manifest) };
+            assert_eq!(result, Err(Error::Drift));
+            assert_eq!(db.transaction_status(), Some(TransactionStatus::Idle));
+            let server = server.lock().unwrap();
+            assert_eq!(server.count("ROLLBACK"), 1);
+            for statement in ["CREATE", "ALTER", "INSERT", "COMMIT"] { assert_eq!(server.count(statement), 0); }
+        }
+    }
+}
+
+#[test]
+fn apply_records_each_pending_migration_once() {
+    let manifest = Manifest::parse(MANIFEST).unwrap();
+    for (history, ids, created) in [
+        (None, vec![1, 2, 3], 2),
+        (Some(applied(0)), vec![1, 2, 3], 1),
+        (Some(applied(1)), vec![2, 3], 0),
+        (Some(applied(3)), vec![], 0),
+    ] {
+        let pending = ids.len();
+        let (mut db, server) = connect(Server::new(history));
+        assert_eq!(apply(&mut db, &manifest), Ok(ids));
+        assert_eq!(db.transaction_status(), Some(TransactionStatus::Idle));
+        let server = server.lock().unwrap();
+        assert_eq!(server.hashes(), 3);
+        // Every digest is known before the first write.
+        let mut writing = false;
+        for sql in &server.statements {
+            if sql.starts_with("CREATE") || sql.starts_with("ALTER") { writing = true; }
+            assert!(!writing || !sql.starts_with("SELECT"));
+        }
+        assert_eq!(server.count("CREATE"), created);
+        assert_eq!(server.count("INSERT"), pending);
+        assert_eq!(server.count("COMMIT"), 1);
+        assert_eq!(server.count("ROLLBACK"), 0);
+    }
+}
+
+#[test]
+fn a_held_lock_refuses_apply() {
+    let mut script = Server::new(None);
+    script.lock = false;
+    let (mut db, server) = connect(script);
+    assert_eq!(apply(&mut db, &Manifest::parse(MANIFEST).unwrap()), Err(Error::Busy));
+    let server = server.lock().unwrap();
+    assert_eq!(server.count("ROLLBACK"), 1);
+    assert_eq!(server.count("CREATE"), 0);
+}
+
+#[test]
+fn a_synchronized_failure_rolls_back() {
+    for (prefix, reply) in [
+        ("INSERT ", acknowledged("INSERT 0 0", IN_TRANSACTION)),
+        ("INSERT ", sql_error(FAILED)),
+        ("ALTER TABLE ", sql_error(FAILED)),
+        ("SELECT pg_catalog.sha256", sql_error(FAILED)),
+    ] {
+        let (mut db, server) = connect(Server::failing(prefix, reply));
+        assert_eq!(apply(&mut db, &Manifest::parse(MANIFEST).unwrap()), Err(Error::Backend));
+        assert_eq!(db.transaction_status(), Some(TransactionStatus::Idle));
+        let server = server.lock().unwrap();
+        assert_eq!(server.count(prefix), 1);
+        assert_eq!(server.count("ROLLBACK"), 1);
+        assert_eq!(server.count("COMMIT"), 0);
+    }
+}
+
+#[test]
+fn a_statement_that_leaves_the_transaction_closes_the_session() {
+    for status in [IDLE, FAILED] {
+        refused(Server::failing("BEGIN", acknowledged("BEGIN", status)), "BEGIN");
+        refused(Server::failing("SET ", acknowledged("SET", status)), "SET ");
+        refused(Server::failing("CREATE TABLE ", acknowledged("CREATE TABLE", status)), "CREATE TABLE ");
+        refused(Server::failing("ALTER TABLE ", acknowledged("ALTER TABLE", status)), "ALTER TABLE ");
+    }
+    refused(Server::failing("BEGIN", acknowledged("ROLLBACK", IN_TRANSACTION)), "BEGIN");
+    refused(Server::failing("ALTER TABLE ", acknowledged("CREATE TABLE", IN_TRANSACTION)), "ALTER TABLE ");
+    let lock = "SELECT pg_catalog.pg_try_advisory";
+    refused(Server::failing(lock, flag(true, IDLE)), lock);
+    // An SQL error that ends the transaction is not an acknowledged rollback.
+    refused(Server::failing("ALTER TABLE ", sql_error(IDLE)), "ALTER TABLE ");
+}
+
+#[test]
+fn a_rollback_needs_an_exact_acknowledgement() {
+    for rollback in [
+        acknowledged("COMMIT", IDLE),
+        acknowledged("ROLLBACK", IN_TRANSACTION),
+        selected(&[], &[], "ROLLBACK", IDLE),
+        sql_error(IDLE),
+        Vec::new(),
+    ] {
+        let mut server = Server::failing("INSERT ", acknowledged("INSERT 0 0", IN_TRANSACTION));
+        server.rollback = rollback.clone();
+        refused(server, "ROLLBACK");
+        // The original reason must not suggest a confirmed rollback either.
+        let mut server = Server::new(None);
+        server.lock = false;
+        server.rollback = rollback;
+        refused(server, "ROLLBACK");
+    }
+}
+
+#[test]
+fn a_malformed_insert_acknowledgement_closes_the_session() {
+    let accepted = acknowledged("INSERT 0 1", IN_TRANSACTION);
+    let mut replies = vec![
+        acknowledged("INSERT 0 1", IDLE),
+        acknowledged("INSERT 0 1", FAILED),
+        acknowledged("INSERT 0 1", b'?'),
+        selected(&[], &[], "INSERT 0 1", IN_TRANSACTION),
+        selected(&[23], &[], "INSERT 0 1", IN_TRANSACTION),
+        selected(&[23], &[vec![vec![0, 0, 0, 1]]], "INSERT 0 1", IN_TRANSACTION),
+    ];
+    for command in ["INSERT 0 2", "INSERT 1 1", "INSERT 0 01", "INSERT 0", "INSERT 0 1 ", "UPDATE 1", "DELETE 1", ""] {
+        replies.push(acknowledged(command, IN_TRANSACTION));
+    }
+    let mut repeated = PARSED.to_vec();
+    frame(&mut repeated, b'n', b"");
+    complete(&mut repeated, "INSERT 0 1");
+    complete(&mut repeated, "INSERT 0 1");
+    frame(&mut repeated, b'Z', &[IN_TRANSACTION]);
+    replies.push(repeated);
+    let mut incomplete = PARSED.to_vec();
+    frame(&mut incomplete, b'n', b"");
+    frame(&mut incomplete, b'Z', &[IN_TRANSACTION]);
+    replies.push(incomplete);
+    replies.push(accepted[..accepted.len() - 1].to_vec());
+    for insert in replies { refused(Server::failing("INSERT ", insert), "INSERT "); }
+}
+
+#[test]
+fn a_wrong_commit_acknowledgement_closes_the_session() {
+    for commit in [
+        acknowledged("ROLLBACK", IDLE),
+        acknowledged("COMMIT", IN_TRANSACTION),
+        acknowledged("COMMIT", FAILED),
+        acknowledged("COMMIT 1", IDLE),
+        selected(&[], &[], "COMMIT", IDLE),
+        selected(&[16], &[vec![vec![1]]], "COMMIT", IDLE),
+        sql_error(IDLE),
+    ] {
+        refused(Server::failing("COMMIT", commit), "COMMIT");
+    }
+}
+
+#[test]
+fn a_lost_commit_acknowledgement_closes_the_session() {
+    let accepted = acknowledged("COMMIT", IDLE);
+    for length in 0..accepted.len() {
+        refused(Server::failing("COMMIT", accepted[..length].to_vec()), "COMMIT");
+    }
+}
+
+#[test]
+fn an_unacknowledged_plan_is_refused() {
+    let (mut db, _) = connect(Server::failing("COMMIT", acknowledged("ROLLBACK", IDLE)));
+    assert_eq!(plan(&mut db, &Manifest::parse(MANIFEST).unwrap()), Err(Error::Backend));
+    assert_eq!(db.transaction_status(), None);
+}

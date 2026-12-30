@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Connection, Error, Field, LoopbackTransport, Parameter, Pool, SessionPool, TransactionStatus, Type};
+use fang_postgres::{Connection, CountedSessionOperations, DmlPolicy, DmlResult, Error, Field, FieldRef, LoopbackTransport, Parameter, Pool, SessionOperations, SessionPool, TransactionStatus, Type};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -77,7 +77,495 @@ fn pool_test() -> Result<(), Error> {
     Ok(())
 }
 
+// Real disposable PostgreSQL 17.6 command-only acknowledgement coverage.
+fn command_test() -> Result<(), Error> {
+    let mut conn = connect()?;
+    let created = conn.query_command_with_timeout("CREATE TEMP TABLE command_items(n int4)", &[],
+        b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+    assert_eq!(created.command.as_slice(), b"CREATE TABLE");
+    assert_eq!(created.status, TransactionStatus::Idle);
+    assert_eq!(conn.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?.status, TransactionStatus::InTransaction);
+    let insert = conn.query_command_with_timeout("INSERT INTO command_items VALUES($1)", &[Parameter::I32(42)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(insert.command.as_slice(), b"INSERT 0 1");
+    assert_eq!(conn.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, TIMEOUT)?.status, TransactionStatus::Idle);
+    assert_eq!(conn.query("SELECT count(*) FROM command_items", &[])?.rows, vec![vec![Field::I64(0)]]);
+    conn.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    conn.query_command_with_timeout("INSERT INTO command_items VALUES($1)", &[Parameter::I32(43)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, TIMEOUT)?;
+    let commit = conn.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT)?;
+    assert_eq!(commit.command.as_slice(), b"COMMIT");
+    assert_eq!(commit.status, TransactionStatus::Idle);
+    assert_eq!(conn.query("SELECT n FROM command_items", &[])?.rows, vec![vec![Field::I32(43)]]);
+
+    // Real SQLSTATE recovery, including failed transaction and explicit rollback.
+    conn.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    conn.query_command_with_timeout("SET LOCAL statement_timeout = '50ms'", &[], b"SET", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(conn.query_command_with_timeout("DO $$ BEGIN PERFORM pg_sleep(1); END; $$", &[], b"DO", TransactionStatus::InTransaction, TIMEOUT),
+        Err(Error::Database(*b"57014")));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Failed));
+    conn.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, TIMEOUT)?;
+    assert_eq!(conn.query("SELECT n FROM command_items", &[])?.rows, vec![vec![Field::I32(43)]]);
+
+    // The old public result deliberately cannot distinguish zero columns.
+    let empty = conn.query("SELECT FROM command_items WHERE false", &[])?;
+    assert!(empty.columns.is_empty() && empty.rows.is_empty());
+    assert_eq!(empty.command.as_slice(), b"SELECT 0");
+    assert_eq!(conn.query_command_with_timeout("SELECT FROM command_items WHERE false", &[], b"SELECT 0", TransactionStatus::Idle, TIMEOUT),
+        Err(Error::Protocol));
+    assert_eq!(conn.transaction_status(), None);
+    assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Closed));
+    conn.close()?;
+
+    let mut mismatch = connect()?;
+    assert_eq!(mismatch.query_command_with_timeout("SET application_name = 'fixture'", &[], b"RESET", TransactionStatus::Idle, TIMEOUT),
+        Err(Error::Protocol));
+    assert_eq!(mismatch.transaction_status(), None);
+    let mut empty_command = connect()?;
+    assert_eq!(empty_command.query_command_with_timeout("/* empty */", &[], b"SET", TransactionStatus::Idle, TIMEOUT), Err(Error::Protocol));
+    assert_eq!(empty_command.transaction_status(), None);
+
+    // In a failed transaction PostgreSQL treats COMMIT as ROLLBACK and
+    // returns an idle ReadyForQuery. The legacy query API reports that tag;
+    // a separate strict attempt must not turn it into a COMMIT witness.
+    let mut legacy = connect()?;
+    legacy.begin()?;
+    assert_eq!(legacy.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(legacy.transaction_status(), Some(TransactionStatus::Failed));
+    let rolled_back = legacy.query("COMMIT", &[])?;
+    assert_eq!(rolled_back.command.as_slice(), b"ROLLBACK");
+    assert_eq!(legacy.transaction_status(), Some(TransactionStatus::Idle));
+    legacy.close()?;
+
+    let mut aborted = connect()?;
+    aborted.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(aborted.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(aborted.transaction_status(), Some(TransactionStatus::Failed));
+    assert_eq!(aborted.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT),
+        Err(Error::Protocol));
+    assert_eq!(aborted.transaction_status(), None);
+    assert_eq!(aborted.query("SELECT 1", &[]), Err(Error::Closed));
+    aborted.close()?;
+
+    let mut deferred = connect()?;
+    deferred.query_command_with_timeout("CREATE TEMP TABLE command_deferred(n int4 UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+        &[], b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+    deferred.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    deferred.query_command_with_timeout("INSERT INTO command_deferred VALUES (1), (1)", &[],
+        b"INSERT 0 2", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(deferred.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT), Err(Error::Database(*b"23505")));
+    assert_eq!(deferred.transaction_status(), Some(TransactionStatus::Idle));
+    // No successful COMMIT acknowledgement. Discard, never replay.
+    drop(deferred);
+
+    let mut late = connect()?;
+    assert_eq!(late.query_command_with_timeout("DO $$ BEGIN PERFORM pg_sleep(2); END; $$", &[],
+        b"DO", TransactionStatus::Idle, Duration::from_millis(100)), Err(Error::Timeout));
+    assert_eq!(late.transaction_status(), None);
+    assert_eq!(late.query("SELECT 1", &[]), Err(Error::Closed));
+    println!("PostgreSQL 17.6 command-only acknowledgement integration passed");
+    Ok(())
+}
+
+// This function sees only a mutable operation interface and owned results,
+// not a connection, pool or release method. Both owners run the same code.
+fn typed_repository<S: SessionOperations>(db: &mut S) -> Result<fang_postgres::QueryResult, Error> {
+    assert_eq!(db.transaction_status(), Some(TransactionStatus::Idle));
+    db.query_command_with_timeout("CREATE TEMP TABLE lease_items(n int4 UNIQUE)", &[],
+        b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+    db.begin()?;
+    db.query_command_with_timeout("INSERT INTO lease_items VALUES($1)", &[Parameter::I32(42)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(db.query_command_with_timeout("INSERT INTO lease_items VALUES($1)", &[Parameter::I32(42)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, TIMEOUT), Err(Error::Database(*b"23505")));
+    assert_eq!(db.transaction_status(), Some(TransactionStatus::Failed));
+    db.rollback()?;
+    assert_eq!(db.query("SELECT count(*) FROM lease_items", &[])?.rows, vec![vec![Field::I64(0)]]);
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    db.query_command_with_timeout("INSERT INTO lease_items VALUES($1)", &[Parameter::I32(43)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, TIMEOUT)?;
+    let commit = db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT)?;
+    assert_eq!(commit.command.as_slice(), b"COMMIT");
+    assert_eq!(commit.status, TransactionStatus::Idle);
+    db.query_with_timeout("SELECT n FROM lease_items", &[], TIMEOUT)
+}
+
+fn rejected_commit<S: SessionOperations>(db: &mut S) -> Result<(), Error> {
+    db.query_command_with_timeout("CREATE TEMP TABLE lease_deferred(n int4 UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+        &[], b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    db.query_command_with_timeout("INSERT INTO lease_deferred VALUES (1), (1)", &[],
+        b"INSERT 0 2", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT),
+        Err(Error::Database(*b"23505")));
+    Ok(())
+}
+
+fn lease_operations_test() -> Result<(), Error> {
+    let mut direct = connect()?;
+    let result = typed_repository(&mut direct)?;
+    direct.close()?;
+    assert_eq!(result.rows, vec![vec![Field::I32(43)]]);
+    let mut direct = connect()?;
+    rejected_commit(&mut direct)?;
+    // The existing standalone method retains the synchronized Idle session.
+    assert_eq!(direct.transaction_status(), Some(TransactionStatus::Idle));
+    assert_eq!(direct.query("SELECT count(*) FROM lease_deferred", &[])?.rows, vec![vec![Field::I64(0)]]);
+    direct.close()?;
+
+    for extended in [false, true] {
+        let pool = if extended {
+            Pool::loopback_trust_extended(PORT, "fang", "fang", 1, TIMEOUT)?
+        } else {
+            Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+        };
+        let mut lease = pool.checkout(TIMEOUT)?;
+        let pid = lease.query("SELECT pg_backend_pid()", &[])?.rows;
+        let result = typed_repository(&mut lease)?;
+        assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+        lease.release()?;
+        // The returned result remains owned by the caller after lease release.
+        assert_eq!(result.rows, vec![vec![Field::I32(43)]]);
+        let mut reused = pool.checkout(TIMEOUT)?;
+        assert_eq!(reused.query("SELECT pg_backend_pid()", &[])?.rows, pid);
+        assert_eq!(reused.query("SELECT to_regclass('pg_temp.lease_items')::text", &[])?.rows, vec![vec![Field::Null]]);
+        // Invalid non-COMMIT command arguments still leave a live idle session.
+        assert_eq!(reused.query_command_with_timeout("SET application_name = 'scope'", &[],
+            b"", TransactionStatus::Idle, TIMEOUT), Err(Error::InvalidInput));
+        assert_eq!(reused.transaction_status(), Some(TransactionStatus::Idle));
+        rejected_commit(&mut reused)?;
+        // SQLSTATE at the declared COMMIT is not a successful acknowledgement.
+        // Even a synchronized Idle server result cannot put this lease back.
+        assert_eq!(reused.transaction_status(), None);
+        assert_eq!(reused.query("SELECT 1", &[]), Err(Error::Closed));
+        assert_eq!(reused.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT),
+            Err(Error::Closed));
+        assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+        assert_eq!(reused.release(), Err(Error::TransactionState));
+        let mut fresh = pool.checkout(TIMEOUT)?;
+        let fresh_pid = fresh.query("SELECT pg_backend_pid()", &[])?.rows;
+        assert_ne!(fresh_pid, pid);
+        // Local invalid declared COMMIT is deliberately conservative, too.
+        assert_eq!(fresh.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, Duration::ZERO),
+            Err(Error::InvalidInput));
+        assert_eq!(fresh.transaction_status(), None);
+        assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+        drop(fresh);
+        let mut timed = pool.checkout(TIMEOUT)?;
+        assert_eq!(timed.query_command_with_timeout("DO $$ BEGIN PERFORM pg_sleep(2); END; $$", &[],
+            b"DO", TransactionStatus::Idle, Duration::from_millis(100)), Err(Error::Timeout));
+        assert_eq!(timed.transaction_status(), None);
+        assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+        drop(timed);
+        let mut replacement = pool.checkout(TIMEOUT)?;
+        assert_eq!(replacement.query("SELECT 7::int4", &[])?.rows, vec![vec![Field::I32(7)]]);
+        replacement.release()?;
+    }
+    println!("Verified typed session operations on direct and exclusive pooled owners, real command rollback/commit, reset, failed-COMMIT retirement and charge");
+    Ok(())
+}
+
+fn dml_repository<S: CountedSessionOperations>(db: &mut S) -> Result<DmlResult, Error> {
+    let insert = DmlPolicy::InsertOne;
+    let delete = DmlPolicy::Delete { minimum: 0, maximum: 3 };
+    let active = TransactionStatus::InTransaction;
+    let idle = TransactionStatus::Idle;
+    db.query_command_with_timeout("CREATE TEMP TABLE counted_items(n int4 UNIQUE)", &[],
+        b"CREATE TABLE", idle, TIMEOUT)?;
+    // Local policy and status rejection may not execute the trusted SQL.
+    assert_eq!(db.query_dml_with_timeout("INSERT INTO counted_items VALUES(99)", &[],
+        DmlPolicy::Delete { minimum: 1, maximum: 0 }, idle, TIMEOUT), Err(Error::InvalidInput));
+    assert_eq!(db.query_dml_with_timeout("INSERT INTO counted_items VALUES(99)", &[],
+        insert, TransactionStatus::Failed, TIMEOUT), Err(Error::InvalidInput));
+    assert_eq!(db.query_dml_with_timeout("INSERT INTO counted_items VALUES(99)", &[],
+        insert, idle, Duration::ZERO), Err(Error::InvalidInput));
+    assert_eq!(db.transaction_status(), Some(idle));
+    assert_eq!(db.query("SELECT count(*) FROM counted_items", &[])?.rows, vec![vec![Field::I64(0)]]);
+
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", active, TIMEOUT)?;
+    let first = db.query_dml_with_timeout("INSERT INTO counted_items VALUES($1) ON CONFLICT DO NOTHING",
+        &[Parameter::I32(1)], insert, active, TIMEOUT)?;
+    assert_eq!(first, DmlResult { affected_rows: 1, status: active });
+    let conflict = db.query_dml_with_timeout("INSERT INTO counted_items VALUES($1) ON CONFLICT DO NOTHING",
+        &[Parameter::I32(1)], insert, active, TIMEOUT)?;
+    assert_eq!(conflict, DmlResult { affected_rows: 0, status: active });
+    assert_eq!(db.query_dml_with_timeout("INSERT INTO counted_items VALUES($1)", &[Parameter::I32(1)],
+        insert, active, TIMEOUT), Err(Error::Database(*b"23505")));
+    assert_eq!(db.transaction_status(), Some(TransactionStatus::Failed));
+    db.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", idle, TIMEOUT)?;
+    assert_eq!(db.query("SELECT count(*) FROM counted_items", &[])?.rows, vec![vec![Field::I64(0)]]);
+
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", active, TIMEOUT)?;
+    for n in [2, 3, 4] {
+        assert_eq!(db.query_dml_with_timeout("INSERT INTO counted_items VALUES($1)",
+            &[Parameter::I32(n)], insert, active, TIMEOUT)?.affected_rows, 1);
+    }
+    assert_eq!(db.query_dml_with_timeout("DELETE FROM counted_items WHERE n = $1", &[Parameter::I32(9)],
+        delete, active, TIMEOUT)?.affected_rows, 0);
+    let multiple = db.query_dml_with_timeout("DELETE FROM counted_items WHERE n < $1", &[Parameter::I32(4)],
+        DmlPolicy::Delete { minimum: 2, maximum: 2 }, active, TIMEOUT)?;
+    assert_eq!(multiple, DmlResult { affected_rows: 2, status: active });
+    let commit = db.query_command_with_timeout("COMMIT", &[], b"COMMIT", idle, TIMEOUT)?;
+    assert_eq!(commit.command.as_slice(), b"COMMIT");
+    assert_eq!(commit.status, idle);
+    assert_eq!(db.query("SELECT n FROM counted_items", &[])?.rows, vec![vec![Field::I32(4)]]);
+    Ok(multiple)
+}
+
+fn dml_backend_test() -> Result<(), Error> {
+    let mut direct = connect()?;
+    let result = dml_repository(&mut direct)?;
+    direct.close()?;
+    assert_eq!(result.affected_rows, 2);
+    for extended in [false, true] {
+        let pool = if extended {
+            Pool::loopback_trust_extended(PORT, "fang", "fang", 1, TIMEOUT)?
+        } else {
+            Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+        };
+        let mut lease = pool.checkout(TIMEOUT)?;
+        let pid = lease.query("SELECT pg_backend_pid()", &[])?.rows;
+        let result = dml_repository(&mut lease)?;
+        assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+        lease.release()?;
+        assert_eq!(result.affected_rows, 2);
+        let mut reuse = pool.checkout(TIMEOUT)?;
+        assert_eq!(reuse.query("SELECT pg_backend_pid()", &[])?.rows, pid);
+        assert_eq!(reuse.query("SELECT to_regclass('pg_temp.counted_items')::text", &[])?.rows,
+            vec![vec![Field::Null]]);
+        reuse.query_command_with_timeout("CREATE TEMP TABLE counted_retire(n int4)", &[],
+            b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+        reuse.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+        // Real two-row INSERT has the wrong accepted shape. No implicit
+        // COMMIT, rollback query, or retry; socket destruction aborts it.
+        assert_eq!(reuse.query_dml_with_timeout("INSERT INTO counted_retire VALUES (1), (2)", &[],
+            DmlPolicy::InsertOne, TransactionStatus::InTransaction, TIMEOUT), Err(Error::Protocol));
+        assert_eq!(reuse.transaction_status(), None);
+        assert_eq!(reuse.query("SELECT 1", &[]), Err(Error::Closed));
+        assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+        drop(reuse);
+        let mut replacement = pool.checkout(TIMEOUT)?;
+        let replacement_pid = replacement.query("SELECT pg_backend_pid()", &[])?.rows;
+        assert_ne!(replacement_pid, pid);
+        replacement.query_command_with_timeout("CREATE TEMP TABLE counted_retire(n int4)", &[],
+            b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+        replacement.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+        replacement.query_command_with_timeout("INSERT INTO counted_retire VALUES(1), (2)", &[],
+            b"INSERT 0 2", TransactionStatus::InTransaction, TIMEOUT)?;
+        assert_eq!(replacement.query_dml_with_timeout("DELETE FROM counted_retire", &[],
+            DmlPolicy::Delete { minimum: 0, maximum: 1 }, TransactionStatus::InTransaction, TIMEOUT),
+            Err(Error::Protocol));
+        assert_eq!(replacement.transaction_status(), None);
+        assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+        assert_eq!(replacement.release(), Err(Error::TransactionState));
+        let mut last = pool.checkout(TIMEOUT)?;
+        assert_ne!(last.query("SELECT pg_backend_pid()", &[])?.rows, replacement_pid);
+        last.release()?;
+    }
+    println!("Actual PG17.6 counted DML: insert/no-op, zero/multiple delete, SQLSTATE+rollback, exact COMMIT, direct/leased ownership, reset/reuse and poisoned retirement");
+    Ok(())
+}
+
+const READS: &[&str] = &["SELECT $1", "SELECT 1 / $1::int4"];
+
+fn controlled_reads() -> Result<(), Error> {
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?.with_controlled_reads(READS, 2)?;
+    let mut lease = pool.checkout(TIMEOUT)?;
+    let id = *b"0123456789abcdef";
+    assert_eq!(lease.query("SELECT $1", &[Parameter::Uuid(id)])?.rows, vec![vec![Field::Uuid(id)]]);
+    lease.release()?;
+    let mut second = pool.checkout(TIMEOUT)?;
+    let mut seen = 0;
+    let metadata = second.query_each("SELECT $1", &[Parameter::Uuid(id)], TIMEOUT, |columns, fields| {
+        assert_eq!(columns[0].oid, 2950);
+        assert_eq!(fields[0], FieldRef::Uuid(id));
+        seen += 1;
+        Ok(())
+    })?;
+    assert_eq!(seen, 1);
+    assert!(metadata.rows.is_empty());
+    assert_eq!(second.query("SELECT $1", &[Parameter::I32(42)])?.rows, vec![vec![Field::I32(42)]]);
+    assert_eq!(second.query("SELECT $1", &[Parameter::Null(Type::Uuid)])?.rows, vec![vec![Field::Null]]);
+    assert_eq!(second.query("SELECT $1", &[Parameter::Text("x")])?.rows, vec![vec![Field::Text(b"x".to_vec())]]);
+    // Unregistered SQL dirties this lease. The hit on typed NULL kept UUID
+    // young, so the two surviving parameter types must be UUID and text.
+    let cached = second.query("SELECT count(*) FROM pg_prepared_statements WHERE parameter_types[1] IN ('uuid'::regtype, 'text'::regtype)", &[])?;
+    assert_eq!(cached.rows, vec![vec![Field::I64(2)]]);
+    second.query("CREATE TEMP TABLE dirty(n int)", &[])?;
+    second.release()?;
+    let mut third = pool.checkout(TIMEOUT)?;
+    assert_eq!(third.query("SELECT count(*) FROM pg_prepared_statements", &[])?.rows, vec![vec![Field::I64(0)]]);
+    assert_eq!(third.query("SELECT to_regclass('pg_temp.dirty')::text", &[])?.rows, vec![vec![Field::Null]]);
+    third.release()?;
+    let mut failed = pool.checkout(TIMEOUT)?;
+    assert_eq!(failed.query("SELECT 1 / $1::int4", &[Parameter::I32(0)]), Err(Error::Database(*b"22012")));
+    assert_eq!(failed.transaction_status(), None);
+    assert_eq!(failed.release(), Err(Error::TransactionState));
+    Ok(())
+}
+
+fn audited_transactions() -> Result<(), Error> {
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?.with_controlled_reads(READS, 2)?;
+    let mut lease = pool.checkout(TIMEOUT)?;
+    lease.begin_controlled()?;
+    assert_eq!(lease.begin_controlled(), Err(Error::TransactionState));
+    assert_eq!(lease.query("SET timezone TO 'UTC'", &[]), Err(Error::TransactionState));
+    assert_eq!(lease.query(READS[0], &[Parameter::I32(7)])?.rows, vec![vec![Field::I32(7)]]);
+    lease.commit()?;
+    lease.release()?;
+    let mut lease = pool.checkout(TIMEOUT)?;
+    lease.begin_controlled()?;
+    assert_eq!(lease.query(READS[0], &[Parameter::I32(8)])?.rows, vec![vec![Field::I32(8)]]);
+    lease.rollback()?;
+    let stats = lease.stats().unwrap();
+    assert_eq!(stats.exchanges, 6);
+    assert_eq!(stats.cache_hits, 1);
+    assert_eq!(stats.resets, 0);
+    assert_eq!(stats.tls_reads, 0);
+    lease.begin()?;
+    lease.commit()?;
+    assert_eq!(lease.begin_controlled(), Err(Error::TransactionState));
+    lease.release()?;
+    let mut lease = pool.checkout(TIMEOUT)?;
+    assert_eq!(lease.stats().unwrap().resets, 1);
+    lease.begin_controlled()?;
+    lease.query(READS[0], &[Parameter::I32(9)])?;
+    assert_eq!(lease.stats().unwrap().cache_hits, 1);
+    assert_eq!(lease.release(), Err(Error::TransactionState));
+    assert_eq!(pool.checkout(TIMEOUT)?.stats().unwrap().exchanges, 0);
+    Ok(())
+}
+
+fn audited_writes() -> Result<(), Error> {
+    const INSERT: &str = "INSERT INTO audited_items VALUES ($1) ON CONFLICT DO NOTHING";
+    const COUNT: &str = "SELECT count(*) FROM audited_items";
+    let mut observer = connect()?;
+    observer.query("CREATE TABLE audited_items(n int PRIMARY KEY)", &[])?;
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+        .with_controlled_reads(&[COUNT], 1)?.with_controlled_inserts(&[INSERT])?;
+    let a: &[Parameter<'_>] = &[Parameter::I32(1)];
+    let b: &[Parameter<'_>] = &[Parameter::I32(2)];
+    for commit in [false, true] {
+        let mut lease = pool.checkout(TIMEOUT)?;
+        lease.begin_controlled()?;
+        assert_eq!(lease.execute_many_in_transaction("INSERT INTO audited_items VALUES (3)", &[a], TIMEOUT),
+            Err(Error::InvalidInput));
+        let before = lease.stats().unwrap();
+        assert_eq!(lease.execute_many_in_transaction(INSERT, &[a,b,a], TIMEOUT)?, vec![1u64, 1, 0]);
+        assert_eq!(lease.stats().unwrap().exchanges, before.exchanges + 1);
+        assert_eq!(lease.query(COUNT, &[])?.rows, vec![vec![Field::I64(2)]]);
+        assert_eq!(observer.query(COUNT, &[])?.rows, vec![vec![Field::I64(0)]]);
+        if commit { lease.commit()?; } else { lease.rollback()?; }
+        lease.release()?;
+    }
+    let stats = pool.checkout(TIMEOUT)?.stats().unwrap();
+    assert_eq!(stats.resets, 0);
+    assert_eq!(stats.cache_hits, 1);
+    assert_eq!(observer.query(COUNT, &[])?.rows, vec![vec![Field::I64(2)]]);
+    observer.query("DROP TABLE audited_items", &[])?;
+    Ok(())
+}
+
+const BEGIN_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
+const SCOPED_INSERT: &str = "INSERT INTO public.scoped_items VALUES ($1) ON CONFLICT DO NOTHING";
+const SCOPED_COUNT: &str = "SELECT count(*) FROM public.scoped_items";
+
+fn scoped_round<S: CountedSessionOperations>(db: &mut S, commit: bool) -> Result<(), Error> {
+    let active = TransactionStatus::InTransaction;
+    db.query_command_with_timeout(BEGIN_WRITE, &[], b"BEGIN", active, TIMEOUT)?;
+    assert_eq!(db.query("SELECT 42", &[]), Err(Error::TransactionState));
+    let p = &[Parameter::I32(1)];
+    assert_eq!(db.query_dml_with_timeout("INSERT INTO public.scoped_items VALUES (2)", &[],
+        DmlPolicy::InsertOne, active, TIMEOUT), Err(Error::InvalidInput));
+    assert_eq!(db.query_dml_with_timeout(SCOPED_INSERT, p, DmlPolicy::InsertOne,
+        TransactionStatus::Idle, TIMEOUT), Err(Error::InvalidInput));
+    assert_eq!(db.query_dml_with_timeout(SCOPED_INSERT, p, DmlPolicy::Delete { minimum: 0, maximum: 1 },
+        active, TIMEOUT), Err(Error::InvalidInput));
+    for count in [1u64, 0] {
+        let reply = db.query_dml_with_timeout(SCOPED_INSERT, p, DmlPolicy::InsertOne, active, TIMEOUT)?;
+        assert_eq!(reply, DmlResult { affected_rows: count, status: active });
+    }
+    assert_eq!(db.query(SCOPED_COUNT, &[])?.rows, vec![vec![Field::I64(1)]]);
+    if commit {
+        db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT)?;
+    } else {
+        db.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, TIMEOUT)?;
+    }
+    Ok(())
+}
+
+fn scoped_writes() -> Result<(), Error> {
+    let mut observer = connect()?;
+    observer.query("CREATE TABLE public.scoped_items(n int PRIMARY KEY)", &[])?;
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+        .with_controlled_reads(&[SCOPED_COUNT], 1)?.with_scoped_inserts(&[SCOPED_INSERT])?;
+    for commit in [false, true] {
+        let mut lease = pool.checkout(TIMEOUT)?;
+        let before = lease.stats().unwrap();
+        scoped_round(&mut lease, commit)?;
+        let after = lease.release_with_stats()?;
+        assert_eq!(after.exchanges - before.exchanges, 5);
+        assert!(after.exchange_ns >= before.exchange_ns);
+        assert_eq!(after.cache_hits, if commit { 1 } else { 0 });
+        assert_eq!(after.resets, 0);
+        let visible = if commit { 1 } else { 0 };
+        assert_eq!(observer.query(SCOPED_COUNT, &[])?.rows, vec![vec![Field::I64(visible)]]);
+    }
+    let mut lease = pool.checkout(TIMEOUT)?;
+    lease.begin()?;
+    lease.rollback()?;
+    let strict = lease.release_with_stats()?;
+    assert_eq!(strict.exchanges, 13);
+    assert_eq!(strict.resets, 1);
+    let mut lease = pool.checkout(TIMEOUT)?;
+    assert_eq!(lease.stats(), Some(strict));
+    lease.query_command_with_timeout(BEGIN_WRITE, &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(lease.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle,
+        Duration::ZERO), Err(Error::InvalidInput));
+    assert_eq!(lease.transaction_status(), None);
+    assert_eq!(lease.release(), Err(Error::TransactionState));
+    assert_eq!(pool.checkout(TIMEOUT)?.stats().unwrap().exchanges, 0);
+    observer.query("DROP TABLE public.scoped_items", &[])?;
+    Ok(())
+}
+
+fn atomic_insert_batch() -> Result<(), Error> {
+    let mut conn = connect()?;
+    conn.query("CREATE TEMP TABLE batch_items(n int PRIMARY KEY)", &[])?;
+    let a: &[Parameter<'_>] = &[Parameter::I32(1)];
+    let b: &[Parameter<'_>] = &[Parameter::I32(2)];
+    let insert = "INSERT INTO batch_items VALUES ($1)";
+    assert_eq!(conn.execute_many(insert, &[a,b,a], TIMEOUT), Err(Error::Database(*b"23505")));
+    assert_eq!(conn.query("SELECT count(*) FROM batch_items", &[])?.rows, vec![vec![Field::I64(0)]]);
+    assert_eq!(conn.execute_many("INSERT INTO batch_items VALUES ($1) ON CONFLICT DO NOTHING",
+        &[a,b,a], TIMEOUT)?, vec![1u64, 1, 0]);
+    assert_eq!(conn.execute_many_in_transaction(insert, &[a], TIMEOUT), Err(Error::TransactionState));
+    conn.begin()?;
+    assert_eq!(conn.execute_many_in_transaction(insert, &[a], TIMEOUT), Err(Error::Database(*b"23505")));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Failed));
+    conn.rollback()?;
+    conn.begin()?;
+    assert_eq!(conn.execute_many(insert, &[a], TIMEOUT), Err(Error::TransactionState));
+    conn.rollback()?;
+    let mut seen = 0;
+    conn.query_each("SELECT n FROM batch_items ORDER BY n", &[], TIMEOUT, |_, fields| {
+        seen += 1;
+        assert_eq!(fields[0], FieldRef::I32(seen));
+        Ok(())
+    })?;
+    assert_eq!(seen, 2);
+    assert_eq!(conn.query_each("SELECT n FROM batch_items", &[], TIMEOUT, |_, _| Err(Error::Limit)), Err(Error::Limit));
+    assert_eq!(conn.transaction_status(), None);
+    Ok(())
+}
+
 fn main() -> Result<(), Error> {
+    audited_transactions()?;
+    audited_writes()?;
+    scoped_writes()?;
+    controlled_reads()?;
+    changed_result_type_retires_cached_session()?;
+    atomic_insert_batch()?;
     assert!(matches!(Connection::connect_loopback_trust(AUTH_PORT, "fang", "fang", TIMEOUT),
         Err(Error::AuthenticationRequired)));
     assert!(matches!(Connection::connect_loopback_trust(PORT, "fang", "missing", TIMEOUT),
@@ -137,6 +625,31 @@ fn main() -> Result<(), Error> {
     assert_eq!(terminated.transaction_status(), None);
     assert_eq!(connect()?.query("SELECT 2::int4", &[])?.rows, vec![vec![Field::I32(2)]]);
     pool_test()?;
+    command_test()?;
+    lease_operations_test()?;
+    dml_backend_test()?;
     println!("PostgreSQL 17.6 protocol integration passed");
+    Ok(())
+}
+
+fn changed_result_type_retires_cached_session() -> Result<(), Error> {
+    const SELECT: &str = "SELECT * FROM fang_plan_test";
+    let mut admin = connect()?;
+    admin.query("CREATE TABLE fang_plan_test(n int)", &[])?;
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?.with_controlled_reads(&[SELECT], 1)?;
+    let mut first = pool.checkout(TIMEOUT)?;
+    assert_eq!(first.query(SELECT, &[])?.columns.len(), 1);
+    first.release()?;
+    admin.query("ALTER TABLE fang_plan_test ADD COLUMN extra text", &[])?;
+    let mut stale = pool.checkout(TIMEOUT)?;
+    // PG17 refuses a named prepared statement that would change result type.
+    // Re-parsing or silently retrying the SELECT would mask this error.
+    assert_eq!(stale.query(SELECT, &[]), Err(Error::Database(*b"0A000")));
+    assert_eq!(stale.transaction_status(), None);
+    drop(stale);
+    let mut fresh = pool.checkout(TIMEOUT)?;
+    assert_eq!(fresh.query(SELECT, &[])?.columns.len(), 2);
+    fresh.release()?;
+    admin.query("DROP TABLE fang_plan_test", &[])?;
     Ok(())
 }
