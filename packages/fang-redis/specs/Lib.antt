@@ -1,14 +1,16 @@
-from Prim.Native.Nat use max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Traits.Cmp use list_eq
 from RattleOwnership.References use RefValue
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
 use Rattle.fang_redis.types as types
 from native.Bool use eqb, ltb
-from native.List use drop, length
+from native.List use drop, length, take
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
+from std.Option use none, some
 from std.Path use ◌≡◌
 
 -- A finite source has a known unread suffix. A socket need not have
@@ -16,6 +18,15 @@ from std.Path use ◌≡◌
 abbrev pub advanced : Bool → ℕ → List ℕ → List ℕ → Type 0
 advanced finite count before after =
     finite ≡ true → (length after + count ≡ length before) × (after ≡ drop count before)
+
+-- Charging precedes the actual read. A short slice may therefore spend
+-- more of the allowance than it consumes. The unread bytes are still a suffix.
+abbrev pub failed_read : Bool → ℕ → ℕ → List ℕ → List ℕ → Type 0
+failed_read finite initial final before after =
+    finite ≡ true →
+        (length after ≤ length before)
+        × (after ≡ drop (length before - length after) before)
+        × (final + (length before - length after) ≤ initial)
 
 -- Evaluate a decimal prefix in the naturals. Only the first failing byte
 -- determines the error, even if the remaining bytes contain other faults.
@@ -113,3 +124,167 @@ forest_height xs = list_height (types.resp-Reply-list-back xs)
 abbrev pub collected : types.framing-Array → List types.resp-Reply
 collected (types.framing-Array.More pending) = pending.values
 collected (types.framing-Array.Complete values) = values
+
+-- A finite-input grammar. Failures expose the unread suffix, not the
+-- decoder's private counters, since a failed decoder cannot be reused.
+abbrev pub Cursor : Type 0
+Cursor = record { bytes : List ℕ; left : ℕ; available : ℕ }
+
+abbrev pub cursor : List ℕ → ℕ → ℕ → Cursor
+cursor bytes left available = record { bytes = bytes; left = left; available = available }
+
+abbrev pub Answer : Type 0 → Type 0
+Answer A = Result (A × Cursor) (types.resp-Error × List ℕ)
+
+abbrev pub observed : {A : Type 0} → Result A types.resp-Error → Cursor → Answer A
+observed (Ok x) final = Ok (x, final)
+observed (Err reason) final = Err (reason, final.bytes)
+
+-- A bulk payload and its delimiter are separate atomic slice reads.
+abbrev pub block : ℕ → Cursor → Answer (List ℕ)
+block size s =
+    cond (ltb s.left size) (Err (types.resp-Error.Limit, s.bytes))
+      (cond (ltb (length s.bytes) size) (Err (types.resp-Error.Protocol, s.bytes))
+        (Ok (take size s.bytes, cursor (drop size s.bytes) (s.left - size) s.available)))
+
+abbrev pub octet : Cursor → Answer ℕ
+octet s =
+    cond (eqb s.left 0) (Err (types.resp-Error.Limit, s.bytes))
+      (elim s.bytes [
+          [] ↦ Err (types.resp-Error.Protocol, [])
+        | b ∷ rest ↦ Ok (b, cursor rest (s.left - 1) s.available)
+      ])
+
+-- A line reads the byte following CR even if that byte is not LF.
+-- Bare LF and the first ordinary byte beyond the cap are consumed.
+abbrev pub scan : List ℕ → ℕ → ℕ → List ℕ → Answer (List ℕ)
+scan [] left _ _ =
+    cond (eqb left 0) (Err (types.resp-Error.Limit, [])) (Err (types.resp-Error.Protocol, []))
+scan (b ∷ rest) left available acc =
+    let s = cursor rest (left - 1) available in
+    cond (eqb left 0) (Err (types.resp-Error.Limit, b ∷ rest))
+      (cond (eqb b 13)
+        (elim (octet s) [
+            Err e ↦ Err e
+          | Ok p ↦ cond (eqb p.0 10) (Ok (acc, p.1)) (Err (types.resp-Error.Protocol, p.1.bytes))
+        ])
+        (cond (eqb b 10) (Err (types.resp-Error.Protocol, rest))
+          (cond (ltb (length acc) types.resp-MAX_LINE_BYTES)
+            (scan rest (left - 1) available (acc ++ [ b ]))
+            (Err (types.resp-Error.Limit, rest)))))
+
+abbrev pub line : Cursor → Answer (List ℕ)
+line s = scan s.bytes s.left s.available []
+
+abbrev pub Parser : Type 0
+Parser = Cursor → Answer types.resp-Reply
+
+abbrev pub payload : ℕ → Parser
+payload count s =
+    cond (ltb s.left (count + 2)) (Err (types.resp-Error.Limit, s.bytes))
+      (elim (block count s) [
+          Err e ↦ Err e
+        | Ok chunk ↦ elim (block 2 chunk.1) [
+              Err e ↦ Err e
+            | Ok end ↦ cond (list_eq eqb end.0 [ 13, 10 ])
+                (Ok (types.resp-Reply.Bulk (some chunk.0), end.1))
+                (Err (types.resp-Error.Protocol, end.1.bytes))
+          ]
+      ])
+
+abbrev pub bulk_reply : List ℕ → Parser
+bulk_reply text s =
+    cond (list_eq eqb text [ 45, 49 ]) (Ok (types.resp-Reply.Bulk none, s))
+      (elim (decimal_digits types.resp-MAX_VALUE_BYTES text) [
+          Err reason ↦ Err (reason, s.bytes)
+        | Ok n ↦ payload n s
+      ])
+
+abbrev pub many : Parser → ℕ → List types.resp-Reply → Parser
+many child zero acc s =
+    Ok (types.resp-Reply.Array
+        (types.resp-Reply-list-option-some (types.resp-Reply-list-back acc)), s)
+many child (suc n) acc s =
+    elim (child s) [
+        Err e ↦ Err e
+      | Ok p ↦ many child n (acc ++ [ p.0 ]) p.1
+    ]
+
+abbrev pub array_reply : Parser → Parser
+array_reply child s =
+    elim (line s) [
+        Err e ↦ Err e
+      | Ok p ↦ cond (list_eq eqb p.0 [ 45, 49 ])
+          (Ok (types.resp-Reply.Array types.resp-Reply-list-option-none, p.1))
+          (elim (decimal_digits types.resp-MAX_ARRAY_ITEMS p.0) [
+              Err reason ↦ Err (reason, p.1.bytes)
+            | Ok n ↦ cond (ltb p.1.available n) (Err (types.resp-Error.Limit, p.1.bytes))
+                (many child n [] p.1)
+          ])
+    ]
+
+abbrev pub scalar : ℕ → Parser
+scalar marker s =
+    elim (line s) [
+        Err e ↦ Err e
+      | Ok p ↦ cond (eqb marker 43) (Ok (types.resp-Reply.Simple p.0, p.1))
+          (cond (eqb marker 45) (Ok (types.resp-Reply.ServerError, p.1))
+            (cond (eqb marker 58)
+              (elim (decimal_integer p.0) [
+                  Err reason ↦ Err (reason, p.1.bytes)
+                | Ok n ↦ Ok (types.resp-Reply.Integer n, p.1)
+              ])
+              (bulk_reply p.0 p.1)))
+    ]
+
+abbrev pub one : Parser → Parser
+one array s =
+    cond (eqb s.available 0) (Err (types.resp-Error.Limit, s.bytes))
+      (elim (octet (cursor s.bytes s.left (s.available - 1))) [
+          Err e ↦ Err e
+        | Ok p ↦ cond (eqb p.0 42) (array p.1)
+            (cond (eqb p.0 43) (scalar 43 p.1)
+              (cond (eqb p.0 45) (scalar 45 p.1)
+                (cond (eqb p.0 58) (scalar 58 p.1)
+                  (cond (eqb p.0 36) (scalar 36 p.1) (Err (types.resp-Error.Protocol, p.1.bytes))))))
+      ])
+
+-- Each array consumes one level, including an empty or null array.
+-- The depth guard runs immediately after its marker, before its count.
+abbrev pub too_deep : Parser
+too_deep s = Err (types.resp-Error.Limit, s.bytes)
+
+unfoldable pub parse : ℕ → Parser
+parse zero = one too_deep
+parse (suc d) = one (array_reply (parse d))
+
+-- Expose exactly one layer to the production proof. Expanding parse
+-- recursively would duplicate all branches of the grammar at each level.
+unfoldable pub start : ℕ → Parser
+start fuel = parse fuel
+
+abbrev pub at_depth : ℕ → Parser
+at_depth depth s =
+    cond (ltb types.resp-MAX_NESTING depth) (too_deep s)
+      (start (types.resp-MAX_NESTING - depth) s)
+
+abbrev pub todo : types.framing-Array → ℕ
+todo (types.framing-Array.More pending) = suc (pending.total - (length pending.values + 1))
+todo (types.framing-Array.Complete _) = 0
+
+-- The streaming interface reports how many wire bytes it consumed.
+abbrev pub bounded : List ℕ → ℕ → Result ((types.resp-Reply × ℕ) × List ℕ) (types.resp-Error × List ℕ)
+bounded bytes limit =
+    let cap = min limit types.resp-MAX_FRAME_BYTES in
+    elim (at_depth 0 (cursor bytes cap types.resp-MAX_ARRAY_ITEMS)) [
+        Err e ↦ Err e
+      | Ok p ↦ Ok ((p.0, cap - p.1.left), p.1.bytes)
+    ]
+
+abbrev pub whole : List ℕ → Result types.resp-Reply types.resp-Error
+whole bytes =
+    cond (ltb types.resp-MAX_FRAME_BYTES (length bytes)) (Err types.resp-Error.Limit)
+      (elim (bounded bytes types.resp-MAX_FRAME_BYTES) [
+          Err e ↦ Err e.0
+        | Ok p ↦ cond (eqb (length p.1) 0) (Ok p.0.0) (Err types.resp-Error.Protocol)
+      ])

@@ -69,6 +69,13 @@ fn main() {
     let max = publisher.max_payload().unwrap();
     assert_eq!(max, 65536);
     assert!(matches!(publisher.publish(b"example.one", None, &vec![0; max+1]), Err(Error::Limit)));
+    assert!(matches!(publisher.request(b"rpc.test", b"_INBOX.fang.test.3", &vec![0; max+1]), Err(Error::Limit)));
+    let full = subscriber.subscribe(b"full.payload", None).unwrap();
+    let bytes: Vec<u8> = (0..max).map(|i| i as u8).collect();
+    publisher.publish(b"full.payload", None, &bytes).unwrap();
+    publisher.flush().unwrap();
+    assert!(subscriber.receive(full).unwrap().payload == bytes);
+    subscriber.unsubscribe(full).unwrap();
     assert!(publisher.is_open());
 
     let mut crowded = Client::connect(address, &opts).unwrap();

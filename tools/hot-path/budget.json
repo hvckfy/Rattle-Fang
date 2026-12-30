@@ -1,0 +1,12 @@
+{
+  "json": {
+    "code_lines": 585,
+    "instructions": 8700,
+    "stack_bytes": 10050
+  },
+  "plaintext": {
+    "code_lines": 550,
+    "instructions": 8100,
+    "stack_bytes": 9900
+  }
+}
