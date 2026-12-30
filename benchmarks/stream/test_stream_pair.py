@@ -7,12 +7,14 @@ import io
 import json
 import lzma
 import math
+import os
 from pathlib import Path
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -643,6 +645,19 @@ class Report(SavedRun):
         self.assertGreater(WORKLOADS["slow"]["response_bytes"], 2 * 4 * 1024 * 1024)
         self.assertNotIn("slow", {cell["workload"] for cell in CELLS.values()})
 
+    def test_slow_reader_cpu_below_one_tick_is_unavailable(self):
+        rows = slow_rows()
+        rows[0]["server"]["before"]["ticks"] = 32
+        rows[1]["server"]["before"]["ticks"] = 31
+        pair.check_slow(rows, metadata(), TOKEN)
+        lines = pair.slow_summary(rows, 100)
+        cpu = {line.split("|")[1].strip(): line.split("|")[4].strip() for line in lines if line.startswith("| ")}
+        self.assertEqual(cpu[rows[0]["arm"]], "n/a")
+        self.assertEqual(cpu[rows[1]["arm"]], "312.5")
+        rows[0]["server"]["before"]["ticks"] = 33
+        with self.assertRaisesRegex(ValueError, "no measurable processor time"):
+            pair.check_slow(rows, metadata(), TOKEN)
+
     def test_slow_readers_are_checked_and_shown(self):
         report = json.loads(json.dumps(self.report))
         self.assertIn("| 10,000 | 20.000 | 30 of 50 | 9 |", pair.summary(report))
@@ -997,6 +1012,48 @@ class Client(unittest.TestCase):
             with self.assertRaisesRegex(pair.Failure, "no READY within 0.05 seconds"):
                 pair.line_of(silent, "READY", 0.05)
             silent.stdin.write(b"\n")
+
+    def pipe(self, raw, *, open_writer=False, polls=None):
+        read, write = os.pipe()
+        stdout = self.enterContext(os.fdopen(read, "rb", buffering=0))
+        writer = self.enterContext(os.fdopen(write, "wb", buffering=0))
+        writer.write(raw)
+        if open_writer:
+            guard = threading.Timer(2, writer.close)
+            guard.start()
+            self.addCleanup(guard.cancel)
+        else:
+            writer.close()
+        return mock.Mock(stdout=stdout, poll=mock.Mock(return_value=None, side_effect=polls))
+
+    def test_control_lines_need_a_newline_and_one_deadline(self):
+        for word in ("READY", "DONE", "SUBMITTED"):
+            with self.subTest(word=word):
+                with self.assertRaisesRegex(pair.Failure, "EOF"):
+                    pair.line_of(self.pipe(word.encode()), word, 1)
+                with self.assertRaisesRegex(pair.Failure, "within"):
+                    pair.line_of(self.pipe(word.encode(), open_writer=True), word, 0.02)
+        with mock.patch.object(pair.time, "monotonic", side_effect=[0, 0.3, 0.6, 1.1]), self.assertRaisesRegex(pair.Failure, "within"):
+            pair.line_of(self.pipe(b"READY\n"), "READY", 1)
+
+    def test_ready_ports_and_process_exit(self):
+        for number in (b"0", b"65536", b"+42", b"4 2", b"\xff", b""):
+            with self.subTest(number=number), self.assertRaisesRegex(pair.Failure, "invalid"):
+                pair.line_of(self.pipe(b"READY " + number + b"\n"), "READY", 1, port=True)
+        for polls in ([1], [None, 0]):
+            with self.subTest(polls=polls), self.assertRaisesRegex(pair.Failure, "exited"):
+                pair.line_of(self.pipe(b"READY 12\n", polls=polls), "READY", 1, port=True)
+        self.assertEqual(int(pair.line_of(self.pipe(b"READY 65535 \t\r\n"), "READY", 1, port=True)), 65535)
+        self.assertEqual(int(pair.line_of(self.pipe(b"SUBMITTED 0\n", polls=[0]), "SUBMITTED", 1)), 0)
+
+    def test_control_line_limits_preserve_the_next_record(self):
+        exact = b"READY" + b" " * (128 - len(b"READY\n")) + b"\n"
+        self.assertFalse(pair.line_of(self.pipe(exact), "READY", 1).strip())
+        with self.assertRaisesRegex(pair.Failure, "exceeds"):
+            pair.line_of(self.pipe(exact[:-1] + b" \n"), "READY", 1)
+        client = self.pipe(b"DONE\n{}\n", polls=[0])
+        self.assertEqual(pair.line_of(client, "DONE", 1), "")
+        self.assertEqual(client.stdout.read(), b"{}\n")
 
     def test_the_exit_code_comes_from_the_process(self):
         self.assertEqual(self.client("READY", "DONE", '{"errors": {}}'), {"errors": {}, "exit_code": 0})

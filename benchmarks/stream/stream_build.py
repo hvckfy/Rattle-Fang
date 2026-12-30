@@ -501,7 +501,7 @@ def witness_of(graph, entries):
         rows.append(ran_of(entry, acts[key][0], {path for path, (_, tree) in artifacts.items() if tree}))
     return written(dict(
         artifacts={path: [artifacts[path][0] if path in numbered else None, artifacts[path][1]] for path in sorted(named)}, started=[min(starts), max(starts)],
-        actions=[{name: sorted(step[name]) if isinstance(step[name], set) else step[name] for name in (*sorted(NAMED), *(sorted(WHOLE - NAMED) if step in whole else ()))} 
+        actions=[{name: sorted(step[name]) if isinstance(step[name], set) else step[name] for name in (*sorted(NAMED), *(sorted(WHOLE - NAMED) if step in whole else ()))}
                  for step in sorted(kept, key=order)],
         log=sorted(rows, key=lambda row: (row["owner"], row["mnemonic"]))))
 

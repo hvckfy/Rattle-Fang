@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+// Independent executable using only the optional public boundary.
+// All keys/tokens are public synthetic fixture input, never printed.
+use fang_api_auth::{ApiToken, LegacyCliToken, LegacyCliTokenKey, TokenDigest, TokenKey};
+use fang_postgres::{DmlResult, Parameter, TransactionStatus};
+use fang_session_store::{next_pg_credential_epoch, AccountScope, CleanupPlan, ClockObservation,
+    CredentialStamp, DigestSelector, KeyId, PgSessionPolicy, Profile, RetainedCounts};
+
+fn scope() -> AccountScope { AccountScope::new(1, 7).unwrap() }
+
+fn clock(now: u64, floor: i64) {
+    match ClockObservation::from_sample(scope(), now, floor) {
+        Some(observation) => println!("T {} {} Y {}", now, floor, observation.prospective_floor()),
+        None => println!("T {} {} N", now, floor),
+    }
+}
+
+fn cleanup(account: i64, total: i64, selected: u64, limit: u64) {
+    if let Some(counts) = RetainedCounts::from_observed(scope(), account, total) {
+        if let Some(plan) = CleanupPlan::from_observed(&counts, selected, limit) {
+            let ack = DmlResult { affected_rows: selected, status: TransactionStatus::InTransaction };
+            if let Some(next) = plan.after_delete_observation(&ack) {
+                println!("C {} {} {} {} Y {} {}", account, total, selected, limit,
+                    next.account(), next.total());
+                return;
+            }
+        }
+    }
+    println!("C {} {} {} {} N", account, total, selected, limit);
+}
+
+fn issue(digest: &TokenDigest, account_cap: i64, total_cap: i64, limit: i64,
+    now: u64, lifetime: u64, account: i64, total: i64, epoch: i64, revision: i64, current_revision: i64) {
+    if let Some(policy) = PgSessionPolicy::new(account_cap, total_cap, limit) {
+        if let Some(counts) = RetainedCounts::from_observed(scope(), account, total) {
+            if let Some(clock) = ClockObservation::from_sample(scope(), now, 0) {
+                if let Some(verified) = CredentialStamp::from_observed(scope(), epoch, revision) {
+                    if let Some(current) = CredentialStamp::from_observed(scope(), epoch, current_revision) {
+                        let selector = DigestSelector::api(digest, KeyId::new(1).unwrap());
+                        if let Some(pending) = policy.plan_issue(selector, Profile::ApiV1, KeyId::new(1).unwrap(), &verified, &current, &counts, &clock, lifetime) {
+                            let plan = pending.plan();
+                            println!("I {} {} {} {} {} {} {} {} {} {} Y {} {} {} {} {} {}",
+                                account_cap, total_cap, limit, now, lifetime, account, total, epoch, revision,
+                                current_revision, plan.issued_at_seconds(), plan.expires_at_seconds(),
+                                plan.issued_limit_seconds(), plan.credential_epoch(),
+                                plan.account_sessions_after(), plan.total_sessions_after());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("I {} {} {} {} {} {} {} {} {} {} N", account_cap, total_cap, limit, now,
+        lifetime, account, total, epoch, revision, current_revision);
+}
+
+fn check_bindings(api: &TokenDigest) {
+    let token = LegacyCliToken::parse_generated(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let key = LegacyCliTokenKey::import(&[19; 32]).unwrap();
+    let digest = key.digest(&token).unwrap();
+    let a = DigestSelector::api(api, KeyId::new(4).unwrap());
+    let b = DigestSelector::legacy_cli(&digest, KeyId::new(5).unwrap());
+    let a_params = a.postgres_parameters();
+    let b_params = b.postgres_parameters();
+    assert!(a.profile() == Profile::ApiV1 && b.profile() == Profile::LegacyCliV1);
+    assert!(matches!(&a_params[0], Parameter::I32(1)));
+    assert!(matches!(&b_params[0], Parameter::I32(2)));
+    assert!(matches!(&a_params[1], Parameter::I64(4)));
+    assert!(matches!(&b_params[1], Parameter::I64(5)));
+    match (&a_params[2], &b_params[2]) {
+        (Parameter::Bytes(a), Parameter::Bytes(b)) => assert!(a.len() == 32 && b.len() == 32),
+        _ => panic!("missing typed digest binding"),
+    }
+    println!("P typed-profiles Y");
+}
+
+fn main() {
+    let high = i64::MAX as u64;
+    let token = ApiToken::parse(b"fat1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let key = TokenKey::import(&[11; 32]).unwrap();
+    let digest = key.digest(&token).unwrap();
+    check_bindings(&digest);
+    for now in [0, 1, 7, 8, high - 1, high, high + 1] {
+        for floor in [-1, 0, 1, 7, 8, i64::MAX - 1, i64::MAX] {
+            clock(now, floor);
+        }
+    }
+    for epoch in [-1, 0, 1, i64::MAX - 1, i64::MAX] {
+        match next_pg_credential_epoch(epoch) {
+            Some(next) => println!("E {} Y {}", epoch, next),
+            None => println!("E {} N", epoch),
+        }
+    }
+    let counts = [(-1, 1), (1, -1), (2, 1), (0, 0), (1, 2), (1024, 2048), (i64::MAX, i64::MAX)];
+    for &(account, total) in &counts {
+        for selected in [0, 1, 2, 1024, 1025, u64::MAX] {
+            for limit in [0, 1, 2, 1024, 1025] {
+                cleanup(account, total, selected, limit);
+            }
+        }
+    }
+    let issue_cases: [(u64, u64, i64, i64, i64, i64, i64); 10] = [
+        (0, 0, 0, 0, 0, 0, 0),
+        (0, 1, 0, 0, 0, 0, 0),
+        (1, 1, 1, 1, 1, 1, 1),
+        (10, 5, 1, 2, 5, 9, 9),
+        (10, 5, 1, 2, 5, 9, 10),
+        (10, 5, 2, 1, 5, 9, 9),
+        (10, 5, -1, 2, 5, 9, 9),
+        (10, 5, 0, 0, -1, 9, 9),
+        (high - 1, 2, 0, 0, i64::MAX, i64::MAX, i64::MAX),
+        (high - 1, 1, i64::MAX - 1, i64::MAX - 1, i64::MAX, 1, 1),
+    ];
+    for account_cap in [0, 1, 2, i64::MAX] {
+        for total_cap in [0, 1, 3, i64::MAX] {
+            for max_lifetime in [0, 1, 10, i64::MAX] {
+                for &(now, lifetime, account, total, epoch, revision, current_revision) in &issue_cases {
+                    issue(&digest, account_cap, total_cap, max_lifetime, now, lifetime,
+                        account, total, epoch, revision, current_revision);
+                }
+            }
+        }
+    }
+}

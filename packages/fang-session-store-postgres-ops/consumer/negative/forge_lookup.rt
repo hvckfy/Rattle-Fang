@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+
+// External consumer must not fabricate a committed observation.
+use fang_session_store::AccountScope;
+use fang_session_store_postgres_ops::LookupObservation;
+fn main() {
+    let scope=AccountScope::new(1,1).unwrap();
+    let _ = LookupObservation { observed: (scope,1) };
+}

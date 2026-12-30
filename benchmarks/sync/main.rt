@@ -1,0 +1,11 @@
+#![dialect(Rust)]
+
+mod driver;
+mod legacy;
+mod optimized;
+
+const COUNTED: bool = false;
+
+fn snapshot() {}
+
+fn main() -> std::io::Result<()> { driver::run() }

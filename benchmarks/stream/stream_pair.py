@@ -23,6 +23,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import controlled
 import h2_pair
+from run import measured_usage
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stream_build
 from controlled import ARMS, CONTRASTS, SQUARE, agrees, build_of, estimate, percent, revision
@@ -122,14 +123,39 @@ def schedule(repetitions, seed):
 
 # One sample.
 
-def line_of(process, wanted, seconds):
-    """The rest of the next line of a process, which must begin with the wanted word."""
-    if not select.select([process.stdout], [], [], seconds)[0]:
+def line_of(process, wanted, seconds, *, port=False):
+    """Read one bounded control line under a single deadline. DONE can be followed immediately by JSON."""
+    deadline = time.monotonic() + seconds
+    if wanted == "READY" and process.poll() is not None:
+        raise Failure("process exited before READY")
+    line = bytearray()
+    while len(line) < h2_pair.MAX_READY_BYTES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+            raise Failure(f"no {wanted} within {seconds} seconds")
+        # All pipes use bufsize=0. Leave any following JSON for communicate().
+        byte = os.read(process.stdout.fileno(), 1)
+        if not byte:
+            raise Failure(f"EOF before complete {wanted} line")
+        if byte == b"\n":
+            break
+        line.extend(byte)
+    else:
+        raise Failure(f"{wanted} record exceeds byte limit")
+    if time.monotonic() >= deadline:
         raise Failure(f"no {wanted} within {seconds} seconds")
-    line = process.stdout.readline().decode(errors="replace").rstrip("\n")
-    word, _, rest = line.partition(" ")
+    text = line.decode("ascii", errors="replace").removesuffix("\r")
+    word, _, rest = text.partition(" ")
     if word != wanted:
-        raise Failure(f"{line!r} instead of {wanted}")
+        raise Failure(f"{text!r} instead of {wanted}")
+    if port or wanted == "SUBMITTED":
+        if not re.fullmatch(r"[0-9]+[ \t]*", rest) or (port and not 1 <= int(rest) <= 65535):
+            raise Failure(f"invalid {wanted} number")
+    elif rest.strip(" \t"):
+        raise Failure(f"unexpected data after {wanted}")
+    # DONE and SUBMITTED may already be buffered when the child exits normally.
+    if wanted == "READY" and process.poll() is not None:
+        raise Failure("process exited before READY")
     return rest
 
 
@@ -181,7 +207,7 @@ def sample(binaries, arm, workload, log, plan, clients, tracer=(), reading=(), w
         state = row["server"]
         look = (lambda: None) if tracer else (lambda: server_state(server.pid))
         try:
-            port = int(line_of(server, "READY", 30))
+            port = int(line_of(server, "READY", 30, port=True))
             state["listen_queue"] = h2_pair.observed_queue(port)
             with watch(server.pid):
                 for phase, requests in plan.items():
@@ -616,8 +642,10 @@ def slow_summary(rows, ticks_per_second):
               "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for row in rows:
         latency, server, watched = sorted(row["measurement"]["latency_ns"]), row["server"], row["watched"]
-        cpu = (server["after"]["ticks"] - server["before"]["ticks"]) / ticks_per_second / SLOW["requests"]
-        lines.append(f"| {row['arm']} | {show(statistics.median(latency) / 1e6)} | {show(latency[-1] / 1e6)} | {show(1e6 * cpu)} "
+        # These untimed observations can take less than one tick of server CPU.
+        ticks = measured_usage(server["after"]["ticks"] - server["before"]["ticks"])
+        cpu_us = None if ticks is None else 1e6 * ticks / ticks_per_second / SLOW["requests"]
+        lines.append(f"| {row['arm']} | {show(statistics.median(latency) / 1e6)} | {show(latency[-1] / 1e6)} | {show(cpu_us)} "
                      f"| {show(server['peak_rss_kib'] / 1024)} | {watched['full']} of {watched['looks']} | {watched['most']} |")
     if not all(row["watched"]["seen"] for row in rows):
         lines += ["", "This machine does not show in which call every server's threads wait, so the last two columns say nothing."]
@@ -1055,18 +1083,20 @@ def main(arguments=None, sampler=sample, tracer=trace):
         originals = {name: args.bin_dir.resolve() / name for name in ("client", *ARMS)}
         images = controlled.run.binary_identity(originals)
         identical = same_builds(images)
-        cpus = sorted(os.sched_getaffinity(0))
         metadata = dict(
             run=dict(id=os.getenv("GITHUB_RUN_ID", LOCAL), attempt=os.getenv("GITHUB_RUN_ATTEMPT", LOCAL)),
             revisions=dict(base=args.base, head=args.head), provenance=known, builds=builds, binaries=images, identical_builds=identical,
             harness=digests(HARNESS), fixture=digests(FIXTURE), harness_commit=os.getenv("GITHUB_SHA"), rattle_commit=args.rattle_commit,
-            runner_image=os.getenv("ImageVersion"),
-            python_version=platform.python_version(), uname=platform.uname()._asdict(), processor=h2_pair.processor(Path("/proc/cpuinfo").read_text()),
-            topology=controlled.topology(cpus), cpu_affinity=cpus, kernel_limits=h2_pair.kernel_limits(), ticks_per_second=os.sysconf("SC_CLK_TCK"))
-        check_machine(metadata)
+            runner_image=os.getenv("ImageVersion"))
+        # Reject inconsistent build evidence before collecting host-dependent measurements.
         check_identity(metadata)
         check_images(images)
         stream_build.check_records(builds, metadata)
+        cpus = sorted(os.sched_getaffinity(0))
+        metadata.update(
+            python_version=platform.python_version(), uname=platform.uname()._asdict(), processor=h2_pair.processor(Path("/proc/cpuinfo").read_text()),
+            topology=controlled.topology(cpus), cpu_affinity=cpus, kernel_limits=h2_pair.kernel_limits(), ticks_per_second=os.sysconf("SC_CLK_TCK"))
+        check_machine(metadata)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, Failure) as error:
         parser.error(str(error))
     report = dict(schema_version=SCHEMA, status="incomplete", reason=None, metadata=metadata,
