@@ -4,8 +4,10 @@ Use the experimental [application executor](src/executor.rt) to move owned
 jobs onto a fixed group of threads. The standalone module depends only on
 the Rattle standard library. The single-owner [FIFO](#admission) and
 [running ledger](#separate-running-accounting) remain available for custom
-coordinators. Only the initial queue has [hosted evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/52443874943).
-The executor and running ledger await their own hosted checks.
+coordinators. The [executor and HTTP completion job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934572)
+passed at `138d5383fe201a5f723e470c9daa3877cbd1a5bf` with the native
+queue tests and independent completion consumer. The [burst comparison](../../benchmarks/optional/workers.md)
+leaves sustained saturation and recovery to [#767](https://github.com/hvckfy/Rattle-Fang/issues/767).
 
 ## Submit work
 
@@ -172,9 +174,9 @@ A permit borrows its specific ledger and is neither copyable nor cloneable. Its 
 
 ## Verification and next steps
 
-The independent module uses the pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1 and only the standard library. The [package workflow](../../.github/workflows/fang-workers.yml) builds `//:fang_workers` and runs `//:queue_test` in this standalone root on the project's hosted Linux runner, with the pinned toolchain and proofs enabled. Native test fallback is disabled; the ordinary test output reports the discovered finite tests. The new running slice requires a successful exact hosted result; the initial queue result does not verify it.
+The independent module uses the pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1 and only the standard library. The [package workflow](../../.github/workflows/fang-workers.yml) builds `//:fang_workers` and runs `//:queue_test` in this standalone root with proofs enabled and native fallback disabled. The [initial queue run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52443874943) predates the executor.
 
-Production queue and running admission and removal reuse the [three scalar contracts](src/math.rt) for count room, checked cost reservation and checked cost release. They state the numeric decisions without requiring machine-width wraparound or unchecked arithmetic. The private bookkeeping relies on stored jobs and issued permits each contributing their declared cost; an inconsistent release is an internal invariant failure, not a public overload result. The finite [tests](src/tests.rt) retain invalid count, zero and maximal cost, overflow refusal, ownership on refusal, FIFO, returned charges, repeated full-count reuse, closing and drain, and add running saturation, refusal without queue mutation, independent ledger release, closing and forgotten permits. Neither whole mutable accounting invariant is a machine-checked contract here. Exact hosted proof/native checks for the new slice and separate reviewed negative/equivalent/restored arithmetic evidence are still required.
+Production queue and running admission and removal reuse the [three scalar contracts](src/math.rt) for count room, checked cost reservation and checked cost release. They state the numeric decisions without requiring machine-width wraparound or unchecked arithmetic. The private bookkeeping relies on stored jobs and issued permits each contributing their declared cost. An inconsistent release is an internal invariant failure. The [tests](src/tests.rt) cover invalid count, zero and maximal cost, overflow refusal, ownership on refusal, FIFO, charge recovery, closing and drain, saturation, refusal without queue mutation, independent ledger release and forgotten permits. The package job does not establish a proof of either mutable accounting invariant or provide separate negative, equivalent and restored arithmetic controls.
 
 The [executor fixtures](src/executor.rt) exercise partial startup failure,
 contention, aggregate cost, cancellation racing dispatch, disconnection,

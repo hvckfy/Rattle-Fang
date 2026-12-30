@@ -13,8 +13,9 @@ clock input. One successful provider fill supplies 16 octets. The layout
 sets version 4 and the RFC variant while preserving 122 random bits.
 Failure returns `Error::EntropyUnavailable` without a partial value or a
 fallback. Enforce uniqueness at the storage boundary where necessary.
-UUIDs carry no access rights. This candidate needs independent verification.
-The existing evidence for UUIDv7 covers a separate code path.
+UUIDs carry no access rights. The [UUID package job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934613)
+on `138d5383fe201a5f723e470c9daa3877cbd1a5bf` exercised the native target.
+The [projection controls](tests/check_projection_proofs.py) run separately.
 
 ## UUIDv7
 
@@ -90,10 +91,11 @@ theorem faces and its exact pre-existing unproved-module selections remain
 explicit upstream assumptions; this is not a new whole-standard-library
 proof. It also checks the configured single-provider graph, foreign link
 actions and ELF
-artifacts in both provider modes. The same eight isolated source mutations
-target exact projection math and field ordering and must reject both
-actual production and test theorem owners; equivalent and restored-original
-sources must prove and execute all eight native groups in system mode.
+artifacts in both provider modes. Each of eight isolated source mutations
+must fail the projection proof for both production and test theorem owners.
+The equivalent implementation and restored original must each prove and
+run all ten named native tests in system mode, including both UUIDv4 tests.
+The checker also rejects corrupted copies of each actual positive transcript.
 
 ### Bounded batches
 
@@ -158,7 +160,8 @@ separately. The report lists source-level provider-call counts and logical
 temporary/result bytes, not instrumented production counts or measured
 RSS. No random identifiers are recorded. The pinned hosted artifact
 contains the exact head, compiler, binary digest, runner and individual
-sample results; no performance claim is made before these exist.
+sample results. [Issue #766](https://github.com/hvckfy/Rattle-Fang/issues/766)
+tracks allocation measurements and a fresh comparison with Atuin.
 
 ### Real provider failure in CI only
 
@@ -213,19 +216,16 @@ additionally retains only two exact verified static success markers and
 its initializer symbol evidence. It captures no generated identifiers,
 random bytes, environment dump or secrets.
 
-The earlier separate [provider run 51614048674](https://github.com/hvckfy/Rattle-Fang/actions/runs/51614048674)
-on `00bee0f6c16150fdaf1b74ef12e2dd857e1dd251` passed both provider jobs
-and the earlier projection rejection job. That historical evidence does
-not establish this stronger dual-owner, native-positive and producer-chain
-gate on the synchronized candidate. Fresh exact hosted verification of
-all three conditional binaries, both modes and the strengthened controls
-remains required.
+### Verification by revision
 
-Before closing [#470](https://github.com/hvckfy/Rattle-Fang/issues/470),
-obtain independent hosted evidence for both provider modes, the exact
-projection proof and negative controls, and the real ten-byte failure
-consumer. Any unavailable test-only fault setup or unmet gate remains
-a blocker; do not extend production FFI or change provider policy to
-force a pass. This candidate does not change database, HTTP or default
-Fang semantics; application clock and internal-ID wiring remain separate
-integrations.
+| Merge date (UTC) | Checked revision | Scope |
+| --- | --- | --- |
+| 2026-12-25 [#494](https://github.com/hvckfy/Rattle-Fang/pull/494) for [#470](https://github.com/hvckfy/Rattle-Fang/issues/470) | `28da402ea56c4d2ad1637ba5e277a3d7ffc8e6e1` | [Both providers and the projection job passed](https://github.com/hvckfy/Rattle-Fang/actions/runs/51750344485) for the single-value API. |
+| 2026-12-30 [#721](https://github.com/hvckfy/Rattle-Fang/pull/721) for [#673](https://github.com/hvckfy/Rattle-Fang/issues/673) | `871d4dd1221b7dbc85902078bb47b72a14745f8c` | [Both provider jobs and projection controls passed](https://github.com/hvckfy/Rattle-Fang/actions/runs/52739235560) with the then-current eight native tests. See the [54-sample comparison and limits](https://github.com/hvckfy/Rattle-Fang/issues/673#issuecomment-8220252499). |
+| 2026-12-30 [#721](https://github.com/hvckfy/Rattle-Fang/pull/721) merge | `5dda3d83ea31ba8ca150cfa540ba0cb2329b5133` | [Isolated provider](https://github.com/hvckfy/Rattle-Fang/actions/runs/52745319303/job/163248510385) and [system provider with a separate batch comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/52745319303/job/163248510570) passed. The [projection job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52745319303/job/163248512213) was skipped on push. |
+
+These runs predate the ten-test projection roster. For a new revision
+retain both provider results and the two positive transcripts from
+`python3 -I tests/check_projection_proofs.py` alongside the eight
+dual-owner rejection results. The [workflow](../../.github/workflows/fang-uuid-random.yml)
+requires a pull request or manual run for the projection job.
