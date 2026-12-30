@@ -1,0 +1,133 @@
+"""Disposable Linux integration scenarios for both process revisions."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LC_ALL": "C",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+for identity in ("AUTHOR", "COMMITTER"):
+    ENV[f"GIT_{identity}_DATE"] = "1700000000 +0000"
+    ENV[f"GIT_{identity}_EMAIL"] = "archive@example.invalid"
+    ENV[f"GIT_{identity}_NAME"] = "Archivist"
+
+
+def git(repo, *args, data=b""):
+    return subprocess.run(
+        ["git", "-C", repo, *args], env=ENV, check=True, input=data,
+        capture_output=True, timeout=30,
+    ).stdout.strip().decode("ascii")
+
+
+def repository(base, algorithm):
+    repo = base / f"archive {algorithm}.git"
+    git(base, "init", "--bare", "--template=", "--initial-branch=main",
+        f"--object-format={algorithm}", repo)
+    return repo
+
+
+def populate(repo):
+    def store(data):
+        return git(repo, "hash-object", "-w", "--stdin", data=data)
+
+    def commit(contents, message, *args):
+        tree = git(repo, "mktree", "-z", data=contents.encode())
+        return git(repo, "commit-tree", tree, "-m", message, *args)
+
+    old = store(b"old")
+    first = commit(f"100644 blob {old}\tpayload\0", "Initial")
+    folder = git(repo, "mktree", "-z", data=f"100755 blob {old}\t-a\tb\nф\0".encode())
+    binary = store(b"\0\xff\n")
+    tip = commit(
+        f"100644 blob {binary}\tpayload\0"
+        f"040000 tree {folder}\tfolder\0"
+        f"100644 blob {store(b'')}\tempty\0"
+        f"100644 blob {store(bytes(1 << 20))}\tlimit\0"
+        f"100644 blob {store(bytes((1 << 20) + 1))}\toverflow\0"
+        f"120000 blob {store(b'../target')}\tlink\0",
+        "Next", "-p", first,
+    )
+    git(repo, "update-ref", "refs/heads/main", tip)
+    git(repo, "update-ref", "refs/heads/backup/source", first)
+    git(repo, "tag", "-a", "main", "-m", "Release", first)
+    tag = git(repo, "rev-parse", "refs/tags/main")
+    return first, tip, tag, old
+
+
+def check_repo(base, algorithm, fixture, inventory):
+    repo = repository(base, algorithm)
+
+    def run(mode, *args):
+        subprocess.run(
+            [fixture, mode, repo, *args], check=True, timeout=20,
+            env=dict(ENV, GIT_DIR="/unrelated", GIT_OBJECT_DIRECTORY="/unrelated"),
+        )
+
+    run("empty")
+    first, tip, tag, old = populate(repo)
+    git(repo, "replace", tip, first)
+    run("snapshot", first, tip, tag)
+    line = subprocess.check_output([inventory, repo, "main"], timeout=20, text=True)
+    assert line == f"{tip} entries=6 recent=2 more=false\n"
+    git(repo, "update-ref", "refs/heads/main", first, tip)
+    run("moved", tip, first)
+
+    prefix = f"100644 blob {old}\t".encode()
+    tree = git(repo, "mktree", "-z", data=prefix + b"\xff\0")
+    run("encoding", git(repo, "commit-tree", tree, "-m", "Invalid name"))
+    tree = git(repo, "mktree", "-z")
+    run("truncated", git(repo, "commit-tree", tree, data=b"x" * (1 << 20)))
+    updates = "".join(f"create refs/heads/x{i} {first}\n" for i in range(1022))
+    git(repo, "update-ref", "--stdin", data=updates.encode())
+    for count, mode in ((4096, "exact"), (4097, "over")):
+        if mode == "over":
+            git(repo, "update-ref", "refs/heads/last", first)
+        listing = b"".join(prefix + f"{i}\0".encode() for i in range(count))
+        tree = git(repo, "mktree", "-z", data=listing)
+        run(mode, git(repo, "commit-tree", tree, "-m", "Wide"))
+
+
+def blocked_open(base, fixture):
+    # A FIFO config holds Git inside open(). Observe its PID before signalling
+    # the fixture and require its disappearance after both shutdown paths.
+    repo = base / "blocked"
+    git(base, "init", "--bare", "--template=", repo)
+    (repo / "config").rename(repo / "saved")
+    os.mkfifo(repo / "config")
+    flag = base / "stop"
+    for mode in ("cancel", "timeout"):
+        with subprocess.Popen([fixture, mode, repo, flag]) as process:
+            children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
+            deadline = time.monotonic() + 5
+            while not (child := children.read_text().strip()):
+                if time.monotonic() >= deadline:
+                    process.kill()
+                    raise AssertionError("Git did not start")
+                time.sleep(0.005)
+            if mode == "cancel":
+                flag.touch()
+            assert process.wait(timeout=15) == 0
+            assert not Path("/proc", child).exists()
+
+
+if __name__ == "__main__":
+    fixture, inventory = map(Path, sys.argv[1:])
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder).resolve()
+        for algorithm in ("sha1", "sha256"):
+            check_repo(base, algorithm, fixture, inventory)
+        git(base, "init", "--template=", "work")
+        work = base / "work" / ".git"
+        alias = base / "alias"
+        alias.symlink_to(work, target_is_directory=True)
+        for mode, directory in (("worktree", work), ("symlink", alias)):
+            subprocess.run([fixture, mode, directory], check=True, timeout=20)
+        blocked_open(base, fixture)

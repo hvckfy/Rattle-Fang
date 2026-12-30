@@ -4,6 +4,7 @@
 //! execution stay in fang_postgres; all crypto and TLS use the OpenSSL adapter.
 
 mod scram;
+pub mod readiness;
 
 use fang_postgres::{Error, Session, SessionPool, Transport};
 use fang_tls_openssl::{cleanse, TlsStream};

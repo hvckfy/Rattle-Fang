@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+
+//! Both paths run in the same image, including a fresh repository open for
+//! each sample on the package side.
+
+use rattle_git::Repository;
+
+fn main() {
+    let source = std::env::args().nth(1).unwrap();
+    let method = std::env::args().nth(2).unwrap();
+    let path = std::env::args().nth(3).unwrap();
+    let tip = std::env::args().nth(4).unwrap();
+    let size = if source.as_str() == "forge" {
+        match method.as_str() {
+            "tree" => forge_git::tree(&path, &tip, "").unwrap().len(),
+            "log" => forge_git::log(&path, &tip, 10).unwrap().len(),
+            "blob" => forge_git::blob(&path, &tip, "limit").unwrap().len(),
+            _ => panic!("unknown operation"),
+        }
+    } else {
+        let repo = Repository::open(&path).unwrap();
+        match method.as_str() {
+            "tree" => repo.tree(&tip, "").unwrap().len(),
+            "log" => repo.log(&tip, 10).unwrap().commits.len(),
+            "blob" => repo.blob(&tip, "limit").unwrap().len(),
+            _ => panic!("unknown operation"),
+        }
+    };
+    println!("{}", size);
+}
