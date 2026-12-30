@@ -15,6 +15,7 @@ Failed and interrupted runs can contain partial observations.
 | [workers](../../packages/fang-workers/README.md) | Local FIFO and executor | Equivalent synthetic offers with one millisecond of work, fixed 8 workers and 32 queue slots |
 | [jobs](../../packages/fang-jobs/README.md) | SQLite leases on fresh databases | Homogeneous and mixed queues with 1, 4 and 16 workers |
 | [secrets](../../packages/fang-secrets/bench/main.rt) | Local array and owned storage | Synthetic 96-byte buffers, a separate Memcheck allocation observation |
+| [allocations](../json-page/ALLOCATIONS.md) | Calibrated Memcheck observations | Five JSON page modes with borrowed and copied controls |
 | [json](../json-page/README.md) | Nested writer, bounded buffer and fixed-layout writer | Output-only, independent canonical byte oracle |
 | [git](../../packages/rattle-git/bench/compare.py) | Git reads, edits and merges | Matched repositories, two object formats, cold consumer processes |
 | [git-http](../../packages/fang-git-http/bench/README.md) | ZIP, throttled ZIP and Git RPC | Loopback with direct and CGI paths, no production data |

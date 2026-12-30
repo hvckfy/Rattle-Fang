@@ -10,7 +10,7 @@ on:
       profiles:
         type: string
         description: JSON array of measurement profiles
-        default: '["json","workers","secrets","postgres","jobs","git","resilience","files","git-http","transport"]'
+        default: '["json","allocations","workers","secrets","postgres","jobs","git","resilience","files","git-http","transport"]'
 
 permissions:
   contents: read
