@@ -192,7 +192,7 @@ The [hosted package run](https://github.com/hvckfy/Rattle-Fang/actions/runs/5277
 | [Secret buffers #670](packages/fang-secrets/README.md) | Ownership and Linux private-file policy | Verify target mount policies at adoption. Consider the [measured extra allocation](benchmarks/optional/secrets.md) before replacing request-local arrays. |
 | [SHA-256 #692](packages/fang-crypto/sha256/README.md) | Incremental digest fixtures and import ledger | Retain provider review before downstream adoption. |
 | [Git reads #730](packages/rattle-git/README.md) | Repositories with both process pins | See the [cold comparisons](benchmarks/optional/git-debian.md) and [repository reuse measurements](benchmarks/optional/git-warm.md). Application timings remain separate. |
-| [Process streams #731](packages/fang-process-stream/README.md) | Synchronous HTTP and HTTPS fixtures | Measure slow downloads and unrelated request latency. Non-blocking support belongs to #690. |
+| [Process streams #731](packages/fang-process-stream/README.md) | Synchronous HTTP and HTTPS fixtures | See [process transfers and concurrent request latency](benchmarks/optional/transport.md). The non-blocking binary routes have separate coverage. |
 | [Git Smart HTTP #732](packages/fang-git-http/README.md) | Real Git over HTTP and HTTPS | See [archive and mirror comparisons with RattleForge](benchmarks/optional/git-http.md), including CPU, RSS and concurrent request latency. |
 | [Files #733](packages/fang-files/README.md) | Staging and snapshots with an independent consumer | Review the [Linux adapter](packages/fang-files/linux/README.md) and [single-range consumer](packages/fang-files/http/README.md) independently of the official runtime contract. See [paired memory and disk transfers](benchmarks/optional/files.md) at 100 MiB and 5 GiB. |
 | [Jobs #734](packages/fang-jobs/README.md) | Leases, SQLite and restart recovery | See [SQLite lease results](benchmarks/optional/jobs.md) for FIFO and eligible selection. Keep the application comparison separate. |
@@ -200,7 +200,7 @@ The [hosted package run](https://github.com/hvckfy/Rattle-Fang/actions/runs/5277
 
 ### HTTP/1 transfer qualification
 
-In progress for [#691](https://github.com/hvckfy/Rattle-Fang/issues/691), [#633](https://github.com/hvckfy/Rattle-Fang/issues/633) and [#690](https://github.com/hvckfy/Rattle-Fang/issues/690). The [response metadata and binary routes](docs/DESIGN.md#nonblocking-binary-streams) and [HTTPS readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion) need exact-revision proof, independent wire, ordinary-path and [matched performance](docs/benchmarks.md#http1-readiness-comparison) evidence. Consumer adoption remains separate.
+[#691](https://github.com/hvckfy/Rattle-Fang/issues/691), [#633](https://github.com/hvckfy/Rattle-Fang/issues/633) and [#690](https://github.com/hvckfy/Rattle-Fang/issues/690) cover [response metadata and binary routes](docs/DESIGN.md#nonblocking-binary-streams) and the [HTTPS readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion). Review the [paired HTTP and HTTPS results](benchmarks/optional/transport.md), [earlier ordinary-path budget](benchmarks/optional/ordinary.md) and [measurement procedure](docs/benchmarks.md#http1-readiness-comparison) separately. The Debian results do not certify a hosted workflow identity or downstream adoption.
 
 ### Permanent formal verification track
 

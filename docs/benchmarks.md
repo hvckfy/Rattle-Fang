@@ -228,6 +228,11 @@ One run on a shared runner does not establish a performance effect. A performanc
 
 ## HTTP/1 readiness comparison
 
+The [Debian HTTP/1 transfer comparison](../benchmarks/optional/transport.md)
+records five paired rounds across plaintext and TLS. It includes the
+synchronous control and the opt-in readiness and fixed-length modes.
+The narrower two-slot fixture below isolates deferred HTTPS completion.
+
 Build `//:https_fixture` from the baseline and candidate in separate worktrees, using the same pinned Rattle toolchain, optimization settings and OpenSSL provider. Set `BASE_FIXTURE` and `CANDIDATE_FIXTURE` to their absolute executable paths and supply the matching full Git revisions. Run from the candidate's `packages/fang-https-openssl` on an otherwise idle Linux host.
 
 ```sh
