@@ -176,6 +176,8 @@ Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu
 
 [Optional resilience policies (#384)](https://github.com/hvckfy/Rattle-Fang/issues/384) are tracked independently from the default HTTP runtime. See the [package and operating limits](packages/fang-resilience/README.md) and [guarantee matrix](docs/GUARANTEES.md) for proof scope and hosted evidence. Do not equate state-machine fixtures with a proof of all transitions.
 
+[Configuration (#465)](https://github.com/hvckfy/Rattle-Fang/issues/465) adds [typed deployment sources](packages/fang-config/README.md#resolve-deployment-settings) to the flat parser. Hosted qualification of the new source handling, TOML scope evaluation, independent oracle approval and application adoption remain open.
+
 [Git Smart HTTP (#732)](https://github.com/hvckfy/Rattle-Fang/issues/732) has an [optional route adapter candidate](packages/fang-git-http/README.md). Independent hosted HTTP and HTTPS runs with real Git and a matched RattleForge comparison remain open.
 
 [Process streams (#731)](https://github.com/hvckfy/Rattle-Fang/issues/731) have a [synchronous adapter candidate](packages/fang-process-stream/README.md). Hosted HTTP and HTTPS cleanup evidence and matched slow-client benchmarks remain open. The non-blocking path belongs to [#690](https://github.com/hvckfy/Rattle-Fang/issues/690).

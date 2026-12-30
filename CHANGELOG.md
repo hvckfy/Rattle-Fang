@@ -55,6 +55,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- [`fang_config` 0.1.0](packages/fang-config/README.md#resolve-deployment-settings) adds a closed scalar schema, fixed precedence for supplied defaults, file, environment and explicit values, configurable environment naming and an opt-in secret reader callback. See [#465](https://github.com/hvckfy/Rattle-Fang/issues/465).
+
 - The experimental [`fang_git_http` 0.1.0](packages/fang-git-http/README.md) adds opt-in Git Smart HTTP discovery, fetch and push routes. Applications supply repository mapping, authorization and best-effort push reporting. See [#732](https://github.com/hvckfy/Rattle-Fang/issues/732).
 
 - The experimental [`fang_process_stream` 0.1.0](packages/fang-process-stream/README.md) adapts an owned child and transfer permit to a synchronous response stream, with bounded preflight reads, byte limits and cancellation. The process dependency stays opt-in. See [#731](https://github.com/hvckfy/Rattle-Fang/issues/731).
