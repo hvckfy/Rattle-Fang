@@ -554,6 +554,116 @@ def exercise_ready(f):
         expect_body_interruption(tls)
 
 
+def exercise_binary(f, port):
+    read_checkpoint(f.process, "BINARY_READY\n", 5)
+    close = b" HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"
+    post = b"POST /binary?"
+    ordinary = b"GET /ok" + close
+    chunked = b" HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n"
+    prefix = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n"
+    large = 67125248
+    block = bytes(range(256)) * 64
+    full = prefix + b"Content-Length: " + str(large).encode() + b"\r\n\r\n"
+
+    def plain():
+        return socket.create_connection(("127.0.0.1", port), timeout=5)
+
+    def tls():
+        return open_tls(f)
+
+    def short(connect, path=b"/ok", expected=b"ordinary"):
+        with connect() as sock, sock.makefile("rb") as reader:
+            sock.sendall(b"GET " + path + close)
+            expect_response(reader, expected, close=True)
+            assert reader.read(1) == b""
+
+    def aborted(reader):
+        try:
+            assert reader.read(1) == b"", "unexpected terminal chunk or response"
+        except (ssl.SSLEOFError, ConnectionResetError):
+            pass
+
+    # Initialize both owners before recording the steady descriptor count.
+    short(plain)
+    short(tls)
+    baseline = fd_count(f.process)
+    for connect in (plain, tls):
+        with connect() as sock, sock.makefile("rb") as reader:
+            sock.sendall(post + b"gate" + chunked + b"2\r\n\0")
+            read_checkpoint(f.process, "PAUSED\n", 4)
+            short(connect)
+            short(connect, b"/control?release", b"ok")
+            sock.sendall(b"\x01\r\n1\r\n\x02\r\n0\r\n\r\n" + ordinary)
+            expect_response(reader, b"stored")
+            expect_response(reader, b"ordinary", close=True)
+            assert reader.read(1) == b""
+
+        for case in (b"hold", b"cancel", b"expire", b"fail", b"disconnect"):
+            with connect() as sock, sock.makefile("rb") as reader:
+                sock.sendall(b"GET /binary?" + case + close + ordinary)
+                status, headers, _ = read_response(reader)
+                assert status == b"HTTP/1.1 200 OK\r\n" and headers[b"transfer-encoding"] == b"chunked"
+                assert b"content-length" not in headers and headers[b"connection"] == b"close"
+                read_chunk(reader, b"\0\xff")
+                if case != b"fail":
+                    read_checkpoint(f.process, "PAUSED\n", 4)
+                if case == b"hold":
+                    short(connect)
+                    short(connect, b"/control?release", b"ok")
+                    read_chunk(reader, b"\x11")
+                    read_chunk(reader, b"")
+                    assert reader.read(1) == b""
+                elif case == b"disconnect":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                else:
+                    if case == b"cancel":
+                        short(connect, b"/control?cancel", b"ok")
+                    aborted(reader)
+            if case in (b"expire", b"disconnect"):
+                wait_fds(f.process, baseline)
+                short(connect, b"/control?closed", b"ok")
+
+        for case in (b"short", b"over"):
+            with connect() as sock, sock.makefile("rb") as reader:
+                sock.sendall(b"GET /binary?" + case + close + ordinary)
+                want = prefix + b"Content-Length: 3\r\n\r\n\0\xff"
+                assert reader.read(len(want)) == want
+                aborted(reader)
+
+        for fields, code in ((chunked + b"Z\r\n", 400),
+                             (b" HTTP/1.1\r\nHost:x\r\nContent-Length: 67125249\r\n\r\n", 413)):
+            with connect() as sock, sock.makefile("rb") as reader:
+                sock.sendall(post + b"upload" + fields)
+                assert read_response(reader)[0].startswith(f"HTTP/1.0 {code} ".encode())
+                assert reader.read(1) == b""
+
+        with connect() as sock, sock.makefile("rb") as reader:
+            sock.sendall(post + b"upload HTTP/1.1\r\nHost:x\r\nContent-Length: " + str(large).encode() + b"\r\n\r\n")
+            for _ in range(large // len(block)):
+                sock.sendall(block)
+            sock.sendall(ordinary)
+            expect_response(reader, b"stored")
+            expect_response(reader, b"ordinary", close=True)
+            assert reader.read(1) == b""
+
+        with connect() as sock, sock.makefile("rb") as reader:
+            sock.sendall(b"GET /binary?large" + close)
+            assert reader.read(len(full)) == full
+            # The payload exceeds the socket queues. Leave it unread while an
+            # ordinary client must still complete through this same owner.
+            time.sleep(0.1)
+            short(connect)
+            for _ in range(large // len(block)):
+                assert reader.read(len(block)) == block
+            assert reader.read(1) == b""
+
+        with connect() as sock, sock.makefile("rb") as reader:
+            sock.sendall(b"HEAD /binary?large" + close)
+            assert reader.read(len(full)) == full and reader.read(1) == b""
+        wait_fds(f.process, baseline)
+    check_final_fds(f, baseline)
+
+
 def exercise_fixed(f):
     prefix = b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: "
     full = prefix + b"4\r\n\r\n"
@@ -741,12 +851,12 @@ def main(executable):
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
-                            ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7), ("ready", 11),
+                            ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7), ("ready", 11), ("binary", 22),
                             ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
-                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams", "ready") else None,
+                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams", "ready", "binary") else None,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 ready = process.stdout.readline()
@@ -760,6 +870,10 @@ def main(executable):
                     exercise_streams(f)
                 elif mode == "body-deadlines":
                     exercise_body_deadlines(f)
+                elif mode == "binary":
+                    plain = process.stdout.readline()
+                    assert plain.startswith("PLAIN "), plain
+                    exercise_binary(f, int(plain.split()[1]))
                 elif mode == "ready":
                     exercise_ready(f)
                 elif mode == "fixed":
@@ -783,6 +897,8 @@ def main(executable):
                 assert process.returncode == 0
                 if mode == "body-deadlines":
                     assert output.count("isolated body deadlines passed") == 1, "missing body-deadline fixture completion"
+                if mode == "binary":
+                    assert output.count("binary transfers passed") == 1, output
                 if mode == "ready":
                     assert output.count("ready completion passed") == 1, output
                 if mode == "fixed":

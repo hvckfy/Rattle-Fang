@@ -1,5 +1,8 @@
 //! Single owner for opt-in HTTP/1 transports. The ordinary worker loop has
 //! no readiness adapter, allocation, or dispatch through a transport trait.
+mod binary;
+pub use self::binary::{BinaryProgress, BinaryReply, BinarySignal, BinaryStream};
+
 use super::{completion, CompletionAdmission, ExtraBudget};
 use crate::protocol::{Chunks, Head, Progress, Request, Signal, Version};
 use crate::readiness::Readiness;
@@ -64,11 +67,11 @@ impl Owner<'_> {
     fn stopped(&self) -> bool { self.stop.load(Ordering::Acquire) }
 }
 
-enum Output { Ordinary(Vec<u8>), Charged(completion::CompletionWire) }
+enum Output { Ordinary(Vec<u8>), Charged(completion::CompletionWire), Upload(Vec<u8>, binary::Lease) }
 
 impl Output {
     fn bytes(&self) -> &[u8] {
-        match self { Self::Ordinary(wire) => wire.as_slice(), Self::Charged(wire) => wire.bytes() }
+        match self { Self::Ordinary(wire) | Self::Upload(wire, _) => wire.as_slice(), Self::Charged(wire) => wire.bytes() }
     }
 }
 
@@ -77,6 +80,8 @@ enum Phase {
     Head(Head),
     Body(Version, Request, usize, Option<Chunks>),
     Pending(Box<completion::Reply>),
+    Upload(Box<binary::Upload>),
+    Download(Box<binary::Download>),
     Send(Output, usize, bool),
     Shutdown,
 }
@@ -120,6 +125,12 @@ impl<T: ReadyHttpTransport> Connection<T> {
     }
 
     fn expired(&self, now: Instant) -> bool {
+        match &self.phase {
+            Phase::Download(state) => return state.expired(now),
+            Phase::Upload(state) if state.lease.cancelled() => return true,
+            Phase::Send(Output::Upload(_, lease), _, _) if lease.cancelled() => return true,
+            _ => (),
+        }
         now >= self.total || self.idle.map_or(false, |end| now >= end)
     }
 
@@ -175,6 +186,9 @@ impl<T: ReadyHttpTransport> Connection<T> {
         let Progress::Complete(version, request) = decision else { return self.dispatch(owner, decision) };
         let Phase::Head(head) = &self.phase else { return Err(io::ErrorKind::Other.into()) };
         let is_head = request.method() == b"HEAD";
+        if let Some(limits) = owner.router.binary_limits(&request) {
+            return self.start_binary(owner, version, request, limits);
+        }
         if owner.router.body_limits(&request).is_some() {
             return self.dispatch(owner, Progress::Unsupported(is_head));
         }
@@ -289,6 +303,8 @@ impl<T: ReadyHttpTransport> Connection<T> {
             },
             Phase::Head(_) | Phase::Body(_, _, _, _) => self.input_step(owner),
             Phase::Pending(_) => self.consume(owner),
+            Phase::Upload(_) => self.upload(owner),
+            Phase::Download(_) => self.download(owner),
             Phase::Send(data, offset, reuse) => {
                 let bytes = data.bytes();
                 let count = (bytes.len() - *offset).min(TURN_BYTES);
@@ -301,6 +317,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
                 if n == 0 || n > count || now >= self.total { return Ok(Wait::Done); }
                 *offset += n;
                 if *offset < bytes.len() { return Ok(Wait::Again); }
+                if let Output::Upload(_, lease) = data { lease.finish(); }
                 self.served += 1;
                 if *reuse { return self.read_start(owner, now); }
                 self.finish(owner, now)
@@ -327,8 +344,12 @@ impl<T: ReadyHttpTransport> Connection<T> {
             Wait::Read => events.arm_socket(fd, token, true, false)?,
             Wait::Write => events.arm_socket(fd, token, false, true)?,
             Wait::Source => {
-                let Phase::Pending(reply) = &self.phase else { return Err(io::ErrorKind::Other.into()) };
-                let source = reply.owner.receiver.fd();
+                let source = match &mut self.phase {
+                    Phase::Pending(reply) => reply.owner.receiver.fd(),
+                    Phase::Upload(state) => state.lease.park()?,
+                    Phase::Download(state) => state.lease.park()?,
+                    _ => return Err(io::ErrorKind::Other.into()),
+                };
                 events.arm_cancel(fd, token)?;
                 events.add(source, token | SOURCE)?;
                 self.source = Some(source);
@@ -404,8 +425,8 @@ pub fn run_ready_http1<T: ReadyHttpTransport, F: Fn(TcpStream) -> io::Result<T>>
                 Ok((stream, peer)) => {
                     let until = deadline(Instant::try_now()?, limits.handshake_timeout)?;
                     if let Some(slot) = slots.iter_mut().find(|slot| slot.is_none()) {
-                        stream.set_nonblocking(true)?;
-                        if let Ok(transport) = open(stream) {
+                        let accepted = stream.set_nonblocking(true).and_then(|_| stream.set_nodelay(true));
+                        if let Ok(transport) = accepted.and_then(|_| open(stream)) {
                             let mut connection = Box::new(Connection::new(transport, peer, until));
                             connection.token = next_token(&mut sequence)?;
                             events.add(connection.io.socket().as_raw_fd(), connection.token)?;
