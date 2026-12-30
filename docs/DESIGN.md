@@ -132,14 +132,18 @@ The transport enforces its configured [body limit](#body-limits) before dispatch
 
 The [bounded parser](../src/protocol/validators.rt) validates an incoming list across all matching fields in wire order, including their implicit separators. It borrows bytes, scans the request fields once without collecting a vector, and checks each quoted tag and the complete list before returning a match. Its independent ceilings are 32 field values, 8,192 aggregate field-value bytes and 2,048 bytes per field value or application tag; the existing transport limits still apply. In an incoming opaque tag, commas and backslashes are literal bytes, not list separators or escapes. The incoming grammar includes non-ASCII opaque bytes; the application's currently emit-able tag subset remains printable ASCII. Weak comparison ignores the weak marker but preserves exact opaque bytes. See [RFC 9110 §§8.8.3 and 13.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3).
 
-| Request condition for a valid current tag on GET or HEAD | Query result |
-| --- | --- |
-| Absent, empty list, or valid list with no weakly equal member | `Ok(false)` |
-| Sole wildcard, or any complete list member weakly equal to the selected tag | `Ok(true)` |
-| Invalid or over-cap list, including a wildcard combined with other values or a valid matching prefix followed by an invalid member | `Ok(false)` |
-| Invalid application tag | `Err("invalid entity tag")` |
+For the [status consumer](../tests/consumer/status_example.rt), `GET /cached` and `HEAD /cached` select the existing representation tagged `"v1"`. Both 200 and 304 responses include `ETag: "v1"`. A 200 GET sends `Content-Length: 3` and the bytes `v1\n`. HEAD and 304 responses omit both the body and `Content-Length`.
 
-The [status consumer](../tests/consumer/status_example.rt) explicitly chooses existing 304 with an empty body and the appropriate selected-representation validator, or its ordinary 200 response otherwise. A handler that does not call the query keeps existing behavior. This is not automatic precondition evaluation, general conditional request support, cache policy, validator generation, an authorization check or a guarantee that a supplied tag identifies particular bytes. The application owns the choice and metadata of a selected representation. The query does not implement other method preconditions, date validators or their precedence; it does not change default behavior when those fields are received.
+| If-None-Match value after request parsing | Query result | GET | HEAD |
+| --- | --- | --- | --- |
+| Absent, empty list, or no weak match (e.g. `"V1"`) | `Ok(false)` | 200 | 200 |
+| Sole wildcard `*` | `Ok(true)` | 304 | 304 |
+| Matching strong tag `"v1"` or weak match in a valid list such as `"other", W/"v1"` | `Ok(true)` | 304 | 304 |
+| Invalid or over-cap list, including `*, "v1"` or `"v1", not-a-tag` | `Ok(false)` | 200 | 200 |
+
+An invalid application tag instead returns `Err("invalid entity tag")` before evaluating the header. The example uses a fixed valid tag and maps query errors to `ApplicationError::Internal`.
+
+Handlers opt in explicitly. The application chooses the representation, supplies its tag and controls cache policy and authorization. The query leaves other preconditions, date validators and their precedence to the caller.
 
 A separate test-only comparison evaluates one strong If-Range tag for future [#218](https://github.com/hvckfy/Rattle-Fang/issues/218); absent is distinct, a weak/nonmatching tag does not match, and duplicate, invalid or unsupported date fields cannot authorize range selection. Range is defined for GET only and follows other applicable preconditions; HEAD ignores Range and retains existing no-payload behavior. The existing 416 status is available, but 206 metadata/body coupling and exact-length ranged streaming are not implemented. Byte offsets must refer to the same selected representation, never a different compressed variant. No change to the HEAD length policy or stream/framing contracts is made here; #467 and #326 remain separate. The proposed native and independent consumer cases require exact hosted verification.
 
