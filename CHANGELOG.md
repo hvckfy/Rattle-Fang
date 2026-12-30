@@ -55,6 +55,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- The experimental [`fang_process_stream` 0.1.0](packages/fang-process-stream/README.md) adapts an owned child and transfer permit to a synchronous response stream, with bounded preflight reads, byte limits and cancellation. The process dependency stays opt-in. See [#731](https://github.com/hvckfy/Rattle-Fang/issues/731).
+
 - `fang_https_openssl` 0.1.0 now returns `Outcome::Cancelled` whenever `HttpsServer::serve_one_with_stop` observes a stop as the TLS handshake ends. Before, a handshake that completed just after its deadline returned `Outcome::HandshakeRejected` despite the stop. A session that completes after the deadline now also gets the bounded close_notify attempt, up to 100 ms, instead of a bare close. See [the result table](packages/fang-https-openssl/README.md#result-when-the-handshake-ends) and [#584](https://github.com/hvckfy/Rattle-Fang/issues/584).
 
 - `fang_protoc` 0.1.0 counts the dot between a scope and a name in the bound of fewer than 512 bytes on full names. It now rejects a message, enum or service whose full name has exactly 512 bytes, which it accepted before. See [its README](tools/fang-protoc/README.md#scope-and-limits) and [#587](https://github.com/hvckfy/Rattle-Fang/issues/587).
