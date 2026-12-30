@@ -62,6 +62,9 @@ values in the exact order used by the shared script.
 
 ## Evidence and limits
 
+The [hosted observations](../optional/json.md#rattle-allocation-requests)
+include both calibrations and the complete matrix.
+
 Require one `allocation_manifest`, both `allocation_calibration` rows, 35
 distinct `allocation_raw` rows, a final `allocation_complete`, unchanged
 measurement inputs and successful exit. Failed controls, missing counters,

@@ -59,6 +59,31 @@ each of the six orders for these two workloads. A single ranking would
 hide the difference. Keep the general writer available for varied text.
 Use a dedicated layout only with a byte oracle and representative data.
 
+## Rattle allocation requests
+
+[Hosted diagnostic](https://github.com/hvckfy/Rattle-Fang/actions/runs/52795818266/job/163420527128)
+on a [separate checkout](runs.csv), Ubuntu 24.04 x86-64, GDB 15.1.
+Each cell gives calls / requested bytes for one document. The
+[raw records](allocations.jsonl) cover 35 distinct observations.
+The [calibration](../json-page/ALLOCATIONS.md) before and after the
+matrix observed each expected request once. Borrow and copy are controls.
+
+| Payload | Rows | Borrow | Copy | Nested | Buffer | Fixed | Buffer grow | Fixed grow |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| plain | 0 | 0 / 0 | 1 / 2 | 2 / 9 | 1 / 2 | 1 / 2 | 1 / 2 | 1 / 2 |
+| plain | 1 | 0 / 0 | 1 / 947 | 20 / 8339 | 1 / 1026 | 1 / 1026 | 8 / 3010 | 8 / 3010 |
+| escaped | 1 | 0 / 0 | 1 / 2244 | 27 / 22308 | 3 / 7182 | 15 / 11764 | 10 / 5110 | 21 / 11368 |
+| plain | 100 | 0 / 0 | 1 / 95361 | 1749 / 805671 | 1 / 102402 | 1 / 102402 | 14 / 229810 | 14 / 229810 |
+| escaped | 100 | 0 / 0 | 1 / 225061 | 2409 / 2132046 | 3 / 716814 | 1203 / 1131214 | 17 / 655350 | 1215 / 975520 |
+
+Both flat writers requested one allocation for 100 plain rows with the
+usual capacity hint. The escaped case needed 1,203 calls for fixed and
+three for buffer. This supports investigating temporary encoded fields
+in the fixed implementation. Reallocation counts include the full new
+request size. The totals cannot establish live memory, bytes copied or
+allocation counts in the optimized timing binary. Inlining is disabled
+for this diagnostic. There is only one measurement per cell.
+
 ## Growth and isolated operations
 
 Starting with capacity two instead of the usual hint changes CPU as follows.
