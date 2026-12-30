@@ -11,7 +11,7 @@ import tempfile
 import sys
 import time
 
-from https_integration import (CLOSE_GET, HEALTH, Fixture, acknowledge, credentials,
+from https_integration import (CLOSE_GET, HEALTH, Fixture, acknowledge, credentials, finish_fixture,
                                open_tls, read_checkpoint, read_chunk, read_response)
 
 COUNT = 96
@@ -86,7 +86,7 @@ def sample(binary, root, inputs, kind):
             with contextlib.redirect_stdout(sys.stderr):
                 read_checkpoint(process, "STREAMS_FDS_READY\n", 10)
         acknowledge(f)
-        output, _ = process.communicate(timeout=10)
+        output = finish_fixture(process)
         assert process.returncode == 0, output
         return result
     finally:

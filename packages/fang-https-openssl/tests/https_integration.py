@@ -4,7 +4,6 @@ import contextlib
 import hashlib
 import io
 import pathlib
-import select
 import socket
 import ssl
 import struct
@@ -397,7 +396,7 @@ def check_chunk_decoder():
         raise AssertionError("incorrect terminal framing admitted by fixture decoder")
 
 
-def read_checkpoint(process, marker, seconds):
+def read_checkpoint(process, marker, seconds, *, strict=False):
     # Pass on the ordinary output before the marker. At the deadline the fixture is
     # killed, which ends its output, so a missing marker always fails in bounded time.
     timer = threading.Timer(seconds, process.kill)
@@ -406,13 +405,37 @@ def read_checkpoint(process, marker, seconds):
         for line in process.stdout:
             if line == marker:
                 return
+            if strict:
+                raise AssertionError(f"expected {marker!r}, got {line!r}")
             print(line, end="")
     finally:
         timer.cancel()
     raise AssertionError(f"missing FD checkpoint, fixture exit code {process.wait(timeout=5)}")
 
 
+def finish_fixture(process):
+    # At most 100 short outcome lines can remain. Keep the same text reader
+    # throughout: a checkpoint may already have buffered the completion line,
+    # which communicate(timeout=...) would bypass by reading the pipe directly.
+    if process.stdin is not None:
+        process.stdin.close()
+    process.wait(timeout=10)
+    with process.stdout as stream:
+        return stream.read()
+
+
 def check_checkpoint_reader():
+    # One pipe write can supply the greeting, nested checkpoints and final
+    # result in a single buffered read, even when the child has already exited.
+    source = r"import os; os.write(1, b'READY 1\nHELD\nCANCELLED\nFINISHED\n')"
+    with subprocess.Popen([sys.executable, "-I", "-c", source], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as process:
+        assert process.stdout.readline() == "READY 1\n"
+        read_checkpoint(process, "HELD\n", 5)
+        read_checkpoint(process, "CANCELLED\n", 5)
+        output = finish_fixture(process)
+        assert process.returncode == 0 and output == "FINISHED\n", repr(output)
+
     # Marker present, fixture alive without a marker, fixture exited without a marker.
     for source, seconds, code in (("print('served\\nREADY', flush=True); input()", 10, None),
                                   ("print('served', flush=True); input()", 3, -9),
@@ -492,8 +515,7 @@ def exercise_body_deadlines(f):
         closed = time.monotonic()
         assert 2.5 <= closed - started < 3.8, "unexpected isolated overall deadline"
         assert closed - last < 1, "overall case could instead be idle expiry"
-    assert select.select([f.process.stdout], [], [], 2)[0], "missing body-deadline FD checkpoint"
-    assert f.process.stdout.readline() == "BODY_DEADLINES_FDS_READY\n", "invalid body-deadline FD checkpoint"
+    read_checkpoint(f.process, "BODY_DEADLINES_FDS_READY\n", 2, strict=True)
     check_final_fds(f, baseline)
 
 
@@ -892,15 +914,15 @@ def main(executable):
                     exercise_cancel(f)
                 expected = 0 if mode == "accept-cancel" else count
                 assert f.count == expected, (f.count, expected)
-                output, _ = process.communicate(timeout=10)
+                output = finish_fixture(process)
                 print(output, end="")
-                assert process.returncode == 0
+                assert process.returncode == 0, (mode, process.returncode, output)
                 if mode == "body-deadlines":
                     assert output.count("isolated body deadlines passed") == 1, "missing body-deadline fixture completion"
                 if mode == "binary":
                     assert output.count("binary transfers passed") == 1, output
                 if mode == "ready":
-                    assert output.count("ready completion passed") == 1, output
+                    assert output.count("ready completion passed") == 1, repr(output)
                 if mode == "fixed":
                     assert output.count("fixed stream outcomes passed") == 1, output
                 if mode == "cancel":
