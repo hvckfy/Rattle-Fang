@@ -1,0 +1,115 @@
+# Authenticate a Fang route
+
+Use this optional, experimental module to parse one Authorization field,
+call an application verifier and pass a typed identity to a contextual
+handler. Fang core does not depend on the adapter. There is no password
+hashing, secret comparison, JWT validation, database or cryptography in
+the library.
+
+## Wire a protected route
+
+The [complete application](example/roles.rt) uses separate Bearer and
+Basic route groups. A reader can see their profile. An editor can also
+submit an edit. The example uses only public fixture labels with
+`fang::testing::exchange` and never starts a listener. Replace its entire
+`check` function before connecting to real clients.
+
+```rust
+use fang::{ApplicationError, Request, RequestValues, Response};
+use fang_auth::{Scheme, authenticate, identity, require};
+
+fn bearer(request: &Request, values: &mut RequestValues)
+    -> Result<Option<Response>, ApplicationError> {
+    authenticate(request, values, Scheme::Bearer, check)
+}
+
+fn profile(_: &Request, values: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let user = identity::<User>(values)?;
+    Response::text(&format!("user {}", user.id))
+}
+
+fn edit(_: &Request, values: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let editor = require::<User>(values, can_edit)?;
+    Response::text(&format!("editor {}", editor.id))
+}
+```
+
+Install `bearer` as a `ContextLayer` pre-handler on the protected group.
+Return its result directly and propagate role checks with `?`. Middleware
+applies to matched contextual routes. Keep route misses, CORS preflight
+and public routes under explicit application policy.
+
+The application implements
+`fn check(Credentials<'_>) -> Result<Option<User>, Unavailable>` and
+`fn can_edit(&User) -> bool`. Use a small owned user type meeting
+`Any + Drop + 'static`. Store a verified identifier and roles, never
+credentials. The library stores a private wrapper in one request slot.
+An ordinary value of the same user type cannot substitute for that wrapper.
+
+| Condition | Default Fang response |
+| --- | --- |
+| Missing, duplicate, malformed, wrong scheme or rejected with `Ok(None)` | 401 and the selected scheme's `WWW-Authenticate` challenge with fixed realm `application` |
+| Verifier returns `Err(Unavailable)` | 503, handler skipped |
+| Verifier returns `Ok(Some(user))` | Continue with that identity |
+| `require` rejects the authenticated user | 403, no challenge |
+| Missing or wrong identity type, repeated gate for the same type or full context | 500, access denied |
+
+These outcomes use [HTTP challenge semantics](https://www.rfc-editor.org/rfc/rfc9110#section-11.3).
+Fang can reject malformed HTTP earlier. Custom error handlers and post-handlers
+must preserve denial and the required challenge. The adapter does not log,
+does not format credential objects and never includes verifier diagnostics in
+a response. The application owns the behavior of its callbacks.
+
+## Accepted credentials
+
+* Select exactly one scheme per gate. Match the scheme case-insensitively
+  followed by 1–8 ASCII spaces. Fang supplies field values after HTTP
+  whitespace processing. Reject multiple fields, comma lists, embedded tabs
+  and wrong schemes. No query, body or cookie fallback.
+* [Bearer](https://www.rfc-editor.org/rfc/rfc6750#section-2.1) accepts 1–1,024
+  bytes including any final equals signs. At least one ASCII letter, digit
+  or character from `-._~+/` must precede padding. The verifier receives
+  the literal token bytes. Parsing does not establish token validity.
+* [Basic](https://www.rfc-editor.org/rfc/rfc7617#section-2) supports a
+  printable-ASCII subset. Require canonical standard
+  [Base64](https://www.rfc-editor.org/rfc/rfc4648#section-3.5) up to 516
+  bytes with required padding and zero unused bits. Split the decoded bytes
+  at the first colon. The username is 1–128 bytes and the password is
+  1–256 bytes. Additional colons and spaces belong to the password. Reject
+  controls, non-ASCII input and empty parts. There is no normalization.
+* Credentials are borrowed for one synchronous check. The original request
+  and temporary decoding storage can retain plaintext bytes. There is no
+  whole-process erasure guarantee.
+
+## Deployment boundary
+
+Protect credentials with TLS and restrict direct backend access when a
+trusted proxy terminates TLS. Ensure every intermediary preserves or rejects
+duplicate Authorization fields. Keep request headers, decoded passwords,
+tokens and verifier errors out of logs, traces and diagnostics. Bound
+verification work and implement rate limits, expiry, revocation and role
+assignment in the application.
+
+The [pinned Rattle byte comparison](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/core/src/slice/comparing.rt)
+specifies equality without a timing guarantee. Never use ordinary slice
+equality to verify real secrets or rely on a hand-written loop surviving
+optimization. Delegate checks to an approved provider for the selected
+credential format. The existing [opaque API token module](../fang-api-auth/README.md)
+is one separate profile. No dependency on that module is required.
+
+## Run on hosted Linux
+
+Use Bazel 9.3.1 and the pinned Rattle checkout in `MODULE.bazel`. From this
+directory with `RATTLE_WORKSPACE` set to the compiler's Bazel module, run
+
+```sh
+bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:fang_auth //:roles
+bazel test --override_module="rattle=$RATTLE_WORKSPACE" --test_output=errors //:auth_test
+./bazel-bin/roles
+```
+
+The [tests](src/tests.rt) exercise byte classes, canonical padding, size
+limits, duplicates, verifier failures and missing middleware. The example
+compares complete HTTP responses for both roles and schemes, including
+denials. Hosted results remain pending. No timing or authentication
+correctness theorem is claimed.

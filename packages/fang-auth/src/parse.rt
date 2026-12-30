@@ -1,0 +1,83 @@
+//! Parse only a bounded Authorization field. No query or cookie fallback.
+
+use crate::{Credentials, MAX_PASSWORD_BYTES, MAX_TOKEN_BYTES, MAX_USER_BYTES, Scheme};
+
+const MAX_SPACES: usize = 8;
+const MAX_BASIC_BYTES: usize = ((MAX_USER_BYTES + 1 + MAX_PASSWORD_BYTES + 2) / 3) * 4;
+
+fn token(value: &[u8]) -> bool {
+    if value.is_empty() || value.len() > MAX_TOKEN_BYTES || value[0] == b'=' { return false; }
+    let mut padding = false;
+    for &byte in value {
+        if byte == b'=' {
+            padding = true;
+        } else if padding || (!byte.is_ascii_alphanumeric() && !b"-._~+/".contains(&byte)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn digit(value: u8) -> Option<u8> {
+    if value >= b'A' && value <= b'Z' { Some(value - b'A') }
+    else if value >= b'a' && value <= b'z' { Some(26 + (value - b'a')) }
+    else if value >= b'0' && value <= b'9' { Some(52 + (value - b'0')) }
+    else if value == b'+' { Some(62) }
+    else if value == b'/' { Some(63) }
+    else { None }
+}
+
+fn basic<'a>(input: &[u8], bytes: &'a mut Vec<u8>) -> Option<Credentials<'a>> {
+    if input.is_empty() || input.len() > MAX_BASIC_BYTES || input.len() % 4 != 0 { return None; }
+    // Padding can occur only in the final group. Reject nonzero unused
+    // bits so two base64 spellings cannot decode to the same credentials.
+    let mut offset = 0;
+    while offset < input.len() {
+        let group = &input[offset..offset + 4];
+        offset += 4;
+        let first = digit(group[0])?;
+        let second = digit(group[1])?;
+        bytes.push((first << 2) | (second >> 4));
+        if group[2] == b'=' {
+            if group[3] != b'=' || offset != input.len() || second & 15 != 0 { return None; }
+            break;
+        }
+        let third = digit(group[2])?;
+        bytes.push(((second & 15) << 4) | (third >> 2));
+        if group[3] == b'=' {
+            if offset != input.len() || third & 3 != 0 { return None; }
+            break;
+        }
+        let fourth = digit(group[3])?;
+        bytes.push(((third & 3) << 6) | fourth);
+    }
+    if bytes.iter().any(|b| *b < 32 || *b > 126) { return None; }
+    let colon = bytes.iter().position(|b| *b == b':')?;
+    let username = &bytes[..colon];
+    let password = &bytes[colon + 1..];
+    if username.is_empty() || username.len() > MAX_USER_BYTES
+        || password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return None;
+    }
+    Some(Credentials::Basic { username, password })
+}
+
+pub(super) fn credentials<'a>(fields: &[&'a [u8]], scheme: Scheme, decoded: &'a mut Vec<u8>)
+    -> Option<Credentials<'a>> {
+    if fields.len() != 1 { return None; }
+    let field = fields[0];
+    let name: &[u8] = match scheme { Scheme::Bearer => b"Bearer", Scheme::Basic => b"Basic" };
+    if field.len() <= name.len() || field.len() > name.len() + MAX_SPACES + MAX_TOKEN_BYTES
+        || !field[..name.len()].eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let mut start = name.len();
+    while start < field.len() && field[start] == b' ' { start += 1; }
+    if start == name.len() || start - name.len() > MAX_SPACES { return None; }
+    let data = &field[start..];
+    match scheme {
+        Scheme::Bearer if token(data) => Some(Credentials::Bearer(data)),
+        Scheme::Bearer => None,
+        Scheme::Basic => basic(data, decoded),
+    }
+}
