@@ -277,6 +277,12 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
             let available = (input.end - input.next).min(held.room(request.body.len()));
             let count = chunks.take_payload(available);
             if count != 0 {
+                // Keep a short first fill from setting an odd capacity that doubles past the reservation.
+                let used = request.body.len();
+                if count > request.body.capacity() - used {
+                    let target = (used + count).next_power_of_two();
+                    request.body.reserve_exact((target - used).min(held.room(used)));
+                }
                 request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);
                 input.next += count;
                 continue;

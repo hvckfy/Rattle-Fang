@@ -37,17 +37,28 @@ fn run(router: &crate::Router, input: &[u8], config: &ServerConfig) -> io::Resul
 
 #[test]
 fn chunked_fills_preserve_the_body_and_following_request_at_the_limit() {
+    check_chunked_fills(2048, b"401", 0);
+    // An odd first span must not determine later capacity doublings.
+    check_chunked_fills(2051, b"404", 913);
+}
+
+fn check_chunked_fills(limit: usize, second: &[u8], first: usize) {
     use crate::{read_body, read_head, BodyBudget, Input, Progress, Reservation};
 
     let mut payload = Vec::new();
-    for i in 0..2048 { payload.push((i % 251) as u8); }
+    for i in 0..limit { payload.push((i % 251) as u8); }
     let mut wire = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3ff\r\n".to_vec();
     wire.extend_from_slice(&payload[..1023]);
-    wire.extend_from_slice(b"\r\n401\r\n");
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(second);
+    wire.extend_from_slice(b"\r\n");
     wire.extend_from_slice(&payload[1023..]);
     wire.extend_from_slice(b"\r\n0\r\n\r\nGET /next HTTP/1.0\r\n\r\n");
     let mut stream = Fragmented { input: &wire, offset: 0, output: Vec::new() };
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
+    input.bytes[..first].copy_from_slice(&wire[..first]);
+    input.end = first;
+    stream.offset = first;
     let mut start = None;
     let config = ServerConfig { request_body_limit: payload.len(), ..ServerConfig::default() };
     let budget = BodyBudget::new(payload.len());
@@ -57,6 +68,7 @@ fn chunked_fills_preserve_the_body_and_following_request_at_the_limit() {
         read_body(&mut stream, &mut input, &mut start, &config, &mut held, || true, &head, decision)
         else { panic!("missing chunked request") };
     assert_eq!(request.body(), payload.as_slice());
+    assert_eq!(request.body.capacity(), payload.len());
     assert_eq!(budget.left(), 0);
     drop(held);
     assert_eq!(budget.left(), payload.len());
