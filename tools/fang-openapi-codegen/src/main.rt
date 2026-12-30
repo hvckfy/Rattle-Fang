@@ -302,10 +302,10 @@ fn model(name: String, value: &JsonValue<'_>, codecs: bool) -> Answer<Model> {
     Ok(Model { name, fields })
 }
 
-enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs, LiteralJsonCodecs, LiteralBufferedAdapters, LiteralBufferedClientAdapters, LiteralBufferedQueryAdapters, LiteralBufferedQueryClientAdapters, TemplatedBufferedAdapters }
+enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs, LiteralJsonCodecs, LiteralBufferedAdapters, LiteralBufferedClientAdapters, LiteralBufferedQueryAdapters, LiteralBufferedQueryClientAdapters, TemplatedBufferedAdapters, TemplatedBufferedClientAdapters }
 
 fn uses_codecs(profile: &Profile) -> bool {
-    matches!(profile, Profile::JsonCodecs | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryAdapters | Profile::LiteralBufferedQueryClientAdapters | Profile::TemplatedBufferedAdapters)
+    matches!(profile, Profile::JsonCodecs | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryAdapters | Profile::LiteralBufferedQueryClientAdapters | Profile::TemplatedBufferedAdapters | Profile::TemplatedBufferedClientAdapters)
 }
 
 enum LiteralMethod { Get, Post }
@@ -684,7 +684,7 @@ fn parse(bytes: &[u8], profile: &Profile) -> Answer<(Vec<Model>, Vec<LiteralOper
         Profile::LiteralPost => literal_operations(&paths, LiteralMethod::Post)?,
         Profile::LiteralOperations | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters => mixed_literal_operations(&paths, false, false)?,
         Profile::LiteralBufferedQueryAdapters | Profile::LiteralBufferedQueryClientAdapters => mixed_literal_operations(&paths, true, false)?,
-        Profile::TemplatedBufferedAdapters => mixed_literal_operations(&paths, false, true)?,
+        Profile::TemplatedBufferedAdapters | Profile::TemplatedBufferedClientAdapters => mixed_literal_operations(&paths, false, true)?,
     };
     let components = field(&root, "components")?;
     allowed(&components, &["schemas"])?;
@@ -1169,17 +1169,24 @@ fn append_buffered_response(out: &mut String) -> Answer<()> {
 
 // Outbound conversions only create an unbound draft and a bounded body, or
 // inspect a completed fixed-length response supplied by the caller.
-fn append_buffered_client_support(out: &mut String, query_client_adapters: bool) -> Answer<()> {
+fn append_buffered_client_support(out: &mut String, query_client_adapters: bool, path_client_adapters: bool) -> Answer<()> {
     append(out, "#[derive(Debug)]\n")?;
     append(out, "pub enum OpenApiBufferedClientAdapterError {\n")?;
     append(out, "    Request(HttpClientError),\n    IncompleteResponse,\n    Status,\n    Framing,\n    Length,\n    BodyTooLarge,\n    MediaType,\n    ContentEncoding,\n    Codec(OpenApiCodecError),\n")?;
     if query_client_adapters {
         append(out, "    QueryInput(InputError),\n    QueryEncoding(HttpClientError),\n")?;
     }
+    if path_client_adapters {
+        append(out, "    PathInput(InputError),\n    PathEncoding(HttpClientError),\n    PathConflict,\n")?;
+    }
     append(out, "}\n\n")?;
     if query_client_adapters {
         append(out, "fn query_client_input_error(kind: InputErrorKind, name: &[u8]) -> OpenApiBufferedClientAdapterError {\n")?;
         append(out, "    OpenApiBufferedClientAdapterError::QueryInput(InputError::new(kind, name.to_vec()))\n}\n\n")?;
+    }
+    if path_client_adapters {
+        append(out, "fn path_client_input_error(kind: InputErrorKind, name: &[u8]) -> OpenApiBufferedClientAdapterError {\n")?;
+        append(out, "    OpenApiBufferedClientAdapterError::PathInput(InputError::new(kind, name.to_vec()))\n}\n\n")?;
     }
     append(out, "fn check_buffered_response<T: TimedTransport>(response: &OutboundResponse<'_, T>, bytes: &[u8]) -> Result<(), OpenApiBufferedClientAdapterError> {\n")?;
     append(out, "    if !response.complete_message() { return Err(OpenApiBufferedClientAdapterError::IncompleteResponse); }\n")?;
@@ -1286,9 +1293,9 @@ fn append_query_request(out: &mut String, parameters: &[QueryParameter]) -> Answ
 // Client-side query declarations reuse the same admitted schema. Validate
 // manually constructed typed fields; leave encoding to the optional client's
 // public bounded component helper and transport to the caller.
-fn query_client_integer_range(parameter: &QueryParameter, minimum: u64, maximum: u64) -> String {
-    let kind = query_type(parameter.kind);
-    let width_max = match parameter.kind { QueryKind::I32(_, _) => i32::MAX as u64, _ => i64::MAX as u64 };
+fn client_integer_range(scalar: QueryKind, minimum: u64, maximum: u64) -> String {
+    let kind = query_type(scalar);
+    let width_max = match scalar { QueryKind::I32(_, _) => i32::MAX as u64, _ => i64::MAX as u64 };
     if maximum == width_max {
         format!("number < {}{}", minimum, kind)
     } else {
@@ -1297,7 +1304,7 @@ fn query_client_integer_range(parameter: &QueryParameter, minimum: u64, maximum:
 }
 
 fn append_query_client_integer(out: &mut String, parameter: &QueryParameter, index: usize, minimum: u64, maximum: u64) -> Answer<()> {
-    let range = query_client_integer_range(parameter, minimum, maximum);
+    let range = client_integer_range(parameter.kind, minimum, maximum);
     // Keep number text in a distinct owned local until all borrowed pairs
     // have been encoded. The local name uses the sorted index, not schema data.
     if parameter.required {
@@ -1429,7 +1436,81 @@ fn append_path_request(out: &mut String, binding: &PathBinding, model: Option<&s
     append(out, "        })\n    }\n")
 }
 
-fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters: bool, buffered_client_adapters: bool) -> Answer<()> {
+// Template clients construct only the admitted static path shape. Reserve
+// every literal byte and slash first, then use the existing bounded pure
+// segment encoder for typed capture data. Return only a complete draft;
+// origin, transport and sends remain entirely in the application.
+fn append_path_client_integer(out: &mut String, parameter: &PathParameter, index: usize, minimum: u64, maximum: u64) -> Answer<()> {
+    let range = client_integer_range(parameter.kind, minimum, maximum);
+    append(out, &format!("        let number = self.p_{};\n", parameter.name))?;
+    append(out, &format!("        if {} {{ return Err(path_client_input_error(InputErrorKind::OutOfRange, b\"{}\")); }}\n",
+        range, parameter.name))?;
+    append(out, "        let text = number.to_string();\n")?;
+    append(out, &format!("        let encoded_{} = encode_path_segment(text.as_bytes(), remaining).map_err(|error| OpenApiBufferedClientAdapterError::PathEncoding(error))?;\n", index))
+}
+
+fn append_path_client_request(out: &mut String, binding: &PathBinding, post: bool,
+    operations: &[LiteralOperation]) -> Answer<()> {
+    let mut fixed_bytes = binding.template.segments.len();
+    for segment in &binding.template.segments {
+        if !segment.capture { fixed_bytes += segment.name.len(); }
+    }
+    // The existing schema path cap bounds this static byte reservation.
+    append(out, "\n    /// Prepare a fixed-template request draft and body; the caller owns transport.\n")?;
+    append(out, "    pub fn to_request(&self) -> Result<(OutboundRequest, Vec<u8>), OpenApiBufferedClientAdapterError> {\n")?;
+    append(out, &format!("        let mut remaining: usize = 2_048 - {};\n", fixed_bytes))?;
+    for (index, parameter) in binding.parameters.iter().enumerate() {
+        let name = &parameter.name;
+        match parameter.kind {
+            QueryKind::String => {
+                append(out, &format!("        if self.p_{}.is_empty() {{ return Err(path_client_input_error(InputErrorKind::Invalid, b\"{}\")); }}\n",
+                    name, name))?;
+                append(out, &format!("        let encoded_{} = encode_path_segment(self.p_{}.as_bytes(), remaining).map_err(|error| OpenApiBufferedClientAdapterError::PathEncoding(error))?;\n", index, name))?;
+            },
+            QueryKind::Bool => {
+                append(out, &format!("        let text: &[u8] = if self.p_{} {{ &b\"true\"[..] }} else {{ &b\"false\"[..] }};\n", name))?;
+                append(out, &format!("        let encoded_{} = encode_path_segment(text, remaining).map_err(|error| OpenApiBufferedClientAdapterError::PathEncoding(error))?;\n", index))?;
+            },
+            QueryKind::I32(minimum, maximum) => { append_path_client_integer(out, parameter, index, minimum, maximum)?; },
+            QueryKind::I64(minimum, maximum) => { append_path_client_integer(out, parameter, index, minimum, maximum)?; },
+        }
+        // The encoder returns at most the supplied remaining budget.
+        append(out, &format!("        remaining -= encoded_{}.len();\n", index))?;
+    }
+    append(out, "        let mut target = Vec::with_capacity(2_048 - remaining);\n")?;
+    let mut index = 0usize;
+    for segment in &binding.template.segments {
+        append(out, "        target.push(b'/');\n")?;
+        if segment.capture {
+            append(out, &format!("        target.extend_from_slice(&encoded_{});\n", index))?;
+            index += 1;
+        } else {
+            append(out, &format!("        target.extend_from_slice(b\"{}\");\n", segment.name))?;
+        }
+    }
+    // A fixed literal operation of the same method would win over the
+    // template in Fang. Refuse its exact declared target; this is only a
+    // finite schema-local collision check, never peer route discovery.
+    for operation in operations {
+        if operation.path_binding.is_some() || operation.request_target.is_some() != post { continue; }
+        append(out, &format!("        if target.as_slice() == b\"{}\" {{ return Err(OpenApiBufferedClientAdapterError::PathConflict); }}\n",
+            operation.path))?;
+    }
+    if post {
+        append(out, "        let body = self.body.to_json().map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n")?;
+        append(out, "        let mut request = OutboundRequest::new(Method::Post, &target).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
+        append(out, "        let field = Header::new(b\"Content-Type\", Self::MEDIA_TYPE.as_bytes()).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
+        append(out, "        request.add_header(field).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
+        append(out, "        Ok((request, body))\n")?;
+    } else {
+        append(out, "        let request = OutboundRequest::new(Method::Get, &target).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
+        append(out, "        Ok((request, Vec::new()))\n")?;
+    }
+    append(out, "    }\n")
+}
+
+fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters: bool, buffered_client_adapters: bool,
+    operations: &[LiteralOperation]) -> Answer<()> {
     if let Some(binding) = &operation.path_binding {
         append(out, &format!("pub struct GetRequest_{} {{\n", operation.id))?;
         append_path_fields(out, binding)?;
@@ -1458,7 +1539,8 @@ fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters:
         else { append_query_request(out, &operation.query)?; }
     }
     if buffered_client_adapters {
-        if operation.query.is_empty() { append_buffered_client_request(out, false)?; }
+        if let Some(binding) = &operation.path_binding { append_path_client_request(out, binding, false, operations)?; }
+        else if operation.query.is_empty() { append_buffered_client_request(out, false)?; }
         else { append_query_client_request(out, &operation.query)?; }
     }
     append(out, "}\n\n")?;
@@ -1472,7 +1554,8 @@ fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters:
     append(out, "}\n")
 }
 
-fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &str, buffered_adapters: bool, buffered_client_adapters: bool) -> Answer<()> {
+fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &str, buffered_adapters: bool, buffered_client_adapters: bool,
+    operations: &[LiteralOperation]) -> Answer<()> {
     append(out, &format!("pub struct PostRequest_{} {{\n", operation.id))?;
     if let Some(binding) = &operation.path_binding { append_path_fields(out, binding)?; }
     append(out, &format!("    pub body: Model_{},\n}}\n\n", request_target))?;
@@ -1484,7 +1567,10 @@ fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &
         if let Some(binding) = &operation.path_binding { append_path_request(out, binding, Some(request_target))?; }
         else { append_buffered_request(out, Some(request_target))?; }
     }
-    if buffered_client_adapters { append_buffered_client_request(out, true)?; }
+    if buffered_client_adapters {
+        if let Some(binding) = &operation.path_binding { append_path_client_request(out, binding, true, operations)?; }
+        else { append_buffered_client_request(out, true)?; }
+    }
     append(out, "}\n\n")?;
     append(out, &format!("pub struct PostResponse_{} {{\n", operation.id))?;
     append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.response_target))?;
@@ -1504,7 +1590,8 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     let path_adapters = matches!(&profile, Profile::TemplatedBufferedAdapters);
     let buffered_adapters = matches!(&profile, Profile::LiteralBufferedAdapters | Profile::LiteralBufferedQueryAdapters | Profile::TemplatedBufferedAdapters);
     let query_client_adapters = matches!(&profile, Profile::LiteralBufferedQueryClientAdapters);
-    let buffered_client_adapters = matches!(&profile, Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryClientAdapters);
+    let path_client_adapters = matches!(&profile, Profile::TemplatedBufferedClientAdapters);
+    let buffered_client_adapters = matches!(&profile, Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryClientAdapters | Profile::TemplatedBufferedClientAdapters);
     if codecs {
         validate_codec_fields(&models)?;
         validate_codec_values(&models)?;
@@ -1531,6 +1618,7 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         Profile::LiteralBufferedQueryAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered query request and response adapters.\n\n".to_string(),
         Profile::LiteralBufferedQueryClientAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered outbound query request and response adapters.\n\n".to_string(),
         Profile::TemplatedBufferedAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; templated buffered request and response adapters.\n\n".to_string(),
+        Profile::TemplatedBufferedClientAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; templated buffered outbound request and response adapters.\n\n".to_string(),
         Profile::JsonCodecs => {
             if has_codec_reference_arrays(&models) {
                 "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; closed model reference-array JSON codecs.\n\n".to_string()
@@ -1547,11 +1635,12 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     if buffered_adapters { append(&mut out, "use fang::{Request, Response, Status};\n")?; }
     if buffered_client_adapters {
         if query_client_adapters { append(&mut out, "use fang_http_client::encode_query_pairs;\n")?; }
+        if path_client_adapters { append(&mut out, "use fang_http_client::encode_path_segment;\n")?; }
         append(&mut out, "use fang_http_client::{BodyKind, Error as HttpClientError, Header, Method, Request as OutboundRequest, Response as OutboundResponse, TimedTransport};\n")?;
     }
     if codecs { append_codec_support(&mut out, &models)?; }
     if buffered_adapters { append_buffered_adapter_support(&mut out, query_adapters, path_adapters)?; }
-    if buffered_client_adapters { append_buffered_client_support(&mut out, query_client_adapters)?; }
+    if buffered_client_adapters { append_buffered_client_support(&mut out, query_client_adapters, path_client_adapters)?; }
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
         for field in &model.fields {
@@ -1567,8 +1656,8 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     for (i, operation) in operations.iter().enumerate() {
         if i != 0 { append(&mut out, "\n")?; }
         match &operation.request_target {
-            Some(target) => append_post(&mut out, operation, target, buffered_adapters, buffered_client_adapters)?,
-            None => append_get(&mut out, operation, buffered_adapters, buffered_client_adapters)?,
+            Some(target) => append_post(&mut out, operation, target, buffered_adapters, buffered_client_adapters, &operations)?,
+            None => append_get(&mut out, operation, buffered_adapters, buffered_client_adapters, &operations)?,
         }
     }
     Ok(out)
@@ -1604,8 +1693,9 @@ fn main() {
         Some(flag) if flag == b"--literal-buffered-query-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedQueryAdapters,
         Some(flag) if flag == b"--literal-buffered-query-client-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedQueryClientAdapters,
         Some(flag) if flag == b"--templated-buffered-adapters" && args.next_bytes().is_none() => Profile::TemplatedBufferedAdapters,
+        Some(flag) if flag == b"--templated-buffered-client-adapters" && args.next_bytes().is_none() => Profile::TemplatedBufferedClientAdapters,
         _ => {
-            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs | --literal-json-codecs | --literal-buffered-adapters | --literal-buffered-client-adapters | --literal-buffered-query-adapters | --literal-buffered-query-client-adapters | --templated-buffered-adapters]");
+            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs | --literal-json-codecs | --literal-buffered-adapters | --literal-buffered-client-adapters | --literal-buffered-query-adapters | --literal-buffered-query-client-adapters | --templated-buffered-adapters | --templated-buffered-client-adapters]");
             std::process::exit(1);
         },
     };
