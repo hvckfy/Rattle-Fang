@@ -60,6 +60,26 @@ fn basic_limits_apply_to_each_decoded_part() {
 
 struct Account;
 
+#[test]
+fn identity_is_typed_and_cannot_be_replaced_by_a_second_gate() {
+    let mut app = App::new();
+    app.get(b"/", |request: &Request, values: &mut RequestValues| {
+        assert!(authenticate(request, values, Scheme::Bearer, |_| Ok(Some(7u64)))?.is_none());
+        assert_eq!(*identity::<u64>(values)?, 7);
+        assert!(matches!(identity::<Account>(values), Err(ApplicationError::Internal)));
+        let again = authenticate(request, values, Scheme::Bearer, |_| -> Result<Option<Account>, Unavailable> {
+            panic!("a second gate must stop before calling its verifier")
+        });
+        assert!(matches!(again, Err(ApplicationError::Internal)));
+        assert_eq!(*identity::<u64>(values)?, 7);
+        Ok(Response::no_content())
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let wire = fang::testing::exchange(&router,
+        b"GET / HTTP/1.0\r\nAuthorization: Bearer synthetic\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 204 "));
+}
+
 fn unavailable(req: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
     authenticate(req, values, Scheme::Bearer, |_| -> Result<Option<Account>, Unavailable> {
         Err(Unavailable)

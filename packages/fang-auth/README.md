@@ -43,7 +43,9 @@ The application implements
 `fn check(Credentials<'_>) -> Result<Option<User>, Unavailable>` and
 `fn can_edit(&User) -> bool`. Use a small owned user type meeting
 `Any + Drop + 'static`. Store a verified identifier and roles, never
-credentials. The library stores a private wrapper in one request slot.
+credentials. The library stores one boxed principal in a private request
+slot. A second gate fails before invoking its verifier, even if it uses
+a different type. Use one application type for related claims.
 An ordinary value of the same user type cannot substitute for that wrapper.
 
 | Condition | Default Fang response |
@@ -52,7 +54,7 @@ An ordinary value of the same user type cannot substitute for that wrapper.
 | Verifier returns `Err(Unavailable)` | 503, handler skipped |
 | Verifier returns `Ok(Some(user))` | Continue with that identity |
 | `require` rejects the authenticated user | 403, no challenge |
-| Missing or wrong identity type, repeated gate for the same type or full context | 500, access denied |
+| Missing or wrong identity type, repeated gate or full context | 500, access denied |
 
 These outcomes use [HTTP challenge semantics](https://www.rfc-editor.org/rfc/rfc9110#section-11.3).
 Fang can reject malformed HTTP earlier. Custom error handlers and post-handlers

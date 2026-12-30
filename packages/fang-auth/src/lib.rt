@@ -26,7 +26,9 @@ pub enum Credentials<'a> {
 /// The verifier could not make a decision. No diagnostics cross the boundary.
 pub struct Unavailable;
 
-struct Verified<I>(I);
+// Give the request slot a concrete private type. The principal itself is
+// checked with the same Any operation used by RequestValues.
+struct Verified(Box<dyn Any>);
 
 fn challenge(scheme: Scheme) -> Result<Option<Response>, ApplicationError> {
     let value: &[u8] = match scheme {
@@ -43,7 +45,7 @@ fn challenge(scheme: Scheme) -> Result<Option<Response>, ApplicationError> {
 pub fn authenticate<I, F>(request: &Request, values: &mut RequestValues, scheme: Scheme, check: F)
     -> Result<Option<Response>, ApplicationError>
 where I: Any + Drop + 'static, F: Fn(Credentials<'_>) -> Result<Option<I>, Unavailable> {
-    if values.get::<Verified<I>>().is_some() { return Err(ApplicationError::Internal); }
+    if values.get::<Verified>().is_some() { return Err(ApplicationError::Internal); }
     let fields = request.header_values(b"Authorization");
     let mut decoded = Vec::new();
     let Some(credentials) = parse::credentials(&fields, scheme, &mut decoded) else {
@@ -51,7 +53,8 @@ where I: Any + Drop + 'static, F: Fn(Credentials<'_>) -> Result<Option<I>, Unava
     };
     match check(credentials) {
         Ok(Some(principal)) => {
-            values.insert(Verified(principal)).map_err(|_| ApplicationError::Internal)?;
+            let owned: Box<dyn Any> = Box::new(principal);
+            values.insert(Verified(owned)).map_err(|_| ApplicationError::Internal)?;
             Ok(None)
         }
         Ok(None) => challenge(scheme),
@@ -60,10 +63,10 @@ where I: Any + Drop + 'static, F: Fn(Credentials<'_>) -> Result<Option<I>, Unava
 }
 
 /// A missing gate or mismatched principal type is an application error.
-/// Other middleware storing an ordinary I cannot impersonate Verified<I>.
+/// Other middleware storing an ordinary I cannot impersonate the private slot.
 pub fn identity<I: Any + Drop + 'static>(values: &RequestValues) -> Result<&I, ApplicationError> {
-    let verified = values.get::<Verified<I>>().ok_or(ApplicationError::Internal)?;
-    Ok(&verified.0)
+    let verified = values.get::<Verified>().ok_or(ApplicationError::Internal)?;
+    verified.0.downcast_ref::<I>().ok_or(ApplicationError::Internal)
 }
 
 /// Check a role or resource predicate on the authenticated principal.
