@@ -1,12 +1,21 @@
 import unittest
+import os
+import sys
 import io
+import hashlib
 import json
+import re
+import shutil
 import subprocess
+import struct
 from unittest.mock import patch, Mock
 from pathlib import Path
 import tempfile
 
 import fang_prof as prof
+import elf_layout as elf
+import elf_oracle_fixture
+import elf_profile_oracle
 import prepare_core
 import exercise
 import exercise_ws
@@ -14,6 +23,44 @@ import exercise_logical
 
 
 class ProfileTests(unittest.TestCase):
+    def test_wait_vocabulary_appends_stages_without_synthesizing_history(self):
+        names = [name.lower() for operations in prepare_core.WAIT_OPERATIONS.values() for name, _ in operations]
+        self.assertEqual(tuple(names + ["timer_resume_drop"]), exercise.WAIT_NAMES)
+        prior = exercise.CORE_NAMES[:-len(exercise.WAIT_NAMES)]
+        header = "\n".join(f"TRACE_STAGE {i} {name}" for i, name in enumerate(prior))
+        meta = "\nTRACE_META 1 4 0 0 0 0 0 0"
+        self.assertNotIn("timer_read", exercise.parse_timeline(header + meta)["stages"])
+        with self.assertRaises(RuntimeError):
+            exercise.parse_timeline(header + f"\nTRACE_STAGE {len(prior)} timer_read" + meta)
+        for path, operations in prepare_core.WAIT_OPERATIONS.items():
+            fixture = "\n".join(anchor for _, anchor in operations)
+            wrapped = prepare_core.instrument_wait_operations(fixture, path)
+            for name, _ in operations:
+                self.assertEqual(wrapped.count("profile_meter::" + name), 1)
+            for text in ("", fixture + fixture):
+                with self.assertRaises(ValueError):
+                    prepare_core.instrument_wait_operations(text, path)
+
+    def test_timer_delay_bounds_require_one_ordered_generation(self):
+        def event(stage, start, duration, generation=1):
+            return dict(stage=stage, start_ns=start, duration_ns=duration,
+                        correlation=dict(slot=7, generation=generation, ordinal=2))
+
+        arm = event("timer_arm", 10, 4)
+        read = event("timer_read", 37, 1)
+        callback = event("deferred_callback", 40, 4)
+        def bounds(*rows):
+            return exercise.timer_lateness({"events": rows}, 20)
+        result = bounds(read, callback, arm)
+        self.assertEqual(result["lower"]["p99_ns"], 6)
+        self.assertEqual(result["upper"]["p99_ns"], 10)
+        self.assertEqual(bounds(event("timer_arm", 10, 25), read, callback)["lower"]["p50_ns"], 0)
+        self.assertIsNone(bounds(arm, event("timer_read", 37, 1, 2), callback)["upper"]["p50_ns"])
+        for rows in ((arm, read, callback, callback), (arm, event("timer_read", 12, 1), callback),
+                     (arm, event("timer_read", 20, 1), event("deferred_callback", 22, 1))):
+            with self.assertRaises(ValueError):
+                bounds(*rows)
+
     def test_generated_meter_proof_import_precedes_definitions(self):
         imports = "from Rattle.core.specs.Lemmas.Auto use auto\n"
         definitions = "\npub ruleset root-default_tactic = (auto)\n"
@@ -34,6 +81,28 @@ class ProfileTests(unittest.TestCase):
         append = prepare_core.LOGICAL_COUNTERS["src/protocol.rt"][1][1]
         self.assertLess(append.index("wire.extend_from_slice(body)"), append.index("LOGICAL_SERIALIZED_BODY_COPY.record"))
         self.assertLess(append.index("LOGICAL_SERIALIZED_BODY_COPY.record"), append.index("LOGICAL_SERIALIZED_OUTPUT.record"))
+        for operation in ("request.body.extend_from_bytes(", "chunks.push("):
+            anchor, = [new for old, new in prepare_core.LOGICAL_COUNTERS["src/lib.rt"] if operation in old]
+            self.assertLess(anchor.index("let before = request.body.len()"), anchor.index(operation))
+            self.assertLess(anchor.index(operation), anchor.index("logical_growth.observe(before, request.body.len())"))
+
+    def test_logical_chunk_growth_across_input_splits(self):
+        size = exercise_logical.CHUNK
+        counters = {name: {"complete": False} for name in exercise.LOGICAL_NAMES}
+        target = {"complete": False, "counters": counters}
+        observed = {"probes": 1, "wire_bytes": 100, "response_body_bytes": 16}
+        for offsets in ((0, 1024, 2048), (0, 900, 1024, 1924, 2048, 2948), range(size)):
+            counters["chunk_growth"] = {"complete": True, "calls": len(offsets), "logical_bytes": size,
+                                        "before_bytes_sum": sum(offsets), "after_bytes_sum": sum(offsets) + size}
+            checks, _ = exercise_logical.check_observed(observed, target)
+            self.assertEqual(checks["validated_complete_counters"], ["chunk_growth"])
+        for calls, before, after, total in ((0, 0, 0, 0), (2, 1024, 4024, size), (size + 1, 0, size, size),
+                                            (3, 3072, 6071, size), (3, 3072, 6072, size - 1),
+                                            (4, 3072, 6072, size), (4, 6072, 9072, size)):
+            counters["chunk_growth"] = {"complete": True, "calls": calls, "logical_bytes": total,
+                                        "before_bytes_sum": before, "after_bytes_sum": after}
+            with self.assertRaises(RuntimeError):
+                exercise_logical.check_observed(observed, target)
 
     def test_logical_target_checks_complete_rows_even_with_other_loss(self):
         counters = {name: {"complete": False} for name in exercise.LOGICAL_NAMES}
@@ -210,6 +279,30 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.replace_once(text, "anchor", "span")
 
+    def test_every_anchor_matches_the_current_sources(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temporary:
+            core = Path(temporary) / "core"
+            for name in ("src", "proofs", "tools/fang-prof", "tests/consumer",
+                         "packages/fang-https-openssl", "packages/fang-grpc/server"):
+                shutil.copytree(root / name, core / name, symlinks=True)
+            shutil.copy(root / "BUILD.bazel", core)
+            # An anchor that is missing or occurs twice raises here, before any build.
+            prepare_core.transform(core)
+            library = (core / "src/lib.rt").read_text()
+            meters = re.findall(r"static ([A-Z0-9_]+): Meter = ", (core / "src/profile_meter.rt").read_text())
+        # Each stage has one meter, even with spans at several places.
+        self.assertEqual(sorted(name.lower() for name in meters), sorted(exercise.CORE_NAMES))
+        # A whole response goes through one of these two functions, never through both.
+        senders = {}
+        for name in ("send_response", "write_response"):
+            start = library.index(f"\nfn {name}")
+            senders[name] = library[start:library.index("\n}\n", start)]
+        for name, body in senders.items():
+            self.assertEqual(body.count("&crate::profile_meter::SOCKET_WRITE, "), 1, name)
+            self.assertEqual([other for other in senders if other + "(" in body.split("{", 1)[1]], [], name)
+        self.assertEqual(library.count("&crate::profile_meter::SOCKET_WRITE, "), len(senders))
+
     def test_head_buffer_span_is_outside_the_head_loop(self):
         anchors = [anchor for anchor, stage, _ in prepare_core.INJECTIONS["src/lib.rt"] if stage == "HEAD_BUFFER"]
         self.assertEqual(anchors, [prepare_core.HEAD_LOOP])
@@ -369,14 +462,31 @@ class ProfileTests(unittest.TestCase):
         boundary = next(replacement for original, replacement in prepare_core.TLS_CORE.items() if "let start" in original)
         self.assertLess(boundary.index("enter_tls_request"), boundary.index("TlsPhase::Exchange"))
         self.assertLess(boundary.index("TlsPhase::Exchange"), boundary.index("read_head"))
-        accepted = next(replacement for original, replacement in prepare_core.TLS_PROVIDER.items()
-                        if "ACCEPT_IDLE_WAIT_MILLIS" in original)
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "packages/fang-https-openssl/src/lib.rt").read_text()
+        provider = prepare_core.instrument_tls_provider(source)
+        accepted = provider[provider.index("self.accept_connection(stop)?"):]
+        self.assertLess(accepted.index("return Ok(profile_outcome(Outcome::Cancelled))"),
+                        accepted.index("profile_tls_enter"))
         self.assertLess(accepted.index("profile_tls_enter"), accepted.index("TlsPhase::Connection"))
         self.assertLess(accepted.index("TlsPhase::Connection"), accepted.index("Instant::try_now"))
         for replacement in prepare_core.TLS_PROVIDER.values():
             if "TlsPhase::ContextNew" in replacement or "TlsPhase::Reload" in replacement:
                 self.assertNotIn("chain.len()", replacement)
                 self.assertNotIn("key.len()", replacement)
+
+    def test_tls_poll_covers_both_listener_waits(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "packages/fang-https-openssl/src/lib.rt").read_text()
+        provider = prepare_core.instrument_tls_provider(source)
+        span = "profile_tls_span(TlsPhase::AcceptPoll, 0);"
+        self.assertEqual(provider.count(span), 2)
+        self.assertIn(span + "\n    let answer = linux::poll(&mut entry, 1, wait_ms);", provider)
+        self.assertIn(span + "\n                        signal.wait(&self.listener)?", provider)
+        wait = "                    hinted = signal.wait(&self.listener)?;"
+        for invalid in (source.replace(wait, ""), source + wait):
+            with self.assertRaisesRegex(ValueError, "instrumentation anchor must match once"):
+                prepare_core.instrument_tls_provider(invalid)
 
     def test_http2_explicit_domains_and_queue_dispositions(self):
         header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
@@ -558,6 +668,75 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(parsed["value"]["syscalls:sys_enter_epoll_ctl"]["value"]["count"], 12)
         self.assertIsNone(parsed["value"]["raw_syscalls:sys_enter"]["value"])
 
+    def test_fixture_readiness_leaves_following_output_for_communicate(self):
+        for text, line, port in ((True, b"1\n", 1), (False, b"65535\r\n", 65535)):
+            script = ("import os, time; os.write(1, b'READ'); time.sleep(0.02); "
+                      f"os.write(1, b'Y ' + {line!r} + b'STAGE next\\n'); os.read(0, 1)")
+            process = subprocess.Popen([sys.executable, "-I", "-c", script], text=text,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                self.assertEqual(exercise.read_ready_port(process), port)
+                self.assertTrue(os.get_blocking(process.stdout.fileno()))
+                output, _ = process.communicate(timeout=5)
+                self.assertEqual(output, "STAGE next\n" if text else b"STAGE next\n")
+                self.assertEqual(process.returncode, 0)
+            finally:
+                exercise.close_fixture(process)
+
+    def test_fixture_readiness_refuses_invalid_or_unfinished_first_records(self):
+        for data in (b"", b"READY 42", b"READY 42\r", b"\nREADY 42\n", b"WAIT 42\n", b"READY 0\n",
+                     b"READY 65536\n", b"READY +1\n", b"READY 1_2\n", b"READY 3 extra\n",
+                     b"READY \xff\n", b"READY 1\r\r\n", b"READY " + b"9" * 100 + b"\nREADY 1\n"):
+            read, write = os.pipe()
+            with self.subTest(data=data), os.fdopen(read, "rb") as stream:
+                with os.fdopen(write, "wb") as writer:
+                    writer.write(data)
+                with self.assertRaises(RuntimeError):
+                    exercise.read_ready_port(Mock(stdout=stream, poll=Mock(return_value=None)))
+
+    def test_fixture_readiness_rechecks_deadline_and_process_before_acceptance(self):
+        for failure in ("timed out", "exited"):
+            read, write = os.pipe()
+            with os.fdopen(read, "rb") as stream, os.fdopen(write, "wb", buffering=0) as writer:
+                writer.write(b"READY 80\n")
+                process = Mock(stdout=stream, poll=Mock(return_value=None))
+                read_byte = os.read
+                with patch.object(exercise, "time") as clock:
+                    clock.monotonic.return_value = 0
+
+                    def delayed_read(fd, size):
+                        data = read_byte(fd, size)
+                        if data == b"\n":
+                            if failure == "timed out":
+                                clock.monotonic.return_value = 10
+                            else:
+                                process.poll.return_value = 0
+                        return data
+
+                    with patch.object(exercise.os, "read", delayed_read), self.assertRaisesRegex(RuntimeError, failure):
+                        exercise.read_ready_port(process)
+
+    def test_unterminated_fixture_startup_is_bounded_and_never_measured(self):
+        script = "import os, time; os.write(1, b'READY 42'); time.sleep(3)"
+        process = subprocess.Popen([sys.executable, "-I", "-c", script],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        read_port = exercise.read_ready_port
+        try:
+            with (tempfile.TemporaryDirectory() as temporary,
+                  patch.object(subprocess, "Popen", return_value=process),
+                  patch.object(exercise, "read_ready_port", lambda child: read_port(child, timeout=0.2)),
+                  patch.object(exercise, "verify_server_affinity") as affinity,
+                  patch.object(exercise, "load") as load):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    exercise.run_one("fixture", "wait", False, None, Path(temporary) / "attempt",
+                                     "shared", {"server": os.sched_getaffinity(0)}, False)
+                affinity.assert_not_called()
+                load.assert_not_called()
+                self.assertIsNotNone(process.returncode)
+                self.assertTrue(process.stdin.closed and process.stdout.closed)
+        finally:
+            exercise.close_fixture(process)
+
     def test_shared_and_split_cpu_selection(self):
         masks = exercise.placements({9, 2, 4, 7, 11}, "both")
         self.assertEqual(masks["shared"], {"server": [2, 4, 7, 9], "client": [2, 4, 7, 9]})
@@ -680,6 +859,345 @@ class ProfileTests(unittest.TestCase):
             path.write_bytes(b"012345")
             with self.assertRaises(ValueError):
                 prof.bounded_text(path, 5)
+
+
+class ElfLayoutTests(unittest.TestCase):
+    @staticmethod
+    def fixture(kind=2, base=0x400000, second_load=None, include_symbols=True):
+        # Synthetic metadata only: these bytes are never executed.
+        data = bytearray(0x700)
+        ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+        struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, ident, kind, 62, 1, 0,
+                         64, 0x500, 0, 64, 56, 1 if second_load is None else 2, 64, 6, 0)
+        struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0, base, 0, 0x200, 0x240, 0x1000)
+        if second_load is not None:
+            struct.pack_into("<IIQQQQQQ", data, 120, 1, 5, second_load, base + 0x100, 0,
+                             32, 32, 1)
+        strings = b"\0first\0opaque/path\0other\0zero\0undef\0not_code\0"
+        data[0x280:0x280 + len(strings)] = strings
+        symbols = [(0, 0, 0, 0, 0, 0),
+                   (1, 0x12, 0, 1, base + 0x100, 16),
+                   (7, 0x12, 0, 1, base + 0x100, 16),
+                   (19, 0x12, 0, 1, base + 0x108, 16),
+                   (25, 0x12, 0, 1, base + 0x110, 0),
+                   (30, 0x12, 0, 0, 0, 8),
+                   (36, 0x12, 0, 2, base + 0x140, 8)]
+        if include_symbols:
+            for index, row in enumerate(symbols):
+                struct.pack_into("<IBBHQQ", data, 0x300 + index * 24, *row)
+        sections = [(0,) * 10,
+                    (0, 1, 6, base + 0x100, 0x100, 64, 0, 0, 16, 0),
+                    (0, 1, 2, base + 0x140, 0x140, 16, 0, 0, 8, 0),
+                    (0, 8, 6, base + 0x200, 0x200, 16, 0, 0, 16, 0),
+                    (0, 3, 0, 0, 0x280, len(strings), 0, 0, 1, 0),
+                    (0, 2, 0, 0, 0x300, len(symbols) * 24, 4, 1, 8, 24)
+                    if include_symbols else (0,) * 10]
+        for index, row in enumerate(sections):
+            struct.pack_into("<IIQQQQIIQQ", data, 0x500 + index * 64, *row)
+        return data
+
+    def test_static_layout_aliases_overlap_and_relative_projection(self):
+        image = bytes(self.fixture())
+        report = elf.inspect(image)
+        pie = elf.inspect(bytes(self.fixture(3, 0)))
+        self.assertEqual(report["elf"]["sha256"], hashlib.sha256(image).hexdigest())
+        self.assertEqual(report["elf"]["type"], "ET_EXEC")
+        self.assertEqual(pie["elf"]["type"], "ET_DYN")
+        self.assertEqual(report["executable_sections"], pie["executable_sections"])
+        self.assertEqual(report["symbol_range_groups"], pie["symbol_range_groups"])
+        self.assertEqual(report["load_segments"][0], {
+            "program_index": 0, "permissions": "r-x", "file_offset": 0,
+            "image_relative_start": 0, "file_bytes": 512, "memory_bytes": 576,
+            "zero_filled_bytes": 64, "alignment_bytes": 4096,
+        })
+        sections = {row["section_index"]: row for row in report["executable_sections"]}
+        self.assertEqual(set(sections), {1, 3})
+        self.assertEqual(sections[1]["projection"], "file_backed")
+        self.assertEqual(sections[1]["image_relative_start"], 0x100)
+        self.assertEqual(sections[3]["projection"], "no_file_bytes")
+        self.assertIsNone(sections[3]["file_offset"])
+        self.assertEqual(report["symbol_entry_counts"], {
+            "non_function": 1, "undefined": 1, "zero_sized": 1, "unsupported_index": 0,
+            "outside_admitted_section": 1, "outside_section_range": 0, "admitted": 3,
+        })
+        one, two = report["symbol_range_groups"]
+        self.assertEqual((one["image_relative_start"], one["size_bytes"], one["file_offset"]), (0x100, 16, 0x100))
+        self.assertEqual([row["entry_index"] for row in one["entries"]], [1, 2])
+        self.assertEqual((two["image_relative_start"], two["size_bytes"]), (0x108, 16))
+        self.assertEqual(report["coverage_bytes"], {
+            "unique_executable_load_file_offsets": 512,
+            "unique_executable_load_file_image": 512,
+            "unique_executable_load_memory_image": 576,
+            "unique_admitted_executable_sections": 64,
+            "multiple_admitted_sections": 0,
+            "executable_file_image_outside_admitted_sections": 448,
+            "unique_admitted_symbol_ranges": 24,
+            "multiple_admitted_symbol_groups": 8,
+            "admitted_section_bytes_not_attributed_to_symbols": 40,
+        })
+        self.assertEqual(report["unavailable"]["resident_pages"], "not observed")
+        outputs = json.dumps(report) + elf.summary(report)
+        for hidden in ("opaque/path", "\"first\"", "\"other\"", "4194304", "0x400000"):
+            self.assertNotIn(hidden, outputs)
+
+    def test_program_flags_and_overlapping_projection_are_not_section_flags(self):
+        same = elf.inspect(bytes(self.fixture(second_load=0x100)))
+        conflict = elf.inspect(bytes(self.fixture(second_load=0x110)))
+        self.assertEqual(same["coverage_bytes"]["unique_executable_load_file_image"], 512)
+        self.assertEqual(same["coverage_bytes"]["unique_admitted_symbol_ranges"], 24)
+        self.assertEqual(conflict["executable_sections"][0]["projection"], "ambiguous")
+        self.assertEqual(conflict["symbol_range_groups"], [])
+        no_exec = self.fixture()
+        struct.pack_into("<I", no_exec, 68, 4)
+        report = elf.inspect(bytes(no_exec))
+        self.assertEqual(report["executable_sections"][0]["projection"], "unmapped_or_split")
+        self.assertEqual(report["coverage_bytes"]["unique_admitted_executable_sections"], 0)
+
+    def test_exact_table_aliases_and_section_overlap_are_nonadditive(self):
+        image = self.fixture()
+        struct.pack_into("<H", image, 60, 7)
+        image[0x400:0x430] = image[0x300:0x330]
+        struct.pack_into("<IIQQQQIIQQ", image, 0x500 + 6 * 64, 0, 11, 0, 0,
+                         0x400, 48, 4, 1, 8, 24)
+        struct.pack_into("<QQQQ", image, 0x500 + 2 * 64 + 8, 6, 0x400110, 0x110, 16)
+        report = elf.inspect(bytes(image))
+        self.assertEqual([row["kind"] for row in report["symbol_tables"]], ["static", "dynamic"])
+        self.assertEqual(len(report["symbol_range_groups"][0]["entries"]), 3)
+        self.assertEqual(report["coverage_bytes"]["unique_admitted_executable_sections"], 64)
+        self.assertEqual(report["coverage_bytes"]["multiple_admitted_sections"], 16)
+        self.assertEqual(report["coverage_bytes"]["unique_admitted_symbol_ranges"], 24)
+        self.assertEqual(report["coverage_bytes"]["multiple_admitted_symbol_groups"], 8)
+
+    def test_absent_tables_and_nonadmitted_symbols_do_not_invent_ranges(self):
+        stripped = elf.inspect(bytes(self.fixture(include_symbols=False)))
+        self.assertEqual(stripped["symbol_tables"], [])
+        self.assertEqual(stripped["coverage_bytes"]["admitted_section_bytes_not_attributed_to_symbols"], 64)
+        sectionless = self.fixture()
+        struct.pack_into("<Q", sectionless, 40, 0)
+        struct.pack_into("<H", sectionless, 60, 0)
+        report = elf.inspect(bytes(sectionless))
+        self.assertEqual(report["elf"]["section_table"], "absent")
+        self.assertEqual(report["executable_sections"], [])
+        changed = self.fixture()
+        struct.pack_into("<H", changed, 0x300 + 24 + 6, 0xffff)
+        struct.pack_into("<Q", changed, 0x300 + 2 * 24 + 8, 0x400140)
+        report = elf.inspect(bytes(changed))
+        self.assertEqual(report["symbol_entry_counts"]["unsupported_index"], 1)
+        self.assertEqual(report["symbol_entry_counts"]["outside_section_range"], 1)
+        self.assertEqual(report["symbol_entry_counts"]["admitted"], 1)
+
+    def test_bounded_and_unsupported_metadata_refused(self):
+        for offset, fmt, value in ((4, "<B", 1), (7, "<B", 9), (18, "<H", 183), (56, "<H", 0xffff),
+                                   (60, "<H", 0), (64 + 32, "<Q", 0x241),
+                                   (64 + 48, "<Q", 3), (0x500 + 5 * 64 + 56, "<Q", 16),
+                                   (0x300 + 24, "<I", 999)):
+            with self.subTest(offset=offset):
+                data = self.fixture()
+                struct.pack_into(fmt, data, offset, value)
+                with self.assertRaises(ValueError):
+                    elf.inspect(bytes(data))
+        with self.assertRaises(ValueError):
+            elf.inspect(bytes(self.fixture()[:0x600]))
+        with self.assertRaises(ValueError):
+            elf.checked_end((1 << 64) - 1, 1)
+
+    def test_owned_regular_fixture_and_report_privacy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "owned-sensitive-name"
+            payload = bytes(self.fixture())
+            path.write_bytes(payload)
+            self.assertEqual(elf.read_fixture(path), payload)
+            selected = elf.identity(path.stat())
+            changed = selected[:-1] + (selected[-1] + 1,)
+            with patch.object(elf, "identity", side_effect=[selected, selected, changed, selected]):
+                with self.assertRaises(ValueError):
+                    elf.read_fixture(path)
+            alias = root / "alias"
+            alias.symlink_to(path)
+            with self.assertRaises(ValueError):
+                elf.read_fixture(alias)
+            output = root / "report"
+            with patch("sys.argv", ["elf_layout.py", "--elf", str(path), "--output", str(output)]):
+                self.assertEqual(elf.main(), 0)
+            for name in ("elf-layout.json", "elf-layout.md"):
+                text = (output / name).read_text()
+                self.assertNotIn(str(path), text)
+                self.assertNotIn("owned-sensitive-name", text)
+                self.assertNotIn("opaque/path", text)
+            self.assertEqual(json.loads((output / "elf-layout.json").read_text())["elf"]["sha256"],
+                             hashlib.sha256(payload).hexdigest())
+
+    def test_compiled_fixed_elf_readelf_table_oracle(self):
+        receipts = []
+        for variant in ("EXEC", "DYN"):
+            with self.subTest(variant=variant):
+                try:
+                    with tempfile.TemporaryDirectory() as temporary:
+                        receipt = elf_oracle_fixture.check_compiled_fixture(Path(temporary), variant)
+                except OSError:
+                    raise AssertionError("owned compiled ELF oracle: temporary fixture unavailable") from None
+                receipts.append(receipt)
+        if len(receipts) == 2:
+            print("Owned compiled ELF oracle: " + json.dumps(receipts, sort_keys=True))
+
+
+class ElfProfileOracleTests(unittest.TestCase):
+    PROGRAMS = """\
+Elf file type is EXEC (Executable file)
+There are 2 program headers, starting at offset 64
+
+Program Headers:
+  Type Offset VirtAddr PhysAddr FileSiz MemSiz Flg Align
+  LOAD 0x000000 0x0000000000400000 0x0000000000400000 0x000200 0x000240 R E 0x1000
+  GNU_STACK 0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW 0x10
+
+ Section to Segment mapping:
+"""
+    SECTIONS = """\
+There are 6 section headers, starting at offset 0x500:
+Section Headers:
+  [Nr] Name Type Address Off Size ES Flg Lk Inf Al
+  [ 0] NULL 0000000000000000 000000 000000 00 0 0 0
+  [ 1] .text PROGBITS 0000000000400100 000100 000010 00 AX 0 0 16
+  [ 2] .data PROGBITS 0000000000400120 000120 000008 00 WA 0 0 8
+  [ 3] .symtab SYMTAB 0000000000000000 000300 0000a8 18 4 1 8
+  [ 4] .strtab STRTAB 0000000000000000 000400 000040 00 0 0 1
+  [ 5] .shstrtab STRTAB 0000000000000000 000440 000040 00 0 0 1
+Key to Flags:
+"""
+    SYMBOLS = """\
+Symbol table '.symtab' contains 7 entries:
+ Num: Value Size Type Bind Vis Ndx Name
+   0: 0000000000000000 0 NOTYPE LOCAL DEFAULT UND
+   1: 0000000000400100 8 FUNC GLOBAL DEFAULT 1 synthetic_alpha
+   2: 0000000000400100 8 FUNC GLOBAL DEFAULT 1 synthetic_alias
+   3: 0000000000400104 8 FUNC GLOBAL DEFAULT 1 synthetic_overlap
+   4: 0000000000400110 0 FUNC GLOBAL DEFAULT 1 synthetic_empty
+   5: 0000000000000000 0 FUNC GLOBAL DEFAULT UND synthetic_undefined
+   6: 0000000000400120 8 OBJECT LOCAL DEFAULT 2 synthetic_data
+"""
+
+    @staticmethod
+    def report():
+        members = [{"table_section_index": 3, "entry_index": i, "code_section_index": 1,
+                    "name": "redacted"} for i in (1, 2, 3)]
+        return {
+            "elf": {"type": "ET_EXEC", "file_bytes": 2048, "section_table": "present"},
+            "load_segments": [{"program_index": 0, "permissions": "r-x", "file_offset": 0,
+                               "image_relative_start": 0, "file_bytes": 512, "memory_bytes": 576,
+                               "zero_filled_bytes": 64, "alignment_bytes": 4096}],
+            "executable_sections": [{"section_index": 1, "type": 1, "flags": 6, "size_bytes": 16,
+                                     "image_relative_start": 256, "file_offset": 256,
+                                     "name": "redacted", "projection": "file_backed"}],
+            "symbol_tables": [{"section_index": 3, "kind": "static", "entries": 7}],
+            "symbol_entry_counts": {"non_function": 2, "undefined": 1, "zero_sized": 1,
+                                    "unsupported_index": 0, "outside_admitted_section": 0,
+                                    "outside_section_range": 0, "admitted": 3},
+            "symbol_range_groups": [
+                {"group": 0, "image_relative_start": 256, "size_bytes": 8, "file_offset": 256,
+                 "entries": members[:2]},
+                {"group": 1, "image_relative_start": 260, "size_bytes": 8, "file_offset": 260,
+                 "entries": members[2:]}],
+            "coverage_bytes": {"unique_executable_load_file_offsets": 512,
+                               "unique_executable_load_file_image": 512,
+                               "unique_executable_load_memory_image": 576,
+                               "unique_admitted_executable_sections": 16,
+                               "multiple_admitted_sections": 0,
+                               "executable_file_image_outside_admitted_sections": 496,
+                               "unique_admitted_symbol_ranges": 12,
+                               "multiple_admitted_symbol_groups": 4,
+                               "admitted_section_bytes_not_attributed_to_symbols": 4}}
+
+    def parsed(self):
+        kind, programs = elf_profile_oracle.program_rows(self.PROGRAMS)
+        sections = elf_profile_oracle.section_rows(self.SECTIONS)
+        symbols = elf_profile_oracle.symbol_rows(self.SYMBOLS, sections)
+        return kind, programs, sections, symbols
+
+    def test_selected_table_tuples_and_independent_coverage(self):
+        receipt = elf_profile_oracle.selected_projection(self.report(), *self.parsed())
+        self.assertEqual((receipt["program_rows"], receipt["section_rows"], receipt["symbol_entries"]),
+                         (2, 6, 7))
+        self.assertEqual((receipt["symbol_range_groups"], receipt["groups_with_multiple_entries"]), (2, 1))
+        self.assertEqual(receipt["coverage_bytes"], self.report()["coverage_bytes"])
+        self.assertEqual(elf_profile_oracle.totals([(3, 4), (5, 3), (8, 0), (12, 2)]), (7, 2))
+        serialized = json.dumps(receipt)
+        # Coverage uses fixed aggregate key names; no individual coordinates.
+        for hidden in ("synthetic_", "00400100", "4194560", '"image_relative_start":', '"file_offset":'):
+            self.assertNotIn(hidden, serialized)
+
+    def test_program_interpreter_annotation_and_zero_alignment(self):
+        # Pure readelf grammar shapes, not captured output from a real image.
+        interp = "  INTERP 0x000080 0x0000000000400080 0x0000000000400080 0x000012 0x000012 R 0x1"
+        note = "      [Requesting program interpreter: /synthetic/loader]"
+        source = self.PROGRAMS.replace("2 program headers", "3 program headers")
+        source = source.replace("  LOAD ", interp + "\n" + note + "\n  LOAD ").replace("RW 0x10", "RW 0")
+        kind, programs = elf_profile_oracle.program_rows(source)
+        self.assertEqual(len(programs), 3)
+        self.assertEqual((programs[0][0], programs[1][0], programs[2][-1]), ("INTERP", "LOAD", 0))
+        _, _, sections, symbols = self.parsed()
+        report = self.report()
+        report["load_segments"][0]["program_index"] = 1
+        receipt = elf_profile_oracle.selected_projection(report, kind, programs, sections, symbols)
+        self.assertEqual((receipt["program_rows"], receipt["load_rows"]), (3, 1))
+        self.assertEqual(receipt["coverage_bytes"], report["coverage_bytes"])
+        self.assertNotIn("/synthetic/loader", json.dumps(programs))
+        self.assertNotIn("/synthetic/loader", json.dumps(receipt))
+
+        invalid = {
+            "missing": source.replace(note + "\n", ""),
+            "duplicate_note": source.replace(note, note + "\n" + note),
+            "orphan_note": self.PROGRAMS.replace("  LOAD ", note + "\n  LOAD "),
+            "incorrect_indent": source.replace(note, " " + note),
+            "excess_length": source.replace("/synthetic/loader", "/synthetic/loader-long"),
+            "unsupported_text": source.replace("/synthetic/loader", "/synthetic/loader "),
+            "duplicate_interp": source.replace("3 program headers", "4 program headers").replace(
+                interp + "\n" + note, interp + "\n" + note + "\n" + interp + "\n" + note),
+            "bare_nonzero_alignment": source.replace("RW 0\n", "RW 2\n"),
+            "bare_offset": source.replace("LOAD 0x000000", "LOAD 0"),
+        }
+        for label, malformed in invalid.items():
+            with self.subTest(case=label), self.assertRaises(elf_profile_oracle.Unavailable):
+                elf_profile_oracle.program_rows(malformed)
+
+    def test_incomplete_or_unmatched_tables_do_not_establish_a_match(self):
+        with self.assertRaises(elf_profile_oracle.Unavailable):
+            elf_profile_oracle.program_rows(self.PROGRAMS.replace("2 program headers", "3 program headers"))
+        with self.assertRaises(elf_profile_oracle.Unavailable):
+            elf_profile_oracle.section_rows(self.SECTIONS.replace("6 section headers", "7 section headers"))
+        sections = elf_profile_oracle.section_rows(self.SECTIONS)
+        for symbols in (self.SYMBOLS.rsplit("   6:", 1)[0], self.SYMBOLS + self.SYMBOLS,
+                        self.SYMBOLS.replace("   3:", "   2:")):
+            with self.assertRaises(elf_profile_oracle.Unavailable):
+                elf_profile_oracle.symbol_rows(symbols, sections)
+        wrong = self.report()
+        wrong["coverage_bytes"]["multiple_admitted_symbol_groups"] = 0
+        with self.assertRaises(elf_profile_oracle.Mismatch):
+            elf_profile_oracle.selected_projection(wrong, *self.parsed())
+        wrong = self.report()
+        wrong["symbol_range_groups"][0]["entries"][1]["entry_index"] = 3
+        with self.assertRaises(elf_profile_oracle.Mismatch):
+            elf_profile_oracle.selected_projection(wrong, *self.parsed())
+
+    def test_noncanonical_selection_and_refusal_do_not_expose_input(self):
+        with patch.object(exercise.importlib.util, "spec_from_file_location") as loader:
+            exercise.write_fixture_elf_oracle(Path("alternate"), Path("unused"), "unused", Path("unused"))
+            loader.assert_not_called()
+        with patch.object(elf_profile_oracle, "fixture_identity", side_effect=OSError("synthetic private path")):
+            refused = elf_profile_oracle.inspect_owned_fixture(Path("unused"), "unused")
+        self.assertEqual(refused["status"], "unavailable")
+        self.assertNotIn("synthetic private path", json.dumps(refused))
+
+    def test_optional_receipt_write_failure_does_not_change_ordinary_result(self):
+        directory = Path(exercise.__file__).resolve().parent
+        with (patch.object(Path, "cwd", return_value=directory),
+              patch.object(Path, "is_symlink", return_value=True),
+              patch.object(Path, "open", side_effect=OSError("synthetic private output")),
+              patch("builtins.print") as notice):
+            exercise.write_fixture_elf_oracle(Path("bazel-bin/profile_fixture"), Path("unused"),
+                                              "unused", Path("unused"))
+        notice.assert_called_once_with("Compiled ELF oracle receipt unavailable")
 
 
 if __name__ == "__main__":

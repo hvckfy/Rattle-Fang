@@ -1,0 +1,48 @@
+#![dialect(Rust)]
+
+use fang_sqlite::{RowError, Value};
+use snapshot_count::Snapshot_Count;
+use snapshot_entry::Snapshot_Entry;
+
+fn main() {
+    // The integer-only model owns its values after the source row is dropped.
+    let count = {
+        let cells = vec![Value::Integer(i64::MAX)];
+        Snapshot_Count::decode(&cells).unwrap()
+    };
+    assert_eq!(count.f_total, i64::MAX);
+
+    let mut cells = vec![
+        Value::Integer(-7), Value::Real(1.25), Value::Blob(vec![0, 255]),
+        Value::Text(String::new()), Value::Text("note".to_string()),
+        Value::Blob(Vec::new()), Value::Real(-2.5), Value::Integer(0),
+    ];
+    {
+        let entry = Snapshot_Entry::decode(&cells).unwrap();
+        assert_eq!(entry.f_id, -7);
+        assert_eq!(entry.f_cost, Some(1.25));
+        assert_eq!(entry.f_payload, &[0u8, 255][..]);
+        assert_eq!(entry.f_label, Some(""));
+        assert_eq!(entry.f_type, "note");
+        assert_eq!(entry.f_bytes, Some(&[] as &[u8]));
+        assert_eq!(entry.f_measure, -2.5);
+        assert_eq!(entry.f_rank, Some(0));
+    }
+    cells[1] = Value::Null;
+    cells[3] = Value::Null;
+    cells[5] = Value::Null;
+    cells[7] = Value::Null;
+    {
+        let entry = Snapshot_Entry::decode(&cells).unwrap();
+        assert!(entry.f_cost.is_none() && entry.f_label.is_none());
+        assert!(entry.f_bytes.is_none() && entry.f_rank.is_none());
+    }
+    // A type mismatch must not be interpreted as a nullable column being absent.
+    cells[3] = Value::Integer(8);
+    assert!(matches!(Snapshot_Entry::decode(&cells), Err(RowError::TypeMismatch { column: 3 })));
+    cells[0] = Value::Null;
+    assert!(matches!(Snapshot_Entry::decode(&cells), Err(RowError::UnexpectedNull { column: 0 })));
+    assert!(matches!(Snapshot_Entry::decode(&cells[..7]), Err(RowError::WidthMismatch { expected: 8, actual: 7 })));
+    assert!(matches!(Snapshot_Count::decode(&cells), Err(RowError::WidthMismatch { expected: 1, actual: 8 })));
+    println!("SQLite snapshot row decoding passed");
+}

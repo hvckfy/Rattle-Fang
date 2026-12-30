@@ -1,0 +1,179 @@
+{
+  "files": {
+    "Guide.md": "# Getting started\n\n## Read  body\n",
+    "Guide(v2).md": "# Reference\n",
+    "Guide notes.md": "# Notes\n",
+    "docs/Status.md": "# Status\n"
+  },
+  "pages": { "Guide.md": "guide", "docs/Status.md": "status" },
+  "links": [
+    {
+      "name": "simple label",
+      "markdown": "[Guide](Guide.md)",
+      "targets": ["Guide.md"],
+      "hrefs": ["/Rattle-Fang/guide/"]
+    },
+    {
+      "name": "nested label",
+      "markdown": "[See [draft]](docs/Status.md#status)",
+      "targets": ["docs/Status.md#status"],
+      "hrefs": ["/Rattle-Fang/status/#_top"]
+    },
+    {
+      "name": "escaped bracket in the label",
+      "markdown": "[See \\] draft](Guide.md#getting-started)",
+      "targets": ["Guide.md#getting-started"],
+      "hrefs": ["/Rattle-Fang/guide/#_top"]
+    },
+    {
+      "name": "code with a bracket in the label",
+      "markdown": "[Guide `]`](Guide.md)",
+      "targets": ["Guide.md"],
+      "hrefs": ["/Rattle-Fang/guide/"]
+    },
+    {
+      "name": "label across two lines",
+      "markdown": "[Read the\nguide](Guide.md)",
+      "targets": ["Guide.md"],
+      "hrefs": ["/Rattle-Fang/guide/"]
+    },
+    {
+      "name": "balanced parentheses in the target",
+      "markdown": "[Guide](Guide(v2).md#reference \"Second [guide](ignored.md)\")",
+      "targets": ["Guide(v2).md#reference"],
+      "hrefs": ["https://github.com/hvckfy/Rattle-Fang/blob/master/Guide(v2).md#reference"]
+    },
+    {
+      "name": "escaped parentheses in the target",
+      "markdown": "[Guide](Guide\\(v2\\).md)",
+      "targets": ["Guide(v2).md"],
+      "hrefs": ["https://github.com/hvckfy/Rattle-Fang/blob/master/Guide(v2).md"]
+    },
+    {
+      "name": "angle brackets and a space in the target",
+      "markdown": "[Notes](<Guide notes.md>)",
+      "targets": ["Guide notes.md"],
+      "hrefs": ["https://github.com/hvckfy/Rattle-Fang/blob/master/Guide%20notes.md"]
+    },
+    {
+      "name": "percent encoding, query and character reference",
+      "markdown": "[Notes](Guide%20notes.md?plain=1&amp;x=2#notes)",
+      "targets": ["Guide%20notes.md?plain=1&x=2#notes"],
+      "hrefs": ["https://github.com/hvckfy/Rattle-Fang/blob/master/Guide%20notes.md?plain=1&x=2#notes"]
+    },
+    {
+      "name": "fragment of the same page and an external link",
+      "markdown": "# Top\n\n[Top](#top) and [Rattle](https://example.com/a_(b)#c)",
+      "targets": ["#top", "https://example.com/a_(b)#c"],
+      "hrefs": ["#_top", "https://example.com/a_(b)#c"]
+    },
+    {
+      "name": "title and heading fragments",
+      "markdown": "# Top\n\n[Title](Guide.md#getting-started) [Section](Guide.md#read--body) [Here](#next)\n\n## Next",
+      "targets": ["Guide.md#getting-started", "Guide.md#read--body", "#next"],
+      "hrefs": ["/Rattle-Fang/guide/#_top", "/Rattle-Fang/guide/#read--body", "#next"]
+    },
+    {
+      "name": "two table cells",
+      "markdown": "| A | B |\n| --- | --- |\n| [Guide](Guide.md) | [Status](docs/Status.md) |",
+      "targets": ["Guide.md", "docs/Status.md"],
+      "hrefs": ["/Rattle-Fang/guide/", "/Rattle-Fang/status/"]
+    },
+    {
+      "name": "link text in code spans, fences and escapes",
+      "markdown": "`[a](missing file.md)` \\[b](missing file.md)\n\n- ```md\n  [c](missing file.md)\n  ```\n\n~~~\n[d](missing file.md)\n~~~",
+      "targets": [],
+      "hrefs": []
+    },
+    {
+      "name": "link text in indented code",
+      "markdown": "Example:\n\n    [a](missing file.md)\n\n\t[b](missing.md)\n\n- Item\n\n      [c](missing file.md)\n\n> Quote\n>\n>     [d](missing.md)\n\n## Next\n    [e](missing file.md)",
+      "targets": [],
+      "hrefs": []
+    },
+    {
+      "name": "links in indented text",
+      "markdown": "Text\n    [a](Guide.md)\n\n- Item\n  - Nested\n    - Deep\n\n      [b](docs/Status.md)\n\n    [c](Guide.md)\n\n-\tTab\n\n\t[d](docs/Status.md)\n\n1.   Lazy\n    [e](Guide.md)\n\n- Item\nlazy\n\n    [f](docs/Status.md)",
+      "targets": ["Guide.md", "docs/Status.md", "Guide.md", "docs/Status.md", "Guide.md", "docs/Status.md"],
+      "hrefs": ["/Rattle-Fang/guide/", "/Rattle-Fang/status/", "/Rattle-Fang/guide/", "/Rattle-Fang/status/", "/Rattle-Fang/guide/", "/Rattle-Fang/status/"]
+    },
+    {
+      "name": "space in a bare target after an indented paragraph line",
+      "markdown": "Text\n    [a](missing file.md)",
+      "error": "unrecognized link"
+    },
+    {
+      "name": "space in a bare target",
+      "markdown": "[Guide](Guide notes.md)",
+      "error": "unrecognized link"
+    },
+    {
+      "name": "space in a bare target after a code label",
+      "markdown": "[Guide `]`](Guide notes.md)",
+      "error": "unrecognized link"
+    },
+    {
+      "name": "unclosed target",
+      "markdown": "[See [draft]](Guide.md",
+      "error": "unrecognized link"
+    },
+    {
+      "name": "link inside a link label",
+      "markdown": "[See [draft](Guide.md)](docs/Status.md)",
+      "error": "unrecognized link"
+    },
+    {
+      "name": "empty target",
+      "markdown": "[Guide]()",
+      "error": "empty link target"
+    },
+    {
+      "name": "link definition",
+      "markdown": "[Guide][guide]\n\n[guide]: Guide.md",
+      "error": "unsupported link definition"
+    },
+    {
+      "name": "HTML link",
+      "markdown": "See <a class=\"x\" href=\"Guide.md\">the guide</a>.",
+      "error": "unsupported HTML link"
+    }
+  ],
+  "headings": [
+    {
+      "markdown": "# Top\n\n## Read  body",
+      "anchors": ["top", "read--body"],
+      "ids": ["_top", "read--body"]
+    },
+    {
+      "markdown": "# Top\n\n## A\n\n## A-1\n\n## A",
+      "anchors": ["top", "a", "a-1", "a-2"],
+      "ids": ["_top", "a", "a-1", "a-2"]
+    },
+    {
+      "markdown": "# Top\n\n## A\n\n## A\n\n## A-1",
+      "anchors": ["top", "a", "a-1", "a-1-1"],
+      "ids": ["_top", "a", "a-1", "a-1-1"]
+    },
+    {
+      "markdown": "# Top\n\n## `Request::body` & errors, v0.1 ##",
+      "anchors": ["top", "requestbody--errors-v01"],
+      "ids": ["_top", "requestbody--errors-v01"]
+    },
+    {
+      "markdown": "# Top\n\n## Read_body - `a_b`",
+      "anchors": ["top", "read_body---a_b"],
+      "ids": ["_top", "read_body---a_b"]
+    },
+    {
+      "markdown": "# Top\n\n```md\n# Example\n```\n\n    # Code\n\n## Real",
+      "anchors": ["top", "real"],
+      "ids": ["_top", "real"]
+    },
+    {
+      "markdown": "# A\n\n## A\n\n## A",
+      "anchors": ["a", "a-1", "a-2"],
+      "ids": ["_top", "a", "a-1"],
+      "error": "a heading repeats the title anchor: a"
+    }
+  ]
+}

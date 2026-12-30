@@ -1,0 +1,35 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+cc_library(
+    name = "sha384_shim",
+    srcs = ["shim.c"],
+    hdrs = ["shim.h"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = ["@fang_openssl_backend//:openssl"],
+    visibility = ["//visibility:private"],
+)
+
+rattle_library(
+    name = "fang_sha384",
+    deps = ["@rattle//library/std"],
+    cc_deps = [":sha384_shim"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "sha384_test",
+    crate = ":fang_sha384",
+    cc_deps = [],
+    axioms = ["fang_sha384::ffi::fang_sha384_digest"],
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+cc_test(
+    name = "shim_test",
+    srcs = ["tests/shim_test.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = [":sha384_shim", "@fang_openssl_backend//:openssl"],
+)
