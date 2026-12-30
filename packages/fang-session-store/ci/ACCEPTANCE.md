@@ -5,10 +5,14 @@ package from #540. No workflow in this slice dispatches or weakens an
 existing gate. Before any merge or release claim:
 
 1. The dedicated workflow/checkers are candidate source, not a hosted result.
-   The source roster is repinned against actual master
-   `f70b6f570f7e798e04aa18d544b4a60d7c736b43`, including the existing
-   TokenDigest/LegacyCli types, driver wire/query/DmlResult and OpenSSL
-   provider source. Relative to the reviewed staged lifecycle source, the
+   The source roster pins the PostgreSQL driver and the TLS client at
+   `553336e5154ebbeecfcc51225a39e95b9e5cbbf0` and the remaining inputs at
+   `f70b6f570f7e798e04aa18d544b4a60d7c736b43`. Review the driver changes
+   to exchange timing, borrowed fields, scoped insert transactions and
+   deadline checks, and the read-ahead of the TLS client.
+   The driver keeps strict reset as its default. This package does not
+   opt into controlled transactions.
+   Relative to the reviewed staged lifecycle source, the
    merged scalar contract differs only in layout; its hosted native-output
    capture and log checks were tightened. The graph and materialization
    helpers used by this package are byte-identical. Obtain independent

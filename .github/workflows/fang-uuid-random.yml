@@ -148,6 +148,22 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Compare bounded UUID batches on the system provider
+        if: matrix.provider == 'system'
+        working-directory: packages/fang-uuid-random/consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=system" \
+            --sandbox_default_allow_network=false --strip=never //:batch_benchmark
+          python3 -I bench_batch.py bazel-bin/batch_benchmark "$RUNNER_TEMP/uuid-batch-comparison"
+      - name: Retain UUID batch comparison
+        if: matrix.provider == 'system'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: uuid-batch-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/uuid-batch-comparison/
+          if-no-files-found: error
+          retention-days: 30
+
   negative-projection:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04

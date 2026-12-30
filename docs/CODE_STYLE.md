@@ -31,20 +31,20 @@ For example, [#531](https://github.com/hvckfy/Rattle-Fang/pull/531) did not edit
 | #531 | 27,454 bytes | 5,848 bytes | +1.14% | +7.8% |
 | #531 with #571 | 11,329 bytes | 2,520 bytes | +0.6% | +1.1% |
 
-[#573](https://github.com/hvckfy/Rattle-Fang/pull/573) then moved rare branches out of routing and response code. The deepest stack of a `/plaintext` request fell from 11,200 to 9,744 bytes. CPU per request fell below its value before #531, by 0.34% and 0.90% in two comparisons, and resident memory is 1.3% above it. `exchange_from` itself grew to 19,312 bytes, so judge the whole path and not one function.
+[#573](https://github.com/hvckfy/Rattle-Fang/pull/573) then moved rare branches out of routing and response code. The deepest stack of a `/plaintext` request, in version 1 of the budget check, fell from 11,200 to 9,744 bytes. CPU per request fell below its value before #531, by 0.34% and 0.90% in two comparisons, and resident memory is 1.3% above it. `exchange_from` itself grew to 19,312 bytes, so judge the whole path and not one function.
 
 ### Rules
 
 - Put code that only an error, an optional policy or a special response needs into its own private function. Streamed, deferred and WebSocket responses are special.
 - A feature that is off adds at most one check to an ordinary request. It does not wrap the ordinary result in a new type.
 - If one guard decides whether to call such a function, name in it every case that the function handles. Test each case on its own, because a missing one fails silently.
-- Add `#[inline(never)]` only when the report or a build shows that the compiler inlines the function, and state the reason in a comment. The hint adds a call, so measure it before you use it on a function that every request calls. The [API check](../CONTRIBUTING.md) admits it only on private functions and admits no other code generation hint.
+- Add `#[inline(never)]` only when the disassembly of a build shows that the compiler inlines the function, and state the reason in a comment. The hint adds a call, so measure it before you use it on a function that every request calls. The [API check](../CONTRIBUTING.md) admits it only on private functions and admits no other code generation hint.
 
 ### When the budget check fails
 
 The [budget check](../tools/hot-path/README.md) measures the machine code, instructions and stack of one ordinary request.
 
-1. Open the summary of the **Ordinary request path** workflow. It lists the functions that grew, appeared or are gone. If one is gone and its caller grew, the compiler inlined it.
+1. Open the summary of the **Ordinary request path** workflow. It lists the functions of `/plaintext` that grew, appeared or are gone. The [version 2 diagnostic](../tools/hot-path/README.md#version-2-diagnostic) below it lists them for each workload, but does not decide the check. If one is gone and its caller grew, the compiler may have inlined it. The name alone does not show that: the function can also have another name, or the request no longer calls it. Check the disassembly of the build.
 2. Ask whether every ordinary request needs the added code. If not, move it out as the rules above describe, push, and compare the report again.
 3. Add the `benchmark-controlled` label and get two [controlled comparisons](benchmarks.md#controlled-comparison). Compare CPU per request, requests per second, P99 and resident memory.
 4. If one metric improves and another gets worse, leave the change out. Open an issue with the numbers and both runs.

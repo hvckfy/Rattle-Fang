@@ -58,6 +58,33 @@ resumed continuation does not receive the request, so it gets no deadline or
 interruption report and must bound its own work. Generation-tagged one-shot
 reports prevent stale wakeups from claiming a later parked connection.
 
+## Choose how a handler waits
+
+A synchronous handler that blocks holds its worker until it returns. To estimate
+how many workers wait at once, multiply the requests per second by the wait in
+seconds: 10,000 requests per second that each wait 1 ms keep about 10 workers
+busy. While the result stays well below `ConcurrentConfig::workers`, a blocking
+handler is fine. If it comes close to that number, choose one of these:
+
+- **Defer the reply** when the handler waits for a delay or for an owned TCP
+  stream to become readable. The wait holds no worker and needs little memory,
+  so it suits long waits and many clients. Pending waits share the
+  `queue_capacity` allowance, and the server answers 503 beyond it. Each timer
+  wait creates its own kernel timer, and for short waits this method costs the
+  most CPU per request.
+- **Raise the number of workers** when the wait is inside a blocking call, such
+  as a database query, or when waits are short and CPU matters more than memory.
+  Each worker is a native thread, and peak memory grows with their number.
+
+On a [separate machine](benchmarks.md#handlers-that-wait-1-ms), with 256 clients
+and a wait of 1 ms, 64 blocking workers serve 27% fewer requests per second than
+Axum. Both methods remove that difference. 256 workers use 12.9 MiB and 33 µs
+of server CPU per request, the deferred reply 4.9 MiB and 46 µs. With a wait of
+20 ms and 1,024 clients, the deferred reply uses less memory and slightly less
+CPU than 1,024 blocking workers in the [hosted evaluation](#hosted-evaluation-results).
+[Issue #299](https://github.com/hvckfy/Rattle-Fang/issues/299) tracks the CPU
+cost of deferred replies.
+
 ## Pinned toolchain inventory
 
 Rattle revision [3237c1496bb7566637d2bacf51c67d8c984d4e56](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56)
@@ -139,7 +166,7 @@ candidate adds an explicitly configured fixed-concurrent HTTP/1 listener, not
 another kind of synchronous deferred callback. Fresh hosted verification of
 this exact source, proofs, native wire/ownership cases and matched performance
 is required before release. It does not activate on ordinary fixed, adaptive,
-serial, HTTP/2 or buffered HTTPS serving. The old timer/readable continuation
+serial, HTTP/2 or HTTPS serving. The old timer/readable continuation
 API is unchanged.
 
 Register a buffered-request route with
@@ -183,7 +210,17 @@ a database or cryptographic provider.
 A coordinator chooses a status exactly once with `set_status(Status)`. This
 profile accepts named Status variants; the Other constructor is not accepted.
 `append(&[u8])` checks the already charged body limit before copying, and 204,
-205 and 304 reject nonempty bodies. `add_header` accepts the ordinary ASCII
+205 and 304 reject nonempty bodies.
+
+For a finished `Vec<u8>`, call `set_body_owned(bytes)` after status selection
+while the draft body is empty. The sender checks cancellation, status,
+length and **capacity** against the admitted body cap, including for HEAD.
+Refusal returns `false`, consumes the input and preserves the draft. Success
+moves the allocation into the draft. Check `publish()` separately because
+cancellation can still win. The HTTP serializer can still copy bytes into
+its wire buffer. Use `append` for borrowed or over-reserved input.
+
+`add_header` accepts the ordinary ASCII
 field grammar but rejects case-fold duplicates, framing/helper fields,
 Access-Control and Sec-WebSocket prefixes, Vary, fixed policy fields,
 standard cookies, Location and authorization/authentication/challenge fields
