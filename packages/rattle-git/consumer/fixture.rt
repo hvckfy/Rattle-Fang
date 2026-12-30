@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+mod writes;
+
 use rattle_git::{Delta, Error, MAX_BLOB_BYTES, MAX_COMMITS, MAX_ENTRIES, MAX_LIST_BYTES,
     MAX_REFS, Patch, Repository};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,6 +125,10 @@ fn main() {
     let mode = std::env::args().nth(1).unwrap();
     let path = std::env::args().nth(2).unwrap();
     let id = std::env::args().nth(3).unwrap_or_default();
+    if mode.as_str() == "writes" {
+        writes::initialize(&path, &id);
+        return;
+    }
     if mode.as_str() == "symlink" {
         assert!(matches!(Repository::open(&path), Err(Error::InvalidInput)));
         return;
@@ -151,6 +157,7 @@ fn main() {
     }
     let repo = Repository::open_with_stop(&path, Some(&stop)).unwrap();
     match mode.as_str() {
+        "locked" | "race" | "alias" => writes::publication(&repo, mode.as_str(), &id),
         "empty" => {
             assert!(repo.branches().unwrap().is_empty());
             assert!(repo.tags().unwrap().is_empty());

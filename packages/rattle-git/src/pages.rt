@@ -22,7 +22,7 @@ impl<T> Listing<T> {
         if count == 0 { return Err(Error::InvalidInput); }
         if count > self.page_limit { return Err(Error::Limit); }
         let start = self.cursor;
-        self.cursor += count.min(self.remaining());
+        self.cursor = start + count.min(self.remaining());
         Ok(&self.rows[start..self.cursor])
     }
 }

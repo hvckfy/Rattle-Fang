@@ -5,12 +5,16 @@
 
 mod compare;
 mod decode;
+mod edit;
 mod pages;
 mod process;
+mod publish;
 mod validate;
 
 pub use crate::compare::{Change, Delta, Diff, Patch};
+pub use crate::edit::{Edit, MAX_EDITS, MergeMode, Tip};
 pub use crate::pages::{Listing, MAX_SNAPSHOT_ROWS};
+pub use crate::publish::{CommitInfo, ObjectFormat, Signature, Target, WriteError};
 
 use std::sync::atomic::AtomicBool;
 

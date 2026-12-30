@@ -1,6 +1,6 @@
-# Read a local bare Git repository
+# Read and update a local bare Git repository
 
-This experimental Bazel module reads a caller-selected bare directory through
+This experimental Bazel module accesses a caller-selected bare directory through
 system Git. A backup inventory can resolve a branch once, count files and read
 the ten most recent commits at the same immutable tip. The
 [standalone consumer](consumer/main.rt) uses no HTTP framework, database or
@@ -106,6 +106,93 @@ retains the complete summary and discards all patch bytes. An unchanged
 pair produces an empty complete patch even with budget zero.
 An ancestry query uses three Git processes and a full diff uses four.
 
+## Publish a reviewed change
+
+The [write fixture](consumer/writes.rt) uses explicit signatures, a reviewed
+object ID and binary payloads. Supply a trusted existing parent directory.
+`init_bare` reserves a new private leaf directory (mode 0700), sets the
+initial branch and disables template copying. It refuses to reuse even
+an empty directory. Initialization failure attempts to remove only that
+new leaf. Keep exclusive ownership until the call returns.
+
+```rust
+use rattle_git::{CommitInfo, Edit, MergeMode, ObjectFormat, Repository, Signature, Target, Tip};
+
+let repo = Repository::init_bare(path, "main", ObjectFormat::Sha256, None)?;
+let author = Signature { name: "Author", email: "author@example.invalid", unix_seconds: 1700000000 };
+let reviewer = Signature { name: "Reviewer", email: "reviewer@example.invalid", unix_seconds: 1700000001 };
+let info = CommitInfo { author, committer: reviewer, message: "Add payload" };
+let base = repo.edit("main", None, &[], &info)?;
+repo.create_ref(Target::Branch("topic"), &base, reviewer)?;
+let edit = Edit::Create { path: "data/input", data: b"\0\xff" };
+let head = repo.edit("topic", Some(&base), &[edit], &info)?;
+let main = Tip { branch: "main", oid: &base };
+let topic = Tip { branch: "topic", oid: &head };
+let merged = repo.merge(main, topic, MergeMode::FastForward, &info)?;
+repo.create_ref(Target::Tag("release"), &merged, reviewer)?;
+repo.delete_ref(Target::Branch("topic"), &head, reviewer)?;
+```
+
+* Choose `ObjectFormat::Sha1` or `Sha256`. Each signature field accepts
+  1–256 UTF-8 bytes without edge whitespace, angle brackets or ASCII
+  controls. Email must contain @ and no spaces. Git receives UTC seconds
+  in 0–4,294,967,295. Supply a nonblank message of at most 4,096 UTF-8
+  bytes without NUL. Git applies its normal identity and message formatting.
+* `create_ref` requires absence and creates a branch or lightweight tag
+  at a verified commit. `delete_ref` requires the exact current object ID.
+  Use the raw listing ID for an annotated tag. Use direct refs only and
+  exclude concurrent conversions to or from symbolic refs.
+* `edit` takes `None` for an absent branch and an empty starting tree.
+  An empty edit list is allowed only then. `Some(expected)` requires that
+  exact parent. `Create` adds a 100644 file and any missing directories.
+  `Replace` preserves mode 100644 or 100755. `Delete` removes a regular
+  file and prunes empty parents. File bytes pass unchanged through
+  `hash-object --no-filters`. Existing symlinks and submodules cannot
+  be edited or traversed.
+* Edit up to 16 distinct paths in order, at most 16 components per path
+  and 32 components in total. The combined new data budget is 1 MiB.
+  In addition to ordinary path limits, edits reject ASCII controls,
+  backslashes, case-insensitive .git components and trailing spaces or dots.
+  Each visited directory must roundtrip through Git's tree format and
+  meet the ordinary UTF-8, 4,096-entry and 1 MiB limits before and after
+  editing. Cumulative directory reads are capped at 4 MiB.
+* `FastForward` requires strict ancestry. `MergeCommit` uses Git's
+  `merge-tree --write-tree` and creates a two-parent commit with the
+  destination first. The merge output budget is 1 MiB, including conflict
+  records. Already integrated tips are refused. Both modes check both
+  original IDs under Git's ref locks and update only the destination.
+
+### Recover from write failures
+
+All paths prepare immutable objects before one explicit
+`update-ref --no-deref --stdin -z` transaction. No temporary index,
+checkout or application staging file is created. Preparation or rejection
+can leave unreachable objects for normal Git garbage collection.
+
+| Write result | Caller action |
+| --- | --- |
+| Success | Record the returned ID for edits and merges. Refs changed only as requested. |
+| `WriteError::Stale` | Refresh both reviewed tips or the absence condition. This operation published nothing. |
+| `WriteError::Conflict` | Resolve a file precondition, unchanged tree, incompatible ancestry or merge conflict before another attempt. The target did not move through this call. |
+| `WriteError::Failure(error)` | Input, process, storage or capture failure before publication. No update was accepted. |
+| `WriteError::Unconfirmed(error)` | A publication lost its acknowledgement. Reconcile against the repository and audit trail before taking further action. Never retry blindly. |
+
+Cancellation applies during preparation and until the final transaction
+starts. After that point the adapter waits for Git's acknowledgement under
+the same ten-second command deadline. A late stop cannot turn a confirmed
+commit into a cancellation. A signal, timeout or lost acknowledgement
+during publication can leave the outcome unknown. A killed Git process
+may leave Git-owned temporary or lock files. The adapter never removes
+another writer's lock. Inspect ownership before manual recovery.
+
+The caller enforces permissions, visibility, default-branch and tag rules,
+branch protection, identity selection, CI triggers and coordination with
+application transactions. Never rely on this API to authorize a commit.
+Use trusted Git configuration without external merge drivers, filters,
+lazy fetching or untrusted alternates. Resource-limit Git and its object
+database separately. Capture limits bound adapter buffers, not Git's
+internal work on compressed objects.
+
 ## Ownership and limits
 
 * Choose a trusted, authorized absolute path of at most 4,095 bytes. Keep
@@ -173,7 +260,10 @@ graph, then builds an isolated consumer per process revision. The
 [repositories](tests/repositories.py) cover both hash widths, moved refs,
 annotated tags, binary data, missing objects, 103 commits, 1,025 branches,
 4,097 tree entries, patch boundaries, invalid encodings, listing overflow,
-timeouts and live cancellation. The [comparison](bench/compare.py) runs 200
+timeouts and live cancellation. The same fixture creates new bare repositories,
+checks object integrity independently, races two writers, holds a competing
+lock, rejects stale deletes, preserves binary edits and exercises both merge
+modes and content conflicts. The [comparison](bench/compare.py) runs 200
 alternating pairs per operation against each identical two-commit repository.
 It measures a fresh consumer process per operation, including the package's
 bare-format lookup. Git exec counts come from a separate traced invocation.
