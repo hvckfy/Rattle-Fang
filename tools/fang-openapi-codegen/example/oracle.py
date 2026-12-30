@@ -1361,6 +1361,187 @@ for change in (
     change(invalid)
     reject_buffered_client(encode(invalid))
 
+# Query binding is a separate explicit buffered inbound mode. Existing
+# literal operation/codec/adapter profiles refuse parameter declarations.
+QUERY_MODE = "--literal-buffered-query-adapters"
+query_fixture = (HERE / "literal-buffered-query-adapters.json").read_bytes()
+query_expected = (HERE / "literal-buffered-query-adapters.expected.rt.txt").read_bytes()
+query_document = json.loads(query_fixture)
+
+
+def accept_query(data):
+    return accept(data, QUERY_MODE)
+
+
+def reject_query(data):
+    reject(data, QUERY_MODE)
+
+
+if accept_query(query_fixture) != query_expected or accept_query(query_fixture) != query_expected:
+    raise AssertionError("fixed buffered query source mismatch")
+reversed_query = reverse_members(query_document)
+for item in reversed_query["paths"].values():
+    if "get" in item and "parameters" in item["get"]:
+        item["get"]["parameters"].reverse()
+if accept_query(encode(reversed_query)) != query_expected:
+    raise AssertionError("query parameter or member order changed source")
+reject(query_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE):
+    reject(query_fixture, old_mode)
+    reject(query_fixture, old_mode, QUERY_MODE)
+    reject(query_fixture, QUERY_MODE, old_mode)
+reject(query_fixture, QUERY_MODE, QUERY_MODE)
+for no_query_fixture in (get_fixture, post_fixture, mixed_fixture, combined_fixture, codec_fixture):
+    reject_query(no_query_fixture)
+
+padded_query = query_fixture + b" " * (65536 - len(query_fixture))
+if accept_query(padded_query) != query_expected:
+    raise AssertionError("exact query profile input cap did not retain the same source")
+reject_query(padded_query + b" ")
+
+
+def query_parameters(doc):
+    return doc["paths"]["/unit"]["get"]["parameters"]
+
+
+def selected_parameter(doc, name):
+    return next(parameter for parameter in query_parameters(doc) if parameter["name"] == name)
+
+
+def changed_query(edit):
+    doc = copy.deepcopy(query_document)
+    edit(doc)
+    return encode(doc)
+
+
+def query_param(name, schema, required=False):
+    return {"name": name, "in": "query", "required": required, "schema": schema}
+
+
+def counted_query_params(count):
+    doc = copy.deepcopy(query_document)
+    doc["paths"]["/optional"]["get"]["parameters"] = [
+        query_param("p" + str(i), {"type": "boolean"}) for i in reversed(range(count))
+    ]
+    return encode(doc)
+
+
+eight_query_params = accept_query(counted_query_params(8))
+offset = -1
+for i in range(8):
+    declaration = f"    pub q_p{i}: Option<bool>,\n".encode()
+    if eight_query_params.count(declaration) != 1 or eight_query_params.index(declaration) <= offset:
+        raise AssertionError("query parameter cap lost or reordered declaration")
+    offset = eight_query_params.index(declaration)
+reject_query(counted_query_params(9))
+reject_query(counted_query_params(0))
+
+# Count operations, not paths or parameters: four paths each holding
+# GET and POST consume all eight positions. One more path must fail.
+def counted_query_operations(shared, extra):
+    doc = copy.deepcopy(query_document)
+    doc["paths"] = {}
+    if extra:
+        get = copy.deepcopy(query_document["paths"]["/optional"]["get"])
+        get["operationId"] = "ReadExtra"
+        doc["paths"]["/extra"] = {"get": get}
+    for i in reversed(range(shared)):
+        item = copy.deepcopy(query_document["paths"]["/unit"])
+        item["get"]["operationId"] = "Read" + str(i)
+        item["post"]["operationId"] = "Write" + str(i)
+        doc["paths"]["/p" + str(i)] = item
+    return encode(doc)
+
+
+eight_query_operations = accept_query(counted_query_operations(4, False))
+if eight_query_operations.count(b"pub fn from_request(") != 8:
+    raise AssertionError("query operation cap lost or duplicated declaration")
+reject_query(counted_query_operations(4, True))
+
+# The query profile retains the complete generated-source and model-value
+# ceilings even when the new query declaration is valid.
+wide_query = copy.deepcopy(wide_combined)
+wide_query["paths"]["/wide"]["get"]["parameters"] = [query_param("limit", {"type": "integer", "format": "int32", "minimum": 0})]
+reject_query(encode(wide_query))
+bounded_query = copy.deepcopy(bounded_combined)
+bounded_query["paths"]["/batch"]["get"]["parameters"] = [query_param("limit", {"type": "integer", "format": "int32", "minimum": 0})]
+accept_query(encode(bounded_query))
+bounded_query["components"]["schemas"].update(reference_array_bound(127))
+reject_query(encode(bounded_query))
+
+# Case-distinct ASCII identifiers remain distinct, including names with
+# generated keywords after the q_ prefix.
+distinct_query = changed_query(lambda doc: query_parameters(doc).extend([
+    query_param("Limit", {"type": "boolean"}), query_param("type", {"type": "string", "minLength": 1}),
+]))
+source = accept_query(distinct_query)
+if b"pub q_Limit: Option<bool>" not in source or b"pub q_limit: i32" not in source or b"pub q_type: Option<String>" not in source:
+    raise AssertionError("case-distinct or keyword query parameter changed")
+
+for edit in (
+    lambda doc: doc["paths"]["/unit"]["post"].update({"parameters": query_parameters(doc)}),
+    lambda doc: doc["paths"]["/unit"].update({"parameters": query_parameters(doc)}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"parameters": {}}),
+    lambda doc: query_parameters(doc).append(copy.deepcopy(selected_parameter(doc, "limit"))),
+    lambda doc: selected_parameter(doc, "limit").pop("required"),
+    lambda doc: selected_parameter(doc, "limit").pop("name"),
+    lambda doc: selected_parameter(doc, "limit").pop("in"),
+    lambda doc: selected_parameter(doc, "limit").pop("schema"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("required", 1),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("required", "true"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("in", "path"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "a" * 65),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "bad-name"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "9name"),
+    lambda doc: selected_parameter(doc, "limit").update({"style": "form"}),
+    lambda doc: selected_parameter(doc, "cursor").update({"explode": True}),
+    lambda doc: selected_parameter(doc, "enabled").update({"allowEmptyValue": False}),
+    lambda doc: selected_parameter(doc, "enabled").update({"description": "extra"}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"security": []}),
+    lambda doc: doc["paths"]["/optional"]["get"].__setitem__("operationId", "update"),
+    lambda doc: doc["paths"]["/unit"]["get"]["responses"]["200"]["content"]["application/json"].__setitem__("schema", ref("Missing")),
+):
+    reject_query(changed_query(edit))
+
+for bad in (
+    {"type": "string"}, {"type": "string", "minLength": 0}, {"type": "string", "minLength": 2},
+    {"type": "string", "minLength": True}, {"type": "string", "minLength": 1, "maxLength": 20},
+    {"type": "string", "minLength": 1, "default": "x"},
+    {"type": "boolean", "default": True}, {"type": "boolean", "enum": [True]},
+    {"type": "integer", "format": "int32"},
+    {"type": "integer", "format": "int32", "minimum": -1},
+    {"type": "integer", "format": "int32", "minimum": 1.0},
+    {"type": "integer", "format": "int32", "minimum": True},
+    {"type": "integer", "format": "int32", "minimum": 7, "maximum": 6},
+    {"type": "integer", "format": "int32", "minimum": 2147483648},
+    {"type": "integer", "format": "int32", "minimum": 1, "maximum": 2147483648},
+    {"type": "integer", "format": "int64", "minimum": 0, "maximum": 9223372036854775808},
+    {"type": "integer", "format": "int64", "minimum": 0, "maximum": "10"},
+    {"type": "integer", "format": "int32", "minimum": 0, "maximum": -1},
+    {"type": "integer", "minimum": 1}, {"type": "integer", "format": "uint32", "minimum": 1},
+    {"type": "integer", "format": "int32", "minimum": 0, "exclusiveMaximum": 100},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1},
+    {"type": "object", "properties": {}, "additionalProperties": False},
+    ref("Snapshot"),
+):
+    reject_query(changed_query(lambda doc: selected_parameter(doc, "limit").__setitem__("schema", bad)))
+
+query_compact = encode(query_document)
+for old, new in (
+    (b'"name":"limit"', b'"name":"limit","name":"limit"'),
+    (b'"name":"limit"', b'"name":"\\u006cimit"'),
+    (b'"minimum":1', b'"minimum":1e0'),
+    (b'"maximum":100', b'"maximum":100.0'),
+    (b'"minLength":1', b'"minLength":1e0'),
+    (b'"in":"query"', b'"in":"\\u0071uery"'),
+):
+    invalid = query_compact.replace(old, new, 1)
+    if invalid == query_compact:
+        raise AssertionError("malformed query fixture replacement did not apply")
+    reject_query(invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -1423,4 +1604,8 @@ actual = accept_buffered_client(mixed_fixture)
 if actual != buffered_client_scalar_expected:
     raise AssertionError("buffered outbound scalar source changed after qualification")
 (generated / "literal_buffered_client_scalar.rt").write_bytes(actual)
+actual = accept_query(query_fixture)
+if actual != query_expected:
+    raise AssertionError("buffered query source changed after qualification")
+(generated / "literal_buffered_query_adapters.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
