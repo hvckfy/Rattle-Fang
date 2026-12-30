@@ -2111,6 +2111,7 @@ FANG_SOURCE_PATHS = [
     "src/http2_credit.rt",
     "src/http2_fields.rt",
     "src/http2_frame.rt",
+    "src/http2_frame/bounds.rt",
     "src/http2_server.rt",
     "src/http2_server/closing.rt",
     "src/http2_session.rt",
