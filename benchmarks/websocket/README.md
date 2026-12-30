@@ -12,7 +12,7 @@ All listen on IPv4 loopback, use HTTP/1.1 with the same `/echo` and `/health` ro
 
 Fang uses fixed 64 workers and a queue capacity of 1,024; the concurrent implementation reserves upgraded sessions from that capacity and leaves worker-count slots for ordinary HTTP. Its public API rejects queue capacities above 1,024. The competitors use idiomatic asynchronous/goroutine serving, with the same explicit maximum of 1,024 upgraded sessions, and no separate application echo queue. At capacity, test that the 1,025th upgrade is refused with HTTP 503; larger matched active workloads are not possible without changing Fang's production cap. Coder limits per-message bytes and Axum limits both frame and message; fragmented inputs are not timed. Axum explicitly sets a 4 KiB input buffer, zero target output buffering and 65,546 maximum write buffer bytes; Go uses its normal transport buffers and synchronous one-message echo; Fang's bounded internal data structures differ. HTTP header parser sizes/caps, kernel send buffers, exact scheduling and upgrade admission accounting are not identical. No-Origin rejection is tested rather than disabling the libraries' origin checks.
 
-The application write timeout is five seconds. Fang has separate 30-second idle and 15-second partial-frame read timeouts; the competitors use a 30-second per-message read timeout (not an exact frame-progress policy). The common client issues one frame at a time per session, so no additional echo is in flight on that socket. A separate bounded slow-reader probe at 64 sessions sends at most 64 maximal frames without reading (up to one second total write budget), confirms an ordinary HTTP response remains possible, and records how the client send path ended; it does not claim the same kernel/backpressure behavior. The servers send 1001 on shutdown where possible; Fang and Axum close without waiting for the peer's reply, while Coder uses its bounded close handshake. The client records actual close frames, abrupt closure, invalid response or timeout and elapsed stop time.
+The application write timeout is five seconds. Fang has separate 30-second idle and 15-second partial-frame read timeouts; the competitors use a 30-second per-message read timeout (not an exact frame-progress policy). The common client issues one frame at a time per session, so no additional echo is in flight on that socket. A separate bounded slow-reader probe at 64 sessions sends at most 64 maximal frames without reading (up to one second total write budget), confirms an ordinary HTTP response remains possible, and records how the client send path ended; it does not claim the same kernel/backpressure behavior. The servers send 1001 on shutdown where possible; Fang and Axum close without waiting for the peer's reply, while Coder uses its bounded close handshake. The client records actual close frames, abrupt closure, invalid response or timeout and elapsed stop time. For both 1001 at shutdown and 1009 after an oversized message, a valid Close has that code and optionally a reason in UTF-8. A Close without a code, with another code or with an invalid reason is a failure. A disconnect without a Close counts as abrupt and is allowed.
 
 ## Hosted matrix and interpretation
 
@@ -25,6 +25,40 @@ For each fresh process pair, measure parallel upgrades at 16 concurrent dials; a
 The loopback is isolated in a fresh network namespace. Process CPU is sampled from procfs tick differences relative to assigned CPU count; fractions are unavailable for windows shorter than ten procfs ticks or physically implausible tick windows. Raw tick deltas remain recorded. Current RSS, cumulative peak RSS and thread counts are taken before and after each phase. These are non-atomic snapshots, not total kernel socket memory or allocator attribution. The client's measured CPU-window utilization is included; >=90% of its CPU budget is marked near-budget rather than asserted to be a server bottleneck. A shared client/server may contend with the other process; both placements are evidence of different conditions, not arbitrary extrapolation or a universal winner. The quiet window is short and does not establish a long-running idle leak bound.
 
 Artifacts contain exact binary hashes, dependency lock provenance, runner details, per-arm raw profiles, failed results and a human-readable comparison. Do not interpret a partial or failed run as a performance comparison.
+
+## Samples, failures and interrupted runs
+
+Each sample is independent: a failed one is recorded and the series continues. The runner reads the client's report once and accepts only its exact fields and types, up to 16 MiB. The operation counts, the phase order and the close counts must be possible for the client: it stops at its first incomplete phase, and it observes shutdown only after all phases are complete.
+
+| File | Content |
+| --- | --- |
+| `<budget>-<sessions>-<repetition>-<server>/sample.json` | One finished sample with all its latencies, or its failure. It replaces the client's `report.json` when that report is valid. |
+| `progress.jsonl` | The metadata, then the name, size and SHA-256 of each saved sample. It holds no results. |
+| `results.json` | `metadata` and all `samples`, joined once at the end from the verified sample files. |
+| `comparison.md` | The summary tables. |
+
+A failed sample has the first known cause in `Error` and one `FailureCategory`:
+
+- `shutdown`: at least one session ended with an invalid response or a timeout.
+- `client`: the client reported another failure.
+- `runner`: the runner saw a process, listener or affinity failure that the client did not report.
+- `report`: the runner saw no failure, but the report is missing or malformed.
+
+`RunnerError` adds what the runner saw when the client gave the cause. `ReportError` explains a missing or malformed report, `RawReport` holds the first 4 KiB of a malformed one, and its `report.json` stays in the sample directory, cut at 16 MiB.
+
+In the lifecycle table, the close counts cover every attempt with a usable report that observed shutdown, including failed attempts. In such a report each session counts exactly once. An attempt with a missing or malformed report appears under `No usable report`. It can have reached shutdown, but its close outcomes are unknown and not counted. `n/a` means that no report observed shutdown, which is not the same as zero. The median stop time uses only passed samples, and `Stop time samples` gives their number. Failed samples never enter the phase table, and no table ranks the servers.
+
+A sample is finished in this order: the runner writes `sample.json` under a temporary name and renames it, removes the valid `report.json`, and adds the line to `progress.jsonl`. After the last sample it writes `results.json` and then `comparison.md`, each through a temporary name. If the runner process stops, every sample with a `sample.json` is therefore kept, failed ones included. The files are not synced to the disk, so this does not cover a crash of the host.
+
+To continue, repeat the command with `--resume`:
+
+- The metadata must be equal: commit, CPU model, CPU placement, clock ticks, listener queue, kernel, runner image, tool versions, dependency locks and binary digests. This detects a changed setup, but it does not prove that the host is the same machine or has the same load. Resume only on the same host.
+- Each indexed file must match its size and SHA-256. A sample that was saved but not indexed has no recorded digest. Both kinds must match the schedule and their recorded outcome. The runner checks the opening probes, the extra session at 1,024 connections and the slow reader at 64 sessions when the client reaches those checkpoints. It recomputes P50, P95 and P99 from raw latencies and throughput from the success count and elapsed time. A failed last phase can lack aggregates if process observation stopped early. The checks cannot reconstruct the original network traffic.
+- The runner validates all indexed samples, the next saved sample and matching duplicate reports before it changes files. It repairs an interrupted index by replacing it in one rename, then removes verified duplicate reports. An interrupted cleanup can be retried.
+- The sample that was not saved is discarded and runs again. Any other mismatch stops the command and changes no result.
+- `metadata.replayed_samples` and the summary show how many samples were not run by the last command.
+
+The checks find accidental damage and mixed runs. They do not authenticate the files. The hosted workflow does not resume; its artifact keeps the saved samples of a stopped run.
 
 ## Verified matched result
 
