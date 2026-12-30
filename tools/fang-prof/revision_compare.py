@@ -90,36 +90,93 @@ def archive_digest(source):
     return digest
 
 
-def tracked_paths(source):
-    return sorted(subprocess.check_output(["git", "-C", str(source), "ls-files", "-z"]).decode().split("\0")[:-1])
+def tracked_inputs(source, sha):
+    # Read the committed tree, not a submodule's working tree or local HEAD.
+    records = subprocess.check_output(
+        ["git", "-C", str(source), "ls-tree", "--full-tree", "-r", "-z", sha]
+    ).decode().split("\0")[:-1]
+    paths, gitlinks = [], {}
+    for record in records:
+        metadata, name = record.split("\t", 1)
+        mode, kind, oid = metadata.split()
+        paths.append(name)
+        if mode == "160000":
+            if kind != "commit" or not re.fullmatch(r"[0-9a-f]{40}", oid):
+                raise ValueError("invalid committed Gitlink: " + name)
+            gitlinks[name] = oid
+    return sorted(paths), gitlinks
 
 
-def input_digest(root, paths):
+def input_digest(root, paths, *, gitlinks=None):
     # Canonical paths and content digests; ignores untracked build outputs.
     # Record symlink targets, not contents reachable outside the archive.
+    # Gitlinks identify a commit even in archives without a submodule checkout.
     digest = hashlib.sha256()
+    gitlinks = {} if gitlinks is None else gitlinks
     for name in sorted(paths):
-        path = root / name
-        if path.is_symlink():
-            entry = ["symlink", name, os.readlink(path)]
-        elif path.is_file():
-            entry = ["file", name, digest_file(path), bool(path.stat().st_mode & 0o111)]
+        if name in gitlinks:
+            entry = ["gitlink", name, "160000", gitlinks[name]]
         else:
-            raise ValueError("expected tracked input is unavailable: " + name)
+            path = root / name
+            if path.is_symlink():
+                entry = ["symlink", name, os.readlink(path)]
+            elif path.is_file():
+                entry = ["file", name, digest_file(path), bool(path.stat().st_mode & 0o111)]
+            else:
+                raise ValueError("expected tracked input is unavailable: " + name)
         digest.update((json.dumps(entry, ensure_ascii=True) + "\n").encode())
     return digest.hexdigest()
+
+
+def isolated_input_paths(source, isolated, paths):
+    meter = "src/profile_meter.rt"
+    directory = "src/profile_meter"
+    canonical = "tools/fang-prof/src/accumulator.rt"
+    generated = directory + "/accumulator.rt"
+    if any(name == meter or name == directory or name.startswith(directory + "/") for name in paths):
+        raise ValueError("ordinary source unexpectedly contains generated profiler source")
+    for name in (meter, directory):
+        path = source / name
+        if path.exists() or path.is_symlink():
+            raise ValueError("ordinary source unexpectedly contains generated profiler source")
+    src = isolated / "src"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("isolated source directory is not a real directory")
+    root = isolated / meter
+    if root.is_symlink() or not root.is_file():
+        raise ValueError("generated meter is not a regular file")
+
+    # Older, compatible revisions contain only the generated meter. The
+    # native module is an exact tracked input when present in these revisions.
+    # Require the known copy and never omit an unexpected generated module.
+    module = isolated / directory
+    if canonical not in paths:
+        if module.exists() or module.is_symlink():
+            raise ValueError("unexpected generated profiler module")
+        return paths + [meter]
+
+    original = source / canonical
+    copied = isolated / generated
+    if (original.is_symlink() or not original.is_file()
+            or module.is_symlink() or not module.is_dir()
+            or copied.is_symlink() or not copied.is_file()):
+        raise ValueError("expected regular native accumulator and generated copy")
+    if set(entry.name for entry in module.iterdir()) != {"accumulator.rt"}:
+        raise ValueError("unexpected generated profiler module")
+    if copied.read_bytes() != original.read_bytes():
+        raise ValueError("generated accumulator differs from canonical source")
+    return paths + [meter, generated]
 
 
 def source_identity(source, isolated, sha):
     if git(source, "rev-parse", "HEAD") != sha or git(source, "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("ordinary source is not the exact clean checked-out revision")
-    paths = tracked_paths(source)
-    if "src/profile_meter.rt" in paths:
-        raise ValueError("ordinary source unexpectedly contains generated profiler source")
+    paths, gitlinks = tracked_inputs(source, sha)
+    isolated_paths = isolated_input_paths(source, isolated, paths)
     return {"revision": sha, "tree": git(source, "rev-parse", "HEAD^{tree}"),
             "source_archive_sha256": archive_digest(source),
-            "ordinary_input_sha256": input_digest(source, paths),
-            "isolated_input_sha256": input_digest(isolated, paths + ["src/profile_meter.rt"])}
+            "ordinary_input_sha256": input_digest(source, paths, gitlinks=gitlinks),
+            "isolated_input_sha256": input_digest(isolated, isolated_paths, gitlinks=gitlinks)}
 
 
 def check_toolchain(source):

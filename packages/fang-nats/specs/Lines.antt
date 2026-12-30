@@ -1,0 +1,58 @@
+from Rattle.core.specs.Sequences.Search use ends_with, starts_with
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, length, ltb, take, true, ◌&&◌, ◌||◌, ◌∷◌
+use Rattle.fang_nats.types as types
+
+-- Count only content bytes. A lone CR commits to a delimiter and the
+-- caller must have LF in hand before a length is returned.
+abbrev pub scan : ℕ → Bool → List ℕ → Result ℕ types.protocol-Error
+scan _ _ [] = Err types.protocol-Error.Incomplete
+scan count pending (b ∷ rest) =
+    cond pending
+        (cond (eqb b 10) (Ok count) (Err types.protocol-Error.Protocol))
+        (cond (eqb b 10) (Err types.protocol-Error.Protocol)
+            (cond (eqb b 13) (scan count true rest)
+                (cond (eqb count types.protocol-MAX_LINE_BYTES)
+                    (Err types.protocol-Error.Limit) (scan (count + 1) false rest))))
+
+abbrev pub separator : ℕ → Bool
+separator b = eqb b 32 || eqb b 9
+
+abbrev pub run : Bool → ℕ → List ℕ → ℕ
+run _ n [] = n
+run spaces n (b ∷ rest) =
+    cond (separator b)
+        (cond spaces (run spaces (n + 1) rest) n)
+        (cond spaces n (run spaces (n + 1) rest))
+
+abbrev pub word : List ℕ → List ℕ × List ℕ
+word bytes =
+    let count = run false 0 bytes in
+    let rest = drop count bytes in
+    (take count bytes, drop (run true 0 rest) rest)
+
+abbrev pub fields : List ℕ → Bool
+fields [] = true
+fields (b ∷ rest) = (eqb b 9 || (ltb 31 b && ltb b 127)) && fields rest
+
+abbrev pub upper : ℕ → ℕ
+upper b = cond (ltb 96 b && ltb b 123) (b - 32) b
+
+abbrev pub equals_op : List ℕ → List ℕ → Bool
+equals_op [] tail = eqb (length tail) 0
+equals_op (_ ∷ _) [] = false
+equals_op (b ∷ rest) (x ∷ xs) = eqb (upper b) x && equals_op rest xs
+
+abbrev pub extent : ℕ → ℕ → List ℕ → ℕ
+extent _ used [] = used
+extent count used (b ∷ rest) =
+    extent (count + 1) (cond (separator b) used (count + 1)) rest
+
+abbrev pub info_object : List ℕ → Bool
+info_object text =
+    starts_with (λ x y. is_eq (nat_cmp x y)) text [ 123 ]
+    && ends_with (λ x y. is_eq (nat_cmp x y)) text [ 125 ]
+
+abbrev pub terminator : List ℕ → Bool
+terminator bytes = list_eq (λ x y. is_eq (nat_cmp x y)) bytes [ 13, 10 ]

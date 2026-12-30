@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """Distinct WebSocket session/message profiling fixture, not HTTP RPS."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import importlib.util
 import json
 import os
 from pathlib import Path
 import platform
-import selectors
 import socket
 import statistics
 import struct
@@ -109,14 +107,11 @@ def matched_load(port, client_cpus):
                     times.append(time.monotonic_ns() - begin)
                 close_session(conn)
         return times
-    start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=ex.CLIENTS) as pool:
-        futures = [pool.submit(client) for _ in range(ex.CLIENTS)]
-        times = sorted(t for future in futures for t in future.result())
-    elapsed = time.monotonic() - start
+    results, elapsed = ex.timed_load(client, ex.CLIENTS)
+    times = [n for result in results for n in result]
     return {"sessions": ex.CLIENTS * SESSIONS_PER_CLIENT, "echoed_messages": len(times),
             "elapsed_seconds": elapsed, "messages_per_second_including_sessions": len(times) / elapsed,
-            "echo_p99_ns": times[(len(times) * 99 + 99) // 100 - 1]}
+            "echo_p99_ns": ex.p99(times)}
 
 
 def target_load(port, idle):
@@ -228,14 +223,7 @@ def run(binary, core, target, directory, placement_name, placement):
             with ex.affinity(placement["server"]):
                 server = subprocess.Popen([str(binary)] + (["--trace-all"] if target else []),
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
-            with selectors.DefaultSelector() as selector:
-                selector.register(server.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=10):
-                    raise RuntimeError("fixture failed to announce readiness")
-                ready = server.stdout.readline().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid fixture readiness")
-            port = int(ready[1])
+            port = ex.read_ready_port(server)
             initial_affinity = ex.verify_server_affinity(server.pid, placement["server"])
             start_ticks = ex.prof.stat_fields(ex.prof.bounded_text(Path("/proc") / str(server.pid) / "stat", 65536))["start_ticks"]
             sched = ex.prof.schedstats_state(Path("/proc"))
@@ -277,9 +265,7 @@ def run(binary, core, target, directory, placement_name, placement):
         finally:
             for manager, _ in idle:
                 manager.__exit__(None, None, None)
-            if server is not None and server.poll() is None:
-                server.kill()
-                server.wait()
+            ex.close_fixture(server)
     timeline = ex.parse_timeline(stdout)
     stages = ex.parse_stages(stdout, "CORE_STAGE", ex.CORE_NAMES)
     if core:

@@ -1,0 +1,104 @@
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, take, true, ℕ,
+    ⊤, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, ◌||◌, ◌∷◌
+from RattleOwnership.References use RefValue
+from Rattle.fang_nats.specs.Lines use equals_op, extent, fields, info_object, word
+from Rattle.fang_nats.specs.Tokens use number, size, subject
+use Rattle.fang_nats.types as types
+
+abbrev pub optional : Option (RefValue (List ℕ)) → Option (List ℕ)
+optional None = None
+optional (Some ref) = Some ref.now
+
+abbrev pub Outcome : Type 0
+Outcome = Result types.protocol-Control types.protocol-Error
+
+abbrev pub invalid : Outcome
+invalid = Err types.protocol-Error.Protocol
+
+-- This is the contract needed by the streaming allocation site too.
+abbrev pub bounded : Outcome → Type 0
+bounded (Ok (types.protocol-Control.Body e)) =
+    (0 < e.sid) × (e.total ≤ types.protocol-MAX_PAYLOAD_BYTES)
+    × (e.headers ≤ types.protocol-MAX_HEADER_BYTES) × (e.headers ≤ e.total)
+    × ((e.headers ≡ 0) ⊎ (12 ≤ e.headers))
+    × (subject false e.subject ≡ true)
+    × elim e.reply [ None ↦ ⊤ | Some name ↦ subject false name ≡ true ]
+bounded _ = ⊤
+
+abbrev pub counts : Option (List ℕ) → ℕ → Result ℕ types.protocol-Error
+counts None _ = Ok 0
+counts (Some text) total =
+    elim (size types.protocol-MAX_HEADER_BYTES text) [
+        Err reason ↦ Err reason
+      | Ok n ↦ cond (ltb n 12 || ltb total n) (Err types.protocol-Error.Protocol) (Ok n)
+    ]
+
+abbrev pub envelope : List ℕ → List ℕ → Option (List ℕ) → Option (List ℕ) → List ℕ → Outcome
+envelope name identifier reply headers payload =
+    cond (subject false name)
+      (elim (number identifier) [
+          Err reason ↦ Err reason
+        | Ok sid ↦ cond (eqb sid 0) invalid
+            (cond (elim reply [ None ↦ true | Some r ↦ subject false r ])
+              (elim (size types.protocol-MAX_PAYLOAD_BYTES payload) [
+                  Err reason ↦ Err reason
+                | Ok total ↦ elim (counts headers total) [
+                      Err reason ↦ Err reason
+                    | Ok h ↦ Ok (types.protocol-Control.Body
+                        (record { subject = name; sid = sid; reply = reply; headers = h; total = total }))
+                  ]
+              ])
+              invalid)
+      ])
+      invalid
+
+-- At most six control words including the operation. Two count words
+-- distinguish HMSG from MSG. Only the optional reply can precede them.
+abbrev pub message : Bool → List ℕ → Outcome
+message hmsg bytes =
+    let name = word bytes in
+    let sid = word name.1 in
+    let a = word sid.1 in
+    let b = word a.1 in
+    let c = word b.1 in
+    cond (ltb 0 (length c.1) || eqb (length a.0) 0) invalid
+      (cond hmsg
+        (cond (eqb (length b.0) 0) invalid
+          (cond (eqb (length c.0) 0)
+            (envelope name.0 sid.0 None (Some a.0) b.0)
+            (envelope name.0 sid.0 (Some a.0) (Some b.0) c.0)))
+        (cond (ltb 0 (length c.0)) invalid
+          (cond (eqb (length b.0) 0)
+            (envelope name.0 sid.0 None None a.0)
+            (envelope name.0 sid.0 (Some a.0) None b.0))))
+
+abbrev pub ready : types.protocol-Frame → Outcome
+ready frame = Ok (types.protocol-Control.Ready frame)
+
+abbrev pub info : List ℕ → Outcome
+info bytes =
+    let text = take (extent 0 0 bytes) bytes in
+    cond (info_object text) (ready (types.protocol-Frame.Info text)) invalid
+
+abbrev pub simple : List ℕ → Outcome
+simple op =
+    cond (equals_op op [ b'P', b'I', b'N', b'G' ]) (ready types.protocol-Frame.Ping)
+      (cond (equals_op op [ b'P', b'O', b'N', b'G' ]) (ready types.protocol-Frame.Pong)
+        (cond (equals_op op [ b'+', b'O', b'K' ]) (ready types.protocol-Frame.Ok) invalid))
+
+abbrev pub operation : List ℕ → List ℕ → Outcome
+operation op rest =
+    cond (equals_op op [ b'I', b'N', b'F', b'O' ]) (info rest)
+      (cond (equals_op op [ b'-', b'E', b'R', b'R' ]) (ready types.protocol-Frame.ServerError)
+        (cond (fields rest)
+          (cond (equals_op op [ b'M', b'S', b'G' ]) (message false rest)
+            (cond (equals_op op [ b'H', b'M', b'S', b'G' ]) (message true rest)
+              (cond (eqb (length rest) 0) (simple op) invalid)))
+          invalid))
+
+abbrev pub control : List ℕ → Outcome
+control line =
+    cond (eqb (length line) 0 || ltb types.protocol-MAX_LINE_BYTES (length line))
+        (Err types.protocol-Error.Limit)
+        (operation (word line).0 (word line).1)

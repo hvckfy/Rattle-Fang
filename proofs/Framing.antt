@@ -1,0 +1,89 @@
+-- What framing selection guarantees for every finite sequence of header fields.
+from Rattle.fang.specs.Framing use Declares, Fills, Permitted, codings, fields, finish, hosts, lengths, run, start, upgrades
+from Rattle.fang.types use protocol-framing-Coding as Coding, protocol-framing-Field as Field,
+    protocol-framing-Fields as Fields, protocol-framing-Framing as Framing, protocol-framing-Verdict as Verdict
+from RattleGenerated.Prelude use None, Some
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+pub admitted_fields_fill_the_state : (routed http11 allow_upgrade : Bool) (admitted : List Field) (before after : Fields)
+    → run routed http11 allow_upgrade before admitted ≡ Some after
+    → Fills before admitted after
+admitted_fields_fill_the_state routed http11 allow_upgrade [] before after ran = grind
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.Host valid ∷ rest) before after ran =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade rest (fields true before.framing before.upgrade) after)
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.ContentLength None ∷ rest) before after ran = grind
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.ContentLength (Some n) ∷ rest) before after ran =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade rest (fields before.host (Framing.Length n) before.upgrade) after)
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.TransferEncoding None ∷ rest) before after ran = grind
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.TransferEncoding (Some coding) ∷ rest) before after ran =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade rest (fields before.host (Framing.Coded coding) before.upgrade) after)
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.Upgrade websocket ∷ rest) before after ran =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade rest (fields before.host before.framing true) after)
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.Trailer ∷ rest) before after ran =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade rest before after)
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.Expect ∷ rest) before after ran = grind
+admitted_fields_fill_the_state routed http11 allow_upgrade (Field.Other ∷ rest) before after ran =
+    admitted_fields_fill_the_state routed http11 allow_upgrade rest before after ran
+
+pub admitted_fields_are_permitted : (routed http11 allow_upgrade : Bool) (admitted : List Field) (before after : Fields)
+    → run routed http11 allow_upgrade before admitted ≡ Some after
+    → Permitted routed http11 allow_upgrade admitted
+admitted_fields_are_permitted routed http11 allow_upgrade [] before after ran = grind
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.Host valid ∷ rest) before after ran =
+    grind (admitted_fields_are_permitted routed http11 allow_upgrade rest (fields true before.framing before.upgrade) after)
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.ContentLength None ∷ rest) before after ran = grind
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.ContentLength (Some n) ∷ rest) before after ran =
+    grind (admitted_fields_are_permitted routed http11 allow_upgrade rest (fields before.host (Framing.Length n) before.upgrade) after)
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.TransferEncoding None ∷ rest) before after ran = grind
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.TransferEncoding (Some coding) ∷ rest) before after ran =
+    grind (admitted_fields_are_permitted routed http11 allow_upgrade rest (fields before.host (Framing.Coded coding) before.upgrade) after)
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.Upgrade websocket ∷ rest) before after ran =
+    grind (admitted_fields_are_permitted routed http11 allow_upgrade rest (fields before.host before.framing true) after)
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.Trailer ∷ rest) before after ran =
+    grind (admitted_fields_are_permitted routed http11 allow_upgrade rest before after)
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.Expect ∷ rest) before after ran = grind
+admitted_fields_are_permitted routed http11 allow_upgrade (Field.Other ∷ rest) before after ran =
+    admitted_fields_are_permitted routed http11 allow_upgrade rest before after ran
+
+-- The fields of an admitted head declare at most one body framing, and the state holds what they declare.
+pub head_declares_one_framing : (routed http11 allow_upgrade : Bool) (admitted : List Field) (end : Fields)
+    → run routed http11 allow_upgrade start admitted ≡ Some end
+    → Declares admitted end.framing
+head_declares_one_framing routed http11 allow_upgrade admitted end ran =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade admitted start end ran)
+
+-- A head that its end does not reject has one valid Host field, or none when it is not HTTP/1.1.
+pub finished_head_has_its_host : (routed http11 allow_upgrade get : Bool) (admitted : List Field) (end : Fields)
+    → run routed http11 allow_upgrade start admitted ≡ Some end
+    → finish http11 get end ≢ Verdict.Reject
+    → (hosts admitted ≡ true ∷ []) ⊎ ((http11 ≡ false) × (hosts admitted ≡ []))
+finished_head_has_its_host routed http11 allow_upgrade get admitted end ran kept =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade admitted start end ran)
+
+-- An upgrade is a GET with one websocket Upgrade field, no coding list and no length other than zero.
+pub upgrade_has_no_body : (routed http11 allow_upgrade get : Bool) (admitted : List Field) (end : Fields)
+    → run routed http11 allow_upgrade start admitted ≡ Some end
+    → finish http11 get end ≡ Verdict.Upgrade
+    → (get ≡ true) × (upgrades admitted ≡ true ∷ []) × (codings admitted ≡ [])
+        × ((lengths admitted ≡ []) ⊎ (lengths admitted ≡ Some 0 ∷ []))
+upgrade_has_no_body routed http11 allow_upgrade get admitted end ran upgraded =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade admitted start end ran)
+
+-- A head that goes on to dispatch without an upgrade has no Upgrade field, and its coding list, if any, is chunked.
+pub proceeding_head_is_supported : (routed http11 allow_upgrade get : Bool) (admitted : List Field) (end : Fields)
+    → run routed http11 allow_upgrade start admitted ≡ Some end
+    → finish http11 get end ≡ Verdict.Proceed
+    → (upgrades admitted ≡ []) × ((codings admitted ≡ []) ⊎ (codings admitted ≡ Some Coding.Chunked ∷ []))
+proceeding_head_is_supported routed http11 allow_upgrade get admitted end ran proceeds =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade admitted start end ran)
+
+-- The only head that is answered as unsupported has one coding list, which names another coding before chunked.
+pub unsupported_head_has_another_coding : (routed http11 allow_upgrade get : Bool) (admitted : List Field) (end : Fields)
+    → run routed http11 allow_upgrade start admitted ≡ Some end
+    → finish http11 get end ≡ Verdict.Unsupported
+    → (upgrades admitted ≡ []) × (codings admitted ≡ Some Coding.Unsupported ∷ [])
+unsupported_head_has_another_coding routed http11 allow_upgrade get admitted end ran unsupported =
+    grind (admitted_fields_fill_the_state routed http11 allow_upgrade admitted start end ran)

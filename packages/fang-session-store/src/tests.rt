@@ -1,0 +1,350 @@
+#![dialect(Rust)]
+
+// Fixed public synthetic inputs only. Never log raw token/digest/row.
+use super::{matches_commit_observation, next_pg_credential_epoch, AccountScope, CleanupPlan,
+    ClockObservation, CredentialStamp, DigestSelector, KeyId, ObservationError, PgSessionPolicy,
+    Profile, RetainedCounts, decode_projected_session};
+use fang_api_auth::{ApiToken, LegacyCliToken, LegacyCliTokenDigest, LegacyCliTokenKey,
+    TokenDigest, TokenKey};
+use fang_postgres::{Column, CommandResult, DmlPolicy, DmlResult, Field, Parameter, QueryResult,
+    TransactionStatus};
+
+fn api_digest() -> TokenDigest {
+    let token = ApiToken::parse(b"fat1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let key = TokenKey::import(&[11; 32]).unwrap();
+    key.digest(&token).unwrap()
+}
+
+fn cli_digest() -> LegacyCliTokenDigest {
+    let token = LegacyCliToken::parse_generated(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let key = LegacyCliTokenKey::import(&[19; 32]).unwrap();
+    key.digest(&token).unwrap()
+}
+
+fn scope() -> AccountScope { AccountScope::new(1, 7).unwrap() }
+fn other_scope() -> AccountScope { AccountScope::new(2, 7).unwrap() }
+fn key_id() -> KeyId { KeyId::new(4).unwrap() }
+
+fn stamp() -> CredentialStamp { CredentialStamp::from_observed(scope(), 5, 9).unwrap() }
+fn counts() -> RetainedCounts { RetainedCounts::from_observed(scope(), 1, 2).unwrap() }
+fn clock() -> ClockObservation { ClockObservation::from_sample(scope(), 100, 99).unwrap() }
+
+fn projected(selector: &DigestSelector<'_>) -> QueryResult {
+    let names: [&[u8]; 10] = [
+        b"session_profile", b"key_id", b"token_digest", b"tenant_id", b"account_id",
+        b"issued_at_seconds", b"expires_at_seconds", b"issued_limit_seconds",
+        b"credential_epoch", b"revoked",
+    ];
+    let oids = [23u32, 20, 17, 20, 20, 20, 20, 20, 20, 16];
+    let mut columns = Vec::new();
+    for i in 0..names.len() {
+        columns.push(Column { name: names[i].to_vec(), oid: oids[i] });
+    }
+    let params = selector.postgres_parameters();
+    let code = match &params[0] { Parameter::I32(x) => *x, _ => panic!("wrong typed profile") };
+    let key = match &params[1] { Parameter::I64(x) => *x, _ => panic!("wrong typed key ID") };
+    let digest = match &params[2] { Parameter::Bytes(x) => x.to_vec(), _ => panic!("wrong typed digest") };
+    QueryResult {
+        columns,
+        rows: vec![vec![Field::I32(code), Field::I64(key), Field::Bytes(digest),
+            Field::I64(1), Field::I64(7), Field::I64(100), Field::I64(110), Field::I64(12),
+            Field::I64(5), Field::Bool(false)]],
+        command: b"SELECT 1".to_vec(),
+    }
+}
+
+#[test]
+fn signed_bounds_and_scope() {
+    assert!(AccountScope::new(0, 1).is_none());
+    assert!(AccountScope::new(1, -1).is_none());
+    assert!(AccountScope::new(i64::MAX, i64::MAX).is_some());
+    assert!(KeyId::new(0).is_none());
+    assert!(KeyId::new(-1).is_none());
+    assert!(KeyId::new(i64::MAX).is_some());
+    assert!(CredentialStamp::from_observed(scope(), -1, 0).is_none());
+    assert!(CredentialStamp::from_observed(scope(), 0, -1).is_none());
+    let stamp = CredentialStamp::from_observed(scope(), i64::MAX, i64::MAX).unwrap();
+    assert_eq!(stamp.epoch(), i64::MAX as u64);
+    assert_eq!(stamp.verifier_revision(), i64::MAX as u64);
+    assert!(RetainedCounts::from_observed(scope(), -1, 1).is_none());
+    assert!(RetainedCounts::from_observed(scope(), 1, -1).is_none());
+    assert!(RetainedCounts::from_observed(scope(), 2, 1).is_none());
+    let retained = RetainedCounts::from_observed(scope(), i64::MAX, i64::MAX).unwrap();
+    assert_eq!(retained.account(), i64::MAX as u64);
+    assert_eq!(retained.total(), i64::MAX as u64);
+}
+
+#[test]
+fn time_and_epoch_boundaries() {
+    let high = i64::MAX as u64;
+    assert!(ClockObservation::from_sample(scope(), 7, -1).is_none());
+    assert!(ClockObservation::from_sample(scope(), 7, 8).is_none());
+    assert!(ClockObservation::from_sample(scope(), 8, 8).is_some());
+    assert!(ClockObservation::from_sample(scope(), high + 1, 0).is_none());
+    let end = ClockObservation::from_sample(scope(), high, i64::MAX).unwrap();
+    assert_eq!(end.prospective_floor(), i64::MAX);
+    assert_eq!(next_pg_credential_epoch(-1), None);
+    assert_eq!(next_pg_credential_epoch(0), Some(1));
+    assert_eq!(next_pg_credential_epoch(i64::MAX - 1), Some(i64::MAX));
+    assert_eq!(next_pg_credential_epoch(i64::MAX), None);
+}
+
+#[test]
+fn typed_digest_parameter_projection() {
+    let api = api_digest();
+    let cli = cli_digest();
+    let a = DigestSelector::api(&api, key_id());
+    let b = DigestSelector::legacy_cli(&cli, key_id());
+    assert!(a.profile() == Profile::ApiV1);
+    assert!(b.profile() == Profile::LegacyCliV1);
+    let params = a.postgres_parameters();
+    assert!(matches!(&params[0], Parameter::I32(1)));
+    assert!(matches!(&params[1], Parameter::I64(4)));
+    match &params[2] {
+        Parameter::Bytes(value) => assert!(fang_tls_openssl::constant_time_eq(value, api.as_bytes())),
+        _ => panic!("wrong typed API binding"),
+    }
+    let params = b.postgres_parameters();
+    assert!(matches!(&params[0], Parameter::I32(2)));
+    match &params[2] {
+        Parameter::Bytes(value) => assert!(fang_tls_openssl::constant_time_eq(value, cli.as_bytes())),
+        _ => panic!("wrong typed CLI binding"),
+    }
+}
+
+#[test]
+fn issue_rechecks_scoped_observations_and_v7_limits() {
+    let digest = api_digest();
+    let policy = PgSessionPolicy::new(2, 3, 10).unwrap();
+    assert!(PgSessionPolicy::new(0, 3, 1).is_none());
+    assert!(PgSessionPolicy::new(3, 2, 1).is_none());
+    assert!(PgSessionPolicy::new(1, 1, 0).is_none());
+    assert!(PgSessionPolicy::new(-1, 3, 1).is_none());
+    let pending = policy.plan_issue(DigestSelector::api(&digest, key_id()), Profile::ApiV1, key_id(), &stamp(), &stamp(),
+        &counts(), &clock(), 5).unwrap();
+    assert_eq!(pending.plan().issued_at_seconds(), 100);
+    assert_eq!(pending.plan().expires_at_seconds(), 105);
+    assert_eq!(pending.plan().issued_limit_seconds(), 10);
+    assert_eq!(pending.plan().credential_epoch(), 5);
+    assert_eq!(pending.plan().account_sessions_after(), 2);
+    assert_eq!(pending.plan().total_sessions_after(), 3);
+    let params = pending.postgres_insert_parameters();
+    assert!(matches!(&params[0], Parameter::I32(1)));
+    assert!(matches!(&params[1], Parameter::I64(4)));
+    match &params[2] {
+        Parameter::Bytes(value) => assert!(fang_tls_openssl::constant_time_eq(value, digest.as_bytes())),
+        _ => panic!("wrong full prospective API digest binding"),
+    }
+    assert!(matches!(&params[3], Parameter::I64(1)));
+    assert!(matches!(&params[4], Parameter::I64(7)));
+    assert!(matches!(&params[5], Parameter::I64(100)));
+    assert!(matches!(&params[6], Parameter::I64(105)));
+    assert!(matches!(&params[7], Parameter::I64(10)));
+    assert!(matches!(&params[8], Parameter::I64(5)));
+    assert!(matches!(&params[9], Parameter::Bool(false)));
+
+    assert!(policy.plan_issue(DigestSelector::api(&digest, key_id()), Profile::LegacyCliV1, key_id(),
+        &stamp(), &stamp(), &counts(), &clock(), 5).is_none());
+    assert!(policy.plan_issue(DigestSelector::api(&digest, key_id()), Profile::ApiV1, KeyId::new(8).unwrap(),
+        &stamp(), &stamp(), &counts(), &clock(), 5).is_none());
+    let changed_epoch = CredentialStamp::from_observed(scope(), 6, 9).unwrap();
+    let changed_revision = CredentialStamp::from_observed(scope(), 5, 10).unwrap();
+    let changed_scope = CredentialStamp::from_observed(other_scope(), 5, 9).unwrap();
+    let changed_account = CredentialStamp::from_observed(AccountScope::new(1, 8).unwrap(), 5, 9).unwrap();
+    for current in [changed_epoch, changed_revision, changed_scope, changed_account] {
+        assert!(policy.plan_issue(DigestSelector::api(&digest, key_id()), Profile::ApiV1, key_id(), &stamp(), &current,
+            &counts(), &clock(), 5).is_none());
+    }
+    let foreign_counts = RetainedCounts::from_observed(other_scope(), 1, 2).unwrap();
+    let foreign_time = ClockObservation::from_sample(other_scope(), 100, 99).unwrap();
+    assert!(policy.plan_issue(DigestSelector::api(&digest, key_id()), Profile::ApiV1, key_id(), &stamp(), &stamp(),
+        &foreign_counts, &clock(), 5).is_none());
+    assert!(policy.plan_issue(DigestSelector::api(&digest, key_id()), Profile::ApiV1, key_id(), &stamp(), &stamp(),
+        &counts(), &foreign_time, 5).is_none());
+    let account_full = RetainedCounts::from_observed(scope(), 2, 2).unwrap();
+    let total_full = RetainedCounts::from_observed(scope(), 0, 3).unwrap();
+    for observed in [account_full, total_full] {
+        assert!(policy.plan_issue(DigestSelector::api(&digest, key_id()), Profile::ApiV1, key_id(), &stamp(), &stamp(),
+            &observed, &clock(), 5).is_none());
+    }
+    for lifetime in [0, 11] {
+        assert!(policy.plan_issue(DigestSelector::api(&digest, key_id()), Profile::ApiV1, key_id(), &stamp(), &stamp(),
+            &counts(), &clock(), lifetime).is_none());
+    }
+}
+
+#[test]
+fn issue_refuses_unsigned_only_expiry_and_wrong_ack() {
+    let digest = cli_digest();
+    let policy = PgSessionPolicy::new(2, 3, 10).unwrap();
+    let high = i64::MAX as u64;
+    let last = ClockObservation::from_sample(scope(), high - 1, 0).unwrap();
+    assert!(policy.plan_issue(DigestSelector::legacy_cli(&digest, key_id()), Profile::LegacyCliV1, key_id(), &stamp(), &stamp(),
+        &counts(), &last, 2).is_none());
+    let plan = policy.plan_issue(DigestSelector::legacy_cli(&digest, key_id()), Profile::LegacyCliV1, key_id(), &stamp(), &stamp(),
+        &counts(), &last, 1).unwrap();
+    assert_eq!(plan.plan().expires_at_seconds(), high);
+    let params = plan.postgres_insert_parameters();
+    assert!(matches!(&params[0], Parameter::I32(2)));
+    match &params[2] {
+        Parameter::Bytes(value) => assert!(fang_tls_openssl::constant_time_eq(value, digest.as_bytes())),
+        _ => panic!("wrong full prospective CLI digest binding"),
+    }
+    assert!(plan.matches_insert_observation(&DmlResult { affected_rows: 1, status: TransactionStatus::InTransaction }));
+    for rows in [0, 2, u64::MAX] {
+        assert!(!plan.matches_insert_observation(&DmlResult { affected_rows: rows, status: TransactionStatus::InTransaction }));
+    }
+    for status in [TransactionStatus::Idle, TransactionStatus::Failed] {
+        assert!(!plan.matches_insert_observation(&DmlResult { affected_rows: 1, status }));
+    }
+}
+
+#[test]
+fn exact_row_and_empty_projection() {
+    let api = api_digest();
+    let selector = DigestSelector::api(&api, key_id());
+    let row = projected(&selector);
+    let stored = decode_projected_session(&selector, &scope(), &row).unwrap().unwrap();
+    assert!(stored.scope() == scope());
+    assert!(stored.eligible_at(&stamp(), &clock(), Profile::ApiV1, key_id()));
+    assert!(!stored.eligible_at(&stamp(), &clock(), Profile::LegacyCliV1, key_id()));
+    assert!(!stored.eligible_at(&stamp(), &clock(), Profile::ApiV1, KeyId::new(8).unwrap()));
+    let mut empty = projected(&selector);
+    empty.rows.clear();
+    empty.command = b"SELECT 0".to_vec();
+    assert!(decode_projected_session(&selector, &scope(), &empty).unwrap().is_none());
+    empty.command = b"SELECT 1".to_vec();
+    assert!(matches!(decode_projected_session(&selector, &scope(), &empty), Err(ObservationError::Shape)));
+    empty.command = b"SELECT 0".to_vec();
+    empty.columns[0].oid = 20;
+    assert!(matches!(decode_projected_session(&selector, &scope(), &empty), Err(ObservationError::Shape)));
+}
+
+#[test]
+fn projection_refuses_wrong_shape_and_signed_values() {
+    let digest = api_digest();
+    let selector = DigestSelector::api(&digest, key_id());
+    let mut row = projected(&selector);
+    row.columns.pop();
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    row.columns.push(Column { name: b"extra".to_vec(), oid: 20 });
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    row.rows[0].pop();
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    row.rows[0].push(Field::I64(1));
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    row.columns[0].name = b"wrong".to_vec();
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    row.columns[2].oid = 25;
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    row.command = b"SELECT 2".to_vec();
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    let mut duplicate = projected(&selector);
+    row.rows.push(duplicate.rows.pop().unwrap());
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    row.rows[0][9] = Field::Null;
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Shape)));
+    let mut row = projected(&selector);
+    row.rows[0][2] = Field::Bytes(vec![0; 31]);
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Value)));
+    for index in [1, 3, 4, 5, 6, 7, 8] {
+        let mut row = projected(&selector);
+        row.rows[0][index] = Field::I64(-1);
+        assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Value)));
+    }
+    let mut row = projected(&selector);
+    row.rows[0][6] = Field::I64(113);
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Value)));
+}
+
+#[test]
+fn projection_refuses_cross_scope_profile_key_and_digest() {
+    let api = api_digest();
+    let cli = cli_digest();
+    let selector = DigestSelector::api(&api, key_id());
+    let row = projected(&selector);
+    assert!(matches!(decode_projected_session(&selector, &other_scope(), &row), Err(ObservationError::Detached)));
+    let other_account = AccountScope::new(1, 8).unwrap();
+    assert!(matches!(decode_projected_session(&selector, &other_account, &row), Err(ObservationError::Detached)));
+    let other_key = DigestSelector::api(&api, KeyId::new(8).unwrap());
+    assert!(matches!(decode_projected_session(&other_key, &scope(), &row), Err(ObservationError::Detached)));
+    let cli_selector = DigestSelector::legacy_cli(&cli, key_id());
+    assert!(matches!(decode_projected_session(&cli_selector, &scope(), &row), Err(ObservationError::Detached)));
+    let mut row = projected(&selector);
+    if let Field::Bytes(value) = &mut row.rows[0][2] { value[0] ^= 1; }
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Detached)));
+    let mut row = projected(&selector);
+    if let Field::Bytes(value) = &mut row.rows[0][2] { value[31] ^= 1; }
+    assert!(matches!(decode_projected_session(&selector, &scope(), &row), Err(ObservationError::Detached)));
+    let mut row = projected(&cli_selector);
+    row.rows[0][2] = Field::Bytes(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_vec());
+    assert!(matches!(decode_projected_session(&cli_selector, &scope(), &row), Err(ObservationError::Detached)));
+}
+
+#[test]
+fn eligibility_bound_scope_epoch_and_floor() {
+    let digest = cli_digest();
+    let selector = DigestSelector::legacy_cli(&digest, key_id());
+    let row = projected(&selector);
+    let stored = decode_projected_session(&selector, &scope(), &row).unwrap().unwrap();
+    let before = ClockObservation::from_sample(scope(), 99, 99).unwrap();
+    let boundary = ClockObservation::from_sample(scope(), 110, 109).unwrap();
+    assert!(!stored.eligible_at(&stamp(), &before, Profile::LegacyCliV1, key_id()));
+    assert!(stored.eligible_at(&stamp(), &clock(), Profile::LegacyCliV1, key_id()));
+    assert!(!stored.eligible_at(&stamp(), &boundary, Profile::LegacyCliV1, key_id()));
+    assert!(ClockObservation::from_sample(scope(), 109, boundary.prospective_floor()).is_none());
+    let changed = CredentialStamp::from_observed(scope(), 6, 10).unwrap();
+    assert!(!stored.eligible_at(&changed, &clock(), Profile::LegacyCliV1, key_id()));
+    let foreign = CredentialStamp::from_observed(other_scope(), 5, 9).unwrap();
+    assert!(!stored.eligible_at(&foreign, &clock(), Profile::LegacyCliV1, key_id()));
+    let foreign_clock = ClockObservation::from_sample(other_scope(), 100, 99).unwrap();
+    assert!(!stored.eligible_at(&stamp(), &foreign_clock, Profile::LegacyCliV1, key_id()));
+    let mut revoked = projected(&selector);
+    revoked.rows[0][9] = Field::Bool(true);
+    let observed = decode_projected_session(&selector, &scope(), &revoked).unwrap().unwrap();
+    assert!(!observed.eligible_at(&stamp(), &clock(), Profile::LegacyCliV1, key_id()));
+}
+
+#[test]
+fn cleanup_is_bounded_prospective_and_requires_exact_count() {
+    let charged = RetainedCounts::from_observed(scope(), 1024, 2048).unwrap();
+    assert!(CleanupPlan::from_observed(&charged, 0, 1024).is_none());
+    assert!(CleanupPlan::from_observed(&charged, 1, 0).is_none());
+    assert!(CleanupPlan::from_observed(&charged, 1, 1025).is_none());
+    assert!(CleanupPlan::from_observed(&charged, 1024, 1023).is_none());
+    assert!(CleanupPlan::from_observed(&counts(), 2, 2).is_none());
+    let plan = CleanupPlan::from_observed(&charged, 1024, 1024).unwrap();
+    assert!(plan.scope() == scope());
+    assert_eq!(plan.delete_policy(), DmlPolicy::Delete { minimum: 1024, maximum: 1024 });
+    for affected_rows in [0, 1023, 1025, u64::MAX] {
+        assert!(plan.after_delete_observation(&DmlResult { affected_rows,
+            status: TransactionStatus::InTransaction }).is_none());
+    }
+    let acknowledged = DmlResult { affected_rows: 1024, status: TransactionStatus::InTransaction };
+    let prospective = plan.after_delete_observation(&acknowledged).unwrap();
+    assert_eq!(prospective.account(), 0);
+    assert_eq!(prospective.total(), 1024);
+    assert_eq!(charged.account(), 1024);
+    assert_eq!(charged.total(), 2048);
+    assert!(plan.after_delete_observation(&DmlResult { affected_rows: 1024,
+        status: TransactionStatus::Idle }).is_none());
+}
+
+#[test]
+fn commit_shape_is_not_an_authoritative_receipt() {
+    assert!(matches_commit_observation(&CommandResult { command: b"COMMIT".to_vec(), status: TransactionStatus::Idle }));
+    for tag in [b"ROLLBACK".as_slice(), b"COMMIT 1", b"commit", b"COMMIT "] {
+        assert!(!matches_commit_observation(&CommandResult { command: tag.to_vec(), status: TransactionStatus::Idle }));
+    }
+    for status in [TransactionStatus::Failed, TransactionStatus::InTransaction] {
+        assert!(!matches_commit_observation(&CommandResult { command: b"COMMIT".to_vec(), status }));
+    }
+}

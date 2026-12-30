@@ -2,6 +2,7 @@
 """Run the native lint executable on regular tracked source blobs, never checkout code."""
 import argparse
 import collections
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -16,10 +17,12 @@ MAX_FILES = 4096
 MAX_FILE = 1 << 20
 MAX_TOTAL = 64 << 20
 MAX_TREE_OUTPUT = 16 << 20
+MAX_BLOB_HEADER = 128
 MAX_BATCH_OUTPUT = 8 << 20
 MAX_TOTAL_DIAGNOSTICS = 100_000
 PATH_RE = re.compile(r"[A-Za-z0-9._/-]{1,1024}\Z")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+BLOB_HEADER_RE = re.compile(rb"([0-9a-f]{40}) blob (0|[1-9][0-9]{0,18})\n")
 COVERAGE_RE = re.compile(
     r"(?P<path>[A-Za-z0-9._/-]+): coverage=(?P<coverage>supported-subset|declaration-headers-only|unsupported|invalid|excluded)"
     r" names=(?P<names>[0-9]+) opaque=(?P<opaque>[0-9]+) skipped=(?P<skipped>[0-9]+)"
@@ -31,6 +34,20 @@ DIAGNOSTIC_RE = re.compile(
     r"(?P<symbol>[A-Za-z0-9_#-]+): (?P<reason>[^\r\n]+)\Z"
 )
 
+def read_chunk(selector, stream, limit, deadline):
+    remain = deadline - time.monotonic()
+    if remain <= 0 or not selector.select(remain):
+        raise ValueError("inventory command exceeded its deadline")
+    return os.read(stream.fileno(), min(65536, limit))
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    for stream in (proc.stdin, proc.stdout):
+        if stream is not None:
+            stream.close()
+
 def bounded_command(argv, work, limit, seconds):
     deadline = time.monotonic() + seconds
     data = bytearray()
@@ -40,10 +57,7 @@ def bounded_command(argv, work, limit, seconds):
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
             while True:
-                remain = deadline - time.monotonic()
-                if remain <= 0 or not selector.select(remain):
-                    raise ValueError("inventory command exceeded its deadline")
-                chunk = os.read(proc.stdout.fileno(), min(65536, 1 + limit - len(data)))
+                chunk = read_chunk(selector, proc.stdout, 1 + limit - len(data), deadline)
                 if not chunk:
                     break
                 data.extend(chunk)
@@ -51,10 +65,7 @@ def bounded_command(argv, work, limit, seconds):
                     raise ValueError("inventory command output exceeded its bound")
         return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(data)
     finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
-        proc.stdout.close()
+        stop(proc)
 
 def git(repo, *args, limit=128):
     code, output = bounded_command(["git", "-C", str(repo), *args], None, limit, 60)
@@ -88,20 +99,68 @@ def tracked_sources(repo, revision):
         result[path] = oid
     return dict(sorted(result.items()))
 
+def read_blobs(argv, files, seconds):
+    """Yield (path, bytes) in order from one `git cat-file --batch` process.
+
+    Only one request is outstanding. Its reply is read in full before the next
+    request is written, so the request pipe is empty at every write, the 41 bytes
+    fit in it, and neither process can wait for the other to drain a full pipe.
+
+    All waits for replies share a budget of `seconds`. The caller's work between two
+    replies uses it up as well, but is not interrupted. The final wait for the process
+    and the cleanup can take longer.
+    """
+    deadline = time.monotonic() + seconds
+    remaining = MAX_TOTAL
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0)
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+
+            def extend(reply, end):
+                chunk = read_chunk(selector, proc.stdout, end - len(reply), deadline)
+                if not chunk:
+                    raise ValueError("truncated Git blob reply")
+                reply.extend(chunk)
+
+            for path, oid in files.items():
+                request = oid.encode("ascii")
+                proc.stdin.write(request + b"\n")
+                reply = bytearray()
+                while b"\n" not in reply and len(reply) < MAX_BLOB_HEADER:
+                    extend(reply, MAX_BLOB_HEADER)
+                header = BLOB_HEADER_RE.match(reply)
+                if not header or header[1] != request:
+                    raise ValueError("missing or malformed Git blob: " + path)
+                size, start = int(header[2]), header.end()
+                if size > min(MAX_FILE, remaining):
+                    raise ValueError("source size limit: " + path)
+                end = start + size + 1  # Git ends each body with one LF.
+                while len(reply) < end:
+                    extend(reply, end)
+                if len(reply) != end or reply[-1:] != b"\n":
+                    raise ValueError("source size changed: " + path)
+                remaining -= size
+                yield path, reply[start:-1]
+            proc.stdin.close()
+            if read_chunk(selector, proc.stdout, 1, deadline):
+                raise ValueError("unexpected data after the last Git blob")
+        if proc.wait(timeout=max(0.001, deadline - time.monotonic())) != 0:
+            raise ValueError("Git blob reader did not complete")
+    finally:
+        stop(proc)
+
 def write_snapshot(repo, files, dest):
     total = 0
-    for path, oid in files.items():
-        size = int(git(repo, "cat-file", "-s", oid))
-        if not 0 <= size <= MAX_FILE or total + size > MAX_TOTAL:
-            raise ValueError("source size limit: " + path)
-        data = git(repo, "cat-file", "blob", oid, limit=size)
-        if len(data) != size:
-            raise ValueError("source size changed: " + path)
-        target = dest / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("xb") as out:
-            out.write(data)
-        total += size
+    argv = ["git", "-C", str(repo), "cat-file", "--batch"]
+    with contextlib.closing(read_blobs(argv, files, 60)) as blobs:
+        for path, data in blobs:
+            target = dest / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as out:
+                out.write(data)
+            total += len(data)
     return total
 
 def parse_output(output, files, result_code):

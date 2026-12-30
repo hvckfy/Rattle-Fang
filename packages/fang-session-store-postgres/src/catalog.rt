@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+//! Fixed PostgreSQL 17.6 A1 catalogue-only session authority face.
+//! This is an observation of exact provisioned shape, not migration,
+//! authentication, data consistency or permission to serve a session.
+pub(super) const LOCK_KEY: i64 = 5062413524388757809;
+pub(super) const IDENTITY: &str = "SELECT pg_catalog.current_database()::pg_catalog.text AS database_name, CURRENT_USER::pg_catalog.text AS role_name, SESSION_USER::pg_catalog.text AS session_role, pg_catalog.current_setting('server_version_num') AS server_version, pg_catalog.current_setting('client_encoding') AS client_encoding, pg_catalog.current_setting('server_encoding') AS server_encoding, pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid AS no_temp, NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND locktype OPERATOR(pg_catalog.=) 'advisory'::pg_catalog.text) AS no_advisory, NOT pg_catalog.pg_is_in_recovery() AS primary_node, EXISTS (SELECT 1 FROM pg_catalog.pg_stat_ssl WHERE pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND ssl AND (version OPERATOR(pg_catalog.=) 'TLSv1.2'::pg_catalog.text OR version OPERATOR(pg_catalog.=) 'TLSv1.3'::pg_catalog.text)) AS tls";
+pub(super) const ROLE_CENSUS: &str = "SELECT (SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND usename::pg_catalog.text OPERATOR(pg_catalog.=) $1::pg_catalog.text) AS owner_sessions, (SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND usename::pg_catalog.text OPERATOR(pg_catalog.=) $2::pg_catalog.text) AS service_sessions";
+pub(super) const LOCK: &str = "SELECT pg_catalog.pg_try_advisory_lock($1::pg_catalog.int8) AS locked";
+pub(super) const UNLOCK: &str = "SELECT pg_catalog.pg_advisory_unlock($1::pg_catalog.int8) AS unlocked";
+pub(super) const SETTINGS: &str = "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, pg_catalog.current_setting('transaction_read_only') AS read_only, pg_catalog.current_setting('search_path') AS path, pg_catalog.current_setting('row_security') AS row_security";
+pub(super) const MARKER: &str = "SELECT singleton,schema_version,installation_id FROM fang_session_store_a1.store_meta ORDER BY singleton";
+
+pub(super) const CATALOG: &str = "WITH
+owner_role AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname=$2::pg_catalog.text AND rolcanlogin AND NOT rolinherit AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls),
+service_role AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname=$3::pg_catalog.text AND rolcanlogin AND NOT rolinherit AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls),
+db AS (SELECT oid,datdba,datacl FROM pg_catalog.pg_database WHERE datname=$1::pg_catalog.text AND datallowconn AND NOT datistemplate),
+ns AS (SELECT oid,nspowner,nspacl FROM pg_catalog.pg_namespace WHERE nspname='fang_session_store_a1'),
+rels AS (SELECT c.* FROM pg_catalog.pg_class c JOIN ns n ON n.oid=c.relnamespace),
+tables AS (SELECT * FROM rels WHERE relkind='r'),
+expected_relation(relname,kind) AS (VALUES ('store_meta','r'),('account_scope','r'),('session_digest','r'),('store_meta_pkey','i'),('account_scope_pkey','i'),('session_digest_pkey','i'),('session_digest_cleanup','i')),
+expected_attr(relname,attnum,attname,typeoid) AS (VALUES
+ ('store_meta',1,'singleton',23),('store_meta',2,'schema_version',23),('store_meta',3,'installation_id',20),('store_meta',4,'total_retained',20),
+ ('account_scope',1,'tenant_id',20),('account_scope',2,'account_id',20),('account_scope',3,'credential_epoch',20),('account_scope',4,'verifier_revision',20),('account_scope',5,'clock_floor_seconds',20),('account_scope',6,'retained_count',20),
+ ('session_digest',1,'session_profile',23),('session_digest',2,'key_id',20),('session_digest',3,'token_digest',17),('session_digest',4,'tenant_id',20),('session_digest',5,'account_id',20),('session_digest',6,'issued_at_seconds',20),('session_digest',7,'expires_at_seconds',20),('session_digest',8,'issued_limit_seconds',20),('session_digest',9,'credential_epoch',20),('session_digest',10,'revoked',16)),
+matched_attr AS (
+ SELECT e.relname,e.attnum FROM expected_attr e JOIN tables t ON t.relname=e.relname
+ JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=e.attnum
+ WHERE a.attname=e.attname AND a.atttypid=e.typeoid::pg_catalog.oid AND a.atttypmod=-1 AND a.attnotnull
+ AND a.attcollation=0 AND NOT a.attisdropped AND NOT a.atthasdef AND a.attgenerated='' AND a.attidentity=''
+ AND a.attinhcount=0 AND a.attislocal),
+expected_index(relname,index_name,primary_key,unique_key,columns,classes,types) AS (VALUES
+ ('store_meta','store_meta_pkey',true,true,'1',ARRAY['int4_ops'],ARRAY[23]),
+ ('account_scope','account_scope_pkey',true,true,'1 2',ARRAY['int8_ops','int8_ops'],ARRAY[20,20]),
+ ('session_digest','session_digest_pkey',true,true,'1 2 3',ARRAY['int4_ops','int8_ops','bytea_ops'],ARRAY[23,20,17]),
+ ('session_digest','session_digest_cleanup',false,false,'4 5 7 1 2 3',ARRAY['int8_ops','int8_ops','int8_ops','int4_ops','int8_ops','bytea_ops'],ARRAY[20,20,20,23,20,17])),
+matched_index AS (
+ SELECT e.relname,e.index_name,i.indexrelid FROM expected_index e
+ JOIN tables t ON t.relname=e.relname JOIN pg_catalog.pg_index i ON i.indrelid=t.oid
+ JOIN rels idx ON idx.oid=i.indexrelid AND idx.relname=e.index_name
+ JOIN pg_catalog.pg_am am ON am.oid=idx.relam AND am.amname='btree'
+ WHERE idx.relkind='i' AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+ AND i.indisprimary=e.primary_key AND i.indisunique=e.unique_key AND NOT i.indisexclusion
+ AND NOT i.indnullsnotdistinct AND NOT i.indisclustered AND NOT i.indisreplident
+ AND i.indnatts=pg_catalog.cardinality(e.classes) AND i.indnkeyatts=i.indnatts
+ AND i.indkey::pg_catalog.text=e.columns AND i.indpred IS NULL AND i.indexprs IS NULL
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(0,i.indnatts-1) k WHERE i.indoption[k]<>0 OR i.indcollation[k]<>0
+ OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_opclass op JOIN pg_catalog.pg_namespace n ON n.oid=op.opcnamespace
+ WHERE op.oid=i.indclass[k] AND n.nspname='pg_catalog' AND op.opcmethod=am.oid
+ AND op.opcdefault AND op.opcname=e.classes[k+1] AND op.opcintype=e.types[k+1]::pg_catalog.oid))),
+expected_key(relname,constraint_name,keys) AS (VALUES
+ ('store_meta','store_meta_pkey',ARRAY[1]::pg_catalog.int2[]),
+ ('account_scope','account_scope_pkey',ARRAY[1,2]::pg_catalog.int2[]),
+ ('session_digest','session_digest_pkey',ARRAY[1,2,3]::pg_catalog.int2[])),
+matched_key AS (
+ SELECT c.oid FROM expected_key e JOIN tables t ON t.relname=e.relname
+ JOIN pg_catalog.pg_constraint c ON c.conrelid=t.oid
+ JOIN matched_index i ON i.indexrelid=c.conindid AND i.relname=e.relname AND i.index_name=e.constraint_name
+ WHERE c.conname=e.constraint_name AND c.contype='p' AND c.conkey=e.keys AND c.convalidated
+ AND NOT c.condeferrable AND NOT c.condeferred AND c.conislocal AND c.coninhcount=0),
+expected_check(relname,constraint_name,keys,expression) AS (VALUES
+ ('store_meta','store_meta_singleton',ARRAY[1]::pg_catalog.int2[],'(singleton = 1)'),
+ ('store_meta','store_meta_version',ARRAY[2]::pg_catalog.int2[],'(schema_version = 1)'),
+ ('store_meta','store_meta_installation',ARRAY[3]::pg_catalog.int2[],'(installation_id > 0)'),
+ ('store_meta','store_meta_retained',ARRAY[4]::pg_catalog.int2[],'(total_retained >= 0)'),
+ ('account_scope','account_scope_tenant',ARRAY[1]::pg_catalog.int2[],'(tenant_id > 0)'),
+ ('account_scope','account_scope_account',ARRAY[2]::pg_catalog.int2[],'(account_id > 0)'),
+ ('account_scope','account_scope_epoch',ARRAY[3]::pg_catalog.int2[],'(credential_epoch >= 0)'),
+ ('account_scope','account_scope_revision',ARRAY[4]::pg_catalog.int2[],'(verifier_revision >= 0)'),
+ ('account_scope','account_scope_floor',ARRAY[5]::pg_catalog.int2[],'(clock_floor_seconds >= 0)'),
+ ('account_scope','account_scope_retained',ARRAY[6]::pg_catalog.int2[],'(retained_count >= 0)'),
+ ('session_digest','session_digest_profile',ARRAY[1]::pg_catalog.int2[],'((session_profile >= 1) AND (session_profile <= 2))'),
+ ('session_digest','session_digest_key',ARRAY[2]::pg_catalog.int2[],'(key_id > 0)'),
+ ('session_digest','session_digest_width',ARRAY[3]::pg_catalog.int2[],'(octet_length(token_digest) = 32)'),
+ ('session_digest','session_digest_tenant',ARRAY[4]::pg_catalog.int2[],'(tenant_id > 0)'),
+ ('session_digest','session_digest_account',ARRAY[5]::pg_catalog.int2[],'(account_id > 0)'),
+ ('session_digest','session_digest_issued',ARRAY[6]::pg_catalog.int2[],'(issued_at_seconds >= 0)'),
+ ('session_digest','session_digest_expiry',ARRAY[7,6]::pg_catalog.int2[],'(expires_at_seconds > issued_at_seconds)'),
+ ('session_digest','session_digest_limit',ARRAY[8]::pg_catalog.int2[],'(issued_limit_seconds > 0)'),
+ ('session_digest','session_digest_window',ARRAY[7,6,8]::pg_catalog.int2[],'(((expires_at_seconds)::numeric - (issued_at_seconds)::numeric) <= (issued_limit_seconds)::numeric)'),
+ ('session_digest','session_digest_epoch',ARRAY[9]::pg_catalog.int2[],'(credential_epoch >= 0)')),
+matched_check AS (
+ SELECT c.oid FROM expected_check e JOIN tables t ON t.relname=e.relname
+ JOIN pg_catalog.pg_constraint c ON c.conrelid=t.oid
+ WHERE c.conname=e.constraint_name AND c.contype='c' AND c.convalidated AND NOT c.condeferrable AND NOT c.condeferred
+ AND c.conislocal AND c.coninhcount=0 AND NOT c.connoinherit
+ AND pg_catalog.cardinality(c.conkey)=pg_catalog.cardinality(e.keys) AND c.conkey @> e.keys AND c.conkey <@ e.keys
+ AND pg_catalog.pg_get_expr(c.conbin,c.conrelid)=e.expression),
+matched_fk AS (
+ SELECT c.oid,c.conrelid,c.confrelid FROM pg_catalog.pg_constraint c
+ WHERE c.conname='session_digest_scope' AND c.contype='f' AND c.convalidated AND NOT c.condeferrable AND NOT c.condeferred
+ AND c.conislocal AND c.coninhcount=0 AND c.conparentid=0
+ AND c.conrelid=(SELECT oid FROM tables WHERE relname='session_digest')
+ AND c.confrelid=(SELECT oid FROM tables WHERE relname='account_scope')
+ AND c.conkey=ARRAY[4,5]::pg_catalog.int2[] AND c.confkey=ARRAY[1,2]::pg_catalog.int2[]
+ AND c.confupdtype='r' AND c.confdeltype='r' AND c.confmatchtype='s' AND c.confdelsetcols IS NULL
+ AND c.conindid=(SELECT indexrelid FROM matched_index WHERE index_name='account_scope_pkey')
+ AND c.conpfeqop=pg_catalog.array_fill((SELECT o.oid FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n ON n.oid=o.oprnamespace
+ WHERE n.nspname='pg_catalog' AND o.oprname='=' AND o.oprleft=20 AND o.oprright=20),ARRAY[2])
+ AND c.conppeqop=c.conpfeqop AND c.conffeqop=c.conpfeqop),
+expected_trigger(function_name,trigger_type,referencing_side) AS (VALUES
+ ('RI_FKey_check_ins',5,true),('RI_FKey_check_upd',17,true),('RI_FKey_restrict_del',9,false),('RI_FKey_restrict_upd',17,false)),
+matched_trigger AS (
+ SELECT tr.oid FROM matched_fk f CROSS JOIN expected_trigger e JOIN pg_catalog.pg_trigger tr ON tr.tgconstraint=f.oid
+ JOIN pg_catalog.pg_proc p ON p.oid=tr.tgfoid JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+ WHERE n.nspname='pg_catalog' AND p.proname=e.function_name AND tr.tgtype=e.trigger_type
+ AND tr.tgisinternal AND tr.tgenabled='O' AND NOT tr.tgdeferrable AND NOT tr.tginitdeferred
+ AND tr.tgnargs=0 AND tr.tgparentid=0 AND tr.tgqual IS NULL AND tr.tgattr::pg_catalog.text=''
+ AND tr.tgrelid=CASE WHEN e.referencing_side THEN f.conrelid ELSE f.confrelid END
+ AND tr.tgconstrrelid=CASE WHEN e.referencing_side THEN f.confrelid ELSE f.conrelid END),
+db_acl AS (SELECT a.* FROM db d,LATERAL pg_catalog.aclexplode(COALESCE(d.datacl,pg_catalog.acldefault('d',d.datdba))) a),
+ns_acl AS (SELECT a.* FROM ns n,LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl,pg_catalog.acldefault('n',n.nspowner))) a),
+table_acl AS (SELECT a.*,t.relname FROM tables t,LATERAL pg_catalog.aclexplode(COALESCE(t.relacl,pg_catalog.acldefault('r',t.relowner))) a),
+column_acl AS (SELECT a.*,t.relname,c.attname FROM tables t JOIN pg_catalog.pg_attribute c ON c.attrelid=t.oid,LATERAL pg_catalog.aclexplode(c.attacl) a),
+role_ok AS (SELECT
+ (SELECT pg_catalog.count(*) FROM owner_role)=1 AND (SELECT pg_catalog.count(*) FROM service_role)=1
+ AND (SELECT oid FROM owner_role)<>(SELECT oid FROM service_role)
+ AND (SELECT pg_catalog.count(*) FROM db)=1 AND (SELECT datdba FROM db)=(SELECT oid FROM owner_role)
+ AND (SELECT pg_catalog.count(*) FROM ns)=1 AND (SELECT nspowner FROM ns)=(SELECT oid FROM owner_role)
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member IN (SELECT oid FROM owner_role UNION ALL SELECT oid FROM service_role)
+ OR m.roleid IN (SELECT oid FROM owner_role UNION ALL SELECT oid FROM service_role)
+ OR m.grantor IN (SELECT oid FROM owner_role UNION ALL SELECT oid FROM service_role))
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_db_role_setting r WHERE r.setdatabase=(SELECT oid FROM db)
+ OR r.setrole IN (SELECT oid FROM owner_role UNION ALL SELECT oid FROM service_role))
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_default_acl d WHERE d.defaclnamespace=(SELECT oid FROM ns)
+ OR d.defaclrole IN (SELECT oid FROM owner_role UNION ALL SELECT oid FROM service_role)) AS ok),
+acl_ok AS (SELECT
+ (SELECT pg_catalog.count(*) FROM db_acl WHERE grantee=(SELECT oid FROM service_role) AND grantor=(SELECT oid FROM owner_role) AND privilege_type='CONNECT' AND NOT is_grantable)=1
+ AND NOT EXISTS (SELECT 1 FROM db_acl WHERE grantor<>(SELECT oid FROM owner_role)
+ OR (grantee<>(SELECT oid FROM owner_role) AND NOT(grantee=(SELECT oid FROM service_role) AND privilege_type='CONNECT' AND NOT is_grantable)))
+ AND (SELECT pg_catalog.count(*) FROM ns_acl WHERE grantee=(SELECT oid FROM service_role) AND grantor=(SELECT oid FROM owner_role) AND privilege_type='USAGE' AND NOT is_grantable)=1
+ AND NOT EXISTS (SELECT 1 FROM ns_acl WHERE grantor<>(SELECT oid FROM owner_role)
+ OR (grantee<>(SELECT oid FROM owner_role) AND NOT(grantee=(SELECT oid FROM service_role) AND privilege_type='USAGE' AND NOT is_grantable)))
+ AND NOT EXISTS (SELECT 1 FROM table_acl WHERE grantor<>(SELECT oid FROM owner_role) OR grantee<>(SELECT oid FROM owner_role))
+ AND (SELECT pg_catalog.count(*) FROM column_acl)=3
+ AND (SELECT pg_catalog.count(DISTINCT attname) FROM column_acl WHERE relname='store_meta'
+ AND attname IN ('singleton','schema_version','installation_id') AND grantor=(SELECT oid FROM owner_role)
+ AND grantee=(SELECT oid FROM service_role) AND privilege_type='SELECT' AND NOT is_grantable)=3
+ AND NOT pg_catalog.has_database_privilege((SELECT oid FROM service_role),(SELECT oid FROM db),'CREATE')
+ AND NOT pg_catalog.has_database_privilege((SELECT oid FROM service_role),(SELECT oid FROM db),'TEMP')
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n WHERE pg_catalog.has_schema_privilege((SELECT oid FROM service_role),n.oid,'CREATE')
+ OR (n.oid<>(SELECT oid FROM ns) AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast')
+ AND pg_catalog.has_schema_privilege((SELECT oid FROM service_role),n.oid,'USAGE'))) AS ok),
+shape_ok AS (SELECT
+ (SELECT pg_catalog.count(*) FROM rels)=7
+ AND (SELECT pg_catalog.count(*) FROM expected_relation e JOIN rels r ON r.relname=e.relname AND r.relkind::pg_catalog.text=e.kind)=7
+ AND NOT EXISTS (SELECT 1 FROM rels r WHERE r.relpersistence<>'p' OR r.relowner<>(SELECT oid FROM owner_role) OR r.relispartition OR r.reloptions IS NOT NULL)
+ AND NOT EXISTS (SELECT 1 FROM tables t WHERE t.relrowsecurity OR t.relforcerowsecurity
+ OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_am a WHERE a.oid=t.relam AND a.amname='heap')
+ OR EXISTS(SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent=t.oid OR h.inhrelid=t.oid)
+ OR EXISTS(SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid=t.oid)
+ OR EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class=t.oid)
+ OR EXISTS(SELECT 1 FROM pg_catalog.pg_attrdef a WHERE a.adrelid=t.oid))
+ AND (SELECT pg_catalog.count(*) FROM matched_attr)=20
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute a JOIN tables t ON t.oid=a.attrelid WHERE a.attnum>0)=20
+ AND (SELECT pg_catalog.count(*) FROM matched_index)=4
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_index i JOIN tables t ON t.oid=i.indrelid)=4
+ AND (SELECT pg_catalog.count(*) FROM matched_key)=3 AND (SELECT pg_catalog.count(*) FROM matched_check)=20
+ AND (SELECT pg_catalog.count(*) FROM matched_fk)=1
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint c JOIN tables t ON t.oid=c.conrelid)=24
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint c WHERE c.contype='f'
+ AND (c.conrelid IN (SELECT oid FROM tables) OR c.confrelid IN (SELECT oid FROM tables)))=1
+ AND (SELECT pg_catalog.count(*) FROM matched_trigger)=4
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_trigger tr WHERE tr.tgrelid IN (SELECT oid FROM tables))=4
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_proc p JOIN ns n ON p.pronamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_operator p JOIN ns n ON p.oprnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_collation p JOIN ns n ON p.collnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_conversion p JOIN ns n ON p.connamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_extension p JOIN ns n ON p.extnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_opclass p JOIN ns n ON p.opcnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_opfamily p JOIN ns n ON p.opfnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_ts_config p JOIN ns n ON p.cfgnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_ts_dict p JOIN ns n ON p.dictnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_ts_parser p JOIN ns n ON p.prsnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_ts_template p JOIN ns n ON p.tmplnamespace=n.oid)
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_statistic_ext p JOIN ns n ON p.stxnamespace=n.oid)
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_type p JOIN ns n ON p.typnamespace=n.oid)=6
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_type p JOIN ns n ON p.typnamespace=n.oid WHERE NOT(
+ (p.typtype='c' AND p.typrelid IN (SELECT oid FROM tables)) OR
+ (p.typcategory='A' AND p.typrelid=0 AND p.typelem IN (SELECT c.oid FROM pg_catalog.pg_type c WHERE c.typtype='c' AND c.typrelid IN (SELECT oid FROM tables)))))
+ AS ok)
+SELECT COALESCE((SELECT ok FROM role_ok) AND (SELECT ok FROM acl_ok) AND (SELECT ok FROM shape_ok),false) AS admitted,
+ (SELECT oid::pg_catalog.int8 FROM db) AS database_oid,
+ (SELECT oid::pg_catalog.int8 FROM owner_role) AS owner_oid,
+ (SELECT oid::pg_catalog.int8 FROM service_role) AS service_oid,
+ (SELECT oid::pg_catalog.int8 FROM ns) AS schema_oid,
+ (SELECT oid::pg_catalog.int8 FROM rels WHERE relname='store_meta') AS meta_oid,
+ (SELECT oid::pg_catalog.int8 FROM rels WHERE relname='account_scope') AS account_oid,
+ (SELECT oid::pg_catalog.int8 FROM rels WHERE relname='session_digest') AS session_oid,
+ (SELECT oid::pg_catalog.int8 FROM rels WHERE relname='store_meta_pkey') AS meta_pk_oid,
+ (SELECT oid::pg_catalog.int8 FROM rels WHERE relname='account_scope_pkey') AS account_pk_oid,
+ (SELECT oid::pg_catalog.int8 FROM rels WHERE relname='session_digest_pkey') AS session_pk_oid,
+ (SELECT oid::pg_catalog.int8 FROM rels WHERE relname='session_digest_cleanup') AS cleanup_oid";

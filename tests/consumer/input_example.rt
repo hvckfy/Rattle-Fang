@@ -28,8 +28,12 @@ fn limit(request: &Request) -> Result<u64, InputError> {
 
 fn tenant(request: &Request) -> Result<Vec<u8>, InputError> {
     let values = request.header_values(b"X-Tenant");
-    if values.len() != 1 { return Err(InputError::new(InputErrorKind::Missing, b"X-Tenant".to_vec())); }
-    TextValue::new("X-Tenant", values[0]).string()
+    let kind = match values.len() {
+        0 => InputErrorKind::Missing,
+        1 => return TextValue::new("X-Tenant", values[0]).string(),
+        _ => InputErrorKind::Duplicate,
+    };
+    Err(InputError::new(kind, b"X-Tenant".to_vec()))
 }
 
 fn prices(request: &Request) -> Result<Prices, InputError> {
@@ -131,6 +135,19 @@ fn check_search(router: &Router) {
     check(send(router, b"POST /shops/x/search?limit=1&limit=2", b"Content-Type: application/json\r\n",
             b"{\"price\":{\"min\":\"1\",\"max\":2}}"), b"400 Bad Request",
         b"{\"errors\":[{\"error\":\"wrong_type\",\"field\":\"shop\"},{\"error\":\"duplicate\",\"field\":\"limit\"},{\"error\":\"missing\",\"field\":\"X-Tenant\"},{\"error\":\"wrong_type\",\"field\":\"price.min\"}]}");
+    // Header names ignore letter case, and a repeated field is an error even with equal values.
+    let body = b"{\"price\":{\"min\":0.5,\"max\":2}}";
+    check(send(router, b"POST /shops/1/search", b"x-tEnAnT: acme\r\nContent-Type: application/json\r\n", body), b"200 OK",
+        b"{\"shop\":\"1\",\"limit\":\"20\",\"tenant\":\"acme\",\"price\":{\"min\":0.5,\"max\":2}}");
+    let repeated: &[&[u8]] = &[b"X-Tenant: acme\r\nX-Tenant: acme\r\nContent-Type: application/json\r\n",
+        b"X-Tenant: acme\r\nContent-Type: application/json\r\nx-tenant: other\r\n",
+        b"X-TENANT: acme\r\nx-Tenant: other\r\nX-Tenant:\r\nContent-Type: application/json\r\n"];
+    for &headers in repeated {
+        check(send(router, b"POST /shops/1/search", headers, body), b"400 Bad Request",
+            b"{\"errors\":[{\"error\":\"duplicate\",\"field\":\"X-Tenant\"}]}");
+        check(send(router, b"POST /shops/x/search?limit=1&limit=2", headers, b"{\"price\":{\"min\":\"1\",\"max\":2}}"), b"400 Bad Request",
+            b"{\"errors\":[{\"error\":\"wrong_type\",\"field\":\"shop\"},{\"error\":\"duplicate\",\"field\":\"limit\"},{\"error\":\"duplicate\",\"field\":\"X-Tenant\"},{\"error\":\"wrong_type\",\"field\":\"price.min\"}]}");
+    }
     // Only application rules fail, so the status is 422.
     check(send(router, b"POST /shops/1/search?limit=101", headers, b"{\"price\":{\"min\":3,\"max\":2}}"),
         b"422 Unprocessable Content", b"{\"errors\":[{\"error\":\"invalid\",\"field\":\"limit\"},{\"error\":\"invalid\",\"field\":\"price.max\"}]}");

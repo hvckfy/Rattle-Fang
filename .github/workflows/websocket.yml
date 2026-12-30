@@ -16,6 +16,7 @@ on:
       - 'src/pool.rt'
       - 'src/server.rt'
       - 'src/protocol.rt'
+      - 'src/protocol/**'
       - 'src/routing.rt'
       - 'src/lib.rt'
       - 'src/app.rt'

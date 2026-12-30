@@ -9,17 +9,37 @@ from pathlib import Path
 import subprocess
 import tarfile
 
+# The loop of `read_head` over one filled buffer: a run of line bytes through the checked scanner, then the byte
+# that ends a line or decides the head. HEAD_BUFFER spans the whole loop from outside, so it times runs and
+# delimiters together, and no clock runs inside the scanner.
+HEAD_LOOP = (
+    "        while input.next < input.end {\n"
+    "            input.next += head.run(&input.bytes[input.next..input.end]);\n"
+    "            if input.next == input.end { break; }\n"
+    "            let byte = input.bytes[input.next];\n"
+    "            input.next += 1;\n"
+    "            match head.push(byte) {"
+)
+
+# Both decoder layouts meet at this production caller. The error mapping is
+# deliberately outside the measured HPACK invocation.
+HPACK_PUSH_ERROR = (".map_err(|error| Fatal(if matches!(error, hpack::Error::Limit) "
+                    "{ ENHANCE } else { COMPRESSION }))?;")
+HPACK_PUSH_CALL = "        let result = self.hpack.push(fragment, end)" + HPACK_PUSH_ERROR
+
 # These spans intentionally overlap; each measures elapsed, not exclusive CPU.
 INJECTIONS = {
     "src/lib.rt": [
         ("fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {",
          "SOCKET_FILL", "0"),
-        ("        while input.next < input.end {\n            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {",
-         "HEAD_BUFFER", "0"),
+        (HEAD_LOOP, "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
-        ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
+        ("        let count = stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?;", "SOCKET_BODY_READ", "0"),
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
+         "SOCKET_WRITE", "wire.len()"),
+        # An ordinary buffered response has its own sender. Neither calls the other.
+        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -66,7 +86,7 @@ INJECTIONS = {
         ("        let source = active.fd();\n        let buffered = input.bytes[input.next..input.end].to_vec();", "DEFERRED_BUFFER_COPY", "0"),
         ("        input.end = buffered.len();\n        input.bytes[..input.end].copy_from_slice(&buffered);", "DEFERRED_BUFFER_RESTORE", "0"),
         ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
-        ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
+        ("            let served = lease.connection.served;", "EXCHANGE", "0"),
     ],
     "src/websocket.rt": [
         ("        if let Some(header) = self.header.take() {", "WS_DECODER_FEED", "input.len()"),
@@ -81,7 +101,8 @@ INJECTIONS = {
         ("pub(super) fn update_send_credit(&mut self, id: u32, increment: u32) -> Result<(), Error> {", "H2_WINDOW_UPDATE", "increment as usize"),
     ],
     "src/hpack.rt": [
-        ("pub(crate) fn push(&mut self, fragment: &[u8], end_headers: bool) -> Result<Option<Vec<Header>>, Error> {", "H2_HPACK_PUSH", "fragment.len()"),
+        # Register at the original position; inject only in H2_SESSION.
+        (HPACK_PUSH_CALL, "H2_HPACK_PUSH", "fragment.len()"),
         ("pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {", "H2_HPACK_ENCODE", "0"),
     ],
     "src/suspend.rt": [],
@@ -135,8 +156,7 @@ SPECIAL = {
     "EXCHANGE": (
         "            let served = lease.connection.served;\n"
         "            let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, served.saturating_add(1));\n"
-        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);\n"
-        "            let start = lease.connection.since;"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);"
     ),
     "RESUME": (
         "fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {\n"
@@ -144,14 +164,13 @@ SPECIAL = {
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::RESUME, 0);"
     ),
     "HEAD_BUFFER": (
-        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n        while input.next < input.end {\n"
-        "            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n"
+        + HEAD_LOOP
     ),
     "SOCKET_BODY_READ": (
         "        let count = {\n"
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::SOCKET_BODY_READ, request.body.len() - offset);\n"
-        "            stream.read_with_timeout(&mut request.body[offset..],\n"
-        "                remaining(start, config.read_timeout, config.idle_timeout)?).ok()?\n"
+        "            stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?\n"
         "        };"
     ),
     "CONTEXT_PRE": (
@@ -191,8 +210,8 @@ TAIL_HANDOFFS = {
 DEFERRED_LIFECYCLE = {
     "struct Suspended {\n    active: crate::suspend::Active,":
         "struct Suspended {\n    profile_wait: Option<crate::profile_meter::Scope>,\n    active: crate::suspend::Active,",
-    "Suspended { active, buffered, registered: false }":
-        "Suspended { active, buffered, registered: false, profile_wait: None }",
+    "Suspended { active, buffered, registered: false, permit }":
+        "Suspended { active, buffered, registered: false, permit, profile_wait: None }",
     "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
     "            slot.parked = Some(lease.connection);":
         "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
@@ -203,29 +222,127 @@ DEFERRED_LIFECYCLE = {
         "            }\n"
         "            slot.parked = Some(lease.connection);\n"
         "            crate::profile_meter::note_deferred_publication();",
-    "        let Some(pending) = lease.connection.deferred.take() else { return self.release(lease); };":
-        "        let Some(mut pending) = lease.connection.deferred.take() else { return self.release(lease); };\n"
+    "        if !refunded { drop(pending); return self.release(lease); }":
+        "        if !refunded { drop(pending); return self.release(lease); }\n"
         "        if let Some(mut wait) = pending.profile_wait.take() {\n"
         "            wait.set_completion(crate::profile_meter::Completion::Resumed);\n"
         "            drop(wait);\n"
         "        }",
-    "        let Lease { index, turn, connection } = lease;\n        let upgraded = connection.session.is_some();":
-        "        let Lease { index, turn, mut connection } = lease;\n        let upgraded = connection.session.is_some();",
     "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }":
         "        if let Some(pending) = &mut connection.deferred { drop(pending.profile_wait.take()); }\n"
         "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }",
 }
 
+# The completion-enabled source uses the same legacy Suspended owner in
+# a distinct private Pending variant. Historical exact sources still use
+# the untagged owner. Select the whole coherent layout, never a partial guess.
+DEFERRED_PUBLISH_OLD = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            slot.parked = Some(lease.connection);"
+)
+DEFERRED_RELEASE_OLD = "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }"
+DEFERRED_RELEASE_NEW = "                Pending::Legacy(pending) => self.remove_wait(pending),"
+DEFERRED_LAYOUT_NEW = "    deferred: Option<Box<Pending>>,"
+DEFERRED_LAYOUT_OLD = "    deferred: Option<Box<Suspended>>,"
+DEFERRED_COMPLETION_PUBLISH = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            if let Some(pending) = &mut lease.connection.deferred {\n"
+    "                if let Pending::Legacy(pending) = &mut **pending {\n"
+    "                    let mut wait = crate::profile_meter::span(&crate::profile_meter::DEFERRED_WAIT, 0);\n"
+    "                    wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
+    "                    pending.profile_wait = Some(wait);\n"
+    "                }\n"
+    "            }\n"
+    "            slot.parked = Some(lease.connection);\n"
+    "            crate::profile_meter::note_deferred_publication();"
+)
+DEFERRED_COMPLETION_RELEASE = (
+    "                Pending::Legacy(pending) => {\n"
+    "                    drop(pending.profile_wait.take());\n"
+    "                    self.remove_wait(pending);\n"
+    "                },"
+)
+DISPATCH_MODE = (
+    "pub(super) fn dispatch_mode(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,\n"
+    "        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {"
+)
+
+def dispatch_anchor(text, original):
+    # The formerly direct public(super) entry is now only the no-capability
+    # adapter. Instrument its actual shared dispatch rather than miss HTTP/1.
+    old, new = text.count(original), text.count(DISPATCH_MODE)
+    if old != 1 or new > 1:
+        raise ValueError("ambiguous dispatch source layout")
+    if new == 1:
+        adapter = "match self.dispatch_mode(request, body, response_limit, None)? {"
+        if text.count(adapter) != 1:
+            raise ValueError("incomplete completion dispatch adapter")
+        return DISPATCH_MODE
+    return original
+
+
+def deferred_layout(text):
+    old, new = text.count(DEFERRED_LAYOUT_OLD), text.count(DEFERRED_LAYOUT_NEW)
+    if (old, new) == (1, 0) and text.count(DEFERRED_RELEASE_OLD) == 1 and not text.count(DEFERRED_RELEASE_NEW):
+        return DEFERRED_LIFECYCLE
+    if (old, new) == (0, 1) and not text.count(DEFERRED_RELEASE_OLD) and text.count(DEFERRED_RELEASE_NEW) == 1:
+        return {key if key != DEFERRED_RELEASE_OLD else DEFERRED_RELEASE_NEW:
+                DEFERRED_COMPLETION_PUBLISH if key == DEFERRED_PUBLISH_OLD else
+                DEFERRED_COMPLETION_RELEASE if key == DEFERRED_RELEASE_OLD else value
+                for key, value in DEFERRED_LIFECYCLE.items()}
+    raise ValueError("ambiguous deferred owner layout")
+
+
+# Keep the timer owner alive during the callback, as in the original match
+# arm. Measure its normal drop separately from callback execution. Early
+# returns and cancellation still use the original implicit destructor.
 DEFERRED_CALLBACKS = {
     "                resume()":
-        "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
-        "                resume()",
+        "                let result = {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
+        "                    resume()\n"
+        "                };\n"
+        "                {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::TIMER_RESUME_DROP, 0);\n"
+        "                    drop(fd);\n"
+        "                }\n"
+        "                result",
     "            ActiveWait::Readable(stream, resume) => resume(stream),":
         "            ActiveWait::Readable(stream, resume) => {\n"
         "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
         "                resume(stream)\n"
         "            },",
 }
+
+
+# These operations are nested in existing spans. The two timer helpers are
+# shared with listener admission, so attribute only correlated HTTP events
+# to a particular continuation. Scope guards must not span a condvar wait.
+WAIT_OPERATIONS = {
+    "src/suspend.rt": (
+        ("TIMER_CREATE", "linux::timerfd_create(CLOCK_MONOTONIC, CLOSE_ON_EXEC | NONBLOCKING)"),
+        ("TIMER_ARM", "linux::timerfd_settime(descriptor.as_raw_fd() as u32, 0, Some(&value), &mut old)"),
+        ("TIMER_READ", "linux::read(fd.as_raw_fd() as u32, &mut expirations)"),
+    ),
+    "src/pool.rt": (
+        ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
+        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let index = room.free.pop()?"),
+        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
+        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
+        ("DEFERRED_RESERVE", "self.reserve_deferred()"),
+        ("DEFERRED_REFUND", "pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge()"),
+    ),
+}
+
+
+def instrument_wait_operations(text, path):
+    for name, anchor in WAIT_OPERATIONS.get(path, ()):
+        expression, separator, suffix = anchor.partition(";\n")
+        # Parentheses also disambiguate a block on the RHS of let-else.
+        measured = ("({ let _profile = crate::profile_meter::span(&crate::profile_meter::"
+                    + name + ", 0); " + expression + " })")
+        text = replace_once(text, anchor, measured + separator + suffix)
+    return text
 
 
 # WS is a session, not a continuation of its HTTP upgrade request. This
@@ -235,10 +352,10 @@ WS_POOL = {
         "        let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "        let lifetime = crate::profile_meter::span(&crate::profile_meter::WS_SESSION, 0);\n"
         "        let buffered = input.bytes[input.next..input.end].to_vec();\n        input.next = 0;",
-    "        lease.connection.session = Some(Box::new(Session::new(handler, buffered, start)));":
+    "        lease.connection.session = Some(Box::new(UpgradedSession { session: Session::new(handler, buffered, start), permit }));":
         "        let mut session = Session::new(handler, buffered, start);\n"
         "        session.profile_lifetime = Some(lifetime);\n"
-        "        lease.connection.session = Some(Box::new(session));",
+        "        lease.connection.session = Some(Box::new(UpgradedSession { session, permit }));",
     "        if write_response(&mut lease.connection.stream, &head, true,\n"
     "            || remaining(start, self.config.write_timeout, self.config.write_timeout)) != Some(true) {":
         "        let written = {\n"
@@ -253,16 +370,16 @@ WS_POOL = {
     "        let upgraded = connection.session.is_some();":
         "        let upgraded = connection.session.is_some();\n"
         "        let _ws_context = if upgraded { Some(crate::profile_meter::enter_ws(index, connection.profile_generation)) } else { None };\n"
-        "        if let Some(session) = &mut connection.session { drop(session.profile_lifetime.take()); }\n"
+        "        if let Some(session) = &mut connection.session { drop(session.session.profile_lifetime.take()); }\n"
         "        let _ws_release = if upgraded { Some(crate::profile_meter::span(&crate::profile_meter::WS_RELEASE, 0)) } else { None };",
     "        if let Some(session) = &mut lease.connection.session {\n            if !self.may_continue()":
         "        if let Some(session) = &mut lease.connection.session {\n"
         "            let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "            if !self.may_continue()",
-    "            if let Some(session) = &mut connection.session {\n                session.abort":
+    "            if let Some(session) = &mut connection.session {\n                session.session.abort":
         "            if let Some(session) = &mut connection.session {\n"
         "                let _ws_context = crate::profile_meter::enter_ws(index, connection.profile_generation);\n"
-        "                session.abort",
+        "                session.session.abort",
 }
 
 WS_SESSION = {
@@ -373,6 +490,11 @@ H2_SERVER = {
 }
 
 H2_SESSION = {
+    HPACK_PUSH_CALL:
+        "        let result = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::H2_HPACK_PUSH, fragment.len());\n"
+        "            self.hpack.push(fragment, end)\n"
+        "        }" + HPACK_PUSH_ERROR,
     "pub(super) struct Work<'a> {\n    pub(super) identity: Identity,":
         "pub(super) struct Work<'a> {\n"
         "    pub(super) profile_generation: Option<u64>,\n"
@@ -480,9 +602,9 @@ H2_SESSION = {
         "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
         "                        if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); }\n"
         "                    },",
-    "                        self.state.credit_stream(id, bytes as usize);":
-        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
-        "                        self.state.credit_stream(id, bytes as usize);",
+    "                    Control::Window(id, bytes) => {":
+        "                    Control::Window(id, bytes) => {\n"
+        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);",
     "    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {":
         "    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {\n"
         "        let _context = self.profile_context(id);\n"
@@ -562,11 +684,13 @@ TLS_CORE = {
         "                }\n"
         "                got\n"
         "            };",
-    "        let start = Instant::try_now()?;\n        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
+    "        let start = Instant::try_now()?;\n        let mut read_start = Some(start);\n"
+    "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)":
         "        let start = Instant::try_now()?;\n"
+        "        let mut read_start = Some(start);\n"
         "        let _tls_context = crate::profile_meter::enter_tls_request(index + 1);\n"
         "        let _tls_exchange = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::Exchange, 0);\n"
-        "        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
+        "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)",
     "    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;":
         "    let mut offset = {\n"
         "        let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::BodyCopy, 0);\n"
@@ -670,9 +794,14 @@ TLS_PROVIDER = {
     "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {":
         "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {\n"
         "        let _profile = profile_tls_span(TlsPhase::Reload, 0);",
-    "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
-        "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
+    "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
+        "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
         "        let _profile = profile_tls_span(TlsPhase::AcceptWait, 0);",
+    "                    hinted = signal.wait(&self.listener)?;":
+        "                    hinted = {\n"
+        "                        let _profile = profile_tls_span(TlsPhase::AcceptPoll, 0);\n"
+        "                        signal.wait(&self.listener)?\n"
+        "                    };",
     "            match self.listener.accept() {":
         "            let accepted = {\n"
         "                let _profile = profile_tls_span(TlsPhase::AcceptCall, 0);\n"
@@ -686,9 +815,9 @@ TLS_PROVIDER = {
     "        let _permit = self.reserve()?;":
         "        let _permit = self.reserve()?;\n"
         "        let _permit_profile = profile_tls_span(TlsPhase::PermitHold, 0);",
-    "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+    "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
     "        let start = Instant::try_now()?;":
-        "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+        "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
         "        let _tls_context = profile_tls_enter(profile_tls_connection_id());\n"
         "        let _connection = profile_tls_span(TlsPhase::Connection, 0);\n"
         "        let start = Instant::try_now()?;",
@@ -701,13 +830,12 @@ TLS_PROVIDER = {
 }
 
 TLS_OUTCOMES = (
-    ("Ok(Outcome::Cancelled)", "Ok(profile_outcome(Outcome::Cancelled))", 5),
-    ("Ok(Outcome::HandshakeRejected)", "Ok(profile_outcome(Outcome::HandshakeRejected))", 2),
+    ("Ok(Outcome::Cancelled)", "Ok(profile_outcome(Outcome::Cancelled))", 4),
+    ("Ok(Outcome::HandshakeRejected)", "Ok(profile_outcome(Outcome::HandshakeRejected))", 1),
     ("Ok(Outcome::ExchangeFailed)", "Ok(profile_outcome(Outcome::ExchangeFailed))", 1),
     ("Ok(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed })",
      "Ok(profile_outcome(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed }))", 1),
-    ("Ok(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled })",
-     "Ok(profile_outcome(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled }))", 1),
+    ("            return Ok(outcome);", "            return Ok(profile_outcome(outcome));", 1),
 )
 
 
@@ -974,6 +1102,10 @@ LOGICAL_COUNTERS = {
         ("    let mut chunks = protocol::Chunks::new(config.request_body_limit);",
          "    let mut chunks = protocol::Chunks::new(config.request_body_limit);\n"
          "    let mut logical_growth = crate::profile_meter::ChunkGrowth::new();"),
+        ("                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);",
+         "                let before = request.body.len();\n"
+         "                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);\n"
+         "                logical_growth.observe(before, request.body.len());"),
         ("            match chunks.push(byte, &mut request.body, config.request_body_limit) {",
          "            let before = request.body.len();\n"
          "            let decision = chunks.push(byte, &mut request.body, config.request_body_limit);\n"
@@ -997,6 +1129,22 @@ LOGICAL_COUNTERS = {
 }
 
 
+def add_meter_proof_import(text):
+    anchor = "from Rattle.core.specs.Lemmas.Auto use auto\n"
+    return replace_once(text, anchor,
+                        anchor + "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
+
+
+def instrument_tls_provider(text):
+    for old, new in TLS_PROVIDER.items():
+        text = replace_once(text, old, new)
+    for old, new, count in TLS_OUTCOMES:
+        if text.count(old) != count:
+            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
+        text = text.replace(old, new)
+    return text
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -1004,8 +1152,16 @@ def transform(root, sample_rate=16, capacity=16384):
         source = root / path
         text = source.read_text()
         for anchor, stage, size in injections:
+            if stage == "H2_HPACK_PUSH":
+                # The single Rust-dialect caller has already been instrumented
+                # by H2_SESSION. Preserve the historical numeric stage order
+                # without inserting any effects into the checked decoder.
+                stages.append(stage)
+                continue
             if stage == "READINESS":
                 anchor = readiness_anchor(text, anchor)
+            if stage == "DISPATCH":
+                anchor = dispatch_anchor(text, anchor)
             if stage in SPECIAL:
                 replacement = SPECIAL[stage]
             else:
@@ -1014,7 +1170,8 @@ def transform(root, sample_rate=16, capacity=16384):
                           ("ROUTE_LOOKUP", "DISPATCH", "SOCKET_FILL") else "    ")
                 replacement = anchor + f"\n{indent}let _profile = crate::profile_meter::span(&crate::profile_meter::{stage}, {size});"
             text = replace_mod_calls(text, anchor, replacement) if stage == "EPOLL_CTL_MOD" else replace_once(text, anchor, replacement)
-            stages.append(stage)
+            if stage not in stages:
+                stages.append(stage)
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
@@ -1039,7 +1196,7 @@ def transform(root, sample_rate=16, capacity=16384):
                 text = replace_once(text, old, new)
             stages.extend(WS_SESSION_STAGES)
         if path == "src/pool.rt":
-            for old, new in DEFERRED_LIFECYCLE.items():
+            for old, new in deferred_layout(text).items():
                 text = replace_once(text, old, new)
             stages.append("DEFERRED_WAIT")
             for old, new in WS_POOL.items():
@@ -1060,21 +1217,18 @@ def transform(root, sample_rate=16, capacity=16384):
                                 "lease.connection.served.saturating_add(1));")
         for old, new in LOGICAL_COUNTERS.get(path, []):
             text = replace_once(text, old, new)
+        text = instrument_wait_operations(text, path)
         # Every span has a fixed numeric vocabulary entry in the isolated copy.
         text = number_spans(text)
         source.write_text(text)
 
     stages.extend(name for _, name in TLS_STAGES)
     stages.extend(name for _, name in GRPC_STAGES)
+    # Append only. Existing stage IDs are part of the stored trace format.
+    stages.extend(name for operations in WAIT_OPERATIONS.values() for name, _ in operations)
+    stages.append("TIMER_RESUME_DROP")
     provider = root / "packages/fang-https-openssl/src/lib.rt"
-    text = provider.read_text()
-    for old, new in TLS_PROVIDER.items():
-        text = replace_once(text, old, new)
-    for old, new, count in TLS_OUTCOMES:
-        if text.count(old) != count:
-            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
-        text = text.replace(old, new)
-    provider.write_text(text)
+    provider.write_text(instrument_tls_provider(provider.read_text()))
 
     grpc = root / "packages/fang-grpc/server/src/lib.rt"
     text = grpc.read_text()
@@ -1095,7 +1249,14 @@ def transform(root, sample_rate=16, capacity=16384):
                                   '    name = "fang",\n    const_eval = True,\n'))
 
     # Reuse the canonical meter implementation in the isolated Fang module.
-    meter_source = (root / "tools/fang-prof/src/lib.rt").read_text()
+    native = root / "tools/fang-prof"
+    meter_source = (native / "src/lib.rt").read_text()
+    steps = root / "src/profile_meter/accumulator.rt"
+    steps.parent.mkdir()
+    steps.write_bytes((native / "src/accumulator.rt").read_bytes())
+    proofs = root / "proofs/Lib.antt"
+    # AnTT imports must precede declarations, including proof definitions.
+    proofs.write_text(add_meter_proof_import(proofs.read_text()))
     meter_source = replace_once(meter_source, "#![dialect(Rust)]\n\n", "")
     meter_source += "\n" + "\n".join(f"pub(super) static {name}: Meter = Meter::new();" for name in stages)
     meter_source += "\n" + "\n".join(f"pub(super) const ID_{name}: usize = {index};" for index, name in enumerate(stages))
@@ -1139,7 +1300,7 @@ pub fn profile_grpc_span(phase: GrpcPhase, bytes: usize) -> GrpcScope {
     meter_source += """
 pub(super) struct Scope {
     meter: &'static Meter,
-    sample: Option<Sample>,
+    sample: Option<Sample<'static>>,
     bytes: usize,
     stage: usize,
     trace: Option<TraceStart>,
@@ -1229,11 +1390,11 @@ pub fn print_core_profile() {
                             "        fang::print_core_profile();\n"
                             "        return result;\n"
                             "    }\n    let result = thread::scope(|scope| {")
-    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })\n}\n",
+    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })?;\n",
                                 "        b.join().unwrap()\n    });\n"
                                 "    drop(router);\n    drop(server);\n"
                                 "    fang::print_core_profile();\n"
-                                "    result\n}\n"))
+                                "    result?;\n"))
 
 
 

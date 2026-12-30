@@ -1,0 +1,103 @@
+#![dialect(Rattle)]
+
+use crate::resp::{Error, MAX_COMMAND_ARGS, MAX_FRAME_BYTES, MAX_VALUE_BYTES};
+
+#[total]
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (out.new ≡ out.old ++ bytes.now) × (length out.new ≤ types.resp-MAX_FRAME_BYTES)
+          | Err reason ↦ (types.resp-MAX_FRAME_BYTES < length out.old + length bytes.now)
+                × (reason ≡ types.resp-Error.Limit) × (out.new ≡ out.old)
+        ]
+    }
+{
+    if out.len() > MAX_FRAME_BYTES || bytes.len() > MAX_FRAME_BYTES - out.len() {
+        return Err(Error::Limit);
+    }
+    out.extend_from_bytes(bytes);
+    Ok(())
+}
+
+#[total]
+fn header(out: &mut Vec<u8>, marker: u8, count: usize) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (out.new ≡ specs.header out.old marker count) × (length out.new ≤ types.resp-MAX_FRAME_BYTES)
+          | Err reason ↦ (reason ≡ types.resp-Error.Limit)
+                × (types.resp-MAX_FRAME_BYTES < length (specs.header out.old marker count))
+        ]
+    }
+{
+    append(out, &[marker])?;
+    append(out, count.to_string().as_bytes())?;
+    append(out, b"\r\n")
+}
+
+#[total]
+fn bulk(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (out.new ≡ specs.bulk out.old bytes.now) × (length bytes.now ≤ types.resp-MAX_VALUE_BYTES)
+                × (length out.new ≤ types.resp-MAX_FRAME_BYTES)
+          | Err reason ↦ (reason ≡ types.resp-Error.Limit)
+                × ((types.resp-MAX_VALUE_BYTES < length bytes.now)
+                    ⊎ (types.resp-MAX_FRAME_BYTES < length (specs.bulk out.old bytes.now)))
+        ]
+    }
+{
+    if bytes.len() > MAX_VALUE_BYTES { return Err(Error::Limit); }
+    header(out, b'$', bytes.len())?;
+    append(out, bytes)?;
+    append(out, b"\r\n")
+}
+
+#[total]
+fn valid(fields: &[&[u8]]) -> bool
+    ensures { result ≡ specs.valid_command types.resp-MAX_COMMAND_ARGS fields.now }
+{
+    let Some((verb, _)) = fields.split_first() else { return false; };
+    if fields.len() > MAX_COMMAND_ARGS { return false; }
+    !verb.is_empty()
+}
+
+// The caller owns a private command or pipeline buffer. On any error it
+// drops that buffer, including earlier arguments, before publication.
+#[total]
+pub(crate) fn append_command(out: &mut Vec<u8>, fields: &[&[u8]]) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (specs.valid_command types.resp-MAX_COMMAND_ARGS fields.now ≡ true)
+                × (specs.largest fields.now ≤ types.resp-MAX_VALUE_BYTES)
+                × (out.new ≡ specs.command out.old fields.now) × (length out.new ≤ types.resp-MAX_FRAME_BYTES)
+          | Err reason ↦ specs.command_error out.old fields.now reason
+        ]
+    }
+{
+    if !valid(fields) {
+        return Err(Error::InvalidInput);
+    }
+    header(out, b'*', fields.len())?;
+    for &arg in fields {
+        bulk(out, arg)?;
+    }
+    Ok(())
+}
+
+/// Encode one command as a bulk-string array without textual interpolation.
+/// The client restricts its public execution API to commands with one RESP2 reply.
+#[total]
+pub fn encode_command(args: &[&[u8]]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            Ok bytes ↦ (specs.valid_command types.resp-MAX_COMMAND_ARGS args.now ≡ true)
+                × (specs.largest args.now ≤ types.resp-MAX_VALUE_BYTES)
+                × (bytes ≡ specs.command [] args.now) × (length bytes ≤ types.resp-MAX_FRAME_BYTES)
+          | Err reason ↦ specs.command_error [] args.now reason
+        ]
+    }
+{
+    let mut out = Vec::new();
+    append_command(&mut out, args)?;
+    Ok(out)
+}

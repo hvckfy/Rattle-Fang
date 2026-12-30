@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Each executable has its own theorem and links the checked NATS library.
+rattle_binary(
+    name = "backend_integration",
+    root = "backend.rt",
+    srcs = ["backend.rt"],
+    deps = ["//:fang_nats", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "fault_integration",
+    root = "faults.rt",
+    srcs = ["faults.rt"],
+    deps = ["//:fang_nats", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "token_integration",
+    root = "token.rt",
+    srcs = ["token.rt"],
+    deps = ["//:fang_nats", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "jetstream_integration",
+    root = "jetstream.rt",
+    srcs = ["jetstream.rt"],
+    deps = ["//:fang_nats", "@rattle//library/std"],
+)

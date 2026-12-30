@@ -1,11 +1,7 @@
 name: Fang native protoc plugin
 
 on:
-  pull_request:
-    paths:
-      - 'tools/fang-protoc/**'
-      - 'packages/fang-protobuf/**'
-      - '.github/workflows/fang-protoc.yml'
+  workflow_call:
   push:
     branches: [master]
     paths:
@@ -18,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: fang-protoc-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -113,3 +109,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/protobuf-venv"
           "$RUNNER_TEMP/protobuf-venv/bin/python" -m pip install --no-deps --require-hashes -r ../../../packages/fang-protobuf/tests/requirements.txt
           "$RUNNER_TEMP/protobuf-venv/bin/python" oracle.py bazel-bin/consumer
+      - name: Check name bounds and message graphs on official descriptor requests
+        working-directory: tools/fang-protoc
+        run: '"$RUNNER_TEMP/protobuf-venv/bin/python" tests/check_descriptors.py bazel-bin/protoc_gen_rattle'
+      - name: Check full-name proof rejection
+        if: github.event_name != 'push'
+        working-directory: tools/fang-protoc
+        run: python3 -I tests/check_name_proofs.py

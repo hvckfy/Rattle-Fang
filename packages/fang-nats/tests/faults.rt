@@ -44,6 +44,30 @@ fn fault(response: &'static [u8], expected: Error) {
     worker.join().unwrap();
 }
 
+// Same wire body, two different header extents. SID 1 must be live so a
+// missing blank line cannot be masked by an unrelated dispatch error.
+fn header_extent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        handshake(&mut socket);
+        assert_eq!(read_line(&mut socket).as_slice(), b"SUB a 1\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"HMSG a 1 17 17\r\nNATS/1.0\r\nX:a\r\n\r\n\r\nPONG\r\n").unwrap();
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"HMSG a 1 15 17\r\nNATS/1.0\r\nX:a\r\n\r\n\r\nPONG\r\n").unwrap();
+    });
+    let mut client = Client::connect(address, &Options::new(Duration::from_secs(3)).unwrap()).unwrap();
+    let token = client.subscribe(b"a", None).unwrap();
+    let message = client.receive(token).unwrap();
+    assert_eq!(message.headers.as_slice(), b"NATS/1.0\r\nX:a\r\n\r\n");
+    assert!(message.payload.is_empty());
+    assert_eq!(client.flush(), Err(Error::Protocol));
+    assert!(!client.is_open());
+    worker.join().unwrap();
+}
+
 fn slow_reply_exhausts_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -79,6 +103,50 @@ fn no_cleartext_tls_downgrade() {
     assert!(matches!(Client::connect(remote, &options), Err(Error::UnsupportedEndpoint)));
 }
 
+// A rejected INFO or a malformed direct variant must close the socket
+// before even a prefix of CONNECT is visible to the peer.
+fn silent_rejection(info: &'static [u8], credentials: Credentials, reason: Error) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.write_all(info).unwrap();
+        let mut byte = [0];
+        assert_eq!(socket.read(&mut byte).unwrap(), 0);
+    });
+    let options = Options::new(Duration::from_secs(3)).unwrap().with_credentials(credentials);
+    assert!(matches!(Client::connect(address, &options), Err(e) if e == reason));
+    worker.join().unwrap();
+}
+
+fn metadata_handshake() {
+    let info = b"INFO {\"max_payload\":4096,\"auth_required\":true}\r\n";
+    silent_rejection(info, Credentials::Token(b"a\r\nPING".to_vec()), Error::InvalidInput);
+    silent_rejection(info, Credentials::UserPassword(b"u".to_vec(), b"p\n".to_vec()), Error::InvalidInput);
+    silent_rejection(b"INFO {\"max_payload\":4096,\"tls_required\":false,\"tls\\u005frequired\":true}\r\n",
+        Credentials::token(b"fixture").unwrap(), Error::Protocol);
+    silent_rejection(b"INFO {\"max_payload\":4096,\"ignored\":\"\\uD800\"}\r\n",
+        Credentials::token(b"fixture").unwrap(), Error::Protocol);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.write_all(b"INFO {\"x\":[{\"tls_required\":true,\"max_payload\":1}],\"max_payload\":4096}\r\n").unwrap();
+        assert_eq!(read_line(&mut socket).as_slice(),
+            b"CONNECT {\"verbose\":false,\"pedantic\":true,\"lang\":\"rattle\",\"version\":\"0.1.0\",\"protocol\":1,\"tls_required\":false,\"user\":\"a\\\"b\",\"pass\":\"p\\\\q\"}\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"PONG\r\n").unwrap();
+    });
+    let options = Options::new(Duration::from_secs(3)).unwrap()
+        .with_credentials(Credentials::UserPassword(b"a\"b".to_vec(), b"p\\q".to_vec()));
+    let client = Client::connect(address, &options).unwrap();
+    assert_eq!(client.max_payload().unwrap(), 4096);
+    worker.join().unwrap();
+}
+
 fn aggregate_bound() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -103,14 +171,106 @@ fn aggregate_bound() {
     worker.join().unwrap();
 }
 
+fn request_payload(count: usize) -> Vec<u8> { (0..count).map(|i| i as u8).collect() }
+
+// The peer lowers the limit to 1024, then sends `update` between the
+// temporary SUB and its PONG. SID 1 is live throughout, so interleaved
+// messages are queued for it.
+fn request_after_info(update: &'static [u8], pings: usize, payload: usize, sent: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        handshake(&mut socket);
+        assert_eq!(read_line(&mut socket).as_slice(), b"SUB other 1\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"INFO {\"max_payload\":1024}\r\nPONG\r\n").unwrap();
+        assert_eq!(read_line(&mut socket).as_slice(), b"SUB inbox 2\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(update).unwrap();
+        socket.write_all(b"PONG\r\n").unwrap();
+        for _ in 0..pings { assert_eq!(read_line(&mut socket).as_slice(), b"PONG\r\n"); }
+        if !sent {
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).unwrap(), 0, "command sent after INFO lowered the limit");
+            return;
+        }
+        assert_eq!(read_line(&mut socket).as_slice(), b"UNSUB 2 1\r\n");
+        let mut line = b"PUB svc inbox ".to_vec();
+        line.extend_from_slice(payload.to_string().as_bytes());
+        line.extend_from_slice(b"\r\n");
+        assert_eq!(read_line(&mut socket), line);
+        let mut body = vec![0; payload + 2];
+        socket.read_exact(&mut body).unwrap();
+        let mut expected = request_payload(payload);
+        expected.extend_from_slice(b"\r\n");
+        assert!(body == expected);
+        socket.write_all(b"MSG inbox 2 2\r\nok\r\n").unwrap();
+        // The same connection serves another request after cleanup.
+        assert_eq!(read_line(&mut socket).as_slice(), b"SUB inbox 3\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"PONG\r\n").unwrap();
+        assert_eq!(read_line(&mut socket).as_slice(), b"UNSUB 3 1\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PUB svc inbox 0\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"\r\n");
+        socket.write_all(b"MSG inbox 3 5\r\nagain\r\n").unwrap();
+    });
+    let mut client = Client::connect(address, &Options::new(Duration::from_secs(3)).unwrap()).unwrap();
+    let other = client.subscribe(b"other", None).unwrap();
+    assert_eq!(client.max_payload(), Ok(1024));
+    // A payload over the known limit fails before any write and keeps the
+    // connection open. The peer next reads the SUB of the valid request.
+    assert!(matches!(client.request(b"svc", b"inbox", &request_payload(1025)), Err(Error::Limit)));
+    assert!(client.is_open());
+    let result = client.request(b"svc", b"inbox", &request_payload(payload));
+    if sent {
+        assert_eq!(result.unwrap().payload.as_slice(), b"ok");
+        if pings > 0 {
+            assert_eq!(client.receive(other).unwrap().payload.as_slice(), b"first");
+            let second = client.receive(other).unwrap();
+            assert_eq!(second.headers.as_slice(), b"NATS/1.0\r\n\r\n");
+            assert_eq!(second.payload.as_slice(), b"second");
+        }
+        assert_eq!(client.request(b"svc", b"inbox", b"").unwrap().payload.as_slice(), b"again");
+        assert!(client.is_open());
+    } else {
+        assert!(matches!(result, Err(Error::Limit)));
+        assert!(!client.is_open());
+        assert!(matches!(client.receive(other), Err(Error::Closed)));
+    }
+    worker.join().unwrap();
+}
+
+fn request_honors_info_updates() {
+    request_after_info(b"INFO {\"max_payload\":512}\r\n", 0, 768, false);
+    request_after_info(b"INFO {\"max_payload\":767}\r\n", 0, 768, false);
+    request_after_info(b"INFO {\"max_payload\":4096}\r\nINFO {\"max_payload\":512}\r\n", 0, 768, false);
+    request_after_info(b"INFO {\"max_payload\":768}\r\n", 0, 768, true);
+    request_after_info(b"INFO {\"max_payload\":4096}\r\n", 0, 768, true);
+    request_after_info(b"INFO {\"headers\":true}\r\n", 0, 1024, true);
+    request_after_info(b"INFO {\"max_payload\":512}\r\nINFO {\"max_payload\":1024}\r\n", 0, 768, true);
+    request_after_info(b"INFO {\"max_payload\":1}\r\n", 0, 0, true);
+    request_after_info(b"MSG other 1 5\r\nfirst\r\nPING\r\nINFO {\"max_payload\":512}\r\nHMSG other 1 12 18\r\nNATS/1.0\r\n\r\nsecond\r\n",
+        1, 768, false);
+    request_after_info(b"MSG other 1 5\r\nfirst\r\nPING\r\nINFO {\"max_payload\":768}\r\nHMSG other 1 12 18\r\nNATS/1.0\r\n\r\nsecond\r\n",
+        1, 768, true);
+}
+
 fn main() {
     fault(b"?invalid\r\n", Error::Protocol);
+    fault(b"PING\n", Error::Protocol);
+    fault(b"MSG * 1 0\r\n", Error::Protocol);
+    fault(b"MSG a 0 0\r\n", Error::Protocol);
+    fault(b"HMSG a 1 16385 16385\r\n", Error::Limit);
+    header_extent();
     fault(b"MSG a 1 1048577\r\n", Error::Limit);
     fault(b"MSG a 1 3\r\nxy", Error::Disconnected);
     fault(b"-ERR 'fixture'\r\n", Error::Server);
     fault(b"", Error::Disconnected);
     slow_reply_exhausts_deadline();
     no_cleartext_tls_downgrade();
+    metadata_handshake();
     aggregate_bound();
+    request_honors_info_updates();
     println!("NATS fault integration passed");
 }

@@ -8,11 +8,40 @@ pub from Rattle.fang.specs.WsMessages use ws_begin, ws_complete, ws_push, ws_rej
 pub from Rattle.fang.specs.WsPayload use ws_byte, ws_collect, ws_plain
 
 pub from Rattle.fang.specs.WsUtf8 use utf8_complete, utf8_continuation, utf8_scan, utf8_start, utf8_step
-from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
-from RattleGenerated.Prelude use None, Option, Some
-from native.Bool use ltb
+pub mod ContextSlots
+pub mod Cors
+pub mod Framing
+pub mod HeadLines
+pub mod Html
+pub mod InputErrors
+pub mod Mime
+pub mod RecordErrors
+pub mod TextInput
+pub mod TrustedProxies
+pub mod Whitespace
+
+pub from RattleIntegers.Integer use leb_ℤ, positive_part
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.fang.types use MAX_STREAM_LIMIT, protocol-QueryIntegerError as QueryIntegerError
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from Rattle.fang.types use hpack-Header
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from Rattle.core.specs.Text.Str use SameButCase
+pub use Rattle.fang.specs.ContextSlots as context_slots
+pub use Rattle.fang.specs.Cors as cors
+pub use Rattle.fang.specs.Framing as framing
+pub use Rattle.fang.specs.HeadLines as head_lines
+pub use Rattle.fang.specs.Html as html
+pub use Rattle.fang.specs.InputErrors as input_errors
+pub use Rattle.fang.specs.Mime as mime
+pub use Rattle.fang.specs.RecordErrors as record_errors
+pub use Rattle.fang.specs.TextInput as text_input
+pub use Rattle.fang.specs.TrustedProxies as trusted_proxies
+pub use Rattle.fang.specs.Whitespace as whitespace
 
 abbrev pub all_digits : List ℕ → Bool
 all_digits [] = true
@@ -26,3 +55,60 @@ decimal size (byte ∷ rest) = decimal (10 * size + (byte - 48)) rest
 -- Every value from `cap` up reads as `cap`. A byte that is not a digit has no value, wherever it is.
 abbrev pub capped_decimal : (cap size : ℕ) → List ℕ → Option ℕ
 capped_decimal cap size text = cond (all_digits text) (Some (min (decimal size text) cap)) None
+
+-- The length that a Content-Length value declares. An empty value declares none.
+abbrev pub declared_length : List ℕ → Option ℕ
+declared_length [] = None
+declared_length (byte ∷ rest) = capped_decimal (MAX_STREAM_LIMIT + 1) 0 (byte ∷ rest)
+
+-- What the digits read so far count as when `None` stands for every number from 2 ^ 64 up.
+abbrev pub capped_number : Option ℕ → ℕ
+capped_number None = 2 ^ 64
+capped_number (Some n) = n
+
+-- The number below 2 ^ 64 that decimal text spells. A byte that is not a digit is reported before the range.
+abbrev pub unsigned : List ℕ → Result ℕ QueryIntegerError
+unsigned text =
+    cond (eqb (length text) 0) (Err QueryIntegerError.Empty)
+        (elim (capped_decimal (2 ^ 64) 0 text) [
+            None ↦ Err QueryIntegerError.NotInteger
+          | Some n ↦ cond (ltb n (2 ^ 64)) (Ok n) (Err QueryIntegerError.OutOfRange)
+        ])
+
+-- Charge the actual stored fields in their oldest-first order.
+abbrev pub hpack_sum {ℓ} : {A : Type ℓ} → (A → ℕ) → List A → ℕ
+hpack_sum _ [] = 0
+hpack_sum width (field ∷ rest) = width field + hpack_sum width rest
+
+abbrev pub hpack_width : hpack-Header → ℕ
+hpack_width field = length field.name + length field.value + 32
+
+-- Stop at the first fitting suffix; this rules out evicting an extra entry.
+abbrev pub hpack_trim : (budget used : ℕ) → List hpack-Header → List hpack-Header
+hpack_trim _ _ [] = []
+hpack_trim budget used (oldest ∷ newer) = cond (leb used budget) (oldest ∷ newer)
+    (hpack_trim budget (used - hpack_width oldest) newer)
+
+-- Fold fragments in arrival order, with or without an existing prefix.
+abbrev pub hpack_buffered : List ℕ → List (List ℕ) → List ℕ
+hpack_buffered prefix [] = prefix
+hpack_buffered prefix (piece ∷ rest) = hpack_buffered (prefix ++ piece) rest
+
+abbrev pub hpack_join : List (List ℕ) → List ℕ
+hpack_join [] = []
+hpack_join (piece ∷ rest) = piece ++ hpack_join rest
+
+-- Case-insensitive equality is the pinned byte-slice operation's own relation.
+-- The four wire names are authorization, proxy-authorization, cookie and set-cookie.
+abbrev pub hpack_sensitive : List ℕ → Type 0
+hpack_sensitive name =
+    SameButCase name [ 97, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110 ]
+    ⊎ SameButCase name [ 112, 114, 111, 120, 121, 45, 97, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110 ]
+    ⊎ SameButCase name [ 99, 111, 111, 107, 105, 101 ]
+    ⊎ SameButCase name [ 115, 101, 116, 45, 99, 111, 111, 107, 105, 101 ]
+
+-- Wire prefix followed, when saturated, by one continuation octet.
+abbrev pub hpack_literal_prefix : ℕ → Bool → List ℕ
+hpack_literal_prefix index sensitive =
+    let first = min index 15 + cond sensitive 16 0 in
+    cond (ltb index 15) [ first ] [ first, index - 15 ]

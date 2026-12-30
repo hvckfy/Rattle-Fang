@@ -1,0 +1,75 @@
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.fang_nats.specs.Lines use scan
+from Rattle.fang_nats.specs.Tokens use number
+use Rattle.fang_nats.types as types
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, length, ltb,
+    take, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+
+abbrev pub text_byte : ℕ → Bool
+text_byte b = cond (ltb b 32) false (cond (eqb b 127) false true)
+
+abbrev pub description : List ℕ → Bool
+description [] = true
+description (b ∷ rest) = text_byte b && description rest
+
+abbrev pub malformed : Result (Option ℕ) types.protocol-Error
+malformed = Err types.protocol-Error.Protocol
+
+abbrev pub prefix : List ℕ → List ℕ → Bool
+prefix bytes pattern = starts_with (λ x y. is_eq (nat_cmp x y)) bytes pattern
+
+-- After "NATS/1.0 " exactly three digits precede an optional description.
+abbrev pub status_code : List ℕ → Result (Option ℕ) types.protocol-Error
+status_code bytes =
+    let suffix = drop 3 bytes in
+    elim (number (take 3 bytes)) [
+        Err reason ↦ Err reason
+      | Ok n ↦ cond (ltb n 100 || ltb 999 n) malformed
+            (cond (eqb (length suffix) 0 || prefix suffix [ 32 ])
+                (cond (description suffix) (Ok (Some n)) malformed) malformed)
+    ]
+
+abbrev pub status_line : List ℕ → Result (Option ℕ) types.protocol-Error
+status_line line =
+    cond (prefix line [ b'N', b'A', b'T', b'S', b'/', b'1', b'.', b'0' ])
+        (cond (eqb (length line) 8) (Ok None)
+            (cond (ltb (length line) 12) malformed
+                (cond (prefix (drop 8 line) [ 32 ]) (status_code (drop 9 line)) malformed)))
+        malformed
+
+-- A field name is nonempty printable ASCII, excluding space and colon.
+abbrev pub name_byte : ℕ → Bool
+name_byte b = ltb 32 b && ltb b 127 && cond (eqb b 58) false true
+
+abbrev pub field_step : types.headers-Field → ℕ → Option types.headers-Field
+field_step types.headers-Field.Start b =
+    cond (eqb b 13) (Some types.headers-Field.FinalLf)
+        (cond (name_byte b) (Some types.headers-Field.Name) None)
+field_step types.headers-Field.Name b =
+    cond (eqb b 58) (Some types.headers-Field.Value)
+        (cond (name_byte b) (Some types.headers-Field.Name) None)
+field_step types.headers-Field.Value b =
+    cond (eqb b 13) (Some types.headers-Field.FieldLf)
+        (cond (eqb b 9 || text_byte b) (Some types.headers-Field.Value) None)
+field_step types.headers-Field.FieldLf b = cond (eqb b 10) (Some types.headers-Field.Start) None
+field_step types.headers-Field.FinalLf b = cond (eqb b 10) (Some types.headers-Field.Done) None
+field_step types.headers-Field.Done _ = None
+
+-- End of input succeeds only immediately after the final CRLF.
+abbrev pub field_scan : types.headers-Field → List ℕ → Bool
+field_scan field [] = elim field [ types.headers-Field.Done ↦ true | _ ↦ false ]
+field_scan field (b ∷ rest) =
+    elim (field_step field b) [ None ↦ false | Some next ↦ field_scan next rest ]
+
+abbrev pub header_status : List ℕ → Result (Option ℕ) types.protocol-Error
+header_status headers =
+    cond (eqb (length headers) 0) (Ok None)
+        (cond (ltb types.protocol-MAX_HEADER_BYTES (length headers)) (Err types.protocol-Error.Limit)
+            (cond (ltb (length headers) 12) malformed
+                (elim (scan 0 false headers) [
+                    Err _ ↦ malformed
+                  | Ok n ↦ cond (field_scan types.headers-Field.Start (drop 2 (drop n headers)))
+                        (status_line (take n headers)) malformed
+                ])))

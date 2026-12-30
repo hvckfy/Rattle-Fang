@@ -1,16 +1,33 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌, ◌≤◌
-from native.List use length, take
-from std.List use ◌++◌
-from std.Bool use cond
-from RattleGenerated.Prelude use None, Some
-from Rattle.fang.specs use utf8_scan, ws_collect, ws_plain
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.fang.crate.given use content_length-decode-given, context-slots-place-given,
+    cors-field_list-impl-FieldList-contains_all-given, cors-field_list-impl-FieldList-contains_members-given,
+    cors-lists-member_length-given, hpack_context-impl-Table-evict_to-given,
+    html-escaping-escape-given, input_error-report-several-given, mime-lookup-last_extension-given,
+    protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
+    text_input-values-all-given, text_input-values-optional-given, trusted_proxies-policy-last_entry-given,
+    trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
+from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
+from Rattle.fang.specs.ContextSlots use Refuses
+from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
+from Rattle.fang.specs.HeadLines use plain
+from Rattle.fang.specs.Html use escaped
+from Rattle.fang.specs.InputErrors use only_rules
+from Rattle.fang.specs.Mime use last_extension
+from Rattle.fang.specs.TextInput use all, found_first, values
 from Rattle.fang.crate.given use websocket-impl-Decoder-feed-given, ws_payload-append-given
-from Rattle.fang.crate.given use content_length-decode-given
-from Rattle.fang.specs use capped_decimal
+from Rattle.fang.specs use utf8_scan, ws_collect, ws_plain
+from RattleGenerated.Prelude use Some
+from Rattle.fang.specs.TrustedProxies use Ip, Selects, commaless, hops, trusts, unread
+from Rattle.fang.specs.Whitespace use trim_end, trim_start, trimmed
 from Rattle.fang.types use MAX_STREAM_LIMIT
+from Rattle.std.specs.System.NetRanges use canonical
+from RattleGenerated.Prelude use None, Option
+from native.List use drop, length, take
+from std.Bool use cond, false, true
+from std.List use ◌++◌
 from std.Path use ◌≡◌
 
 -- Reading the rest from the current size gives what reading the whole field from zero does.
@@ -19,6 +36,129 @@ content_length-decode = record {
   loop-byte = λ now.
       capped_decimal (MAX_STREAM_LIMIT + 1) now.size now.byte-iterator
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
+}
+
+abbrev pub protocol-head_lines-impl-Lines-run {𝓁} : protocol-head_lines-impl-Lines-run-given {𝓁, _}
+protocol-head_lines-impl-Lines-run = record {
+  loop-count = λ now.
+      now.count ≤ now.most × now.most ≤ length now.bytes.now × plain (take now.count now.bytes.now) ≡ true;
+  loop-count-measure = λ now. now.most - now.count;
+}
+
+-- What is written, then the rest escaped, is the whole text escaped.
+abbrev pub html-escaping-escape {𝓁} : html-escaping-escape-given {𝓁, _}
+html-escaping-escape = record {
+  loop-byte = λ now.
+      (now.out ++ escaped now.byte-iterator ≡ escaped now.bytes.now) × (length now.out ≤ now.cap);
+}
+
+-- No dot is at `start` or after it.
+abbrev pub mime-lookup-last_extension {𝓁} : mime-lookup-last_extension-given {𝓁, _}
+mime-lookup-last_extension = record {
+  loop-start = λ now.
+      (now.start ≤ length now.name.now) × (last_extension (drop now.start now.name.now) ≡ None);
+  loop-start-measure = λ now. now.start;
+}
+
+-- Reading the rest from the current number gives what reading all the digits from zero does.
+abbrev pub protocol-unsigned-parse_u64 {𝓁} : protocol-unsigned-parse_u64-given {𝓁, _}
+protocol-unsigned-parse_u64 = record {
+  loop-byte = λ now.
+      capped_decimal (2 ^ 64) (capped_number now.number) now.byte-iterator
+      ≡ capped_decimal (2 ^ 64) 0 now.digits.now;
+}
+
+abbrev pub text_input-values-all {𝓁} : text_input-values-all-given {𝓁, _}
+text_input-values-all = record {
+  loop-pair = λ now. now.found ++ all now.name.now now.pair-iterator ≡ all now.name.now now.pairs.now;
+}
+
+abbrev pub text_input-values-optional {𝓁} : text_input-values-optional-given {𝓁, _}
+text_input-values-optional = record {
+  loop-pair = λ now.
+      found_first now.found (values now.name.now now.pair-iterator) ≡ values now.name.now now.pairs.now;
+}
+
+abbrev pub input_error-report-several {𝓁} : input_error-report-several-given {𝓁, _}
+input_error-report-several = record {
+  loop-error = λ now. cond now.only_rules (only_rules now.error-iterator) false ≡ only_rules now.errors.now;
+}
+
+-- Removing the oldest field leaves the same first fitting suffix. Positive
+-- per-entry charges strictly decrease the actual remaining byte count.
+abbrev pub hpack_context-impl-Table-evict_to {𝓁} : hpack_context-impl-Table-evict_to-given {𝓁, _}
+hpack_context-impl-Table-evict_to = record {
+  evict = λ now.
+      (hpack_trim now.budget now.self.old.bytes now.self.old.entries
+          ≡ hpack_trim now.budget now.args.self.old.bytes now.args.self.old.entries)
+      × (now.self.old.max ≡ now.args.self.old.max)
+      × (now.self.old.allowed ≡ now.args.self.old.allowed);
+  evict-measure = λ now. now.self.bytes;
+}
+
+-- The predicate has refused every slot before the current one.
+abbrev pub context-slots-place {𝓁} : (g : _) → context-slots-place-given {𝓁, _} g
+context-slots-place g = record {
+  loop-index = λ now.
+      now.index ≤ now.len × Refuses (g.F-Fn.post now.args.accepts) now.args.slots.old now.index;
+  loop-index-measure = λ now. now.len - now.index;
+}
+
+-- Whitespace that goes from an end is not part of the trimmed value.
+abbrev pub protocol-whitespace-trim_ows {𝓁} : protocol-whitespace-trim_ows-given {𝓁, _}
+protocol-whitespace-trim_ows = record {
+  front = λ now. trim_start now.value.now ≡ trim_start now.args.value.now;
+  front-measure = λ now. length now.value;
+  back = λ now. trim_end now.value.now ≡ trimmed now.args.value.now;
+  back-measure = λ now. length now.value;
+}
+
+-- The bytes before the comma are those that were counted and those that are left to count.
+abbrev pub cors-lists-member_length {𝓁} : cors-lists-member_length-given {𝓁, _}
+cors-lists-member_length = record {
+  loop-byte = λ now.
+      (now.count + member_length now.byte-iterator ≡ member_length now.list.now)
+      × (now.count + length now.byte-iterator ≡ length now.list.now);
+}
+
+-- The fields and the members that are left decide the answer once those before them are in the list.
+abbrev pub cors-field_list-impl-FieldList-contains_all {𝓁} :
+    cors-field_list-impl-FieldList-contains_all-given {𝓁, _}
+cors-field_list-impl-FieldList-contains_all = record {
+  loop-field = λ now.
+      permits_all now.self.now.fold_case now.self.now.items now.field-iterator
+      ≡ permits_all now.self.now.fold_case now.self.now.items now.fields.now;
+}
+
+abbrev pub cors-field_list-impl-FieldList-contains_members {𝓁} :
+    cors-field_list-impl-FieldList-contains_members-given {𝓁, _}
+cors-field_list-impl-FieldList-contains_members = record {
+  requested = λ now.
+      permits now.self.now.fold_case now.self.now.items (members now.field.now)
+      ≡ permits now.self.now.fold_case now.self.now.items (members now.args.field.now);
+  requested-measure = λ now. length now.field;
+}
+
+abbrev pub trusted_proxies-policy-last_entry {𝓁} : trusted_proxies-policy-last_entry-given {𝓁, _}
+trusted_proxies-policy-last_entry = record {
+  loop-start = λ now. now.start ≤ length now.text.now × commaless (drop now.start now.text.now) ≡ true;
+  loop-start-measure = λ now. now.start;
+}
+
+abbrev pub trusted_proxies-policy-impl-Networks-contains {𝓁} :
+    trusted_proxies-policy-impl-Networks-contains-given {𝓁, _}
+trusted_proxies-policy-impl-Networks-contains = record {
+  loop-network = λ now. trusts now.network-iterator now.address ≡ trusts now.self.now.entries now.address;
+}
+
+-- Whatever the walk selects from here, it selects from the peer.
+abbrev pub trusted_proxies-policy-impl-Networks-client_ip {𝓁} :
+    trusted_proxies-policy-impl-Networks-client_ip-given {𝓁, _}
+trusted_proxies-policy-impl-Networks-client_ip = record {
+  walk = λ now.
+      (result : Option Ip)
+      → Selects now.self.now.entries now.nearest (unread now.hops) result
+      → Selects now.self.now.entries (canonical now.peer) (hops now.fields.now) result;
 }
 
 -- The part already appended and the part still in the iterator together
