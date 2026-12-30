@@ -1,0 +1,3 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+rattle_library(name = "fang_workers", deps = ["@rattle//library/std"], visibility = ["//visibility:public"])
+rattle_test(name = "queue_test", crate = ":fang_workers", fallback = False)

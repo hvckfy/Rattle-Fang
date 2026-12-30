@@ -1,0 +1,35 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Closed reference array records", "version": "1"},
+  "paths": {},
+  "components": {
+    "schemas": {
+      "Entry": {
+        "type": "object",
+        "properties": {
+          "text": {"type": "string"},
+          "flags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 1},
+          "empty": {"$ref": "#/components/schemas/Empty"}
+        },
+        "required": ["text", "empty"],
+        "additionalProperties": false
+      },
+      "Empty": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "Batch": {
+        "type": "object",
+        "properties": {
+          "zero": {"type": "array", "items": {"$ref": "#/components/schemas/Entry"}, "maxItems": 0},
+          "rows": {"type": "array", "items": {"$ref": "#/components/schemas/Entry"}, "maxItems": 2},
+          "more": {"type": "array", "items": {"$ref": "#/components/schemas/Empty"}, "maxItems": 256},
+          "direct": {"$ref": "#/components/schemas/Entry"}
+        },
+        "required": ["rows"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

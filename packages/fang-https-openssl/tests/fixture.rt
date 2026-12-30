@@ -27,6 +27,17 @@ fn worker(server: &HttpsServer, router: &Router, index: &AtomicUsize, count: usi
     Ok(())
 }
 
+/// Keeps this process alive after its last connection until the client has checked that no
+/// descriptor is left. An exiting process would make that check fail or prove nothing.
+fn await_descriptor_check(marker: &[u8]) -> io::Result<()> {
+    io::stdout().write_all(marker)?;
+    io::stdout().flush()?;
+    let mut release = [0u8; 1];
+    io::stdin().read_exact(&mut release)?;
+    assert_eq!(release, [b'y']);
+    Ok(())
+}
+
 fn check_idle_shutdown(server: &HttpsServer, router: &Router) -> io::Result<()> {
     let shutdown = Shutdown::new()?;
     thread::scope(|scope| -> io::Result<()> {
@@ -317,13 +328,7 @@ fn main() -> io::Result<()> {
             assert_eq!(server.serve_one_with_stop(&router, &stop)?, Outcome::ExchangeFailed);
             assert_eq!(deadline_state.load(Ordering::Acquire), expected);
         }
-        // Both served connections and their assertions are complete. Keep the
-        // same child alive until the independent client checks descriptor cleanup.
-        io::stdout().write_all(b"BODY_DEADLINES_FDS_READY\n")?;
-        io::stdout().flush()?;
-        let mut release = [0u8; 1];
-        io::stdin().read_exact(&mut release)?;
-        assert_eq!(release, [b'y']);
+        await_descriptor_check(b"BODY_DEADLINES_FDS_READY\n")?;
         println!("isolated body deadlines passed");
         return Ok(());
     }
@@ -357,5 +362,7 @@ fn main() -> io::Result<()> {
         let b = scope.spawn(|| worker(&server, &router, &index, count, &stop));
         a.join().unwrap()?;
         b.join().unwrap()
-    })
+    })?;
+    if mode.as_str() == "streams" { await_descriptor_check(b"STREAMS_FDS_READY\n")?; }
+    Ok(())
 }

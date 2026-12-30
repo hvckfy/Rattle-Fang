@@ -6,7 +6,7 @@ database/session implementation.** This module uses the generic
 `fang_api_auth` typed digests and `fang_postgres` counted operation types.
 The [dependency roster](ci/dependency-roster.json) pins the merged lifecycle
 and provider inputs from `f70b6f570f7e798e04aa18d544b4a60d7c736b43` and
-the PostgreSQL driver from `979a5548b9c5f7f69148d0872d6806f0dc604606`. The default Fang runtime, root module, package
+the PostgreSQL driver and the TLS client from `553336e5154ebbeecfcc51225a39e95b9e5cbbf0`. The default Fang runtime, root module, package
 inventory and release gates are unchanged.
 
 ## Boundary

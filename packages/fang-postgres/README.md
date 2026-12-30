@@ -12,9 +12,9 @@ Transactions expose explicit begin, commit and rollback methods. ReadyForQuery r
 
 ## Read rows without retaining a page
 
-Use `query_each(sql, parameters, timeout, visit)` on a session or lease. The callback receives columns and a slice of `FieldRef` values for one validated row. Text, bytea and unknown types borrow the current frame. Use `into_owned()` only for fields you need to keep. The decoder reserves one field vector per row and reuses frame storage within the exchange. The existing `query` API still owns all rows.
+Use `query_each(sql, parameters, timeout, visit)` on a session or lease. The callback receives columns and a slice of `FieldRef` values for one validated row. Text, bytea and unknown types borrow the current frame. Use `into_owned()` only for fields you need to keep. The decoder reuses frame storage and stages borrowed fields on the stack. It uses eight slots for narrow rows and up to 128 for wider rows. It checks every field and the end of the frame before calling the visitor. The existing `query` API still owns all rows.
 
-Treat callbacks as provisional. Publish the page only after success, since an error can follow the last row. A callback error closes the transport. The timeout includes callbacks but cannot interrupt them. Success returns columns and a command tag with an empty `rows` vector. The usual 1,024-row, 128-column and 4 MiB response limits still apply.
+Treat callbacks as provisional. Publish the page only after success, since an error can follow the last row. A callback error closes the transport. The timeout includes callbacks but cannot interrupt them. Up to 16 callbacks for received rows can run after it expires. The call then fails with `Error::Timeout`. Success returns columns and a command tag with an empty `rows` vector. The usual 1,024-row, 128-column and 4 MiB response limits still apply.
 
 Binary UUID uses OID 2950 and exactly 16 bytes. Pass `Parameter::Uuid(id.into_bytes())` or `Parameter::Null(Type::Uuid)`. Convert `Field::Uuid(bytes)` or `FieldRef::Uuid(bytes)` with [`Uuid::from_bytes(bytes)`](../fang-uuid/README.md). Code matching `Type`, `Parameter` or `Field` exhaustively needs a UUID arm. UUID results previously arrived as `Raw`.
 
@@ -23,6 +23,8 @@ Binary UUID uses OID 2950 and exactly 16 bytes. Pass `Parameter::Uuid(id.into_by
 Use `execute_many(sql, rows, timeout)` on an idle session or lease with 1–100 parameter slices of identical types and arity. Supply one trusted single-row `INSERT ` template without semicolons or `RETURNING`. The prefix check cannot validate SQL semantics. The driver builds the entire request within 2 MiB before sending it. One Parse and repeated Bind, Describe and Execute messages share a [single Sync](https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY), deadline and response budget.
 
 Success returns one count per input in order, either 1 or 0 for a skipped insert. A server rejection rolls back the implicit transaction. The driver returns no partial counts and waits for idle synchronization before reusing a connection. A timeout, malformed reply or disconnect can leave the outcome unknown. Never assume a retry is safe.
+
+Use `execute_many_in_transaction(sql, rows, timeout)` after `begin()` on a session or lease. The same limits and ordered counts apply. One Sync ends the batch while the transaction remains open. Commit explicitly after validating every result. An ordinary SQL error must synchronize in the failed state and requires an explicit rollback. Incomplete counts or an unexpected final state close the transport. The convenience `commit()` requires the exact COMMIT tag and idle state and retires the transport on a failed acknowledgement.
 
 ## Session synchronization
 
@@ -132,9 +134,40 @@ Each reservation or lease carries a private, noncopyable permit. The [contracts 
 
 Keep the default strict reset for shared or unaudited workloads. Use `pool.with_controlled_reads(templates, cache_slots)` only for fresh sessions dedicated to one database principal. Register 1–64 exact static SQL strings starting with `SELECT ` and containing no semicolon. Audit the SQL, invoked functions, views and dependencies for session effects, including advisory locks and settings. The driver cannot infer safety from the prefix.
 
-A lease that only runs registered queries through `query`, `query_with_timeout` or `query_each` may return idle without reset. Any other SQL or transaction operation requires strict reset for the rest of that lease. A controlled exchange requires a row description, matching SELECT count and idle synchronization. A reported setting change, server error or invalid response retires the connection. No operation is replayed.
+A lease that only runs registered queries through `query`, `query_with_timeout` or `query_each` may return idle without reset. Ordinary `begin()` and unregistered SQL switch to strict reset for the rest of that lease. A controlled read requires a row description, matching SELECT count and the same transaction state. A reported setting change, server error or invalid response retires the connection. No operation is replayed.
 
 Set `cache_slots` to zero to keep unnamed statements. Values 1–16 enable a per-connection LRU keyed by SQL and ordered parameter types, including typed nulls. Hits skip Parse and still describe the portal. Eviction closes the old server statement before reusing its name. A strict reset clears the cache. PostgreSQL handles replanning. If a changed result type invalidates a prepared statement, the caller receives the error and the next checkout opens or reuses another session. Drain and recreate the pool when migrating dependencies that change the audit assumptions.
+
+### Audited transactions
+
+Call `lease.begin_controlled()` on a clean controlled lease. By default this sends `BEGIN READ ONLY`. Only exact registered reads may run until `lease.commit()` or `lease.rollback()`. Unregistered SQL and the generic command interfaces fail locally. A valid boundary requires its exact command tag, no rows and the expected ReadyForQuery state. A missing or ambiguous acknowledgement retires the session. Releasing an open transaction closes it.
+
+For a dedicated writer pool, chain `with_controlled_inserts(templates)` after `with_controlled_reads`. This enables plain BEGIN and admits only 1–64 exact audited INSERT templates through `execute_many_in_transaction`. Audit triggers, defaults and functions too. The pool preserves prepared reads across a confirmed commit or rollback. The protocol cannot detect all session-local effects. Keep strict reset when these assumptions cannot be met.
+
+### Keep prepared reads across typed writes
+
+For repositories using `SessionOperations` and `CountedSessionOperations`, choose `with_scoped_inserts(inserts)` **instead of** `with_controlled_inserts(inserts)` after `with_controlled_reads(reads, slots)`. The dedicated pool, exact registration and audit requirements above still apply. The generic traits and the default pool keep their existing signatures.
+
+1. Start on a clean lease with `query_command_with_timeout`. Send exactly `BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE`, no parameters, tag `BEGIN`, expected state `InTransaction`. Ordinary `begin()` still selects strict reset.
+2. Run only registered reads and inserts. For one counted insert, use `query_dml_with_timeout` with `DmlPolicy::InsertOne` and `InTransaction`. Check the provisional count, including zero on a conflict. The caller still owns authorization, collision checks, cancellation and transaction-local settings. The cache holds prepared reads only.
+3. Finish with the exact `COMMIT` or `ROLLBACK` command, matching tag, no parameters and expected state `Idle`. A synchronized failed insert requires rollback. A failed declared commit retires the transport even on local validation failure. Never replay a write with an unknown outcome.
+4. Release only after confirmation. A lease left in a transaction closes on release or drop. Unregistered reads and writes inside a scoped transaction fail locally. An earlier strict operation makes the entire lease strict.
+
+See the [typed write test](tests/backend.rt) for a commit, rollback, duplicate insert and the strict fallback. [The peer test](tests/peer.rt) drops the final ready message after a counted insert and COMMIT.
+
+### Measure one lease
+
+Capture `lease.stats()` after checkout and subtract its counters from the result of `lease.release_with_stats()?`. The final snapshot includes a strict reset before the connection becomes available to another caller. The counters saturate per physical session. Never subtract snapshots from unrelated checkouts.
+
+| Counter | Scope |
+| --- | --- |
+| `exchanges` | Query and batch attempts after local validation, including resets and transaction boundaries |
+| `exchange_ns` | Wall time in the driver from writing a request through processing the response, including row callbacks and failed exchanges |
+| `cache_hits` | Binds that reuse a named statement |
+| `resets` | DISCARD ALL attempts |
+| `tls_reads` | Secure transport reads including startup, zero on plaintext |
+
+Exchange time excludes checkout and request encoding. It includes client work, transport and server time. It cannot isolate PostgreSQL execution or disk latency. Adding `exchange_ns` to `SessionStats` requires updating exhaustive struct patterns and literals.
 
 See the [backend examples](tests/backend.rt) and [paired measurements](../../benchmarks/sync/README.md).
 
@@ -169,9 +202,11 @@ The [independent Fang application consumer](tests/fang-consumer/app_example.rt) 
 | Operation and checkout timeouts | greater than zero, at most 60 s |
 | Pool slots | 1–32 original constructors; 1–128 explicit extended profile |
 
-The deadline covers all partial I/O in one operation. Message admission precedes the header read. Each admitted frame is charged for its tag, length word and body before allocating the body. Rejecting a frame can cost one more five-byte header. The byte cap does not bound allocator overhead. Execute requests 1,025 rows so the client can detect a result larger than 1,024 rows.
+The deadline covers all partial I/O in one operation. The driver checks it at each read or write that can wait, after every 16 rows and once more before it reports success. Bytes that the transport has already received (`Transport::read_buffered`) are taken without a check. Message admission precedes the header read. Each admitted frame is charged for its tag, length word and body before allocating the body. Rejecting a frame can cost one more five-byte header. The byte cap does not bound allocator overhead. Execute requests 1,025 rows so the client can detect a result larger than 1,024 rows.
 
 ## Build and verification
+
+The hosted PostgreSQL package job has a 60-minute budget for cold verification, including the final core-independence build; this is an upper limit, not a measured completion time.
 
 This module declares version 0.1.0 independently of Fang. The hosted workflow uses the official prebuilt Rattle compiler at `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, and standard Ubuntu 24.04. It validates protocol boundaries, exercises [malformed peers and deadlines](tests/peer.rt), and runs the [executable integration](tests/backend.rt) against disposable PostgreSQL 17.6 services on loopback, with the workflow pinning the observed image digest. The earlier pool results below cover a separate revision. Wider server compatibility and production readiness remain unverified.
 

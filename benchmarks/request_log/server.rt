@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status};
+use fang::{App, ApplicationError, ConcurrentConfig, Cors, Response, Server, ServerConfig, Status};
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,9 +11,9 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args();
     let _ = args.next_bytes();
     let Some(option) = args.next_bytes() else { return Err(io::ErrorKind::InvalidInput.into()); };
-    let enabled = if option == b"--enabled" { true }
-        else if option == b"--disabled" { false }
-        else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let enabled = option == b"--enabled";
+    let cors = option == b"--cors";
+    if !enabled && !cors && option != b"--disabled" { return Err(io::ErrorKind::InvalidInput.into()); }
     if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
     let mut app = App::new();
     app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
@@ -31,6 +31,10 @@ fn main() -> io::Result<()> {
             count.fetch_add(1, Ordering::Relaxed);
             if event.elapsed.is_none() { missing.fetch_add(1, Ordering::Relaxed); }
         });
+    }
+    if cors {
+        // The canonical client sends no `Origin`, and this policy answers `*` to every request.
+        app.enable_cors(Cors::new().allow_any_origin().map_err(|_| io::ErrorKind::InvalidInput)?);
     }
     let router = app.into_router()?;
     let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;

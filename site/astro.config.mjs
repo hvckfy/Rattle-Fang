@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import starlight from '@astrojs/starlight';
 import { defineConfig } from 'astro/config';
-import { buildSidebar, REPO_BRANCH, REPO_URL, SITE_BASE } from './scripts/docs-manifest.mjs';
+import { buildSidebar, REPO_BRANCH, REPO_URL, SITE_BASE, SITE_ORIGIN } from './scripts/docs-manifest.mjs';
 
 const siteDir = path.dirname(fileURLToPath(import.meta.url));
 // The canonical benchmark page is staged and linked only when it is tracked.
@@ -18,7 +18,7 @@ if (!existsSync(path.join(siteDir, 'src', 'content', 'docs'))) {
 }
 
 export default defineConfig({
-  site: 'https://hvckfy.github.io',
+  site: SITE_ORIGIN,
   base: SITE_BASE,
   integrations: [
     starlight({

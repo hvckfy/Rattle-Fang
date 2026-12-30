@@ -3,11 +3,14 @@ mod framing;
 mod head_lines;
 mod multipart;
 mod unsigned;
+mod whitespace;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use self::framing::{Coding, Field, Fields, Name, Verdict};
 use self::head_lines::{Lines, Step};
+use self::whitespace::ows;
+pub(crate) use self::whitespace::trim_ows;
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
     JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
@@ -339,20 +342,32 @@ impl Request {
         self.form_pairs().map(|pairs| TextValues::new(pairs)).map_err(|_| unreadable())
     }
 
-    /// Decode the whole query, then convert the only value of one decoded name to `u64`.
+    /// Convert the only value of one decoded name to `u64`.
     ///
+    /// Every pair is decoded and checked before this returns a number, `None` or another error,
+    /// so `InvalidQuery` comes before `Repeated`, and `Repeated` before an error in the value.
     /// An absent name is `None`. Names compare byte for byte after decoding. A value is
     /// one or more ASCII digits; leading zeros are allowed, signs and whitespace are not.
     pub fn query_u64(&self, name: &[u8]) -> Result<Option<u64>, QueryIntegerError> {
-        let pairs = self.query_pairs().map_err(|_| QueryIntegerError::InvalidQuery)?;
         let mut found = None;
-        for (key, value) in &pairs {
-            if key.as_slice() != name { continue; }
-            if found.is_some() { return Err(QueryIntegerError::Repeated); }
-            found = Some(value.as_slice());
+        let mut repeated = false;
+        let mut count = 0;
+        let mut text = Vec::new();
+        for segment in self.raw_query().unwrap_or(b"").split(|b| *b == b'&') {
+            if segment.is_empty() { continue; }
+            if count == PAIR_LIMIT { return Err(QueryIntegerError::InvalidQuery); }
+            count += 1;
+            let (key, value) = split_pair(segment).ok_or(QueryIntegerError::InvalidQuery)?;
+            decode_into(key, b' ', &mut text).ok_or(QueryIntegerError::InvalidQuery)?;
+            let is_named = text.as_slice() == name;
+            decode_into(value, b' ', &mut text).ok_or(QueryIntegerError::InvalidQuery)?;
+            if !is_named { continue; }
+            // An invalid later pair comes before both errors, so they wait for the end of the query.
+            if found.is_some() { repeated = true; } else { found = Some(parse_u64(&text)); }
         }
+        if repeated { return Err(QueryIntegerError::Repeated); }
         match found {
-            Some(digits) => Ok(Some(parse_u64(digits)?)),
+            Some(number) => Ok(Some(number?)),
             None => Ok(None),
         }
     }
@@ -362,12 +377,19 @@ fn decode_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut pairs = Vec::new();
     for segment in raw.split(|b| *b == b'&') {
         if segment.is_empty() { continue; }
-        let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
-        if end == 0 || pairs.len() == PAIR_LIMIT { return None; }
-        let start = if end == segment.len() { end } else { end + 1 };
-        pairs.push((decode(&segment[..end], b' ')?, decode(&segment[start..], b' ')?));
+        if pairs.len() == PAIR_LIMIT { return None; }
+        let (name, value) = split_pair(segment)?;
+        pairs.push((decode(name, b' ')?, decode(value, b' ')?));
     }
     Some(pairs)
+}
+
+// Split a segment at its first `=`. A bare name has an empty value, and an empty name is an error.
+fn split_pair(segment: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
+    if end == 0 { return None; }
+    let start = if end == segment.len() { end } else { end + 1 };
+    Some((&segment[..end], &segment[start..]))
 }
 
 fn escaped(raw: &[u8]) -> Option<u8> {
@@ -377,6 +399,13 @@ fn escaped(raw: &[u8]) -> Option<u8> {
 
 fn decode(raw: &[u8], plus: u8) -> Option<Vec<u8>> {
     let mut decoded = Vec::new();
+    decode_into(raw, plus, &mut decoded)?;
+    Some(decoded)
+}
+
+// Replace the content of `decoded`. After a failure it holds a part of the input.
+fn decode_into(raw: &[u8], plus: u8, decoded: &mut Vec<u8>) -> Option<()> {
+    decoded.clear();
     let mut i = 0;
     while i < raw.len() {
         let byte = match raw[i] {
@@ -392,7 +421,7 @@ fn decode(raw: &[u8], plus: u8) -> Option<Vec<u8>> {
         decoded.push(byte);
         i += 1;
     }
-    Some(decoded)
+    Some(())
 }
 
 /// A response status an application may select for a routed response.
@@ -1292,20 +1321,6 @@ impl Chunks {
     }
 }
 
-fn ows(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-
-pub(super) fn trim_ows(mut value: &[u8]) -> &[u8] {
-    while !value.is_empty() && ows(value[0]) {
-        value = &value[1..];
-    }
-    while !value.is_empty() && ows(value[value.len() - 1]) {
-        value = &value[..value.len() - 1];
-    }
-    value
-}
-
 pub(super) fn valid_host(value: &[u8]) -> bool {
     let value = trim_ows(value);
     if value.is_empty() { return false; }
@@ -1723,6 +1738,30 @@ fn chunk_data_byte_updates_body_and_remaining_together() {
         let mut body = b"a".to_vec();
         assert_eq!(chunk_data::consume(&mut body, left, b'x'), Some(next));
         assert_eq!(body.as_slice(), b"ax");
+    }
+}
+
+#[test]
+fn payload_prefix_stops_before_framing_at_every_split() {
+    let line = b"10000\r\n";
+    for split in 0..=65536 {
+        let mut chunks = Chunks::new(65536);
+        let mut body = Vec::new();
+        for &byte in line {
+            assert_eq!(chunks.take_payload(usize::MAX), 0);
+            assert!(matches!(chunks.push(byte, &mut body, 65536), Ok(false)));
+        }
+        assert_eq!(chunks.take_payload(split), split);
+        assert_eq!(chunks.take_payload(usize::MAX), 65536 - split);
+        assert_eq!(chunks.overhead, line.len());
+        assert!(matches!(chunks.state, ChunkState::DataCr));
+        for &byte in b"\r\n0\r\n\r" {
+            assert_eq!(chunks.take_payload(1), 0);
+            assert!(matches!(chunks.push(byte, &mut body, 0), Ok(false)));
+        }
+        assert_eq!(chunks.take_payload(1), 0);
+        assert!(matches!(chunks.push(b'\n', &mut body, 0), Ok(true)));
+        assert!(body.is_empty());
     }
 }
 
@@ -2829,6 +2868,7 @@ fn query_u64_converts_one_decoded_value() {
     let absent: &[&[u8]] = &[b"/", b"/?", b"/?&&", b"/?N=1", b"/?nn=1&m=x"];
     for &raw in absent { assert!(Request::from_line(b"GET", raw).query_u64(b"n").unwrap().is_none()); }
     let valid: &[(&[u8], u64)] = &[(b"/?n=0", 0), (b"/?a=x&n=7&a=y", 7), (b"/?%6e=%31%32", 12),
+        (b"/?nn=99999&n=5&nnn=88888888&m=%39", 5), (b"/?m=n&n=5&m", 5),
         (b"/?n=18446744073709551615", u64::MAX), (b"/?n=000018446744073709551615", u64::MAX)];
     for &(raw, expected) in valid {
         assert_eq!(Request::from_line(b"GET", raw).query_u64(b"n").unwrap(), Some(expected));
@@ -2842,11 +2882,13 @@ fn query_u64_converts_one_decoded_value() {
 
 #[test]
 fn query_u64_distinguishes_failures_in_order() {
-    let invalid: &[&[u8]] = &[b"/?n=%00", b"/?n=1&x=%7f", b"/?n=1&n=2&=x", b"/?n=1&x=%", b"/?n=x&x=%1f"];
+    let invalid: &[&[u8]] = &[b"/?n=%00", b"/?n=1&x=%7f", b"/?n=1&n=2&=x", b"/?n=1&x=%", b"/?n=x&x=%1f",
+        b"/?n=3&n=4&x=%7F", b"/?n=x&n=4&x=%7F", b"/?n=3&%6e=3&%00=x", b"/?n&x=%00", b"/?n=18446744073709551616&=x"];
     for &raw in invalid {
         assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::InvalidQuery)));
     }
-    let repeated: &[&[u8]] = &[b"/?n=1&n=1", b"/?n=1&%6E=2", b"/?n&n", b"/?n=x&m=1&n=18446744073709551616"];
+    let repeated: &[&[u8]] = &[b"/?n=1&n=1", b"/?n=1&%6E=2", b"/?n&n", b"/?n=x&m=1&n=18446744073709551616",
+        b"/?n=x&n=4", b"/?n=4&n=x", b"/?n&n=4", b"/?n=18446744073709551616&n=4", b"/?n=1&n=2&n=3&x=y"];
     for &raw in repeated {
         assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::Repeated)));
     }
@@ -2869,8 +2911,17 @@ fn query_u64_distinguishes_failures_in_order() {
     let mut full = b"/?n=1".to_vec();
     for _ in 1..PAIR_LIMIT { full.extend_from_slice(b"&x"); }
     assert_eq!(Request::from_line(b"GET", &full).query_u64(b"n").unwrap(), Some(1));
-    full.extend_from_slice(b"&x");
-    assert!(matches!(Request::from_line(b"GET", &full).query_u64(b"n"), Err(QueryIntegerError::InvalidQuery)));
+    // The last admitted pair is still decoded, and one more pair comes before a repeated name.
+    full.truncate(full.len() - 1);
+    let mut repeated = full.clone();
+    repeated.extend_from_slice(b"n=2");
+    assert!(matches!(Request::from_line(b"GET", &repeated).query_u64(b"n"), Err(QueryIntegerError::Repeated)));
+    let invalid: &[&[u8]] = &[b"x&x", b"x=%7F", b"n=2&x"];
+    for &pairs in invalid {
+        let mut raw = full.clone();
+        raw.extend_from_slice(pairs);
+        assert!(matches!(Request::from_line(b"GET", &raw).query_u64(b"n"), Err(QueryIntegerError::InvalidQuery)));
+    }
 }
 
 #[test]

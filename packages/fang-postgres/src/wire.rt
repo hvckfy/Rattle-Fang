@@ -424,10 +424,29 @@ pub(crate) fn row(body: &[u8], columns: &[Column]) -> Result<Vec<Field>, Error> 
     Ok(fields)
 }
 
-pub(crate) fn borrowed_row<'a>(body: &'a [u8], columns: &[Column]) -> Result<Vec<FieldRef<'a>>, Error> {
-    let mut fields = Vec::with_capacity(columns.len());
-    decode(body, columns, |value| fields.push(value))?;
-    Ok(fields)
+// Keep field borrows inside one frame. Reuse stack space for each callback
+// and initialize only a small array for the common narrow projections.
+pub(crate) fn visit_row<'a, F: FnMut(&[Column], &[FieldRef<'_>]) -> Result<(), Error>>(
+    body: &'a [u8], columns: &[Column], visit: &mut F,
+) -> Result<(), Error> {
+    if columns.len() <= 8 {
+        let mut fields = [FieldRef::Null; 8];
+        fill_row(body, columns, &mut fields)?;
+        visit(columns, &fields[..columns.len()])
+    } else {
+        let mut fields = [FieldRef::Null; MAX_COLUMNS];
+        fill_row(body, columns, &mut fields)?;
+        visit(columns, &fields[..columns.len()])
+    }
+}
+
+fn fill_row<'a>(body: &'a [u8], columns: &[Column], fields: &mut [FieldRef<'a>]) -> Result<(), Error> {
+    if columns.len() > fields.len() { return Err(Error::Limit); }
+    let mut index = 0;
+    decode(body, columns, |value| {
+        fields[index] = value;
+        index += 1;
+    })
 }
 
 pub(crate) fn command(body: &[u8]) -> Result<&[u8], Error> {
@@ -507,8 +526,43 @@ fn binary_uuid_and_borrowed_fields_are_exact() {
     assert_eq!(field(2950, &[0; 17]), Err(Error::Protocol));
     let cols = vec![Column { name: vec![], oid: 25 }, Column { name: vec![], oid: 17 }];
     let data = b"\0\x02\0\0\0\x01x\0\0\0\x02\0y";
-    assert_eq!(borrowed_row(data, &cols).unwrap(), vec![FieldRef::Text(b"x"), FieldRef::Bytes(b"\0y")]);
-    assert_eq!(borrowed_row(b"\0\x02\0\0\0\x01\xff\xff\xff\xff\xff", &cols), Err(Error::Protocol));
+    let mut calls = 0;
+    let mut visit = |_: &[Column], fields: &[FieldRef<'_>]| {
+        calls += 1;
+        assert_eq!(fields, &[FieldRef::Text(b"x"), FieldRef::Bytes(b"\0y")][..]);
+        Ok(())
+    };
+    visit_row(data, &cols, &mut visit).unwrap();
+    assert_eq!(visit_row(b"\0\x02\0\0\0\x01\xff\xff\xff\xff\xff", &cols, &mut visit), Err(Error::Protocol));
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn borrowed_fields_are_published_only_after_the_complete_row() {
+    for width in [0usize, 8, 9, MAX_COLUMNS, MAX_COLUMNS + 1] {
+        let mut columns = Vec::new();
+        let mut body = (width as u16).to_be_bytes().to_vec();
+        for _ in 0..width {
+            columns.push(Column { name: vec![], oid: 23 });
+            body.extend_from_slice(&u32::MAX.to_be_bytes());
+        }
+        let mut calls = 0;
+        let mut visit = |_: &[Column], fields: &[FieldRef<'_>]| {
+            calls += 1;
+            assert_eq!(fields.len(), width);
+            assert!(fields.iter().all(|f| *f == FieldRef::Null));
+            Ok(())
+        };
+        if width > MAX_COLUMNS {
+            assert_eq!(visit_row(&body, &columns, &mut visit), Err(Error::Limit));
+            assert_eq!(calls, 0);
+        } else {
+            visit_row(&body, &columns, &mut visit).unwrap();
+            body.push(0);
+            assert_eq!(visit_row(&body, &columns, &mut visit), Err(Error::Protocol));
+            assert_eq!(calls, 1);
+        }
+    }
 }
 
 #[test]

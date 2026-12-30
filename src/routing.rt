@@ -1,7 +1,7 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, CompletionFields, PolicyFieldSink, Request, Response, Status};
 use crate::pool::{CompletionAdmission, completion};
-use crate::CompletionSender;
+use crate::{CompletionConfig, CompletionSender};
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -497,7 +497,8 @@ impl RouterBuilder {
     /// Actual matched pre middleware executes first; an early response is
     /// ordinary. Entered contextual post middleware is unsupported on an
     /// admitted completion and rejects before the producer is issued.
-    /// body_cap is at most 64 MiB and cannot exceed the listener cap.
+    /// body_cap is at most 64 MiB. That listener refuses to start if body_cap
+    /// exceeds its response body limit or can never fit its completion bytes.
     pub fn add_pattern_with_completion<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
         handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
     where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
@@ -629,6 +630,14 @@ fn finish_policy(stock: Response, draft: Response, accepted: Option<()>, limit: 
 
 impl Router {
     pub(super) fn websocket_enabled(&self) -> bool { self.websocket }
+
+    /// Whether an idle listener can admit every completion route.
+    pub(super) fn completions_fit(&self, config: &CompletionConfig, response_body_limit: usize) -> bool {
+        self.entries.iter().all(|entry| match &entry.handler {
+            Handler::Completion(_, cap) => config.can_admit(*cap, response_body_limit),
+            _ => true,
+        })
+    }
 
     fn error(&self, request: &Request, class: ErrorClass, limit: usize, own: Option<ErrorPolicy>)
         -> Result<Response, ApplicationError> {

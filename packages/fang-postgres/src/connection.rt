@@ -74,6 +74,12 @@ fn io_error(error: io::Error) -> Error {
 /// remaining operation deadline before each call. Callers supplying their own
 /// transport must establish and authenticate its security independently.
 pub trait Transport {
+    /// Cumulative calls into the TLS reader, including startup. Zero for plaintext.
+    fn tls_reads(&self) -> u64 { 0 }
+    /// Copy bytes that have already been received to the start of `buffer`,
+    /// without waiting, and return their number. The default returns 0, for a
+    /// transport that keeps no bytes of its own.
+    fn read_buffered(&mut self, _buffer: &mut [u8]) -> usize { 0 }
     fn read_with_timeout(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize>;
     fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize>;
 }
@@ -110,6 +116,10 @@ impl Authenticator for Trust {
     }
 }
 
+// Received rows need no clock reading, so a check after every few rows bounds
+// the callbacks that can still run once the deadline has passed.
+const ROWS_PER_DEADLINE_CHECK: usize = 16;
+
 /// A single deadline covers all partial reads/writes; a peer cannot extend it
 /// indefinitely by delivering one byte before each socket timeout.
 pub(crate) struct Deadline {
@@ -135,8 +145,13 @@ impl Deadline {
         Ok(Self { start: self.start, timeout: self.timeout.min(spent + limit) })
     }
 
+    // The standard library reads the clock with a system call. Received bytes
+    // need none: a read that can wait checks the deadline, and so does every
+    // operation after a few rows and before it reports success.
     fn read<T: Transport>(&self, stream: &mut T, buffer: &mut [u8]) -> Result<(), Error> {
-        let mut offset = 0;
+        let mut offset = stream.read_buffered(buffer);
+        if offset > buffer.len() { return Err(Error::Protocol); }
+        if offset == buffer.len() { return Ok(()); }
         while offset < buffer.len() {
             match stream.read_with_timeout(&mut buffer[offset..], self.remaining()?) {
                 Ok(n) => offset = accounting::advance(buffer.len(), offset, n)?,
@@ -199,11 +214,37 @@ impl Statement {
 }
 
 #[derive(Clone, Copy)]
-enum Start { Parse, Controlled, Bind, Replace }
+enum Start { Parse, Boundary, Controlled, Bind, Replace }
+
+/// Saturating, per-physical-session counters. Exchanges and resets count
+/// attempts after local validation. TLS reads include authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionStats {
+    pub exchanges: u64,
+    /// Driver wall time from the first write through response processing,
+    /// including row callbacks and unsuccessful exchanges.
+    pub exchange_ns: u64,
+    pub cache_hits: u64,
+    pub resets: u64,
+    pub tls_reads: u64,
+}
+
+const EMPTY_STATS: SessionStats = SessionStats { exchanges: 0, exchange_ns: 0, cache_hits: 0, resets: 0, tls_reads: 0 };
+
+impl SessionStats {
+    fn record(&mut self, start: Instant, tls_reads: u64) {
+        let nanos = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.exchange_ns = self.exchange_ns.saturating_add(nanos);
+        self.exchanges = self.exchanges.saturating_add(1);
+        // Keep the last reading even if the operation retires the transport.
+        self.tls_reads = tls_reads;
+    }
+}
 
 /// A synchronous session with one query in flight, owned by its caller.
 /// A timeout, malformed response or I/O failure closes it; no statement is retried.
 pub struct Session<T: Transport> {
+    stats: SessionStats,
     statements: Vec<Statement>,
     stream: Option<T>,
     status: TransactionStatus,
@@ -270,13 +311,20 @@ impl<T: Transport> Session<T> {
                 StartupAction::Ready => {
                     let TransactionStatus::Idle = ready(&body)? else { return Err(Error::Protocol); };
                     deadline.remaining()?;
-                    return Ok(Self { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout });
+                    return Ok(Self { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout });
                 }
             }
         }
     }
 
     pub(crate) fn set_default_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
+
+    /// Compare snapshots on the same live connection.
+    pub fn stats(&self) -> SessionStats {
+        let mut stats = self.stats;
+        if let Some(stream) = &self.stream { stats.tls_reads = stream.tls_reads(); }
+        stats
+    }
 
     /// The last ReadyForQuery state, or None after a fatal/protocol/transport failure.
     pub fn transaction_status(&self) -> Option<TransactionStatus>
@@ -308,8 +356,11 @@ impl<T: Transport> Session<T> {
         let deadline = Deadline::new(timeout)?;
         let request = wire::request(sql, parameters)?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        let (answer, complete) = cycle(&mut stream, &deadline, &request, None, Start::Parse,
-            |body, result| visit(&result.columns, &wire::borrowed_row(body, &result.columns)?))?;
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, &deadline, &request, None, Start::Parse,
+            |body, result| wire::visit_row(body, &result.columns, &mut visit));
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
         deadline.remaining()?;
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
         outcome?;
@@ -320,16 +371,61 @@ impl<T: Transport> Session<T> {
     /// one Sync. The result order matches the binds, including conflict skips.
     pub fn execute_many(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration)
         -> Result<Vec<u64>, Error> {
-        if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
+        self.insert_batch(sql, rows, timeout, TransactionStatus::Idle, false)
+    }
+
+    /// One Sync inside an existing transaction. Counts remain provisional
+    /// until the caller commits. A synchronized SQL error requires rollback.
+    pub fn execute_many_in_transaction(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration)
+        -> Result<Vec<u64>, Error> {
+        self.insert_batch(sql, rows, timeout, TransactionStatus::InTransaction, false)
+    }
+
+    pub(crate) fn insert_batch(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration,
+        expected: TransactionStatus, controlled: bool)
+        -> Result<Vec<u64>, Error> {
+        if self.transaction_status() != Some(expected) { return Err(Error::TransactionState); }
         let deadline = Deadline::new(timeout)?;
         let request = wire::batch(sql, rows)?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        let (counts, complete) = batch_cycle(&mut stream, &deadline, &request, rows.len())?;
+        let start_time = Instant::now();
+        let response = batch_cycle(&mut stream, &deadline, &request, rows.len(), controlled);
+        self.stats.record(start_time, stream.tls_reads());
+        let (counts, complete) = response?;
         deadline.remaining()?;
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
-        self.expect_status(TransactionStatus::Idle)?;
+        if outcome.is_err() && expected == TransactionStatus::InTransaction {
+            self.expect_status(TransactionStatus::Failed)?;
+        } else {
+            self.expect_status(expected)?;
+        }
         outcome?;
         Ok(counts)
+    }
+
+    // Do not restore the transport until the exact boundary and ReadyForQuery
+    // both agree. A synchronized SQL error here also retires the connection.
+    pub(crate) fn boundary(&mut self, sql: &str, tag: &[u8], status: TransactionStatus) -> Result<(), Error> {
+        self.timed_boundary(sql, tag, status, self.timeout).map(|_| ())
+    }
+
+    pub(crate) fn timed_boundary(&mut self, sql: &str, tag: &[u8], status: TransactionStatus,
+        timeout: Duration) -> Result<CommandResult, Error> {
+        let deadline = Deadline::new(timeout)?;
+        let request = wire::request(sql, &[])?;
+        let mut stream = self.stream.take().ok_or(Error::Closed)?;
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, &deadline, &request,
+            Some(CommandCheck::Exact(tag)), Start::Boundary, collect_row);
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
+        deadline.remaining()?;
+        let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
+        if !matches!(outcome, Ok(false)) || answer.command.as_slice() != tag || self.status != status {
+            self.retire();
+            return Err(outcome.err().unwrap_or(Error::Protocol));
+        }
+        Ok(CommandResult { command: answer.command, status })
     }
 
     // Only the controlled pool supplies the static SQL and cache limit.
@@ -339,7 +435,8 @@ impl<T: Transport> Session<T> {
         &mut self, sql: &'static str, params: &[Parameter<'_>], timeout: Duration, capacity: usize, row: F,
     ) -> Result<QueryResult, Error> {
         let deadline = Deadline::new(timeout)?;
-        if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
+        let expected = self.transaction_status().ok_or(Error::Closed)?;
+        if expected == TransactionStatus::Failed { return Err(Error::TransactionState); }
         let hit = self.statements.iter().position(|entry| entry.matches(sql, params));
         let replace = capacity > 0 && hit.is_none() && self.statements.len() == capacity;
         let slot = match hit {
@@ -352,10 +449,14 @@ impl<T: Transport> Session<T> {
         let request = wire::statement(sql, params, id, hit.is_some(), replace)?;
         let start = if replace { Start::Replace } else if hit.is_some() { Start::Bind } else { Start::Controlled };
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        let (answer, complete) = cycle(&mut stream, &deadline, &request, None, start, row)?;
+        if hit.is_some() { self.stats.cache_hits = self.stats.cache_hits.saturating_add(1); }
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, &deadline, &request, None, start, row);
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
         deadline.remaining()?;
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
-        if !matches!(outcome, Ok(true)) || self.status != TransactionStatus::Idle
+        if !matches!(outcome, Ok(true)) || self.status != expected
             || !answer.command.starts_with(b"SELECT ") {
             self.retire();
             return Err(outcome.err().unwrap_or(Error::Protocol));
@@ -571,6 +672,7 @@ impl<T: Transport> Session<T> {
     // A synchronized query alone does not confirm a reset. Require NoData
     // (even a zero-column RowDescription is different) and the exact tag.
     pub(crate) fn discard_all(&mut self, deadline: &Deadline) -> Result<bool, Error> {
+        self.stats.resets = self.stats.resets.saturating_add(1);
         let (answer, described_rows) = self.query_until(wire::request("DISCARD ALL", &[]), deadline, None)?;
         self.statements.clear();
         Ok(!described_rows && answer.command.as_slice() == b"DISCARD ALL")
@@ -596,7 +698,10 @@ impl<T: Transport> Session<T> {
     {
         let request = request?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        let (answer, complete) = cycle(&mut stream, deadline, &request, expected_command, Start::Parse, collect_row)?;
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, deadline, &request, expected_command, Start::Parse, collect_row);
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
         deadline.remaining()?;
         // An ordinary SQL error also restores the stream, then reports the code.
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
@@ -611,8 +716,9 @@ impl<T: Transport> Session<T> {
 
     pub fn commit(&mut self) -> Result<(), Error> {
         if self.transaction_status() != Some(TransactionStatus::InTransaction) { return Err(Error::TransactionState); }
-        self.query("COMMIT", &[])?;
-        self.expect_status(TransactionStatus::Idle)
+        let result = self.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, self.timeout);
+        if result.is_err() { self.retire(); }
+        result.map(|_| ())
     }
 
     pub fn rollback(&mut self) -> Result<(), Error> {
@@ -696,7 +802,10 @@ fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
     loop {
         let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
         // A controlled read must describe rows and leave settings unchanged.
-        if matches!(tag, b'S' | b'n' | b'I') && !matches!(start, Start::Parse) { return Err(Error::Protocol); }
+        if tag == b'S' && !matches!(start, Start::Parse) { return Err(Error::Protocol); }
+        if matches!(tag, b'n' | b'I') && !matches!(start, Start::Parse | Start::Boundary) {
+            return Err(Error::Protocol);
+        }
         if closing && !matches!(tag, b'S' | b'N' | b'E') {
             if tag != b'3' || !body.is_empty() { return Err(Error::Protocol); }
             closing = false;
@@ -724,10 +833,11 @@ fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
                         accounting::admit_row(rows)?;
                         rows += 1;
                         row(&body, &mut result)?;
+                        if rows % ROWS_PER_DEADLINE_CHECK == 0 { deadline.remaining()?; }
                     }
                     b'C' => {
                         let command = wire::command(&body)?;
-                        if !matches!(start, Start::Parse) {
+                        if !matches!(start, Start::Parse | Start::Boundary) {
                             if !command.starts_with(b"SELECT ") || dml::decimal_count(&command[7..]) != Some(rows as u64) {
                                 return Err(Error::Protocol);
                             }
@@ -757,7 +867,7 @@ fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
 
 // One shared byte/message/deadline budget for the complete pipeline. The
 // server skips to Sync on error, so no successful prefix is returned.
-fn batch_cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected: usize)
+fn batch_cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected: usize, controlled: bool)
     -> Result<(Vec<u64>, Complete), Error> {
     deadline.write(stream, request)?;
     let mut counts = Vec::with_capacity(expected);
@@ -767,6 +877,7 @@ fn batch_cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8]
     loop {
         let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
         match tag {
+            b'S' if controlled => return Err(Error::Protocol),
             b'S' => wire::parameter_status(&body)?,
             b'N' => wire::notice(&body)?,
             b'E' => {
@@ -842,6 +953,102 @@ impl Transport for DummyTransport {
         self.output.extend_from_slice(bytes);
         Ok(bytes.len())
     }
+}
+
+#[cfg(test)]
+struct BufferedTransport {
+    input: Vec<u8>,
+    pos: usize,
+    received: usize,
+    timed_reads: usize,
+    excess: usize,
+}
+
+#[cfg(test)]
+impl BufferedTransport {
+    fn session(values: &[u8], excess: usize) -> Session<Self> {
+        let stream = Self { input: response(values), pos: 0, received: 0, timed_reads: 0, excess };
+        Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream),
+            status: TransactionStatus::Idle, timeout: Duration::from_secs(5) }
+    }
+}
+
+// The first timed read receives the complete input.
+#[cfg(test)]
+impl Transport for BufferedTransport {
+    fn read_buffered(&mut self, buffer: &mut [u8]) -> usize {
+        let n = buffer.len().min(self.received - self.pos);
+        buffer[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+        self.pos += n;
+        if n > 0 { n + self.excess } else { 0 }
+    }
+    fn read_with_timeout(&mut self, buffer: &mut [u8], _: Duration) -> io::Result<usize> {
+        self.timed_reads += 1;
+        self.received = self.input.len();
+        let n = buffer.len().min(self.received - self.pos);
+        buffer[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+    fn write_with_timeout(&mut self, bytes: &[u8], _: Duration) -> io::Result<usize> { Ok(bytes.len()) }
+}
+
+#[cfg(test)]
+fn response(values: &[u8]) -> Vec<u8> {
+    let mut out = b"1\0\0\0\x042\0\0\0\x04".to_vec();
+    out.extend_from_slice(b"T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x01");
+    for value in values {
+        out.extend_from_slice(b"D\0\0\0\x0e\0\x01\0\0\0\x04\0\0\0");
+        out.push(*value);
+    }
+    let tag = format!("SELECT {}\0", values.len());
+    out.extend_from_slice(b"C\0\0\0");
+    out.push(4 + tag.len() as u8);
+    out.extend_from_slice(tag.as_bytes());
+    out.extend_from_slice(b"Z\0\0\0\x05I");
+    out
+}
+
+#[test]
+fn received_bytes_need_no_timed_read() {
+    let mut session = BufferedTransport::session(&[7, 8], 0);
+    let answer = session.query("SELECT n FROM t", &[]).unwrap();
+    assert_eq!(answer.rows, vec![vec![crate::Field::I32(7)], vec![crate::Field::I32(8)]]);
+    let stream = session.stream.take().unwrap();
+    assert_eq!(stream.timed_reads, 1);
+    assert_eq!(stream.pos, stream.input.len());
+}
+
+#[test]
+fn received_bytes_cannot_outlive_the_deadline() {
+    let mut session = BufferedTransport::session(&[7], 0);
+    let result = session.query_each("SELECT n FROM t", &[], Duration::from_millis(200), |_, _| {
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Timeout));
+    assert!(session.stream.is_none());
+}
+
+#[test]
+fn callbacks_stop_soon_after_the_deadline() {
+    let mut session = BufferedTransport::session(&[7; 3 * ROWS_PER_DEADLINE_CHECK], 0);
+    let mut rows = 0;
+    let result = session.query_each("SELECT n FROM t", &[], Duration::from_millis(200), |_, _| {
+        rows += 1;
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Timeout));
+    assert_eq!(rows, ROWS_PER_DEADLINE_CHECK);
+    assert!(session.stream.is_none());
+}
+
+#[test]
+fn an_excessive_buffered_count_closes_the_session() {
+    let mut session = BufferedTransport::session(&[7, 8], 1);
+    assert_eq!(session.query("SELECT n FROM t", &[]).err(), Some(Error::Protocol));
+    assert!(session.stream.is_none());
 }
 
 #[cfg(test)]
@@ -954,7 +1161,7 @@ fn terminal_message_must_fit_the_same_budget() {
         if extra { input.extend_from_slice(notice); }
         input.extend_from_slice(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0\0\x05I");
         let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-        let mut conn = Session { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
+        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
         if extra {
             assert_eq!(conn.query("SELECT 1/0", &[]), Err(Error::Limit));
             assert_eq!(conn.transaction_status(), None);
@@ -971,7 +1178,7 @@ fn strict_calls_use_the_session_timeout_until_retirement() {
     let stream = DummyTransport { input, pos: 0, output: Vec::new() };
     let timeout = Duration::from_secs(2);
     let active = TransactionStatus::InTransaction;
-    let mut conn = Session { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
+    let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
     assert_eq!(conn.query_command("BEGIN", &[], b"BEGIN", active).unwrap().status, active);
     assert_eq!(conn.query_dml("INSERT INTO t VALUES (1)", &[], DmlPolicy::InsertOne, active),
         Ok(DmlResult { affected_rows: 1, status: active }));
@@ -985,7 +1192,7 @@ fn strict_calls_use_the_session_timeout_until_retirement() {
 fn inconsistent_transaction_reply_discards_the_stream() {
     let input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05I".to_vec();
     let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-    let mut conn = Session { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout: Duration::from_secs(2) };
+    let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout: Duration::from_secs(2) };
     assert_eq!(conn.begin(), Err(Error::Protocol));
     assert_eq!(conn.transaction_status(), None);
     assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Closed));
@@ -1003,8 +1210,42 @@ fn batch_needs_every_ack_and_idle_sync() {
         let mut input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0".to_vec();
         input.extend_from_slice(tail);
         let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-        let mut conn = Session { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
+        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
         assert!(conn.execute_many("INSERT INTO t VALUES ($1)", &[params, params], timeout).is_err());
         assert_eq!(conn.transaction_status(), None);
+    }
+}
+
+#[test]
+fn transaction_batch_never_accepts_an_idle_or_missing_ack() {
+    let timeout = Duration::from_secs(2);
+    let params: &[Parameter<'_>] = &[Parameter::I32(1)];
+    for tail in [b"Z\0\0\0\x05I".as_slice(), b"Z\0\0\0\x05E".as_slice(), b"".as_slice()] {
+        let mut input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0".to_vec();
+        input.extend_from_slice(tail);
+        let stream = DummyTransport { input, pos: 0, output: Vec::new() };
+        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream),
+            status: TransactionStatus::InTransaction, timeout };
+        assert!(conn.execute_many_in_transaction("INSERT INTO t VALUES ($1)", &[params], timeout).is_err());
+        assert_eq!(conn.transaction_status(), None);
+    }
+}
+
+#[test]
+fn audited_commit_retires_on_uncertain_or_changed_state() {
+    for tail in [
+        b"C\0\0\0\x0bCOMMIT\0".as_slice(),
+        b"C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I".as_slice(),
+        b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05T".as_slice(),
+        b"S\0\0\0\x08a\0b\0C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I".as_slice(),
+    ] {
+        let mut input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04".to_vec();
+        input.extend_from_slice(tail);
+        let stream = DummyTransport { input, pos: 0, output: Vec::new() };
+        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream),
+            status: TransactionStatus::InTransaction, timeout: Duration::from_secs(2) };
+        assert!(conn.boundary("COMMIT", b"COMMIT", TransactionStatus::Idle).is_err());
+        assert_eq!(conn.transaction_status(), None);
+        assert_eq!(conn.stats().exchanges, 1);
     }
 }

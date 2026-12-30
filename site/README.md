@@ -23,24 +23,32 @@ directory before every dev/build run, using known route IDs:
 | `docs/ASYNC_HANDLERS.md` | `/async-handlers/` |
 | `docs/HTTPS_EVALUATION.md` | `/https/` |
 | `docs/HTTP2_EVALUATION.md` | `/http2/` |
-| `docs/GUARANTEES.md` | `/guarantees/` |
 | `docs/DESIGN.md` | `/design/` |
 | `docs/STATUS.md` | `/status/` |
+| `docs/GUARANTEES.md` | `/guarantees/` |
 | `PLAN.md` | `/roadmap/` |
 | `CONTRIBUTING.md` | `/contributing/` |
 | `docs/benchmarks.md` (only when tracked) | `/benchmarks/` |
+| `docs/BUILT_WITH_FANG.md` | `/built-with-fang/` |
 
 Edit the canonical documents, never the staged output. `scripts/docs-manifest.mjs`
-is the shared route map and sidebar definition used by both the staging script and
-`astro.config.mjs`.
+is the shared route map and sidebar definition used by the staging and checking scripts
+and `astro.config.mjs`. `npm test` compares the table above with it.
 
 During staging:
 
 - Links resolve against the original repository path. Staged documents map to
   base-prefixed site routes with query and hash preserved; other repository files
   map to GitHub source URLs on `master`; relative images map to raw source URLs.
-  Fenced code blocks and inline code spans are left untouched.
-- Frontmatter is generated: the first H1 becomes the page title, the first
+  Code blocks and code spans are left untouched. `scripts/links.mjs` finds the links
+  with Sätteri, the Markdown parser that Astro renders the pages with.
+- Figure markers become diagrams, and every top-level table gets a scrollable wrapper.
+- Staging stops at a link that leads to no repository file, at text that looks like a
+  link but is not one, such as a bare target with a space, and at link definitions and
+  HTML links. Use inline Markdown links. `scripts/check-docs.py` in the repository root
+  applies the same rules to all tracked Markdown, and both checkers run the cases in
+  `scripts/doc-link-fixtures.json`.
+- Frontmatter is generated: the H1 that starts a document becomes the page title, the first
   substantive paragraph becomes the description, and the edit link points at the
   canonical source file. The README renders as a splash landing page whose hero
   tagline is derived from its intro paragraph.
@@ -50,8 +58,30 @@ During staging:
 - ```` ```rattle ```` fences are highlighted with the Rust grammar (Rattle's Rust
   dialect uses Rust syntax; Shiki ships no Rattle grammar). This is a display
   choice only.
-- Navigation section anchors are validated against the staged headings; a missing
-  nav anchor fails the build so drift is caught instead of silently broken.
+
+The page title has the id `_top` on the site, not the heading anchor that GitHub gives it.
+Staging points links to a title at `_top`. GitHub also counts the title when it numbers
+repeated headings, and Astro does not. The page check therefore refuses a heading that
+repeats the title of its page.
+
+After the build, `scripts/check-dist.mjs` parses the page of each document in the table and
+checks that:
+
+- the title is the only `h1` and has the id `_top`, and every `id` is unique;
+- each link to this site, including the sidebar, leads to one of these pages and to an
+  existing `id`;
+- the sidebar has every link that `scripts/docs-manifest.mjs` configures, in order; the
+  landing page has no sidebar;
+- the links in the prose match the targets that the canonical source resolves to;
+- the page shows exactly its figures from `scripts/figures.mjs`, each with a link to the
+  full-size image, and the diagram files of these pages are valid. Only these links can
+  lead to an image file instead of a page;
+- a root-relative `href` or `src` of any other element starts with the base path;
+- the landing page has its getting started and documentation actions in the main block, and
+  the benchmark page has a table in a scrollable wrapper.
+
+It does not request external links, look for asset files other than the figures or check
+other pages, such as the 404 page.
 
 Search (Pagefind), light/dark/auto themes, syntax highlighting with copy buttons,
 and responsive layout are Starlight built-ins. `src/styles/custom.css` controls reading width, table scrolling,
@@ -78,12 +108,18 @@ days on pull requests so reviewers can inspect the images before publication.
 Requires Node `24.24.0` (see `.nvmrc`). Direct dependencies are pinned exactly:
 `astro@7.5.2` and `@astrojs/starlight@0.43.3`. `package-lock.json` is committed;
 the hosted workflow installs exactly its locked dependency tree with `npm ci`.
+The scripts and tests use `github-slugger`, `satteri` and `@astrojs/markdown-satteri` from
+that tree. They are not direct dependencies. The tree has several versions of the last two,
+because Starlight requires older ones than Astro. `scripts/renderer.mjs` resolves them from
+Astro, so the checks use the versions that render the pages. The heading and link fixtures
+run without the plugins of Starlight. The checks after the build cover its complete output.
 
 ```sh
 npm run build    # stage canonical docs, then astro build -> dist/
 npm run dev      # stage canonical docs, then astro dev
 npm run preview  # serve the built dist/
 npm run stage    # regenerate Markdown and figures
+npm test         # check the link, page and figure fixtures
 ```
 
 Per project standards, all compilation and verification runs on approved remote

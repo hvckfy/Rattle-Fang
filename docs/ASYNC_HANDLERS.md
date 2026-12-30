@@ -28,9 +28,24 @@ Nonblocking mode affects other handles to the same socket description; a caller
 should not use those handles concurrently. Socket wait registrations are explicitly
 removed before ownership leaves the pool, including cancellation.
 The server retains only the bounded unread receive-buffer suffix, response
-metadata, one wait descriptor and the continuation. A pending wait shares the
-queue-sized parking allowance with WebSocket upgrades; excess admission returns
-503. The serial and adaptive servers do not support this experimental API.
+metadata, one wait descriptor and the continuation. A pending wait takes one
+place of an allowance that it shares with WebSocket sessions; without a free
+place the client gets a 503. The serial and adaptive servers do not support
+this experimental API.
+
+The allowance depends on the listener:
+
+| Listener | Places | Shared by |
+| --- | --- | --- |
+| `run_concurrent` | `queue_capacity` | deferred responses, WebSocket sessions |
+| `run_concurrent_with_completion` | `extra_count`, at most `queue_capacity` | deferred responses, WebSocket sessions, [completions](#owned-result-completion) |
+
+With `queue_capacity` 2 and `extra_count` 1, one held completion therefore
+refuses the next deferred response, even while a connection slot is free. A
+deferred response returns its place before its callback runs, a session when it
+ends, and a completion when its last owner is dropped. The places do not limit
+running callbacks. [Descriptor limits](DESIGN.md#descriptor-limits) lists the
+descriptors that these waits need.
 
 Waits must be nonzero and at most 60 seconds. A timer has additional bounded
 scheduling grace of at most the configured read timeout and 60 seconds. Socket
@@ -42,6 +57,33 @@ A continuation already running is not preempted. `ServerConfig::handler_timeout`
 resumed continuation does not receive the request, so it gets no deadline or
 interruption report and must bound its own work. Generation-tagged one-shot
 reports prevent stale wakeups from claiming a later parked connection.
+
+## Choose how a handler waits
+
+A synchronous handler that blocks holds its worker until it returns. To estimate
+how many workers wait at once, multiply the requests per second by the wait in
+seconds: 10,000 requests per second that each wait 1 ms keep about 10 workers
+busy. While the result stays well below `ConcurrentConfig::workers`, a blocking
+handler is fine. If it comes close to that number, choose one of these:
+
+- **Defer the reply** when the handler waits for a delay or for an owned TCP
+  stream to become readable. The wait holds no worker and needs little memory,
+  so it suits long waits and many clients. Pending waits share the
+  `queue_capacity` allowance, and the server answers 503 beyond it. Each timer
+  wait creates its own kernel timer, and for short waits this method costs the
+  most CPU per request.
+- **Raise the number of workers** when the wait is inside a blocking call, such
+  as a database query, or when waits are short and CPU matters more than memory.
+  Each worker is a native thread, and peak memory grows with their number.
+
+On a [separate machine](benchmarks.md#handlers-that-wait-1-ms), with 256 clients
+and a wait of 1 ms, 64 blocking workers serve 27% fewer requests per second than
+Axum. Both methods remove that difference. 256 workers use 12.9 MiB and 33 µs
+of server CPU per request, the deferred reply 4.9 MiB and 46 µs. With a wait of
+20 ms and 1,024 clients, the deferred reply uses less memory and slightly less
+CPU than 1,024 blocking workers in the [hosted evaluation](#hosted-evaluation-results).
+[Issue #299](https://github.com/hvckfy/Rattle-Fang/issues/299) tracks the CPU
+cost of deferred replies.
 
 ## Pinned toolchain inventory
 
@@ -146,6 +188,14 @@ fields or allocating a wake source. The reservation accounts for response
 body, combined metadata and eventual serialized wire; it is not a bound on
 allocator capacity, RSS, kernel buffers, borrowed request bytes or independently
 retained application allocations. Refusal issues no external producer.
+
+The listener returns `InvalidInput` before any worker starts if a completion
+route could never be admitted: B is above `response_body_limit`, or its charge is
+above `initialized_bytes`. A ceiling of 3 bytes needs a response limit of at
+least 3 and 16,518 initialized bytes. Without this check such a route would
+answer every request with a 503 that no retry can resolve. A 503 for a place or
+bytes that another owner holds is temporary. Other listeners do not check the
+routes, because they never admit a completion.
 
 The selected handler receives a borrowed request, request-local values and one
 owned `CompletionSender`. It must do only short admission/handoff work and
