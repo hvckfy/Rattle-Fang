@@ -95,4 +95,4 @@ completion, without retries. The disabled arm bypasses policy calls.
 Divide elapsed nanoseconds by operations for each row and retain the
 individual pairs with the runner image and commit. Network, contention,
 service latency and retry costs are outside this measurement.
-No performance result is claimed.
+The [Debian comparison](../../benchmarks/optional/resilience.md) reports paired elapsed time for this local operation.

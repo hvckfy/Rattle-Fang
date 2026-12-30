@@ -68,3 +68,33 @@ includes setup, the source fixture, reference page and any retained quotes.
 It cannot isolate retained storage. The workload excludes database access,
 HTTP, invalidation and production page lifetimes. Report paired spread per
 cell and avoid extrapolating a service-level gain.
+
+## Debian 13 replay
+
+The [72 timed samples](quoted-debian.csv) at `5dc0f13` on the
+[Debian VM](../optional/git-debian.md) passed receipt and timing replay.
+See [run identities](../optional/runs.csv) for the full pin. Each row
+reports medians over six samples. The last three columns use the CPU
+difference in percent against the matched buffer sample, before rounding.
+
+| Input | Rows | Arm | CPU ns/doc | p50 ns | p99 ns | Doc/s | RSS KiB | Median % | Min % | Max % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| plain | 1 | buffer | 2166 | 1427 | 2034 | 468250 | 404 | 0.0 | 0.0 | 0.0 |
+| plain | 1 | reuse | 1761 | 1189 | 1283 | 577331 | 412 | -18.5 | -31.5 | -8.7 |
+| plain | 1 | prepare | 2277 | 1576 | 2064 | 444534 | 408 | 9.8 | -11.6 | 28.3 |
+| plain | 100 | buffer | 91162 | 86970 | 147437 | 10976 | 796 | 0.0 | 0.0 | 0.0 |
+| plain | 100 | reuse | 47134 | 43931 | 84002 | 21225 | 972 | -48.9 | -52.5 | -46.4 |
+| plain | 100 | prepare | 109615 | 104489 | 178437 | 9125 | 1010 | 19.5 | 13.7 | 21.0 |
+| escaped | 1 | buffer | 3532 | 2601 | 3744 | 285907 | 428 | 0.0 | 0.0 | 0.0 |
+| escaped | 1 | reuse | 1812 | 1194 | 1417 | 561178 | 436 | -49.1 | -53.5 | -42.5 |
+| escaped | 1 | prepare | 3706 | 2889 | 4566 | 272292 | 432 | 4.3 | -3.4 | 10.3 |
+| escaped | 100 | buffer | 221967 | 211498 | 295498 | 4505 | 1530 | 0.0 | 0.0 | 0.0 |
+| escaped | 100 | reuse | 60360 | 56666 | 111370 | 16582 | 1736 | -72.6 | -74.1 | -69.0 |
+| escaped | 100 | prepare | 254595 | 244523 | 338381 | 3927 | 1844 | 13.4 | 12.2 | 24.8 |
+
+Reusing prepared fields saved 48.9% of CPU per 100-row plain page and
+72.6% per 100-row escaped page at the median. Preparing the fields on
+every write cost 19.5% and 13.4% more CPU respectively. The one-row
+preparation comparisons changed direction between samples. Keep one-off
+writes on the normal buffer and retain prepared bytes only when reuse
+and invalidation are known.
