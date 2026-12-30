@@ -144,23 +144,22 @@ fn fresh_page(input: &PageInput, limits: JsonLimits, arm: &[u8]) -> Result<Vec<u
         return Ok(page.finish());
     }
     if arm != b"buffer" { return Err(JsonError::Invalid); }
-    let mut page = JsonBuffer::with_capacity(limits, hint).array(None)?;
-    for (i, row) in input.rows.iter().enumerate() {
+    JsonBuffer::write_array(limits, hint, input.rows.len(), |page, i| {
+        let row = &input.rows[i];
         let fields = input.fixture.fields(i);
         check_limits(row, &fields)?;
         let version = checked_ref(fields[3], limits)?;
         let tag = checked_ref(fields[4], limits)?;
         let data = checked_ref(fields[5], limits)?;
         let key = checked_ref(fields[6], limits)?;
-        page = page.object(None)?.string(Some("id"), &row.id)?
+        page.object(None)?.string(Some("id"), &row.id)?
             .integer(Some("idx"), row.idx)?.object(Some("host"))?
             .string(Some("id"), &row.host)?.string(Some("name"), b"")?.end()?
             .integer(Some("timestamp"), row.timestamp)?.string_ref(Some("version"), &version)?
             .string_ref(Some("tag"), &tag)?.object(Some("data"))?
             .string_ref(Some("data"), &data)?.string_ref(Some("content_encryption_key"), &key)?
-            .end()?.end()?;
-    }
-    page.end()?.finish()
+            .end()?.end()
+    })
 }
 
 fn verify_fresh_pages() {
