@@ -10,6 +10,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 - Applications can select `Status::PartialContent` for a 206 response with an explicit range. Exhaustive matches on `Status` need a new arm. See [#218](https://github.com/hvckfy/Rattle-Fang/issues/218).
 
+- `JsonQuoted::new` and `JsonBuffer::quoted` reuse canonical UTF-8 string encoding within the destination document limit. See [#672](https://github.com/hvckfy/Rattle-Fang/issues/672).
+
 - `Request::indexed_json` preserves document errors and reports a valid JSON document over the index limit without a second parse. See [#672](https://github.com/hvckfy/Rattle-Fang/issues/672).
 - [Binary routes](docs/DESIGN.md#nonblocking-binary-streams) incrementally read HTTP/1.1 request bodies and produce terminal responses over plaintext or optional HTTPS. The opt-in owner supports backpressure, cancellation, independent deadlines and admitted completions. See [#690](https://github.com/hvckfy/Rattle-Fang/issues/690).
 
