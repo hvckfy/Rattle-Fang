@@ -7,6 +7,7 @@ import pathlib
 import select
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -496,6 +497,63 @@ def exercise_body_deadlines(f):
     check_final_fds(f, baseline)
 
 
+def acknowledge(f):
+    assert f.process.stdin.write("y") == 1
+    f.process.stdin.flush()
+
+
+def exercise_ready(f):
+    tail = b" HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"
+    short = b"GET /ok" + tail
+    held = b"GET /job?hold HTTP/1.1\r\nHost:x\r\n\r\n"
+    assert f.request(short)[0].endswith(b"\r\n\r\nshort")
+    baseline = fd_count(f.process)
+    # One unfinished handshake, one pending result and two ordinary requests
+    # sharing a single owner. No result can arrive until we release the sender.
+    with f.tcp(), open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.sendall(held + short)
+        read_checkpoint(f.process, "HELD\n", 5)
+        assert f.request(b"GET /job" + tail)[0].startswith(b"HTTP/1.1 503 ")
+        assert f.request(short)[0].endswith(b"\r\n\r\nshort")
+        acknowledge(f)
+        status, headers, body = read_response(reader)
+        assert status == b"HTTP/1.1 201 Created\r\n" and body == b"done"
+        assert headers[b"x-job"] == b"final" and headers[b"x-content-type-options"] == b"nosniff"
+        assert headers[b"content-type"] == b"application/octet-stream" and b"connection" not in headers
+        expect_response(reader, b"short", close=True)
+        assert reader.read(1) == b""
+    error = f.request(b"GET /job?error" + tail)[0]
+    assert error.startswith(b"HTTP/1.1 503 ") and error.endswith(b"\r\n\r\nbusy")
+    assert b"\r\nretry-after: 7\r\n" in error.lower()
+    head = f.request(b"HEAD /job" + tail)[0]
+    assert head.startswith(b"HTTP/1.1 201 ") and head.endswith(b"\r\n\r\n")
+    assert b"x-job: head\r\n" in head.lower() and b"content-length:" not in head.lower()
+    with open_tls(f) as tls:
+        tls.sendall(b"GET /job?drop" + tail)
+        expect_body_interruption(tls)
+    with open_tls(f) as tls:
+        start = time.monotonic()
+        tls.sendall(held)
+        read_checkpoint(f.process, "HELD\n", 5)
+        expect_body_interruption(tls)
+        assert 1.5 <= time.monotonic() - start < 4
+        acknowledge(f)
+        read_checkpoint(f.process, "CANCELLED\n", 3)
+    with open_tls(f) as tls:
+        tls.sendall(held)
+        read_checkpoint(f.process, "HELD\n", 5)
+        tls.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    acknowledge(f)
+    read_checkpoint(f.process, "CANCELLED\n", 3)
+    wait_fds(f.process, baseline)
+    with open_tls(f) as tls:
+        tls.sendall(held)
+        read_checkpoint(f.process, "HELD\n", 5)
+        acknowledge(f)
+        read_checkpoint(f.process, "CANCELLED\n", 3)
+        expect_body_interruption(tls)
+
+
 def exercise_fixed(f):
     prefix = b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: "
     full = prefix + b"4\r\n\r\n"
@@ -683,12 +741,12 @@ def main(executable):
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
-                            ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7),
+                            ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7), ("ready", 11),
                             ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
-                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams") else None,
+                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams", "ready") else None,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 ready = process.stdout.readline()
@@ -702,6 +760,8 @@ def main(executable):
                     exercise_streams(f)
                 elif mode == "body-deadlines":
                     exercise_body_deadlines(f)
+                elif mode == "ready":
+                    exercise_ready(f)
                 elif mode == "fixed":
                     exercise_fixed(f)
                 elif mode == "producer-results":
@@ -723,6 +783,8 @@ def main(executable):
                 assert process.returncode == 0
                 if mode == "body-deadlines":
                     assert output.count("isolated body deadlines passed") == 1, "missing body-deadline fixture completion"
+                if mode == "ready":
+                    assert output.count("ready completion passed") == 1, output
                 if mode == "fixed":
                     assert output.count("fixed stream outcomes passed") == 1, output
                 if mode == "cancel":

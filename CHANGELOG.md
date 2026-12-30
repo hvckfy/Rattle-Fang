@@ -10,6 +10,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 - `Request::indexed_json` preserves document errors and reports a valid JSON document over the index limit without a second parse. See [#672](https://github.com/hvckfy/Rattle-Fang/issues/672).
 
+- The optional [HTTPS readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion) supports the existing bounded completion sender, independent TLS retries and sequential reuse. See [#633](https://github.com/hvckfy/Rattle-Fang/issues/633).
+
 - [`Response::stream_with`](docs/DESIGN.md#streaming-and-server-sent-events) selects an HTTP status, optional exact payload size, idle and total write deadlines and cooperative cancellation for native HTTP/1.1 and optional HTTPS. See [#691](https://github.com/hvckfy/Rattle-Fang/issues/691).
 
 - `Request::matches_if_none_match` offers an explicit application query for selected-representation GET/HEAD conditions, with bounded weak entity-tag list and wildcard comparison. Applications still choose the response status and metadata; ordinary unopted requests, other preconditions, Range and filesystem behavior are unchanged. See [conditional response selection](docs/DESIGN.md#conditional-response-selection) and [#108](https://github.com/hvckfy/Rattle-Fang/issues/108).
