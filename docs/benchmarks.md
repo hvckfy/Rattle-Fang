@@ -427,7 +427,7 @@ Each sample records operations per second, P50, P95, P99 and the maximum latency
 
 The results also hold the source of the pair, the Git tree of each commit, the Bazel options of each build, the harness commit, the SHA-256 digests of both executables, the harness, the server source and its build file, the runner's processor, CPU, core and socket counts, CPU affinity, descriptor limit, `somaxconn` and `tcp_max_syn_backlog`. `server_limits` lists the limits of the server's source, which the run does not observe, with one exception: each sample records the limit of the listen queue that `ss` reports for its server, or `null` when `ss` gives none.
 
-In the stream, idle and active cases any error, missing response or wrong body makes the sample invalid. In `slot-boundary` and the close cases a reset, an EOF, a missing GOAWAY and a refused new connection are results. Such a sample is invalid only if the server ended, a wrong answer came, another step of the client failed or five connections timed out. The run continues after an invalid sample, then fails and prints no comparison.
+In the stream, idle and active cases any error, missing response or wrong body makes the sample invalid. In `slot-boundary` and the close cases a reset, an EOF, a missing GOAWAY and a refused new connection are results. Such a sample is invalid only if the server ended, a wrong answer came, another step of the client failed or five connections timed out. A connection counts once there, however often it was observed, and the case stops at the fifth. In a `closing-slots` sample that stopped early, `read` is `null` for a connection whose GOAWAY had arrived but whose end the client had not read. The run continues after an invalid sample, then fails and prints no comparison.
 
 **Reading the result.**
 
@@ -438,6 +438,7 @@ In the stream, idle and active cases any error, missing response or wrong body m
 - **P99** needs 1,000 observations, P95 200 and P50 20. With fewer the summary says n/a and keeps the maximum.
 - **Server CPU** comes in clock ticks, usually of 10 ms, and is coarse in the short cases.
 - In `closing-slots`, a head that holds a connection for a limited time may have closed some before the new one comes. "Open at the server" shows how many it still held, and "First error to new connection" how long that took.
+- The client's own bookkeeping is part of the time and client CPU of a sample. Compare the operations per second and client CPU of the close cases and `slot-boundary` only between runs whose results name the same SHA-256 for `h2_pair.py`. The arms of one run always share it.
 
 **Limitations.** It covers plain HTTP/2 only: not TLS, dynamic-table stress, flow-control stalls, or more load than this generator is known to produce. `fang-http2-comparison-<attempt>` contains `summary.md`, `results.json` with the order, every latency, ending and counter, `hashes.txt` with the digests of both, and the server's standard error for each sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 
