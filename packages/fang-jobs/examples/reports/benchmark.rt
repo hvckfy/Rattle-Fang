@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+//! Single-host SQLite contention fixture. Use a fresh file for each run.
+use fang_jobs::Config;
+use fang_jobs_sqlite::{claim, enqueue, install, renew, Error};
+use fang_sqlite::{Connection, Transaction};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Instant;
+
+const JOBS: usize = 1024;
+const CONFIG: Config = Config { capacity: JOBS as i64, lease_seconds: 3600, max_attempts: 2 };
+
+struct Samples {
+    claims: Vec<u128>,
+    renewals: Vec<u128>,
+    busy: usize,
+}
+
+fn transact<T, F: Fn(&mut Transaction<'_>) -> Result<T, Error>>(
+    db: &mut Connection, busy: &mut usize, operation: F,
+) -> T {
+    let start = Instant::now();
+    loop {
+        match db.transaction() {
+            Ok(mut tx) => {
+                let value = operation(&mut tx).unwrap();
+                tx.commit().unwrap();
+                return value;
+            }
+            Err(fang_sqlite::Error::Busy) => {
+                *busy += 1;
+                assert!(start.elapsed().as_secs() < 30);
+                thread::yield_now();
+            }
+            Err(_) => panic!("failed to start a write transaction"),
+        }
+    }
+}
+
+fn run(mut db: Connection, id: i64, count: usize) -> Samples {
+    let mut samples = Samples { claims: Vec::new(), renewals: Vec::new(), busy: 0 };
+    for _ in 0..count {
+        let start = Instant::now();
+        let lease = transact(&mut db, &mut samples.busy, |tx| claim(tx, id)).unwrap();
+        samples.claims.push(start.elapsed().as_nanos());
+        let start = Instant::now();
+        transact(&mut db, &mut samples.busy, |tx| renew(tx, lease.attempt));
+        samples.renewals.push(start.elapsed().as_nanos());
+    }
+    samples
+}
+
+fn p99(samples: &mut Vec<u128>) -> u128 {
+    assert_eq!(samples.len(), JOBS);
+    samples.sort_unstable_by(|a, b| a.cmp(b));
+    samples[(99 * JOBS + 99) / 100 - 1]
+}
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let workers = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
+    assert!(workers == 1 || workers == 4 || workers == 16);
+    let mut db = Connection::file(&path, 0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    tx.execute("CREATE TABLE benchmark_run(id INTEGER PRIMARY KEY)", &[]).unwrap();
+    install(&mut tx, CONFIG).unwrap();
+    for _ in 0..JOBS { enqueue(&mut tx, &[1; 64]).unwrap(); }
+    tx.commit().unwrap();
+
+    let ready = AtomicUsize::new(0);
+    let mut all = Samples { claims: Vec::new(), renewals: Vec::new(), busy: 0 };
+    let elapsed = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for index in 0..workers {
+            let connection = Connection::file(&path, 0).unwrap();
+            let gate = &ready;
+            handles.push(scope.spawn(move || {
+                gate.fetch_add(1, Ordering::SeqCst);
+                while gate.load(Ordering::SeqCst) <= workers { thread::yield_now(); }
+                run(connection, index as i64 + 1, JOBS / workers)
+            }));
+        }
+        while ready.load(Ordering::SeqCst) < workers { thread::yield_now(); }
+        let start = Instant::now();
+        ready.fetch_add(1, Ordering::SeqCst);
+        for handle in handles {
+            let result = handle.join().unwrap();
+            all.busy += result.busy;
+            all.claims.extend_from_slice(&result.claims);
+            all.renewals.extend_from_slice(&result.renewals);
+        }
+        start.elapsed().as_nanos()
+    });
+
+    db.execute("UPDATE fang_jobs SET deadline=unixepoch() WHERE state='leased'", &[]).unwrap();
+    drop(db);
+    let start = Instant::now();
+    let mut db = Connection::file(&path, 0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(install(&mut tx, CONFIG), Ok(JOBS as i64));
+    tx.commit().unwrap();
+    let recovery = start.elapsed().as_nanos();
+
+    println!("workers={} jobs={} elapsed_ns={} claims_per_second={} busy_begin={}",
+        workers, JOBS, elapsed, JOBS as u128 * 1_000_000_000 / elapsed, all.busy);
+    println!("claim_p99_ns={} renew_p99_ns={} recovery_ns={}",
+        p99(&mut all.claims), p99(&mut all.renewals), recovery);
+}

@@ -281,6 +281,19 @@ The proposed explicit JSON byte-budget slice ([#484](https://github.com/hvckfy/R
 
 The [audited PostgreSQL mode](../packages/fang-postgres/README.md#audited-transactions) relies on exact template registration and a caller audit of session effects. [Backend tests](../packages/fang-postgres/tests/backend.rt) check visibility before commit, rollback, reset and reuse. [Wire fixtures](../packages/fang-postgres/src/connection.rt) check missing acknowledgements and incorrect final states. The [typed write path](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes) has runtime checks for command tags, expected states and lost commit acknowledgements. These tests do not establish a proof of transaction isolation, SQL purity or TLS read-ahead. [Probe counters](../packages/fang-postgres-secure/README.md#measure-synchronization) measure driver operations, independently of kernel calls.
 
+The optional [single-lease helper](../packages/fang-postgres/README.md#settle-one-lease)
+adds [commit admission and rollback predicates](../packages/fang-postgres/src/protocol.rt)
+and [negative controls](../packages/fang-postgres/tests/check_session_proofs.py).
+These contracts describe the supplied acceptance, active status, stop and
+deadline observations. The [backend](../packages/fang-postgres/tests/backend.rt)
+and [peer](../packages/fang-postgres/tests/peer.rt) scenarios cover same-session
+reuse, exact scoped writes, rollback, reset and unknown commit outcomes.
+The [hosted job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934517)
+passed the protocol, peer and backend scenarios at `138d538`. The suite did
+not run the separate proof mutation checks. Actual observation order, application SQL,
+database semantics, scheduling, returning callbacks and transport cleanup
+remain assumptions. No proof covers the complete transaction trace.
+
 The [sync changes](https://github.com/hvckfy/Rattle-Fang/issues/638) need separate hosted evidence. Scalar byte checks do not prove the new JSON builder or ownership transfer. PostgreSQL frame accounting now returns an admitted size before the driver resizes its scratch buffer. The pool wrapper supplies reset eligibility to the slot transition. The slot contracts cannot establish that registered SQL has no session effects. Prepared statement lifecycle, callback behavior and batch atomicity also depend on protocol handling and the database.
 
 ## Independent packages and tools

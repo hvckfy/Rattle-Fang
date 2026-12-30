@@ -182,7 +182,7 @@ impl Mode {
     fn active(self) -> bool { matches!(self, Self::Transaction | Self::Scoped) }
 }
 
-const SCOPED_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
+pub(crate) const SCOPED_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
 
 /// Exclusive lease of one PostgreSQL session. Call release to reset and reuse
 /// an idle session. Drop never executes SQL and always closes an unreleased
@@ -195,6 +195,20 @@ pub struct SessionLease<'a, T: Transport + Send + 'static> {
 }
 
 impl<T: Transport + Send + 'static> SessionLease<'_, T> {
+    // Choose the reset policy before BEGIN. A strict transaction on a pool
+    // with scoped writes must not silently enter the cached write path.
+    pub(crate) fn prepare_transaction(&mut self, scoped: bool) -> Result<Duration, Error> {
+        if self.transaction_status() != Some(TransactionStatus::Idle) || self.mode.active() {
+            return Err(Error::TransactionState);
+        }
+        if scoped {
+            if self.mode != Mode::Reads || !self.pool.scoped_writes { return Err(Error::InvalidInput); }
+        } else {
+            self.mode = Mode::Strict;
+        }
+        Ok(self.pool.operation_timeout)
+    }
+
     fn connection(&mut self) -> Result<&mut Session<T>, Error> {
         // Every operation outside the controlled path requires strict reset
         // for the rest of the lease, including failed local validation.
@@ -356,6 +370,19 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     /// Return the final cumulative counters for this physical connection,
     /// including any reset, before another checkout can acquire it.
     pub fn release_with_stats(mut self) -> Result<crate::SessionStats, Error> {
+        self.release_once()
+    }
+
+    // On failure the connection is still charged to this lease. Read its
+    // final counters before Drop retires it, including a failed reset.
+    pub(crate) fn settle(mut self) -> (Result<(), Error>, Option<crate::SessionStats>) {
+        match self.release_once() {
+            Ok(stats) => (Ok(()), Some(stats)),
+            Err(error) => (Err(error), self.stats()),
+        }
+    }
+
+    fn release_once(&mut self) -> Result<crate::SessionStats, Error> {
         let deadline = Deadline::new(self.pool.operation_timeout)?;
         if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
         if self.mode.active() { return Err(Error::TransactionState); }

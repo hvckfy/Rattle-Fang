@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! Optional UUIDv7 generation using the already-approved provider CSPRNG.
+//! Optional UUIDv4 and UUIDv7 generation using the already-approved provider CSPRNG.
 //! The caller supplies the timestamp; no new clock or entropy source.
 mod entropy_fields;
 
@@ -10,6 +10,20 @@ use std::io;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { TimestampOutOfRange, EntropyUnavailable, Layout }
+
+/// Generate a UUIDv4 using the selected provider. No time input or ordering.
+pub fn generate_v4() -> Result<Uuid, Error> {
+    v4_with(random_fill)
+}
+
+fn v4_with(fill: fn(&mut [u8]) -> io::Result<()>) -> Result<Uuid, Error> {
+    let mut bytes = [0u8; 16];
+    fill(&mut bytes).map_err(|_| Error::EntropyUnavailable)?;
+    let (version, variant) = entropy_fields::v4_octets(bytes[6], bytes[8]);
+    bytes[6] = version;
+    bytes[8] = variant;
+    Ok(Uuid::from_bytes(bytes))
+}
 
 /// Generate the random-field UUIDv7 profile for a caller-validated Unix
 /// millisecond timestamp. Each call obtains ten bytes from the provider
@@ -219,4 +233,35 @@ fn projection_retains_each_of_the_74_bits_in_its_own_field() {
             }
         }
     }
+}
+
+#[test]
+fn v4_layout_preserves_every_other_bit() {
+    fn sample(out: &mut [u8]) -> io::Result<()> {
+        out.copy_from_slice(&[
+            0x91, 0x91, 0x08, 0xf7, 0x52, 0xd1, 0x33, 0x20,
+            0x5b, 0xac, 0xf8, 0x47, 0xdb, 0x41, 0x48, 0xa8,
+        ]);
+        Ok(())
+    }
+    let id = v4_with(sample).unwrap();
+    assert_eq!(id.version(), Some(4));
+    assert_eq!(&id.format(), b"919108f7-52d1-4320-9bac-f847db4148a8");
+    for octet in 0u8..=255 {
+        let (version, variant) = entropy_fields::v4_octets(octet, octet);
+        assert_eq!(version, 0x40 | (octet & 0x0f));
+        assert_eq!(variant, 0x80 | (octet & 0x3f));
+    }
+}
+
+#[test]
+fn v4_propagates_provider_error() {
+    fn partial(out: &mut [u8]) -> io::Result<()> {
+        out[0] = 9;
+        Err(io::ErrorKind::Other.into())
+    }
+    assert_eq!(v4_with(partial), Err(Error::EntropyUnavailable));
+    let generated = generate_v4().unwrap();
+    assert_eq!(generated.version(), Some(4));
+    assert_eq!(Uuid::parse_canonical(&generated.format()), Ok(generated));
 }
