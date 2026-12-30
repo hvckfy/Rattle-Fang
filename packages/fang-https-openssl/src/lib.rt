@@ -4,6 +4,7 @@
 //! native Fang parser and router remain independent of OpenSSL. Serving is synchronous.
 
 mod ffi;
+mod handshake;
 
 use fang::{serve_streaming_http1_repeated, BufferedHttpTransport, Router, ServerConfig, Shutdown};
 use std::io;
@@ -79,27 +80,12 @@ impl Session {
         Ok(Self { handle, stream: Some(stream), eof: false })
     }
 
-    fn handshake(&mut self, timeout: Duration) -> io::Result<()> {
-        let answer = ffi::fang_https_handshake(self.handle, milliseconds(timeout)?);
-        if answer != 0 {
-            self.close();
-            return Err(failure(answer));
-        }
-        Ok(())
-    }
-
     fn close(&mut self) {
         if self.handle != 0 {
             ffi::fang_https_session_close(self.handle);
             self.handle = 0;
         }
         let _ = self.stream.take();
-    }
-
-    fn shutdown(mut self, timeout: Duration) -> io::Result<()> {
-        let answer = ffi::fang_https_shutdown(self.handle, milliseconds(timeout)?);
-        self.close();
-        if answer == 0 { Ok(()) } else { Err(failure(answer)) }
     }
 }
 
@@ -143,6 +129,36 @@ impl BufferedHttpTransport for Session {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(sent)
+    }
+}
+
+/// The TLS steps around the HTTP exchanges. The unit tests script them with a fake clock.
+trait TlsSession: BufferedHttpTransport + Send + Sync {
+    fn handshake(&mut self, timeout: Duration) -> io::Result<()>;
+
+    /// False once a failed operation has closed the session.
+    fn is_open(&self) -> bool;
+
+    /// Try to send close_notify within `timeout`, then close.
+    fn shutdown(self, timeout: Duration) -> io::Result<()>;
+}
+
+impl TlsSession for Session {
+    fn handshake(&mut self, timeout: Duration) -> io::Result<()> {
+        let answer = ffi::fang_https_handshake(self.handle, milliseconds(timeout)?);
+        if answer != 0 {
+            self.close();
+            return Err(failure(answer));
+        }
+        Ok(())
+    }
+
+    fn is_open(&self) -> bool { self.handle != 0 }
+
+    fn shutdown(mut self, timeout: Duration) -> io::Result<()> {
+        let answer = ffi::fang_https_shutdown(self.handle, milliseconds(timeout)?);
+        self.close();
+        if answer == 0 { Ok(()) } else { Err(failure(answer)) }
     }
 }
 
@@ -315,6 +331,8 @@ impl HttpsServer {
     /// run to its configured deadline; synchronous handlers must return.
     /// A response already dispatched is allowed its write budget. Stop never
     /// interrupts a foreign call or reuses a partially transferred session.
+    /// A stop observed when the handshake ends gives `Cancelled`, even if the
+    /// handshake failed or its deadline has passed.
     pub fn serve_one_with_stop(&self, router: &Router, stop: &AtomicBool) -> io::Result<Outcome> {
         self.serve_connection(router, Stop::Flag(stop))
     }
@@ -390,23 +408,28 @@ impl HttpsServer {
             let context = self.context.lock().map_err(|_| io::ErrorKind::Other)?;
             Session::new(&context, socket)
         };
-        let Ok(mut session) = session else { return Ok(Outcome::HandshakeRejected); };
-        let elapsed = Instant::try_now()?.checked_duration_since(start).ok_or(io::ErrorKind::Other)?;
-        let left = self.handshake_timeout.checked_sub(elapsed).unwrap_or(Duration::ZERO);
-        if left.is_zero() || session.handshake(left).is_err() {
-            return Ok(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled });
-        }
-        let elapsed = Instant::try_now()?.checked_duration_since(start).ok_or(io::ErrorKind::Other)?;
-        if elapsed >= self.handshake_timeout { return Ok(Outcome::HandshakeRejected); }
+        let Ok(session) = session else { return Ok(Outcome::HandshakeRejected); };
+        self.serve_session(session, router, peer,
+            || Ok(Instant::try_now()?.checked_duration_since(start).ok_or(io::ErrorKind::Other)?), || may_continue())
+    }
+
+    /// Finish the handshake within the budget that began at accept, then serve
+    /// HTTP. `elapsed` is the monotonic time since accept.
+    fn serve_session<S: TlsSession, E: Fn() -> io::Result<Duration>, F: Fn() -> bool>(&self, mut session: S,
+        router: &Router, peer: SocketAddr, elapsed: E, may_continue: F) -> io::Result<Outcome> {
+        let left = self.handshake_timeout.checked_sub(elapsed()?).unwrap_or(Duration::ZERO);
+        let established = !left.is_zero() && session.handshake(left).is_ok();
+        let in_time = established && elapsed()? < self.handshake_timeout;
         let shutdown = self.config.write_timeout.min(Duration::from_millis(SHUTDOWN_MILLIS));
-        if !may_continue() {
-            let _ = session.shutdown(shutdown);
-            return Ok(Outcome::Cancelled);
+        if let Some(outcome) = handshake::refusal(in_time, !may_continue()) {
+            // The peer has a complete TLS session, so end it as one.
+            if established { let _ = session.shutdown(shutdown); }
+            return Ok(outcome);
         }
         match serve_streaming_http1_repeated(&mut session, router, peer, &self.config, self.max_requests, || may_continue()) {
             Ok(()) => Ok(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed }),
             Err(_) if !may_continue() => {
-                if session.handle != 0 { let _ = session.shutdown(shutdown); }
+                if session.is_open() { let _ = session.shutdown(shutdown); }
                 Ok(Outcome::Cancelled)
             }
             Err(_) => Ok(Outcome::ExchangeFailed),
@@ -459,4 +482,155 @@ fn invalid_foreign_handles_fail_closed() {
     assert_eq!(ffi::fang_https_shutdown(0, 100), -1);
     ffi::fang_https_session_close(0);
     ffi::fang_https_context_close(0);
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use fang::{App, Request, RequestValues, Response};
+    use std::sync::Arc;
+
+    const ADMITTED_MILLIS: u64 = 10;
+    const DEADLINE_MILLIS: u64 = 100;
+
+    struct Script {
+        now: Mutex<Duration>,
+        stop: AtomicBool,
+        calls: Mutex<String>,
+    }
+
+    /// Records each call, and sets the stop flag during the one that `stop_in` names.
+    struct Scripted<'a> {
+        script: &'a Script,
+        accepts: bool,
+        finish_millis: u64,
+        stop_in: &'static str,
+    }
+
+    impl Scripted<'_> {
+        fn record(&self, call: &'static str) {
+            let mut calls = self.script.calls.lock().unwrap();
+            if !calls.is_empty() { calls.push_str(" "); }
+            calls.push_str(call);
+            if call == self.stop_in { self.script.stop.store(true, Ordering::Release); }
+        }
+    }
+
+    impl Drop for Scripted<'_> {
+        fn drop(&mut self) { self.record("close"); }
+    }
+
+    impl TlsSession for Scripted<'_> {
+        fn handshake(&mut self, timeout: Duration) -> io::Result<()> {
+            assert_eq!(*self.script.now.lock().unwrap() + timeout, Duration::from_millis(DEADLINE_MILLIS));
+            self.record("handshake");
+            *self.script.now.lock().unwrap() = Duration::from_millis(self.finish_millis);
+            if self.accepts { Ok(()) } else { Err(io::ErrorKind::InvalidData.into()) }
+        }
+
+        fn is_open(&self) -> bool { true }
+
+        fn shutdown(self, timeout: Duration) -> io::Result<()> {
+            assert_eq!(timeout, Duration::from_millis(SHUTDOWN_MILLIS));
+            self.record("shutdown");
+            Ok(())
+        }
+    }
+
+    impl BufferedHttpTransport for Scripted<'_> {
+        fn read_with_timeout(&mut self, data: &mut [u8], _: Duration) -> io::Result<usize> {
+            self.record("read");
+            let request = b"GET /health HTTP/1.1\r\nHost:x\r\n\r\n";
+            data[..request.len()].copy_from_slice(request);
+            Ok(request.len())
+        }
+
+        fn write_with_timeout(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+            self.record("write");
+            Ok(data.len())
+        }
+    }
+
+    /// The outcome, the ordered session calls and the number of dispatched requests.
+    fn run(admitted_millis: u64, accepts: bool, finish_millis: u64, stop_in: &'static str, stopped: bool)
+        -> (Outcome, String, usize) {
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let count = dispatched.clone();
+        let mut app = App::new();
+        app.get(b"/health", move |_: &Request, _: &mut RequestValues| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Response::text("healthy")
+        }).unwrap();
+        let router = app.into_router().unwrap();
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = HttpsServer {
+            listener: TcpListener::bind(address).unwrap(),
+            context: Mutex::new(Context { handle: 0 }),
+            reloading: Mutex::new(()),
+            admitted: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            active: Mutex::new(0),
+            capacity: 1,
+            handshake_timeout: Duration::from_millis(DEADLINE_MILLIS),
+            max_requests: 1,
+            config: ServerConfig::default(),
+        };
+        let script = Script {
+            now: Mutex::new(Duration::from_millis(admitted_millis)),
+            stop: AtomicBool::new(stopped),
+            calls: Mutex::new(String::new()),
+        };
+        let session = Scripted { script: &script, accepts, finish_millis, stop_in };
+        let outcome = server.serve_session(session, &router, address,
+            || Ok(*script.now.lock().unwrap()), || !script.stop.load(Ordering::Acquire)).unwrap();
+        let calls = script.calls.lock().unwrap().clone();
+        (outcome, calls, dispatched.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn stop_precedes_rejection_and_expiry_when_the_handshake_ends() {
+        let served = "handshake read write shutdown close";
+        let ended = "handshake shutdown close";
+        let failed = "handshake close";
+        for (accepts, finish_millis, stop_in, outcome, calls) in [
+            (true, 99, "", Outcome::Served, served),
+            (true, 99, "handshake", Outcome::Cancelled, ended),
+            (true, 100, "", Outcome::HandshakeRejected, ended),
+            (true, 100, "handshake", Outcome::Cancelled, ended),
+            (true, 101, "", Outcome::HandshakeRejected, ended),
+            (true, 101, "handshake", Outcome::Cancelled, ended),
+            (false, 99, "", Outcome::HandshakeRejected, failed),
+            (false, 99, "handshake", Outcome::Cancelled, failed),
+            (false, 100, "", Outcome::HandshakeRejected, failed),
+            (false, 100, "handshake", Outcome::Cancelled, failed),
+        ] {
+            let (actual, log, dispatched) = run(ADMITTED_MILLIS, accepts, finish_millis, stop_in, false);
+            assert_eq!(actual, outcome);
+            assert_eq!(log.as_str(), calls);
+            assert_eq!(dispatched, if outcome == Outcome::Served { 1 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn a_spent_deadline_starts_no_handshake() {
+        for (stopped, outcome) in [(false, Outcome::HandshakeRejected), (true, Outcome::Cancelled)] {
+            let (actual, log, dispatched) = run(DEADLINE_MILLIS, true, DEADLINE_MILLIS, "", stopped);
+            assert_eq!(actual, outcome);
+            assert_eq!(log.as_str(), "close");
+            assert_eq!(dispatched, 0);
+        }
+    }
+
+    #[test]
+    fn stop_during_an_exchange_ends_the_session_once() {
+        for (stop_in, calls, count) in [
+            ("read", "handshake read shutdown close", 0),
+            ("write", "handshake read write shutdown close", 1),
+        ] {
+            let (actual, log, dispatched) = run(ADMITTED_MILLIS, true, 99, stop_in, false);
+            assert_eq!(actual, Outcome::Cancelled);
+            assert_eq!(log.as_str(), calls);
+            assert_eq!(dispatched, count);
+        }
+    }
 }

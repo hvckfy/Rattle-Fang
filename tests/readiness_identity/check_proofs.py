@@ -85,12 +85,16 @@ NATIVE_NAMES = (
     "fang::body_reader::a_reader_reports_why_a_body_ended_early",
     "fang::body_reader::a_reader_returns_a_complete_body_in_parts",
     "fang::body_reader::a_reader_returns_the_body_and_leaves_the_next_message",
+    "fang::body_reader::chunked_reads_stop_at_the_limit_and_the_first_error",
     "fang::buffered_body_respects_both_slice_boundaries",
     "fang::buffered_transport_tests::buffered_transport_does_not_invoke_streaming_callbacks",
     "fang::buffered_transport_tests::buffered_transport_preserves_router_body_and_head_semantics",
     "fang::buffered_transport_tests::buffered_transport_rejects_invalid_counts_and_upgrade",
     "fang::buffered_transport_tests::buffered_transport_reports_only_the_handler_deadline",
+    "fang::buffered_transport_tests::chunked_fills_preserve_the_body_and_following_request_at_the_limit",
+    "fang::buffered_transport_tests::chunked_reservation_stops_before_the_first_unfunded_byte",
     "fang::buffered_transport_tests::repeated_transport_does_not_dispatch_after_stop",
+    "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_empty_request_values",
     "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_its_own_deadline",
     "fang::buffered_transport_tests::repeated_transport_preserves_pipeline_and_closes_at_limit",
     "fang::buffered_transport_tests::repeated_transport_rejects_unsupported_routes_and_pipeline",
@@ -102,10 +106,16 @@ NATIVE_NAMES = (
     "fang::closed_admission_before_followup_head_refill_leaves_head_suffix_unread",
     "fang::complete_but_late_write_is_terminal_not_incomplete",
     "fang::complete_request_leaves_only_the_next_message_in_the_connection_buffer",
+    "fang::context::tests::a_full_store_rejects_a_new_type_and_keeps_every_value",
+    "fang::context::tests::an_empty_store_has_no_value",
+    "fang::context::tests::replacement_in_a_full_store_changes_one_value",
+    "fang::context::tests::replacement_leaves_room_for_the_last_type",
     "fang::cors::builder_rejects_invalid_and_conflicting_policies",
     "fang::cors::largest_accepted_preflight_fits_response_metadata",
     "fang::cors::list_values_are_bounded_including_separators",
+    "fang::cors::origin_answer_needs_the_only_listed_origin",
     "fang::cors::origin_syntax_follows_browser_serialization",
+    "fang::cors::requested_names_split_at_commas_and_skip_empty_members",
     "fang::deadline_includes_elapsed_time",
     "fang::held_open_peer_cannot_extend_terminal_drain",
     "fang::held_open_pipeline_stops_discard_at_exact_byte_ceiling",
@@ -339,6 +349,7 @@ NATIVE_NAMES = (
     "fang::protocol::multipart::part_metadata_bounds_are_exact",
     "fang::protocol::nosniff_requires_one_free_field_and_its_full_wire_size",
     "fang::protocol::parser_stops_at_the_first_complete_head",
+    "fang::protocol::payload_prefix_stops_before_framing_at_every_split",
     "fang::protocol::query_decoding_is_ordered_and_byte_oriented",
     "fang::protocol::query_limits_count_pairs_not_empty_segments",
     "fang::protocol::query_u64_converts_one_decoded_value",
@@ -369,6 +380,7 @@ NATIVE_NAMES = (
     "fang::routing::completion_route_without_fixed_capability_never_runs_producer",
     "fang::routing::each_optional_policy_alone_reaches_an_ordinary_response",
     "fang::routing::pattern_grammar_and_conflicts",
+    "fang::server::a_completion_route_that_never_fits_stops_startup",
     "fang::server::accept_reports_invalid_descriptor_after_poll_hint",
     "fang::server::adaptive_growth_serves_more_waiting_handlers_than_minimum",
     "fang::server::completion_route_actual_wire_precedence_and_one_worker_progress",
@@ -388,6 +400,7 @@ NATIVE_NAMES = (
     "fang::server::spurious_poll_wake_backs_off_before_polling_again",
     "fang::server::stop_ends_a_shortage",
     "fang::server::teardown_serializes_listener_release_and_queued_dispatch",
+    "fang::server::waits_share_one_count_and_hold_one_descriptor_each",
     "fang::server::websocket_upgrade_parks_sessions_and_preserves_http_capacity",
     "fang::stopped_idle_worker_does_not_start_a_followup_head_or_body_read",
     "fang::stream::nonreading_peer_fills_socket_then_releases_only_worker",
@@ -401,7 +414,9 @@ NATIVE_NAMES = (
     "fang::text_input::lookup_counts_exact_names_in_order",
     "fang::text_input::repeated_names_are_refused_without_their_values",
     "fang::text_input::text_conversions_name_the_field",
+    "fang::trusted_proxies::a_network_matches_exactly_its_leading_bits",
     "fang::trusted_proxies::client_is_the_nearest_untrusted_hop",
+    "fang::trusted_proxies::every_short_field_list_follows_the_walk",
     "fang::trusted_proxies::invalid_networks_are_rejected",
     "fang::trusted_proxies::networks_match_whole_prefixes",
     "fang::websocket::close_payloads",
@@ -971,19 +986,21 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
-                       "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
-                       "specs/RecordErrors.antt", "specs/TextInput.antt")
-LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Html.antt",
-                     "proofs/InputErrors.antt", "proofs/Invariants.antt",
-                     "proofs/Mime.antt", "proofs/TextInput.antt")
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt",
+                       "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
+                       "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
+                       "specs/Whitespace.antt")
+LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
+                     "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
+                     "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
+                     "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt", "src/pool/completion.rt", "src/pool/due_policy.rt",
                      "src/routing.rt", "src/cors.rt", "src/server.rt",
-                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt")
+                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt",
+                     "src/protocol/whitespace.rt", "src/trusted_proxies.rt", "src/trusted_proxies/policy.rt")
 
 
 def local_antt_sources(name):

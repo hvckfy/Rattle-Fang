@@ -1,5 +1,6 @@
 """Independent HTTPS clients for the hosted optional server fixture."""
 import base64
+import contextlib
 import hashlib
 import io
 import pathlib
@@ -9,6 +10,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
 
@@ -394,6 +396,52 @@ def check_chunk_decoder():
         raise AssertionError("incorrect terminal framing admitted by fixture decoder")
 
 
+def read_checkpoint(process, marker, seconds):
+    # Pass on the ordinary output before the marker. At the deadline the fixture is
+    # killed, which ends its output, so a missing marker always fails in bounded time.
+    timer = threading.Timer(seconds, process.kill)
+    timer.start()
+    try:
+        for line in process.stdout:
+            if line == marker:
+                return
+            print(line, end="")
+    finally:
+        timer.cancel()
+    raise AssertionError(f"missing FD checkpoint, fixture exit code {process.wait(timeout=5)}")
+
+
+def check_checkpoint_reader():
+    # Marker present, fixture alive without a marker, fixture exited without a marker.
+    for source, seconds, code in (("print('served\\nREADY', flush=True); input()", 10, None),
+                                  ("print('served', flush=True); input()", 3, -9),
+                                  ("print('served')", 10, 0)):
+        with subprocess.Popen([sys.executable, "-I", "-c", source], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as process:
+            output, failure = io.StringIO(), None
+            try:
+                with contextlib.redirect_stdout(output):
+                    read_checkpoint(process, "READY\n", seconds)
+                assert process.poll() is None, "checkpoint reader stopped a ready fixture"
+            except AssertionError as error:
+                failure = str(error)
+            finally:
+                process.kill()
+        expected = None if code is None else f"missing FD checkpoint, fixture exit code {code}"
+        assert failure == expected, (failure, expected)
+        assert output.getvalue() == "served\n", output.getvalue()
+
+
+def check_final_fds(f, baseline):
+    # The fixture has served its last connection and waits for one byte, so this
+    # check does not race with its exit. Do not retry or waive a failed observation.
+    assert f.process.poll() is None, "fixture exited before FD verification"
+    wait_fds(f.process, baseline)
+    assert f.process.poll() is None, "fixture exited during FD verification"
+    assert f.process.stdin.write("y") == 1
+    f.process.stdin.flush()
+
+
 def expect_failed_stream(f):
     never = b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n"
     with open_tls(f) as tls, tls.makefile("rb") as reader:
@@ -443,16 +491,9 @@ def exercise_body_deadlines(f):
         closed = time.monotonic()
         assert 2.5 <= closed - started < 3.8, "unexpected isolated overall deadline"
         assert closed - last < 1, "overall case could instead be idle expiry"
-    # The fixture has finished both serve outcomes and must stay alive until
-    # the original descriptor assertion completes, rather than race /proc
-    # observation with process exit. Do not retry or waive a failed observation.
     assert select.select([f.process.stdout], [], [], 2)[0], "missing body-deadline FD checkpoint"
     assert f.process.stdout.readline() == "BODY_DEADLINES_FDS_READY\n", "invalid body-deadline FD checkpoint"
-    assert f.process.poll() is None, "fixture exited before FD verification"
-    wait_fds(f.process, baseline)
-    assert f.process.poll() is None, "fixture exited during FD verification"
-    assert f.process.stdin.write("y") == 1
-    f.process.stdin.flush()
+    check_final_fds(f, baseline)
 
 
 def exercise_producer_results(f):
@@ -538,7 +579,9 @@ def exercise_streams(f):
         delay = time.monotonic() - started
         assert 0.65 <= delay < 2, f"unexpected streaming idle deadline {delay:.3f}s"
     assert f.request(CLOSE_GET)[0] == HEALTH
-    wait_fds(f.process, baseline)
+    # Both workers print their outcomes and finish before the checkpoint.
+    read_checkpoint(f.process, "STREAMS_FDS_READY\n", 10)
+    check_final_fds(f, baseline)
 
 
 def exercise_cancel(f):
@@ -555,18 +598,80 @@ def exercise_cancel(f):
         assert idle_reader.read(1) == b""
 
 
+class PartialHandshake:
+    """A TLS client that stops after the first server bytes, so the server is inside its handshake."""
+    def __init__(self, f):
+        self.raw = f.tcp()
+        self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = f.context(alpn=["http/1.1"]).wrap_bio(self.incoming, self.outgoing, server_hostname="localhost")
+        assert not self.advance()
+        self.receive()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.raw.close()
+
+    def advance(self):
+        try:
+            self.tls.do_handshake()
+            done = True
+        except ssl.SSLWantReadError:
+            done = False
+        self.raw.sendall(self.outgoing.read())
+        return done
+
+    def receive(self):
+        data = self.raw.recv(65536)
+        if data:
+            self.incoming.write(data)
+        else:
+            self.incoming.write_eof()
+
+    def finish(self):
+        while not self.advance():
+            self.receive()
+
+    def read(self):
+        while True:
+            try:
+                return self.tls.read(1)
+            except ssl.SSLWantReadError:
+                self.receive()
+
+
+def set_stop(port):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as control:
+        assert control.recv(1) == b"", "stop flag not acknowledged"
+
+
+def exercise_handshake_cancel(f, control):
+    with PartialHandshake(f):
+        # The client leaves, so the server's handshake fails after stop.
+        set_stop(control)
+    with PartialHandshake(f) as client:
+        # The handshake completes after stop. Without close_notify this read raises SSLEOFError.
+        set_stop(control)
+        client.finish()
+        assert client.read() == b"", "HTTP data after stop"
+    f.plain_rejected()
+    assert f.request(CLOSE_GET)[0] == HEALTH
+
+
 def main(executable):
     check_chunk_decoder()
+    check_checkpoint_reader()
     with tempfile.TemporaryDirectory() as temporary:
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
                             ("body-deadlines", 2), ("producer-results", 2),
-                            ("cancel", 2), ("accept-cancel", 1), ("shutdown", 2)):
+                            ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
-                                       stdin=subprocess.PIPE if mode == "body-deadlines" else None,
+                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams") else None,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 ready = process.stdout.readline()
@@ -584,6 +689,10 @@ def main(executable):
                     exercise_producer_results(f)
                 elif mode == "cancel":
                     exercise_cancel(f)
+                elif mode == "handshake-cancel":
+                    control = process.stdout.readline()
+                    assert control.startswith("CONTROL "), control
+                    exercise_handshake_cancel(f, int(control.split()[1]))
                 elif mode == "shutdown":
                     # The next admission must wake after both polling windows.
                     time.sleep(0.4)
@@ -599,6 +708,8 @@ def main(executable):
                     assert output.count("cancelled") == 2, output
                 if mode == "accept-cancel":
                     assert "accept cancelled" in output
+                if mode == "handshake-cancel":
+                    assert "handshake cancelled" in output, output
                 if mode == "shutdown":
                     assert output.count("shutdown passed") == 1, output
                 print(f"{mode}: {f.count} actual HTTPS connections passed")

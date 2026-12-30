@@ -33,6 +33,9 @@ impl<'a> Reservation<'a> {
     /// Without a budget, every reservation succeeds.
     pub(super) fn new(budget: Option<&'a BodyBudget>) -> Self { Self { budget, bytes: 0 } }
 
+    /// Payload that fits without another reservation decision.
+    pub(super) fn room(&self, used: usize) -> usize { self.bytes - used }
+
     /// Hold at least `bytes`. False leaves the reservation unchanged.
     pub(super) fn hold(&mut self, bytes: usize) -> bool {
         if bytes <= self.bytes { return true; }

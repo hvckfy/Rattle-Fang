@@ -5,7 +5,7 @@ use fang::{App, ApplicationError, BodyError, BodyLimits, BodyReader, Request, Re
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, Outcome};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +24,44 @@ fn worker(server: &HttpsServer, router: &Router, index: &AtomicUsize, count: usi
             Outcome::Cancelled => { println!("cancelled"); break; }
         }
     }
+    Ok(())
+}
+
+/// Set stop while a client is inside the TLS handshake. The client's control connection asks for
+/// it and closes once the flag is set, so no step depends on a delay. The server has one slot, so
+/// each later call also shows that the previous one released it.
+fn stop_during_handshake(server: &HttpsServer, router: &Router) -> io::Result<()> {
+    let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let control = TcpListener::bind(address)?;
+    println!("CONTROL {}", control.local_addr()?.port());
+    for _ in 0..2 {
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| -> io::Result<()> {
+            let trigger = scope.spawn(|| -> io::Result<()> {
+                let (request, _) = control.accept()?;
+                stop.store(true, Ordering::Release);
+                drop(request);
+                Ok(())
+            });
+            assert_eq!(server.serve_one_with_stop(router, &stop)?, Outcome::Cancelled);
+            trigger.join().unwrap()
+        })?;
+    }
+    let running = AtomicBool::new(false);
+    assert_eq!(server.serve_one_with_stop(router, &running)?, Outcome::HandshakeRejected);
+    assert_eq!(server.serve_one_with_stop(router, &running)?, Outcome::Served);
+    println!("handshake cancelled");
+    Ok(())
+}
+
+/// Keeps this process alive after its last connection until the client has checked that no
+/// descriptor is left. An exiting process would make that check fail or prove nothing.
+fn await_descriptor_check(marker: &[u8]) -> io::Result<()> {
+    io::stdout().write_all(marker)?;
+    io::stdout().flush()?;
+    let mut release = [0u8; 1];
+    io::stdin().read_exact(&mut release)?;
+    assert_eq!(release, [b'y']);
     Ok(())
 }
 
@@ -111,7 +149,8 @@ fn main() -> io::Result<()> {
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
     if count == 0 || count > 100 || args.next_bytes().is_some() ||
         !matches!(mode.as_str(), "single" | "persistent" | "streams" | "cancel" | "accept-cancel" |
-            "body-deadlines" | "producer-results" | "shutdown") ||
+            "body-deadlines" | "producer-results" | "shutdown" | "handshake-cancel") ||
+        (mode.as_str() == "handshake-cancel" && count != 4) ||
         (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -146,10 +185,11 @@ fn main() -> io::Result<()> {
         ..ServerConfig::default() };
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 1, &chain1, &key1).is_err());
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 101, &chain1, &key1).is_err());
+    let capacity = if mode.as_str() == "handshake-cancel" { 1 } else { 2 };
     let server = Arc::new(if persistent {
-        HttpsServer::bind_with_keep_alive(address, config, 2, timeout, 3, &chain1, &key1)?
+        HttpsServer::bind_with_keep_alive(address, config, capacity, timeout, 3, &chain1, &key1)?
     } else {
-        HttpsServer::bind(address, config, 2, timeout, &chain1, &key1)?
+        HttpsServer::bind(address, config, capacity, timeout, &chain1, &key1)?
     });
 
     // Each failed reload must leave the valid original generation available.
@@ -310,6 +350,7 @@ fn main() -> io::Result<()> {
     let router = app.into_router()?;
     let index = AtomicUsize::new(0);
     println!("READY {}", server.local_addr()?.port());
+    if mode.as_str() == "handshake-cancel" { return stop_during_handshake(&server, &router); }
     if mode.as_str() == "body-deadlines" {
         for (case, expected) in [(DEADLINE_IDLE, DEADLINE_IDLE_OBSERVED),
             (DEADLINE_TOTAL, DEADLINE_TOTAL_OBSERVED)] {
@@ -317,13 +358,7 @@ fn main() -> io::Result<()> {
             assert_eq!(server.serve_one_with_stop(&router, &stop)?, Outcome::ExchangeFailed);
             assert_eq!(deadline_state.load(Ordering::Acquire), expected);
         }
-        // Both served connections and their assertions are complete. Keep the
-        // same child alive until the independent client checks descriptor cleanup.
-        io::stdout().write_all(b"BODY_DEADLINES_FDS_READY\n")?;
-        io::stdout().flush()?;
-        let mut release = [0u8; 1];
-        io::stdin().read_exact(&mut release)?;
-        assert_eq!(release, [b'y']);
+        await_descriptor_check(b"BODY_DEADLINES_FDS_READY\n")?;
         println!("isolated body deadlines passed");
         return Ok(());
     }
@@ -357,5 +392,7 @@ fn main() -> io::Result<()> {
         let b = scope.spawn(|| worker(&server, &router, &index, count, &stop));
         a.join().unwrap()?;
         b.join().unwrap()
-    })
+    })?;
+    if mode.as_str() == "streams" { await_descriptor_check(b"STREAMS_FDS_READY\n")?; }
+    Ok(())
 }

@@ -1,0 +1,41 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Closed scalar records", "version": "1"},
+  "paths": {},
+  "components": {
+    "schemas": {
+      "Text": {
+        "type": "object",
+        "properties": {"x": {"type": "string"}},
+        "required": ["x"],
+        "additionalProperties": false
+      },
+      "Required": {
+        "type": "object",
+        "properties": {
+          "text": {"type": "string"},
+          "n64": {"type": "integer", "format": "int64"},
+          "flag": {"type": "boolean"},
+          "n32": {"type": "integer", "format": "int32"}
+        },
+        "required": ["text", "flag", "n64", "n32"],
+        "additionalProperties": false
+      },
+      "Optional": {
+        "type": "object",
+        "properties": {
+          "n64": {"type": "integer", "format": "int64"},
+          "n32": {"type": "integer", "format": "int32"},
+          "flag": {"type": "boolean"},
+          "text": {"type": "string"}
+        },
+        "additionalProperties": false
+      },
+      "Empty": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  }
+}

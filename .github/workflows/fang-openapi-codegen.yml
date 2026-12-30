@@ -1,0 +1,74 @@
+name: Fang native OpenAPI schema generator
+
+on:
+  pull_request:
+    paths:
+      - 'tools/fang-openapi-codegen/**'
+      - 'src/json*.rt'
+      - 'src/json/**'
+      - 'src/json_record/**'
+      - 'src/input_error*.rt'
+      - 'src/input_error/**'
+      - 'src/lib.rt'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazelversion'
+      - '.github/workflows/fang-openapi-codegen.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'tools/fang-openapi-codegen/**'
+      - 'src/json*.rt'
+      - 'src/json/**'
+      - 'src/json_record/**'
+      - 'src/input_error*.rt'
+      - 'src/input_error/**'
+      - 'src/lib.rt'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazelversion'
+      - '.github/workflows/fang-openapi-codegen.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fang-openapi-codegen-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Native OpenAPI schema generation and generated consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout and toolchain files
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          cmp .bazelversion tools/fang-openapi-codegen/.bazelversion
+          cmp .bazelversion tools/fang-openapi-codegen/example/.bazelversion
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build the native generator with proofs
+        working-directory: tools/fang-openapi-codegen
+        run: bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_openapi_codegen
+      - name: Check exact deterministic output and bounded refusal fixtures
+        working-directory: tools/fang-openapi-codegen
+        run: python3 -I example/oracle.py "$PWD/bazel-bin/fang_openapi_codegen"
+      - name: Build and execute the independent generated consumer with proofs
+        working-directory: tools/fang-openapi-codegen/example
+        run: |
+          set -euo pipefail
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:consumer
+          timeout 20s ./bazel-bin/consumer

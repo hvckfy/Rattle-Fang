@@ -3,10 +3,12 @@
 import argparse
 import json
 import re
+import select
 import socket
 import statistics
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # A Python error exits with 1, so a result over the budget has its own status.
@@ -24,6 +26,9 @@ RETURN_ADDRESS = 8
 # Compilers reserve the frame before the first call. The limit keeps the scan inside the prologue.
 PROLOGUE = 40
 ROWS = 15
+STARTUP_TIMEOUT = 60
+MAX_READY_BYTES = 128
+LOG_TAIL_BYTES = 4096
 
 
 def request(connection, name):
@@ -38,24 +43,67 @@ def request(connection, name):
         raise RuntimeError(f"unexpected response {data!r}")
 
 
+def ready_port(process):
+    """Wait for one complete line from the emulated server's stdout pipe."""
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    record = b""
+    while len(record) < MAX_READY_BYTES:
+        if process.poll() is not None:
+            raise RuntimeError(f"server exited before readiness: {process.returncode}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+            raise RuntimeError("server readiness timed out")
+        # A readable pipe may hold only a prefix. Never block waiting for LF.
+        piece = process.stdout.read1(MAX_READY_BYTES - len(record))
+        if not piece:
+            raise RuntimeError("server closed stdout before readiness")
+        record += piece
+        line, newline, _ = record.partition(b"\n")
+        if not newline:
+            continue
+        match = re.fullmatch(rb"[ \t]*READY[ \t]+([0-9]+)[ \t]*\r?", line)
+        port = int(match[1]) if match else 0
+        if not 1 <= port <= 65535:
+            raise RuntimeError(f"invalid server readiness record: {line!r}")
+        if process.poll() is not None:
+            raise RuntimeError(f"server exited before readiness: {process.returncode}")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("server readiness timed out")
+        return port
+    raise RuntimeError("server readiness record exceeds byte limit")
+
+
+def log_tail(log):
+    """Read the end of the Callgrind log without moving the child's file offset."""
+    try:
+        with log.open("rb") as stream:
+            start = max(0, stream.seek(0, 2) - LOG_TAIL_BYTES)
+            stream.seek(start)
+            data = stream.read(LOG_TAIL_BYTES)
+        return ("[log truncated]\n" if start else "") + data.decode(errors="replace")
+    except OSError:
+        return "[log unavailable]"
+
+
 def emulate(server, loader, name, requests, output):
     """Serve `requests` under Callgrind and write its counts to `output`."""
     command = ["valgrind", "--tool=callgrind", "--dump-instr=yes", f"--callgrind-out-file={output}",
                str(loader), str(server), "fang_server"]
     log = output.with_suffix(".log")
-    with log.open("wb") as errors:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+    with log.open("wb") as errors, subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as process:
         try:
-            ready = process.stdout.readline().split()
-            if len(ready) != 2 or ready[0] != b"READY":
-                raise RuntimeError(f"the server did not start: {ready!r}\n{log.read_text(errors='replace')}")
+            port = ready_port(process)
             for start in range(0, requests, PER_CONNECTION):
-                with socket.create_connection(("127.0.0.1", int(ready[1])), timeout=60) as connection:
+                with socket.create_connection(("127.0.0.1", port), timeout=60) as connection:
                     for _ in range(min(PER_CONNECTION, requests - start)):
                         request(connection, name)
             process.stdin.close()
             if process.wait(timeout=120) != 0:
-                raise RuntimeError(f"the server failed\n{log.read_text(errors='replace')}")
+                raise RuntimeError("the server failed")
+        except RuntimeError as error:
+            error.add_note(log_tail(log))
+            raise
         finally:
             if process.poll() is None:
                 process.kill()
