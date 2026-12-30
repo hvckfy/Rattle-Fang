@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-tls-openssl updated to 553336e5154ebbeecfcc51225a39e95b9e5cbbf0 and fang-postgres to 836bf97f6da49b5ce0d194f046859406c8d29f1d. Any source change requires independent repin.",
+  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-tls-openssl updated to 553336e5154ebbeecfcc51225a39e95b9e5cbbf0, fang-postgres to 836bf97f6da49b5ce0d194f046859406c8d29f1d and the public key verifier to blob 9101c87aec79b72d116b9f8c1618d144161a0c9c. Any source change requires independent repin.",
   "rows": [
     {
       "path": "packages/fang-api-auth/.bazelrc",
@@ -135,7 +135,7 @@
     {
       "path": "packages/fang-openssl-backend/provenance/verify-source.sh",
       "mode": "100755",
-      "sha": "29308b145df176e4d3950b6808f9dda9ce54a3d1"
+      "sha": "9101c87aec79b72d116b9f8c1618d144161a0c9c"
     },
     {
       "path": "packages/fang-openssl-backend/source_repository.bzl",

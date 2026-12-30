@@ -66,6 +66,16 @@ readonly bench="$work/candidate/packages/fang-https-openssl/bench"
 mkdir "$work/base" "$work/candidate" "$work/process"
 git archive "$base" | tar -xf - -C "$work/base"
 git archive "$candidate" | tar -xf - -C "$work/candidate"
+# Use a single public-key verifier for both builds, even if the older
+# checkout needs a signing agent on a path too long for its socket.
+provider=packages/fang-openssl-backend
+verifier=$provider/provenance/verify-source.sh
+git diff --exit-code "$base" "$candidate" -- "$provider/" \
+    ":(exclude)$provider/README.md" ":(exclude)$verifier"
+printf 'base verifier %s\ncandidate verifier %s\n' \
+    "$(git rev-parse "$base:$verifier")" "$(git rev-parse "$candidate:$verifier")" >> "$out/transport-inputs.txt"
+cp "$work/candidate/$verifier" "$work/base/$verifier"
+echo "both builds use candidate verifier" >> "$out/transport-inputs.txt"
 if [[ -f packages/rattle-process/MODULE.bazel ]] &&
     [[ $(git -C packages/rattle-process rev-parse HEAD) == "$process" ]]; then
     git -C packages/rattle-process archive "$process" | tar -xf - -C "$work/process"

@@ -6,6 +6,11 @@ Use the [transport profile](../../../.github/package-suite/transport-measure.sh)
 bash .github/package-suite/transport-measure.sh "$BASE_SHA" "$RUNNER_TEMP/measurements"
 ```
 
+The driver checks that the two OpenSSL backend trees match except for
+the README and public key verification script. It records both script
+identities and uses the candidate verifier in both builds. This keeps
+source authentication independent of a signing agent's socket path.
+
 This is a manual measurement profile for [#690](https://github.com/hvckfy/Rattle-Fang/issues/690), [#691](https://github.com/hvckfy/Rattle-Fang/issues/691), [#633](https://github.com/hvckfy/Rattle-Fang/issues/633) and the [process stream](../../fang-process-stream/README.md) portion of [#744](https://github.com/hvckfy/Rattle-Fang/issues/744). It makes no production requests. All client traffic goes to disposable loopback ports. Build inputs can require downloads.
 
 ## What runs
