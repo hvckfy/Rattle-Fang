@@ -106,6 +106,12 @@ retains the complete summary and discards all patch bytes. An unchanged
 pair produces an empty complete patch even with budget zero.
 An ancestry query uses three Git processes and a full diff uses four.
 
+`archive_zip(commit)` verifies the immutable commit and returns up to
+8 MiB of ZIP bytes under `source-<first eight hex digits>/`. Git applies
+its archive attributes. Overflow yields `Truncated` with no partial ZIP.
+The adapter never extracts files. Treat member names, contents and
+symlinks as untrusted. Enforce separate limits on decompressed size.
+
 ## Publish a reviewed change
 
 The [write fixture](consumer/writes.rt) uses explicit signatures, a reviewed
@@ -252,7 +258,7 @@ comparison commit. Use Python 3.12 and `strace`.
 
 ```sh
 python3 tests/compatibility.py /path/to/rattle-checkout
-python3 bench/compare.py /path/to/RattleForge
+timeout 30m python3 bench/compare.py /path/to/RattleForge --raw pairs.csv > summary.csv
 ```
 
 The [matrix](tests/compatibility.py) queries the ordinary Fang dependency
@@ -263,10 +269,33 @@ annotated tags, binary data, missing objects, 103 commits, 1,025 branches,
 timeouts and live cancellation. The same fixture creates new bare repositories,
 checks object integrity independently, races two writers, holds a competing
 lock, rejects stale deletes, preserves binary edits and exercises both merge
-modes and content conflicts. The [comparison](bench/compare.py) runs 200
-alternating pairs per operation against each identical two-commit repository.
-It measures a fresh consumer process per operation, including the package's
+modes and content conflicts.
+
+### Collect paired measurements
+
+The [comparison](bench/compare.py) builds both adapters in one optimized
+consumer with the same Git and process revision. By default it uses the
+RattleForge process pin. To repeat with an existing checkout, pass
+`--process /absolute/path/to/rattle-process` at either supported revision
+and choose fresh output names. Set `RATTLE_WORKSPACE` to the pinned
+checkout's rattle directory to use its local Bazel module.
+
+Two rounds of 100 pairs alternate execution order on both object formats.
+The workloads cover tree, log, refs, a 1 MiB blob, ZIP, patch, single text
+edit, fast-forward and clean two-parent merge. Paged rows compare consuming
+the whole listing in small slices with the application's single listing.
+The package verifies IDs and computes a path summary alongside the patch.
+RattleForge also checks visibility for archives. The benchmark authorizes
+the same fixture objects in advance. Edit identity policies differ, so
+the driver compares resulting trees and parent IDs rather than commit IDs.
+Each writer receives a fresh copy. Setup and independent result checks
+are outside the timing interval. Failed commands abort the run.
+
+Each measurement includes a fresh consumer process and the package's
 bare-format lookup. Git exec counts come from a separate traced invocation.
-CPU includes reaped children, p99 uses elapsed milliseconds and Linux peak RSS
-is the largest process high-water mark, not a simultaneous sum. Record Git and
-host versions alongside the CSV. No measurements or pass results are available.
+CPU includes reaped children. Median, population standard deviation and
+nearest-rank p99 use elapsed milliseconds. Linux peak RSS reports the
+largest process high-water mark, without a simultaneous process-tree sum.
+Keep the stderr metadata, raw pairs and summary CSV together. Standalone
+results exclude Smart HTTP, network transfers and application services.
+No performance result is claimed.

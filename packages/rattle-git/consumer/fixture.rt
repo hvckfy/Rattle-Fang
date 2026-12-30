@@ -61,6 +61,8 @@ fn snapshot(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
 fn compare(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
     assert_eq!(repo.verify_commit(first).unwrap().as_str(), first);
     assert_eq!(repo.verify_commit(tag), Err(Error::InvalidInput));
+    assert_eq!(repo.archive_zip(tag), Err(Error::InvalidInput));
+    assert!(repo.archive_zip(tip).unwrap().starts_with(b"PK\x03\x04"));
     assert_eq!(repo.verify_commit("main"), Err(Error::InvalidInput));
     assert_eq!(repo.verify_commit(&"0".repeat(tip.len())), Err(Error::InvalidInput));
     assert_eq!(repo.is_ancestor(first, first), Ok(true));
