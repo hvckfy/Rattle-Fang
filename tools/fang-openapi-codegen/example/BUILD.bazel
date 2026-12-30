@@ -90,6 +90,20 @@ rattle_library(
     proofs = [],
     deps = ["@fang//:fang", "@rattle//library/std"],
 )
+rattle_library(
+    name = "fang_literal_buffered_client_adapters",
+    root = "generated/literal_buffered_client_adapters.rt",
+    srcs = ["generated/literal_buffered_client_adapters.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_buffered_client_scalar",
+    root = "generated/literal_buffered_client_scalar.rt",
+    srcs = ["generated/literal_buffered_client_scalar.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
 rattle_binary(
     name = "consumer",
     root = "consumer.rt",
@@ -109,6 +123,9 @@ rattle_binary(
         ":fang_literal_json_codecs",
         ":fang_literal_buffered_adapters",
         ":fang_literal_buffered_scalar",
+        ":fang_literal_buffered_client_adapters",
+        ":fang_literal_buffered_client_scalar",
+        "@fang_http_client//:fang_http_client",
         "@fang//:fang",
         "@rattle//library/std",
     ],

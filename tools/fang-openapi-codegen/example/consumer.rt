@@ -1,5 +1,10 @@
 #![dialect(Rust)]
 
+use fang_http_client::{Connection, Connector, Origin, Timeouts, TimedTransport};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use fang_literal_buffered_client_adapters::OpenApiBufferedClientAdapterError;
+
 use fang::{Request, RequestError, Response, RouterBuilder, Status};
 use fang_literal_buffered_adapters::OpenApiBufferedAdapterError;
 
@@ -912,7 +917,259 @@ fn literal_buffered_scalar_contracts() {
     );
 }
 
+// An owned synthetic transport captures outgoing bytes; it never
+// opens, resolves, authenticates or communicates over a socket.
+struct OutboundFixtureTransport {
+    input: Vec<u8>,
+    cursor: usize,
+    sent: Arc<Mutex<Vec<u8>>>,
+}
+
+impl TimedTransport for OutboundFixtureTransport {
+    fn read_with_timeout(&mut self, data: &mut [u8], _: Duration) -> Result<usize, fang_http_client::Error> {
+        let n = data.len().min(self.input.len() - self.cursor).min(127);
+        data[..n].copy_from_slice(&self.input[self.cursor..self.cursor + n]);
+        self.cursor += n;
+        Ok(n)
+    }
+
+    fn write_with_timeout(&mut self, data: &[u8], _: Duration) -> Result<usize, fang_http_client::Error> {
+        let n = data.len().min(127);
+        let mut sent = self.sent.lock().map_err(|_| fang_http_client::Error::Io)?;
+        sent.extend_from_slice(&data[..n]);
+        Ok(n)
+    }
+}
+
+struct OutboundFixtureConnector {
+    input: Vec<u8>,
+    sent: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Connector<OutboundFixtureTransport> for OutboundFixtureConnector {
+    fn connect(&self, origin: &Origin, _: Duration) -> Result<OutboundFixtureTransport, fang_http_client::Error> {
+        assert_eq!(origin.identity(), "adapter.test");
+        Ok(OutboundFixtureTransport { input: self.input.clone(), cursor: 0, sent: self.sent.clone() })
+    }
+}
+
+fn outbound_fixture_timeouts() -> Timeouts {
+    Timeouts {
+        total: Duration::from_secs(8),
+        connect: Duration::from_secs(2),
+        read: Duration::from_secs(2),
+        write: Duration::from_secs(2),
+    }
+}
+
+fn outbound_fixture_connection(wire: &[u8]) -> (Connection<OutboundFixtureTransport>, Arc<Mutex<Vec<u8>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let connector = OutboundFixtureConnector { input: wire.to_vec(), sent: sent.clone() };
+    let origin = Origin::new("127.0.0.1:8123".parse().unwrap(), "adapter.test").unwrap();
+    let connection = Connection::connect(&connector, &origin, outbound_fixture_timeouts()).unwrap();
+    (connection, sent)
+}
+
+fn outbound_fixture_read(response: &mut fang_http_client::Response<'_, OutboundFixtureTransport>) -> Vec<u8> {
+    let mut buffer = [0u8; 256];
+    let mut bytes = Vec::new();
+    loop {
+        let n = response.read(&mut buffer).unwrap();
+        if n == 0 { break; }
+        // This synthetic fixture intentionally permits just one byte above the adapter cap.
+        assert!(bytes.len() <= 65_537 && n <= 65_537 - bytes.len());
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    assert!(response.complete_message());
+    bytes
+}
+
+fn outbound_fixture_wire(headers: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len()).into_bytes();
+    wire.extend_from_slice(headers);
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn outbound_fixture_error(wire: &[u8], head: bool) -> OpenApiBufferedClientAdapterError {
+    let (mut connection, _) = outbound_fixture_connection(wire);
+    // HEAD is used only as a caller-owned synthetic response with no body,
+    // to exercise the generated adapter's distinct framing rejection.
+    let request = if head {
+        fang_http_client::Request::new(fang_http_client::Method::Head, b"/batch").unwrap()
+    } else {
+        fang_literal_buffered_client_adapters::GetRequest_readBatch {}.to_request().unwrap().0
+    };
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    match fang_literal_buffered_client_adapters::GetResponse_readBatch::from_response(&response, &bytes) {
+        Err(error) => error,
+        Ok(_) => panic!("invalid buffered client response admitted"),
+    }
+}
+
+fn literal_buffered_client_adapter_contracts() {
+    let get = fang_literal_buffered_client_adapters::GetRequest_readBatch {};
+    let (request, request_body) = get.to_request().unwrap();
+    assert!(request_body.is_empty());
+    let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\ncOnTeNt-TyPe: APPLICATION/JSON; charset=utf-8\r\n\r\n{\"rows\":[]}";
+    let (mut connection, sent) = outbound_fixture_connection(wire);
+    let mut response = connection.start(&request, request_body.len(), outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    assert!(matches!(
+        fang_literal_buffered_client_adapters::GetResponse_readBatch::from_response(&response, b"{\"rows\":[]}"),
+        Err(OpenApiBufferedClientAdapterError::IncompleteResponse)
+    ));
+    let bytes = outbound_fixture_read(&mut response);
+    let decoded = fang_literal_buffered_client_adapters::GetResponse_readBatch::from_response(&response, &bytes).unwrap();
+    assert!(decoded.body.f_rows.is_empty());
+    assert!(matches!(
+        fang_literal_buffered_client_adapters::GetResponse_readBatch::from_response(&response, &bytes[..bytes.len() - 1]),
+        Err(OpenApiBufferedClientAdapterError::Length)
+    ));
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"GET /batch HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n",
+    );
+
+    let post_body = fang_literal_buffered_client_adapters::Model_Batch::from_json(
+        b"{\"rows\":[{\"empty\":{},\"text\":\"\\u00e9\\n\"}]}",
+    ).unwrap();
+    let post = fang_literal_buffered_client_adapters::PostRequest_writeBatch { body: post_body };
+    let (request, request_body) = post.to_request().unwrap();
+    assert_eq!(request_body.as_slice(), b"{\"rows\":[{\"empty\":{},\"text\":\"\xc3\xa9\\u000a\"}]}");
+    let (mut connection, sent) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{\"empty\":{},\"text\":\"\xc3\xa9\\u000a\"}",
+    );
+    let mut writer = connection.start(&request, request_body.len(), outbound_fixture_timeouts(), None).unwrap();
+    writer.write(&request_body).unwrap();
+    let mut response = writer.finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    let decoded = fang_literal_buffered_client_adapters::PostResponse_writeBatch::from_response(&response, &bytes).unwrap();
+    assert_eq!(decoded.body.f_text.as_bytes(), b"\xc3\xa9\n");
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"POST /batch HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 41\r\nContent-Type: application/json\r\n\r\n{\"rows\":[{\"empty\":{},\"text\":\"\xc3\xa9\\u000a\"}]}",
+    );
+
+    let history = fang_literal_buffered_client_adapters::GetRequest_historyBatch {};
+    let (request, request_body) = history.to_request().unwrap();
+    let (mut connection, sent) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nContent-Type: application/json\r\n\r\n{\"empty\":{},\"text\":\"history\"}",
+    );
+    let mut response = connection.start(&request, request_body.len(), outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    let decoded = fang_literal_buffered_client_adapters::GetResponse_historyBatch::from_response(&response, &bytes).unwrap();
+    assert_eq!(decoded.body.f_text.as_str(), "history");
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"GET /batch/history HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n",
+    );
+
+    assert!(matches!(
+        outbound_fixture_error(b"HTTP/1.1 201 Created\r\nContent-Length: 11\r\nContent-Type: application/json\r\n\r\n{\"rows\":[]}", false),
+        OpenApiBufferedClientAdapterError::Status
+    ));
+    assert!(matches!(
+        outbound_fixture_error(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nb\r\n{\"rows\":[]}\r\n0\r\n\r\n", false),
+        OpenApiBufferedClientAdapterError::Framing
+    ));
+    assert!(matches!(
+        outbound_fixture_error(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"rows\":[]}", false),
+        OpenApiBufferedClientAdapterError::Framing
+    ));
+    assert!(matches!(
+        outbound_fixture_error(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n", true),
+        OpenApiBufferedClientAdapterError::Framing
+    ));
+    let wrong_media: &[&[u8]] = &[
+        b"",
+        b"Content-Type: text/plain\r\n",
+        b"Content-Type: application/json; charset=latin1\r\n",
+        b"Content-Type: application/json\r\ncontent-type: application/json\r\n",
+    ];
+    for headers in wrong_media {
+        let wire = outbound_fixture_wire(*headers, b"{\"rows\":[]}");
+        assert!(matches!(outbound_fixture_error(&wire, false), OpenApiBufferedClientAdapterError::MediaType));
+    }
+    for headers in [
+        &b"Content-Type: application/json\r\nContent-Encoding: identity\r\n"[..],
+        &b"CONTENT-ENCODING: gzip\r\nContent-Type: application/json\r\n"[..],
+        &b"Content-Type: application/json\r\nContent-Encoding:\r\n"[..],
+    ] {
+        let wire = outbound_fixture_wire(headers, b"{\"rows\":[]}");
+        assert!(matches!(outbound_fixture_error(&wire, false), OpenApiBufferedClientAdapterError::ContentEncoding));
+    }
+    let invalid_models: &[&[u8]] = &[
+        b"{", b"[]", b"{}", b"{\"rows\":null}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"x\",\"\\u0074ext\":\"again\"}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"x\",\"unknown\":true}]}",
+        b"{\"rows\":[{\"empty\":{},\"text\":\"a\"},{\"empty\":{},\"text\":\"b\"},{\"empty\":{},\"text\":\"c\"}]}",
+    ];
+    for invalid in invalid_models {
+        let wire = outbound_fixture_wire(b"Content-Type: application/json\r\n", *invalid);
+        assert!(matches!(outbound_fixture_error(&wire, false), OpenApiBufferedClientAdapterError::Codec(_)));
+    }
+
+    // The client may stream larger responses; this generated buffered
+    // profile still rejects them at its own 64 KiB document ceiling.
+    let exact_payload = vec![b'x'; 65_503];
+    let mut exact_body = b"{\"rows\":[{\"empty\":{},\"text\":\"".to_vec();
+    exact_body.extend_from_slice(&exact_payload);
+    exact_body.extend_from_slice(b"\"}]}");
+    assert_eq!(exact_body.len(), 65_536);
+    let exact_wire = outbound_fixture_wire(b"Content-Type: application/json\r\n", &exact_body);
+    let (mut connection, _) = outbound_fixture_connection(&exact_wire);
+    let (request, _) = get.to_request().unwrap();
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    let decoded = fang_literal_buffered_client_adapters::GetResponse_readBatch::from_response(&response, &bytes).unwrap();
+    assert_eq!(decoded.body.f_rows[0].f_text.as_bytes(), exact_payload.as_slice());
+    drop(response);
+
+    exact_body.push(b' ');
+    let over_wire = outbound_fixture_wire(b"Content-Type: application/json\r\n", &exact_body);
+    assert!(matches!(outbound_fixture_error(&over_wire, false), OpenApiBufferedClientAdapterError::BodyTooLarge));
+    let large_text = String::from_utf8(vec![b'x'; 65_536]).unwrap();
+    let oversized = fang_literal_buffered_client_adapters::PostRequest_writeBatch {
+        body: fang_literal_buffered_client_adapters::Model_Batch {
+            f_direct: None, f_more: None, f_zero: None,
+            f_rows: vec![fang_literal_buffered_client_adapters::Model_Entry {
+                f_empty: fang_literal_buffered_client_adapters::Model_Empty {},
+                f_flags: None, f_text: large_text,
+            }],
+        },
+    };
+    assert!(matches!(oversized.to_request(), Err(OpenApiBufferedClientAdapterError::Codec(_))));
+}
+
+fn literal_buffered_client_scalar_contracts() {
+    let post = fang_literal_buffered_client_scalar::PostRequest_update {
+        body: fang_literal_buffered_client_scalar::Model_Change { f_label: "ok".to_string() },
+    };
+    let (request, request_body) = post.to_request().unwrap();
+    let (mut connection, sent) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+    );
+    let mut writer = connection.start(&request, request_body.len(), outbound_fixture_timeouts(), None).unwrap();
+    writer.write(&request_body).unwrap();
+    let mut response = writer.finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    let result = fang_literal_buffered_client_scalar::PostResponse_update::from_response(&response, &bytes).unwrap();
+    assert!(result.body.f_accepted);
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"POST /unit HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 14\r\nContent-Type: application/json\r\n\r\n{\"label\":\"ok\"}",
+    );
+}
+
 fn main() {
+    literal_buffered_client_adapter_contracts();
+    literal_buffered_client_scalar_contracts();
     literal_buffered_scalar_contracts();
     literal_buffered_adapter_contracts();
     literal_json_codec_contracts();
