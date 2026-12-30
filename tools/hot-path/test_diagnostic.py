@@ -67,6 +67,43 @@ class Code(unittest.TestCase):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 diagnostic.parse_code(prefix + row + "\n")
 
+    def test_separate_definitions_resolve_only_by_exact_instruction_starts(self):
+        blocks = [(0x109b0, "work", [(1, "ret")]),
+                  (0x136c0, "work", [(4, "sub    $0x8,%rsp"), (1, "ret")]),
+                  (0x56cc0, "work", [(3, "sub    %rax,%rsp")]),
+                  (0x60000, "a", [(5, "call   109b0 <work>"), (5, "call   136c0 <work>"),
+                                  (5, "call   136c0 <work>")])]
+        for listing in (disassembly(*blocks), disassembly(*reversed(blocks))):
+            self.assertEqual(diagnostic.parse_code(listing, {"work": {0x109b0}})["work"],
+                             dict(size=1, frame=8, call_sites=1))
+            self.assertEqual(diagnostic.parse_code(listing, {"work": {0x136c0, 0x136c4}})["work"],
+                             dict(size=5, frame=16, call_sites=2))
+            self.assertEqual(diagnostic.parse_code(listing, {"work": {0x56cc0}})["work"],
+                             dict(size=3, frame=None, call_sites=0))
+            for pcs in (set(), {0x136c1}, {0x109b0, 0x136c0}, {0x136c4, 0x20000}):
+                with self.subTest(pcs=pcs):
+                    code = diagnostic.parse_code(listing, {"work": pcs})
+                    self.assertEqual(code["work"], diagnostic.UNKNOWN)
+                    details = {name: [one()] * 3 for name in hot_path.WORKLOADS}
+                    data = diagnostic.build(details, code, record()["inputs"])
+                    self.assertTrue(diagnostic.consistent(data))
+                    self.assertIn("Stack estimate, plaintext: n/a", diagnostic.report(data))
+        self.assertEqual(diagnostic.parse_code(listing)["work"], diagnostic.UNKNOWN)
+        ambiguous = listing.replace("call   109b0 <work>", "call   20000 <work>")
+        self.assertEqual(diagnostic.parse_code(ambiguous, {"work": {0x136c0}})["work"], diagnostic.UNKNOWN)
+
+    def test_duplicate_overlapping_and_incomplete_definitions_are_refused(self):
+        first = (0x1000, "work", [(4, "sub    $0x8,%rsp")])
+        for second in ((0x1000, "work", [(1, "ret")]), (0x1000, "alias", [(1, "ret")]),
+                       (0x1003, "work", [(1, "ret")]), (0x1003, "other", [(1, "ret")]),
+                       (0x1100, "work", [])):
+            for pair in ((first, second), (second, first)):
+                with self.subTest(pair=pair), self.assertRaises(ValueError):
+                    diagnostic.parse_code(disassembly(*pair))
+        gap = disassembly(first, (0x1100, "work", [(1, "ret"), (1, "ret")])).replace("1101:", "1102:")
+        with self.assertRaisesRegex(ValueError, "incomplete instruction bytes"):
+            diagnostic.parse_code(gap, {"work": {0x1000}})
+
     def test_unavailable_frame_or_symbol_does_not_count_as_zero(self):
         text = disassembly((0x1000, "work", [(3, "sub    %rax,%rsp")]), (0x1100, "none", []))
         code = diagnostic.parse_code(text)
@@ -83,6 +120,35 @@ class Code(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_profile_pcs_select_a_definition_and_replay_rejects_substitution(self):
+        listing = disassembly((0x1000, "work", [(1, "ret")]), (0x1100, "a", [(1, "ret")]),
+                              (0x1200, "work", [(1, "push   %rbp"), (1, "ret")])).encode()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(diagnostic.subprocess, "check_output", return_value=listing):
+            root = Path(tmp)
+            server = root / "server"
+            server.write_bytes(b"\x7fELF\x00")
+            for key in diagnostic.PROFILES:
+                count = int(key.split("-")[1])
+                (root / key).write_text("positions: instr line\nevents: Ir\nfn=(1) work\n"
+                                        f"0x1000 0 {count}\ncfn=(2) a\ncalls={count} 0\n0x1000 0 {count}\n")
+            result = diagnostic.measure(server, root)
+            self.assertEqual(result["functions"]["work"], dict(size=1, frame=8, call_sites=0))
+            # Even a self-consistent substitution with a fresh digest must not pass same-run replay.
+            details = {name: data["repetitions"] for name, data in result["workloads"].items()}
+            wrong = diagnostic.parse_code(listing.decode(), {"work": {0x1200}})
+            forged = diagnostic.build(details, wrong, result["inputs"])
+            path = root / "diagnostic.json"
+            path.write_text(diagnostic.canonical(forged))
+            self.assertEqual(diagnostic.load(path)["functions"]["work"]["size"], 2)
+            command = ["diagnostic.py", "report", str(path), "--server", str(server)]
+            with mock.patch.object(sys, "argv", command), self.assertRaisesRegex(ValueError, "same-run inputs"):
+                diagnostic.main()
+            profile = root / diagnostic.PROFILES[-1]
+            profile.write_text(profile.read_text().replace("0x1000", "0x1200"))
+            mixed = diagnostic.measure(server, root)
+            self.assertEqual(mixed["functions"]["work"], diagnostic.UNKNOWN)
+            self.assertTrue(diagnostic.consistent(mixed))
+
     def test_the_same_input_bytes_are_required_including_the_source_profiles(self):
         listing = disassembly((0x1000, "work", [(1, "ret")]), (0x1100, "a", [(1, "ret")])).encode()
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(diagnostic.subprocess, "check_output",
