@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "45a731382922aea42e864df5176660d6397fb2538c29be1c4776f9386afe34d7",
+  "candidate_manifest_sha256": "8e2ab3aba9f43761c4898867db519f4750b3ae6982bd53570a092091b4c7a600",
+  "classification": "potentially_breaking",
+  "issue": 209,
+  "reason": "Add typed response cookie options, SameSite choices and an expiry helper without changing the existing default Set-Cookie field, request cookie parsing, or metadata limits. New field/variant and Default implementation records conservatively require review.",
+  "schema_version": 1
+}

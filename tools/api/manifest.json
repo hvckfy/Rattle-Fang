@@ -1319,6 +1319,110 @@
       "reexport": "crate::routing::ContextPostMiddleware",
       "scope": "experimental_pre_1_core"
     },
+    "fang::CookieOptions.domain|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub domain : Option < & 'a [ u8 ] >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions.domain",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CookieOptions.http_only|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub http_only : bool",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions.http_only",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CookieOptions.max_age|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub max_age : Option < u64 >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions.max_age",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CookieOptions.path|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub path : & 'a [ u8 ]",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions.path",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CookieOptions.same_site|field": {
+      "attributes": [],
+      "bindings": {
+        "SameSite": "crate::protocol::SameSite"
+      },
+      "declaration": "pub same_site : SameSite",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions.same_site",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CookieOptions.secure|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub secure : bool",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions.secure",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CookieOptions|struct": {
+      "attributes": [
+        "derive ( Clone , Copy )"
+      ],
+      "bindings": {},
+      "declaration": "pub struct CookieOptions < 'a >",
+      "details": {
+        "has_private_fields": false,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions",
+      "reexport": "crate::protocol::CookieOptions",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CookieOptions|trait_impl|impl < 'a > Default for CookieOptions < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "CookieOptions": "crate::protocol::CookieOptions"
+      },
+      "declaration": "impl < 'a > Default for CookieOptions < 'a >",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CookieOptions|trait_impl|impl < 'a > Default for CookieOptions < 'a >::default|method": {
+      "attributes": [],
+      "bindings": {
+        "CookieOptions": "crate::protocol::CookieOptions"
+      },
+      "declaration": "impl < 'a > Default for CookieOptions < 'a > ; fn default ( ) -> Self",
+      "details": {
+        "impl_header": "impl < 'a > Default for CookieOptions < 'a >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::protocol::CookieOptions",
+      "path": "fang::CookieOptions::default",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Cors::allow_any_origin|method|impl Cors": {
       "attributes": [],
       "bindings": {
@@ -4967,6 +5071,23 @@
       "path": "fang::Response::defer_readable",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Response::delete_cookie|method|impl Response": {
+      "attributes": [],
+      "bindings": {
+        "CookieOptions": "crate::protocol::CookieOptions",
+        "RequestError": "crate::routing::RequestError",
+        "Response": "crate::protocol::Response"
+      },
+      "declaration": "impl Response ; pub fn delete_cookie ( & mut self , name : & [ u8 ] , mut options : CookieOptions < '_ > ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Response"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Response",
+      "path": "fang::Response::delete_cookie",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Response::html|method|impl Response": {
       "attributes": [],
       "bindings": {
@@ -5130,6 +5251,23 @@
       "kind": "method",
       "origin": "crate::protocol::Response",
       "path": "fang::Response::set_body",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Response::set_cookie_with|method|impl Response": {
+      "attributes": [],
+      "bindings": {
+        "CookieOptions": "crate::protocol::CookieOptions",
+        "RequestError": "crate::routing::RequestError",
+        "Response": "crate::protocol::Response"
+      },
+      "declaration": "impl Response ; pub fn set_cookie_with ( & mut self , name : & [ u8 ] , value : & [ u8 ] , options : CookieOptions < '_ > ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Response"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Response",
+      "path": "fang::Response::set_cookie_with",
       "scope": "experimental_pre_1_core"
     },
     "fang::Response::set_cookie|method|impl Response": {
@@ -6105,6 +6243,58 @@
       "origin": "crate::routing::Route",
       "path": "fang::Route",
       "reexport": "crate::routing::Route",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::SameSite::Lax|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Lax",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::SameSite",
+      "path": "fang::SameSite::Lax",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::SameSite::None|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "None",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::SameSite",
+      "path": "fang::SameSite::None",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::SameSite::Strict|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Strict",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::SameSite",
+      "path": "fang::SameSite::Strict",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::SameSite|enum": {
+      "attributes": [
+        "derive ( Clone , Copy )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum SameSite",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::protocol::SameSite",
+      "path": "fang::SameSite",
+      "reexport": "crate::protocol::SameSite",
       "scope": "experimental_pre_1_core"
     },
     "fang::Server::bind_with_keep_alive|method|impl Server": {

@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- `Response::set_cookie_with` accepts typed `CookieOptions` for Path, Domain, Max-Age, SameSite, Secure and HttpOnly; `delete_cookie` expires a matching scope. Default `set_cookie` bytes and response metadata limits are unchanged. See [response metadata](docs/DESIGN.md#response-metadata) and [#209](https://github.com/hvckfy/Rattle-Fang/issues/209).
+
 - [Secure PostgreSQL readiness](packages/fang-postgres-secure/README.md#check-database-readiness-before-serving) adds an explicit single-session catalogue probe with bounded expected identities, optional dedicated-login restrictions, TLS observation, sanitized refusals and a shared timeout with cooperative cancellation. It retires the checked-out lease on every exit and adds no query to ordinary paths. See [#674](https://github.com/hvckfy/Rattle-Fang/issues/674).
 
 - `Request::matches_if_none_match` offers an explicit application query for selected-representation GET/HEAD conditions, with bounded weak entity-tag list and wildcard comparison. Applications still choose the response status and metadata; ordinary unopted requests, other preconditions, Range and filesystem behavior are unchanged. See [conditional response selection](docs/DESIGN.md#conditional-response-selection) and [#108](https://github.com/hvckfy/Rattle-Fang/issues/108).

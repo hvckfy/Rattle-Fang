@@ -571,6 +571,43 @@ pub enum Redirect {
     PermanentRedirect,
 }
 
+/// SameSite policy emitted on a response cookie.
+#[derive(Clone, Copy)]
+pub enum SameSite {
+    /// Restrict cross-site use, including top-level navigation.
+    Strict,
+    /// Allow the browser's Lax policy.
+    Lax,
+    /// Allow the browser's None policy. Requires Secure.
+    None,
+}
+
+/// Attributes for a Set-Cookie field, borrowed only until the helper returns.
+#[derive(Clone, Copy)]
+pub struct CookieOptions<'a> {
+    /// An absolute, visible ASCII path without double quotes, backslash, comma,
+    /// semicolon, '?' or '#'. The default is "/".
+    pub path: &'a [u8],
+    /// An optional ASCII DNS-style domain (1–253 bytes, 1–63 bytes per label).
+    /// None omits Domain (host-only); leading/trailing dots are rejected.
+    pub domain: Option<&'a [u8]>,
+    /// Lifetime in seconds. None omits Max-Age (a session cookie); zero expires it.
+    pub max_age: Option<u64>,
+    /// SameSite defaults to Lax.
+    pub same_site: SameSite,
+    /// Emit Secure unless the application explicitly sets this to false.
+    pub secure: bool,
+    /// Emit HttpOnly unless the application explicitly sets this to false.
+    pub http_only: bool,
+}
+
+impl<'a> Default for CookieOptions<'a> {
+    fn default() -> Self {
+        Self { path: b"/", domain: None, max_age: None, same_site: SameSite::Lax,
+            secure: true, http_only: true }
+    }
+}
+
 pub(super) type Producer = Box<dyn Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static>;
 
 /// An owned response draft with a buffered body or a deferred synchronous producer.
@@ -1081,24 +1118,72 @@ impl Response {
         Some(response)
     }
 
-    /// Add an unquoted cookie with fixed path and security attributes.
+    /// Add an unquoted session cookie with Path=/, Secure, HttpOnly and SameSite=Lax.
     pub fn set_cookie(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
-        let suffix = b"; Path=/; Secure; HttpOnly; SameSite=Lax";
-        if !self.fits(b"Set-Cookie", &[name, b"=", value, suffix]) || !method_token(name)
-            || !value.iter().all(|b| *b >= 33 && *b <= 126 && !b"\",;\\".contains(b)) {
+        self.set_cookie_with(name, value, CookieOptions::default())
+    }
+
+    /// Add an unquoted cookie with explicit attributes under the shared metadata limits.
+    /// SameSite=None requires Secure; __Secure- and __Host- prefixes also require
+    /// Secure, and __Host- requires "/" and no Domain. These prefix checks ignore
+    /// ASCII case. Rejection (including a repeated case-sensitive name) leaves the
+    /// draft unchanged.
+    pub fn set_cookie_with(&mut self, name: &[u8], value: &[u8], options: CookieOptions<'_>) -> Result<(), RequestError> {
+        let age = options.max_age.map(|seconds| seconds.to_string());
+        let max_age: &[u8] = match &age { Some(seconds) => seconds.as_bytes(), None => b"" };
+        let age_prefix: &[u8] = if age.is_some() { b"; Max-Age=" } else { b"" };
+        let domain = options.domain.unwrap_or(b"");
+        let domain_prefix: &[u8] = if options.domain.is_some() { b"; Domain=" } else { b"" };
+        let secure: &[u8] = if options.secure { b"; Secure" } else { b"" };
+        let http_only: &[u8] = if options.http_only { b"; HttpOnly" } else { b"" };
+        let same_site: &[u8] = match options.same_site {
+            SameSite::Strict => b"; SameSite=Strict",
+            SameSite::Lax => b"; SameSite=Lax",
+            SameSite::None => b"; SameSite=None",
+        };
+        let parts: &[&[u8]] = &[name, b"=", value, b"; Path=", options.path, domain_prefix, domain,
+            age_prefix, max_age, secure, http_only, same_site];
+        if !self.fits(b"Set-Cookie", parts) || !method_token(name)
+            || !value.iter().all(|b| *b >= 33 && *b <= 126 && !b"\",;\\".contains(b))
+            || !cookie_path(options.path) || (options.domain.is_some() && !cookie_domain(domain))
+            || (!options.secure && matches!(options.same_site, SameSite::None))
+            || (name.len() >= 9 && name[..9].eq_ignore_ascii_case(b"__Secure-") && !options.secure)
+            || (name.len() >= 7 && name[..7].eq_ignore_ascii_case(b"__Host-")
+                && (!options.secure || options.path != b"/" || options.domain.is_some())) {
             return Err(INVALID_METADATA);
         }
         for (field, cookie) in &self.headers {
             if field.as_slice() == b"Set-Cookie" && cookie.starts_with(name)
                 && cookie.len() > name.len() && cookie[name.len()] == b'=' { return Err(INVALID_METADATA); }
         }
-        let mut cookie = name.to_vec();
-        cookie.push(b'=');
-        cookie.extend_from_slice(value);
-        cookie.extend_from_slice(suffix);
+        // All lengths fit the remaining serialized metadata budget.
+        let mut length = 0;
+        for part in parts { length += part.len(); }
+        let mut cookie = Vec::with_capacity(length);
+        for part in parts { cookie.extend_from_slice(part); }
         self.insert(b"Set-Cookie", cookie);
         Ok(())
     }
+
+    /// Expire a cookie with an empty value and Max-Age=0. Supply the original
+    /// Path and Domain (including absence of Domain) in options.
+    pub fn delete_cookie(&mut self, name: &[u8], mut options: CookieOptions<'_>) -> Result<(), RequestError> {
+        options.max_age = Some(0);
+        self.set_cookie_with(name, b"", options)
+    }
+}
+
+fn cookie_path(raw: &[u8]) -> bool {
+    raw.starts_with(b"/") && raw.iter().all(|b| *b >= 33 && *b <= 126
+        && !b"\"\\,;?#".contains(b))
+}
+
+fn cookie_domain(raw: &[u8]) -> bool {
+    !raw.is_empty() && raw.len() <= 253 && raw.split(|b| *b == b'.').all(|label| {
+        !label.is_empty() && label.len() <= 63
+            && label[0].is_ascii_alphanumeric() && label[label.len() - 1].is_ascii_alphanumeric()
+            && label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
 }
 
 fn forbids_content(reason: &[u8]) -> bool {
@@ -3135,6 +3220,124 @@ fn media_types_and_cookie_grammar() {
     assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap().as_slice(),
         b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Type: a!#$&-^_.+/B; charset=utf-8\r\nSet-Cookie: id=; Path=/; Secure; HttpOnly; SameSite=Lax\r\nSet-Cookie: ID=a=b; Path=/; Secure; HttpOnly; SameSite=Lax\r\n\r\n");
     assert!(Response::new(Status::NoContent, vec![0]).is_none());
+}
+
+#[test]
+fn cookie_options_emit_exact_separate_fields() {
+    let mut response = Response::no_content();
+    response.set_cookie(b"default", b"v").unwrap();
+    response.set_cookie_with(b"session", b"opaque=token", CookieOptions {
+        path: b"/account", domain: Some(b"example.test"), max_age: Some(u64::MAX),
+        same_site: SameSite::Strict, ..CookieOptions::default()
+    }).unwrap();
+    response.set_cookie_with(b"SESSION", b"", CookieOptions {
+        same_site: SameSite::None, http_only: false, ..CookieOptions::default()
+    }).unwrap();
+    response.set_cookie_with(b"__Secure-id", b"1", CookieOptions {
+        path: b"/private", http_only: false, ..CookieOptions::default()
+    }).unwrap();
+    response.set_cookie_with(b"theme", b"light", CookieOptions {
+        secure: false, ..CookieOptions::default()
+    }).unwrap();
+    response.delete_cookie(b"__Host-id", CookieOptions::default()).unwrap();
+    assert!(response.delete_cookie(b"session", CookieOptions {
+        path: b"/other", ..CookieOptions::default()
+    }).is_err());
+    assert_eq!(handler_response(Version::V11, &response, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nSet-Cookie: default=v; Path=/; Secure; HttpOnly; SameSite=Lax\r\nSet-Cookie: session=opaque=token; Path=/account; Domain=example.test; Max-Age=18446744073709551615; Secure; HttpOnly; SameSite=Strict\r\nSet-Cookie: SESSION=; Path=/; Secure; SameSite=None\r\nSet-Cookie: __Secure-id=1; Path=/private; Secure; SameSite=Lax\r\nSet-Cookie: theme=light; Path=/; HttpOnly; SameSite=Lax\r\nSet-Cookie: __Host-id=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax\r\n\r\n");
+    let mut logout = Response::no_content();
+    logout.delete_cookie(b"session", CookieOptions {
+        path: b"/account", domain: Some(b"example.test"), max_age: Some(u64::MAX),
+        same_site: SameSite::Strict, ..CookieOptions::default()
+    }).unwrap();
+    assert_eq!(handler_response(Version::V10, &logout, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.0 204 No Content\r\nConnection: close\r\nSet-Cookie: session=; Path=/account; Domain=example.test; Max-Age=0; Secure; HttpOnly; SameSite=Strict\r\n\r\n");
+}
+
+#[test]
+fn cookie_options_reject_invalid_attributes_without_mutation() {
+    let mut response = Response::no_content();
+    response.add_header(b"X", b"kept").unwrap();
+    let before = handler_response(Version::V11, &response, b"GET", false).unwrap();
+    let bad_paths: &[&[u8]] = &[b"", b"account", b"/path; Secure", b"/path\r\nX: y", b"/path?query",
+        b"/path#frag", b"/path\\rest", b"/path,other=x", b"/path\"", b"/path ", b"/path\t", b"/\x7f", b"/\xff"];
+    for &path in bad_paths {
+        assert!(response.set_cookie_with(b"id", b"v", CookieOptions { path, ..CookieOptions::default() }).is_err());
+    }
+    let bad_domains: &[&[u8]] = &[b"", b".example.test", b"example.test.", b"example..test", b"-example.test",
+        b"example-.test", b"a_b.test", b"a:443", b"a.test/path", b"a.test; Secure", b"a.test,other",
+        b"a.test\r\nX: y", b"a.test ", b"a\0.test", b"a\x7f.test", b"a\xff.test"];
+    for &domain in bad_domains {
+        assert!(response.set_cookie_with(b"id", b"v", CookieOptions { domain: Some(domain), ..CookieOptions::default() }).is_err());
+    }
+    assert!(response.set_cookie_with(b"id", b"v", CookieOptions {
+        same_site: SameSite::None, secure: false, ..CookieOptions::default()
+    }).is_err());
+    let secure_names: &[&[u8]] = &[b"__Secure-id", b"__secure-id", b"__Host-id", b"__HOST-id"];
+    for &name in secure_names {
+        assert!(response.set_cookie_with(name, b"v", CookieOptions { secure: false, ..CookieOptions::default() }).is_err());
+        assert!(response.delete_cookie(name, CookieOptions { secure: false, ..CookieOptions::default() }).is_err());
+    }
+    assert!(response.set_cookie_with(b"__Host-id", b"v", CookieOptions { path: b"/account", ..CookieOptions::default() }).is_err());
+    assert!(response.delete_cookie(b"__Host-id", CookieOptions {
+        domain: Some(b"example.test"), ..CookieOptions::default()
+    }).is_err());
+    assert!(response.set_cookie_with(b"id; Secure", b"v", CookieOptions::default()).is_err());
+    assert!(response.set_cookie_with(b"id", b"v; Domain=example.test", CookieOptions::default()).is_err());
+    assert_eq!(handler_response(Version::V11, &response, b"GET", false).unwrap(), before);
+    response.set_cookie_with(b"id", b"v", CookieOptions { path: b"/account/a%3B", ..CookieOptions::default() }).unwrap();
+}
+
+#[test]
+fn cookie_options_charge_every_attribute_before_insertion() {
+    let mut domain = vec![b'a'; 63];
+    for _ in 0..2 {
+        domain.push(b'.');
+        domain.extend_from_slice(&vec![b'b'; 63]);
+    }
+    domain.push(b'.');
+    domain.extend_from_slice(&vec![b'c'; 61]);
+    assert_eq!(domain.len(), 253);
+    let mut response = Response::no_content();
+    response.set_cookie_with(b"id", b"v", CookieOptions { domain: Some(&domain), ..CookieOptions::default() }).unwrap();
+    domain.push(b'd');
+    assert!(response.set_cookie_with(b"other", b"v", CookieOptions { domain: Some(&domain), ..CookieOptions::default() }).is_err());
+    assert!(response.set_cookie_with(b"other", b"v", CookieOptions {
+        domain: Some(&vec![b'a'; 64]), ..CookieOptions::default()
+    }).is_err());
+
+    let line = b"Set-Cookie: id=v; Path=/account; Domain=example.test; Max-Age=10; Secure; HttpOnly; SameSite=Strict\r\n";
+    for extra in [0, 1] {
+        let mut response = Response::no_content();
+        let room = METADATA_BYTES - line.len() - b"X: \r\n".len() + extra;
+        response.add_header(b"X", &vec![b'a'; room]).unwrap();
+        let before = handler_response(Version::V11, &response, b"GET", false).unwrap();
+        let result = response.set_cookie_with(b"id", b"v", CookieOptions {
+            path: b"/account", domain: Some(b"example.test"), max_age: Some(10),
+            same_site: SameSite::Strict, ..CookieOptions::default()
+        });
+        assert_eq!(result.is_ok(), extra == 0);
+        if extra == 0 {
+            let mut expected = before[..before.len() - 2].to_vec();
+            expected.extend_from_slice(line);
+            expected.extend_from_slice(b"\r\n");
+            assert_eq!(handler_response(Version::V11, &response, b"GET", false).unwrap(), expected);
+            assert!(response.add_header(b"Y", b"").is_err());
+        } else {
+            assert_eq!(handler_response(Version::V11, &response, b"GET", false).unwrap(), before);
+        }
+    }
+    let mut response = Response::no_content();
+    let mut path = vec![b'a'; METADATA_BYTES];
+    path[0] = b'/';
+    assert!(response.set_cookie_with(b"id", b"", CookieOptions { path: &path, ..CookieOptions::default() }).is_err());
+    for i in 0..METADATA_LINES - 1 {
+        response.add_header(i.to_string().as_bytes(), b"").unwrap();
+    }
+    response.delete_cookie(b"id", CookieOptions::default()).unwrap();
+    let before = handler_response(Version::V11, &response, b"GET", false).unwrap();
+    assert!(response.set_cookie_with(b"other", b"v", CookieOptions::default()).is_err());
+    assert_eq!(handler_response(Version::V11, &response, b"GET", false).unwrap(), before);
 }
 
 #[test]

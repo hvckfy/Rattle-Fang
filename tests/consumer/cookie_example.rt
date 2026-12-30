@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{testing::exchange, App, ApplicationError, Request, RequestValues, Response, Router, Status};
+use fang::{testing::exchange, App, ApplicationError, CookieOptions, Request, RequestValues, Response, Router, SameSite, Status};
 use std::io;
 
 const THEME: &[u8] = b"theme";
@@ -8,6 +8,25 @@ const THEME: &[u8] = b"theme";
 fn choose(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
     let mut response = Response::no_content();
     response.set_cookie(THEME, b"dark").map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+// Demonstrate matching scope on login and logout, not session creation,
+// authentication, token generation or invalidation.
+fn session_options() -> CookieOptions<'static> {
+    CookieOptions { path: b"/account", domain: Some(b"example.test"), max_age: Some(3600),
+        same_site: SameSite::Strict, ..CookieOptions::default() }
+}
+
+fn login(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let mut response = Response::no_content();
+    response.set_cookie_with(b"session", b"fixture", session_options()).map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+fn logout(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let mut response = Response::no_content();
+    response.delete_cookie(b"session", session_options()).map_err(|_| ApplicationError::Internal)?;
     Ok(response)
 }
 
@@ -72,14 +91,24 @@ fn round_trip(router: &Router) {
     check(router, b"/theme", &request, b"dark");
 }
 
+fn session_round_trip(router: &Router) {
+    assert_eq!(exchange(router, b"POST /account/login HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nSet-Cookie: session=fixture; Path=/account; Domain=example.test; Max-Age=3600; Secure; HttpOnly; SameSite=Strict\r\n\r\n");
+    assert_eq!(exchange(router, b"POST /account/logout HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\nCookie: session=fixture\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nSet-Cookie: session=; Path=/account; Domain=example.test; Max-Age=0; Secure; HttpOnly; SameSite=Strict\r\n\r\n");
+}
+
 fn main() -> io::Result<()> {
     let mut app = App::new();
     app.get(b"/theme", show)?;
     app.get(b"/theme/dark", choose)?;
     app.get(b"/cookies", list)?;
+    app.post(b"/account/login", login)?;
+    app.post(b"/account/logout", logout)?;
     let router = app.into_router()?;
 
     round_trip(&router);
+    session_round_trip(&router);
     check(&router, b"/theme", b"", b"light");
     check(&router, b"/theme", b"Cookie: Theme=dark\r\n", b"light");
     refuse(&router, b"/theme", b"Cookie: theme=dark; theme=light\r\n");
