@@ -55,6 +55,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- `fang_https_openssl` 0.1.0 now returns `Outcome::Cancelled` whenever `HttpsServer::serve_one_with_stop` observes a stop as the TLS handshake ends. Before, a handshake that completed just after its deadline returned `Outcome::HandshakeRejected` despite the stop. A session that completes after the deadline now also gets the bounded close_notify attempt, up to 100 ms, instead of a bare close. See [the result table](packages/fang-https-openssl/README.md#result-when-the-handshake-ends) and [#584](https://github.com/hvckfy/Rattle-Fang/issues/584).
+
 - `fang_protoc` 0.1.0 counts the dot between a scope and a name in the bound of fewer than 512 bytes on full names. It now rejects a message, enum or service whose full name has exactly 512 bytes, which it accepted before. See [its README](tools/fang-protoc/README.md#scope-and-limits) and [#587](https://github.com/hvckfy/Rattle-Fang/issues/587).
 
 - The optional `fang_http_client` 0.1.0 [query-pair encoder](packages/fang-http-client/README.md#encode-decoded-query-pairs) adds pure canonical encoding of up to 32 decoded UTF-8 name/value pairs with a caller-selected encoded limit at most 2,048 bytes. It preserves pair order and duplicates, refuses invalid or oversized input, and leaves complete-target composition and transport to the caller. See [#710](https://github.com/hvckfy/Rattle-Fang/issues/710).
