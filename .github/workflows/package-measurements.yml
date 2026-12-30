@@ -10,7 +10,7 @@ on:
       profiles:
         type: string
         description: JSON array of measurement profiles
-        default: '["json","workers","secrets","postgres","jobs","git","resilience","files"]'
+        default: '["json","workers","secrets","postgres","jobs","git","resilience","files","git-http"]'
 
 permissions:
   contents: read
@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
+          submodules: ${{ matrix.profile == 'git-http' && 'recursive' || 'false' }}
+          fetch-depth: ${{ matrix.profile == 'transport' && '0' || '1' }}
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -46,6 +48,8 @@ jobs:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
 
+      - if: matrix.profile == 'git-http' || matrix.profile == 'transport'
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
       - name: Run matched local fixtures
         env:
           PROFILE: ${{ matrix.profile }}
@@ -63,7 +67,7 @@ jobs:
             sha256sum "$(command -v rattle)"
           } > "$OUT/inputs.txt"
           case "$PROFILE" in
-            git) bash benchmarks/optional/git.sh; exit 0 ;;
+            git|git-http) bash benchmarks/optional/git.sh "$PROFILE"; exit 0 ;;
             files)
               source .github/package-suite/common.sh
               cd packages/fang-files/linux
