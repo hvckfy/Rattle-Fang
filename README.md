@@ -110,6 +110,7 @@ The independent experimental modules below are available from the default-branch
 | Module | Scope |
 | --- | --- |
 | [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, bounded concurrency and idempotent retry admission. The application owns the transport, cancellation and backoff. |
+| [Bounded metric reducer](packages/fang-metrics/README.md) | Optional pure fixed-series counters and duration histograms, no request hooks, clocks or exporter; source candidate pending native qualification. |
 | [Bounded configuration](packages/fang-config/README.md) | Flat TOML parsing, typed defaults, file, environment and explicit overrides with an opt-in caller-supplied secret reader. |
 | [Git Smart HTTP](packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. [HTTP and HTTPS checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934802). |
 | [Process response streams](packages/fang-process-stream/README.md) | Optional synchronous adapter for prepared child stdout with admission ownership, a deadline and total byte limits. [HTTP and HTTPS checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934639). |

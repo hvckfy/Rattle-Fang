@@ -1,0 +1,56 @@
+#![dialect(Rust)]
+
+// The independent arithmetic fixture in Fang-Atuin uses four synthetic
+// matched-path/method/status triples. This consumer substitutes fixed route
+// IDs for the paths and compares literal integer expectations, not the
+// reducer's own bucket-selection algorithm.
+use fang_metrics::{Error, Method, Reducer, SeriesKey};
+
+fn expect(reducer: &Reducer, key: SeriesKey, count: u64, sum_us: u64, finite: &[u64; 11]) {
+    let series = reducer.get(key).unwrap();
+    assert_eq!(series.key(), key);
+    assert_eq!(series.count(), count);
+    let snap = series.snapshot().unwrap();
+    assert_eq!(snap.count(), count);
+    assert_eq!(snap.sum_us(), sum_us);
+    assert_eq!(snap.finite_counts(), finite);
+    assert_eq!(snap.positive_infinity_count(), count);
+}
+
+fn main() {
+    let a = SeriesKey::new(0, Method::Get, 200).unwrap();
+    let b = SeriesKey::new(0, Method::Get, 503).unwrap();
+    let c = SeriesKey::new(0, Method::Head, 200).unwrap();
+    let d = SeriesKey::new(1, Method::Get, 200).unwrap();
+    let mut reducer = Reducer::new(&[a, b, c, d]).unwrap();
+    assert_eq!(reducer.series().len(), 4);
+    for key in [a, b, c, d] {
+        expect(&reducer, key, 0, 0, &[0; 11]);
+    }
+    for duration in [0u64, 4_999, 5_000, 5_001, 10_000, 10_000_000, 10_000_001] {
+        reducer.observe(a, duration).unwrap();
+    }
+    reducer.observe(b, 25_000).unwrap();
+    reducer.observe(b, 25_001).unwrap();
+    reducer.observe(c, 1_000).unwrap();
+    reducer.observe(d, 100_000).unwrap();
+    reducer.observe(d, 100_001).unwrap();
+
+    expect(&reducer, a, 7, 20_025_001, &[3, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6]);
+    expect(&reducer, b, 2, 50_001, &[0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2]);
+    expect(&reducer, c, 1, 1_000, &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    expect(&reducer, d, 2, 200_001, &[0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2]);
+    assert_eq!(reducer.status_class_count(1), Ok(0));
+    assert_eq!(reducer.status_class_count(2), Ok(10));
+    assert_eq!(reducer.status_class_count(3), Ok(0));
+    assert_eq!(reducer.status_class_count(4), Ok(0));
+    assert_eq!(reducer.status_class_count(5), Ok(2));
+
+    let unknown = SeriesKey::new(2, Method::Get, 200).unwrap();
+    assert_eq!(reducer.observe(unknown, 0), Err(Error::UnknownSeries));
+    assert_eq!(reducer.series()[0].key(), a);
+    assert_eq!(reducer.series()[3].key(), d);
+    expect(&reducer, a, 7, 20_025_001, &[3, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6]);
+    assert_eq!(Reducer::new(&[a, a]).err(), Some(Error::DuplicateSeries));
+    println!("Bounded metric reducer consumer passed");
+}

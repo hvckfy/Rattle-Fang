@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+//! Pure bounded counters and duration histograms for caller-registered
+//! numerical series. No request hooks, clocks, I/O, synchronization or
+//! default Fang runtime integration.
+mod math;
+#[cfg(test)]
+mod tests;
+
+pub const MAX_ROUTE_IDS: usize = 64;
+pub const MAX_SERIES: usize = 64;
+/// Inclusive finite upper bounds, in integer microseconds.
+pub const FINITE_BUCKETS_US: [u64; 11] = [
+    5_000, 10_000, 25_000, 50_000, 100_000, 250_000,
+    500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000,
+];
+
+/// A finite caller-selected method label, never a request-controlled string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+    Connect,
+    Trace,
+    Other,
+}
+
+/// Static error categories, with no supplied label or value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Route,
+    Status,
+    StatusClass,
+    SeriesLimit,
+    DuplicateSeries,
+    UnknownSeries,
+    Overflow,
+    Invariant,
+}
+
+/// A trusted application's configured route index plus finite method and
+/// exact HTTP status. No raw path or arbitrary text is accepted or stored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SeriesKey {
+    route: usize,
+    method: Method,
+    status: u16,
+}
+
+impl SeriesKey {
+    pub fn new(route: usize, method: Method, status: u16) -> Result<Self, Error> {
+        if !math::route_valid(route) { return Err(Error::Route); }
+        if !math::status_valid(status) { return Err(Error::Status); }
+        Ok(Self { route, method, status })
+    }
+
+    pub fn route(&self) -> usize { self.route }
+    pub fn method(&self) -> Method { self.method }
+    pub fn status(&self) -> u16 { self.status }
+    pub fn status_class(&self) -> u16 { math::status_class(self.status) }
+}
+
+/// Immutable logical snapshot. The final infinite bucket equals count.
+/// Finite counts are cumulative, in FINITE_BUCKETS_US order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Snapshot {
+    count: u64,
+    sum_us: u64,
+    finite: [u64; 11],
+}
+
+impl Snapshot {
+    pub fn count(&self) -> u64 { self.count }
+    pub fn sum_us(&self) -> u64 { self.sum_us }
+    pub fn finite_counts(&self) -> &[u64; 11] { &self.finite }
+    pub fn positive_infinity_count(&self) -> u64 { self.count }
+}
+
+struct Histogram {
+    count: u64,
+    sum_us: u64,
+    // Disjoint bins: first inclusive matching finite bucket, or final
+    // bin for durations above every finite bound.
+    bins: [u64; 12],
+}
+
+impl Histogram {
+    fn new() -> Self {
+        Self { count: 0, sum_us: 0, bins: [0; 12] }
+    }
+
+    fn observe(&mut self, duration_us: u64) -> Result<(), Error> {
+        let count = math::checked_add(self.count, 1).ok_or(Error::Overflow)?;
+        let sum_us = math::checked_add(self.sum_us, duration_us).ok_or(Error::Overflow)?;
+        let mut bucket = 0usize;
+        while bucket < FINITE_BUCKETS_US.len()
+            && !math::includes(duration_us, FINITE_BUCKETS_US[bucket]) {
+            bucket += 1;
+        }
+        let bin = math::checked_add(self.bins[bucket], 1).ok_or(Error::Overflow)?;
+        // Commit all three values only after every prospective addition
+        // succeeded. Unknown series are refused before reaching this method.
+        self.count = count;
+        self.sum_us = sum_us;
+        self.bins[bucket] = bin;
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, Error> {
+        let mut finite = [0u64; 11];
+        let mut cumulative = 0u64;
+        for index in 0usize..11 {
+            cumulative = math::checked_add(cumulative, self.bins[index])
+                .ok_or(Error::Invariant)?;
+            finite[index] = cumulative;
+        }
+        let total = math::checked_add(cumulative, self.bins[11]).ok_or(Error::Invariant)?;
+        if total != self.count { return Err(Error::Invariant); }
+        Ok(Snapshot { count: total, sum_us: self.sum_us, finite })
+    }
+}
+
+/// A registered series; only its read-only view is exposed.
+pub struct Series {
+    key: SeriesKey,
+    histogram: Histogram,
+}
+
+impl Series {
+    pub fn key(&self) -> SeriesKey { self.key }
+    pub fn count(&self) -> u64 { self.histogram.count }
+    pub fn snapshot(&self) -> Result<Snapshot, Error> { self.histogram.snapshot() }
+}
+
+/// A single-owner reducer, with all series registered at construction in
+/// caller order. It never creates a series or allocates on observation.
+pub struct Reducer {
+    series: Vec<Series>,
+}
+
+impl Reducer {
+    pub fn new(keys: &[SeriesKey]) -> Result<Self, Error> {
+        if !math::series_count(keys.len()) { return Err(Error::SeriesLimit); }
+        let mut series: Vec<Series> = Vec::new();
+        for &key in keys {
+            for existing in &series {
+                if existing.key == key { return Err(Error::DuplicateSeries); }
+            }
+            series.push(Series { key, histogram: Histogram::new() });
+        }
+        Ok(Self { series })
+    }
+
+    fn index(&self, key: SeriesKey) -> Option<usize> {
+        let mut index = 0usize;
+        while index < self.series.len() {
+            if self.series[index].key == key { return Some(index); }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn series(&self) -> &[Series] { self.series.as_slice() }
+
+    pub fn get(&self, key: SeriesKey) -> Option<&Series> {
+        match self.index(key) {
+            Some(index) => Some(&self.series[index]),
+            None => None,
+        }
+    }
+
+    /// Accept one caller-supplied duration observation in integer microseconds.
+    /// On unknown series or overflow, the entire reducer remains unchanged.
+    pub fn observe(&mut self, key: SeriesKey, duration_us: u64) -> Result<(), Error> {
+        let index = self.index(key).ok_or(Error::UnknownSeries)?;
+        self.series[index].histogram.observe(duration_us)
+    }
+
+    /// Sum admitted series counters by status class (1 through 5) across
+    /// configured routes and methods. Overflow is a refusal, not saturation.
+    pub fn status_class_count(&self, class: u16) -> Result<u64, Error> {
+        if !math::class_valid(class) { return Err(Error::StatusClass); }
+        let mut count = 0u64;
+        for series in &self.series {
+            if series.key.status_class() == class {
+                count = math::checked_add(count, series.count()).ok_or(Error::Overflow)?;
+            }
+        }
+        Ok(count)
+    }
+}
