@@ -68,7 +68,12 @@ Only the exact upload-pack and receive-pack service queries are accepted. RPCs r
 
 Discovery and receive-pack always use CGI. Only a byte-for-byte default bare Git configuration enables direct stateless upload-pack. Custom configuration, including `http.uploadpack`, uses CGI and validates the prelude before the response head. Both fetch paths share [bounded process streaming](../fang-process-stream/README.md#ownership-and-limits). The process environment is explicit, stderr goes to null, and no credentials are forwarded. After the head, timeout, malformed output, excess bytes or process failure close the transfer without a terminal chunk. A peer lost while a child is silent may only be detected on a later write or deadline.
 
-## Hosted work remaining
+## Hosted integration and measurement
+
+The [paired Linux harness](bench/README.md) runs fresh mirror clones against
+both the pinned reference and this package using the same Git objects and
+one Rattle binary. It reports direct upload-pack and CGI separately. Use the
+standalone client below for externally provisioned servers or TLS.
 
 The standalone remote Linux targets are `//:fang_git_http`, `//:git_http_test` and `//:git_http_fixture`. With Git, Python 3 and the OpenSSL CLI installed, `python3 tests/integration.py bazel-bin/git_http_fixture` exercises both loopback transports against disposable repositories. Cases include empty and annotated refs, Git protocol negotiation, read-only and revoked access, interrupted requests, failed reporting, broken configuration and an 11 MiB clone through CGI. Test roles and control routes belong only to the fixture.
 

@@ -48,7 +48,12 @@ fn main() -> std::io::Result<()> {
 
 The caller can still choose an HTTP error before returning the draft. After the HTTP/1.1 200 head, successful completion requires EOF, any declared exact length, a successful child exit and a live writer within the deadlines. A failed transfer ends without the terminal zero chunk. Clients must reject incomplete chunked bodies. HEAD suppresses the producer. Non-HEAD HTTP/1.0 follows Fang's fixed 500 policy. No HTTP/2 streaming is offered.
 
-## Evidence still needed
+## Hosted integration and measurement
+
+The [paired Linux harness](../fang-git-http/bench/README.md) serves matching
+ZIP archives with the pinned RattleForge producer and this package. It runs
+both free and paced reads and records each pair with its input digest. Use
+the standalone client below for externally provisioned servers or TLS.
 
 Both HTTP and authenticated HTTPS remain unverified. For approved remote Linux runs, the standalone targets are `//:fang_process_stream`, `//:process_stream_test` and `//:process_fixture`. Invoke `python3 tests/integration.py bazel-bin/process_fixture` from this package with Git, Python 3 and the OpenSSL CLI installed. The client exercises short reads gated by a client acknowledgement, empty output, partial failure, excess and missing bytes, silent and post-EOF timeouts, cancellation, stalled and disconnected peers, HEAD and a disposable Git archive. It checks release markers against Linux process state.
 
