@@ -3,6 +3,8 @@
 use fang::{App, ApplicationError, BinaryProgress, BinaryReply, BinarySignal, BinaryStream, BodyError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status,
     Shutdown, StreamOptions, StreamWriter};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, Outcome};
+use fang::{BinaryAdmission, BinaryHeaders, ByteRange, CompletionChallenge, CompletionSender,
+    Cors, ReferrerPolicy};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -149,11 +151,12 @@ fn main() -> io::Result<()> {
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
     if count == 0 || count > 100 || args.next_bytes().is_some() ||
         !matches!(mode.as_str(), "single" | "persistent" | "streams" | "cancel" | "accept-cancel" |
-            "body-deadlines" | "producer-results" | "fixed" | "ready" | "binary" | "measure" | "shutdown" | "handshake-cancel") ||
+            "body-deadlines" | "producer-results" | "fixed" | "ready" | "binary" | "composed" | "measure" | "shutdown" | "handshake-cancel") ||
         (mode.as_str() == "handshake-cancel" && count != 4) ||
         (mode.as_str() == "fixed" && count != 7) ||
         (mode.as_str() == "ready" && count != 11) ||
         (mode.as_str() == "binary" && count != 29) ||
+        (mode.as_str() == "composed" && count != 63) ||
         (mode.as_str() == "measure" && count != 100) ||
         (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -186,11 +189,18 @@ fn main() -> io::Result<()> {
     let config = ServerConfig { request_body_limit: 64,
         handler_timeout: if mode.as_str() == "ready" { Some(Duration::from_secs(2)) } else { None },
         write_timeout: if mode.as_str() == "streams" { Duration::from_secs(20) } else { Duration::from_secs(5) },
-        idle_timeout: if persistent { Duration::from_millis(1200) } else { Duration::from_secs(5) },
+        idle_timeout: if persistent && mode.as_str() != "composed" {
+            Duration::from_millis(1200)
+        } else { Duration::from_secs(5) },
         ..ServerConfig::default() };
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 1, &chain1, &key1).is_err());
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 101, &chain1, &key1).is_err());
-    let capacity = if mode.as_str() == "handshake-cancel" { 1 } else if matches!(mode.as_str(), "ready" | "binary") { 4 } else { 2 };
+    let capacity = match mode.as_str() {
+        "handshake-cancel" => 1,
+        "ready" | "binary" => 4,
+        "composed" => 6,
+        _ => 2,
+    };
     let server = Arc::new(if persistent {
         HttpsServer::bind_with_keep_alive(address, config, capacity, timeout, 3, &chain1, &key1)?
     } else {
@@ -212,6 +222,7 @@ fn main() -> io::Result<()> {
     assert!(server.reload(&chain1, &trailing_key).is_err());
 
     if mode.as_str() == "ready" { return ready_completion(&server); }
+    if mode.as_str() == "composed" { return composed(&server); }
     if matches!(mode.as_str(), "binary" | "measure") {
         return binary_transfers(&server, mode.as_str() == "measure");
     }
@@ -511,6 +522,327 @@ fn ready_completion(server: &HttpsServer) -> io::Result<()> {
         }
         handle.join().unwrap()?;
         println!("ready completion passed");
+        Ok(())
+    })
+}
+
+// An application-shaped fixture with two explicit work slots and a separate
+// completion mailbox. No network callback waits on an application decision.
+type WorkSlots = Arc<std::sync::Mutex<Vec<Option<BinarySignal>>>>;
+const PRIVATE: &[u8] = b"private, no-store";
+const PACK: &[u8] = b"application/x-git-upload-pack-result";
+const ATTACHMENT: &[u8] = b"attachment; filename=\"release.bin\"";
+const ETAG: &[u8] = b"\"release-v1\"";
+const OBJECT: &[u8] = b"abcdef";
+const DIGEST: &[u8] = b"bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721";
+
+struct Exchange {
+    case: Vec<u8>,
+    signal: BinarySignal,
+    slots: WorkSlots,
+    range: ByteRange,
+    accepted: bool,
+    paused: bool,
+    received: usize,
+    sent: usize,
+    head: bool,
+}
+
+impl Exchange {
+    fn park(&mut self, index: usize) -> bool {
+        assert!(!self.paused);
+        {
+            let mut slots = self.slots.lock().unwrap();
+            if slots[index].is_some() { return false; }
+            slots[index] = Some(self.signal.clone());
+        }
+        self.paused = true;
+        io::stdout().write_all(b"WORK\n").unwrap();
+        io::stdout().flush().unwrap();
+        true
+    }
+
+    fn representation(&self) -> (Status, &'static [u8], Option<String>) {
+        match self.range {
+            ByteRange::Unsatisfiable =>
+                (Status::from_code(416).unwrap(), b"", Some(String::from("bytes */6"))),
+            ByteRange::Partial { start, bytes } => {
+                let last = start + bytes;
+                (Status::PartialContent, &OBJECT[start as usize..last as usize],
+                    Some(format!("bytes {}-{}/6", start, last - 1)))
+            }
+            ByteRange::Full => (Status::Ok, OBJECT, None),
+        }
+    }
+
+    fn refuse(&self, status: Status, challenge: bool) -> BinaryAdmission {
+        assert_eq!(self.received, 0);
+        let mut response = Response::new(status, Vec::new()).unwrap();
+        response.add_header(b"Cache-Control", PRIVATE).unwrap();
+        if challenge { response.add_header(b"WWW-Authenticate", b"Token").unwrap(); }
+        BinaryAdmission::Refuse(response)
+    }
+}
+
+impl BinaryStream for Exchange {
+    fn work_timeout(&self) -> Option<Duration> {
+        if matches!(self.case.as_slice(), b"expire" | b"expire-save") { Some(Duration::from_millis(300)) }
+        else { Some(Duration::from_secs(12)) }
+    }
+
+    fn admit(&mut self) -> Result<BinaryAdmission, ApplicationError> {
+        assert!(!self.accepted && self.received == 0);
+        if matches!(self.case.as_slice(), b"verify" | b"deny" | b"expire" | b"cancel") && !self.paused {
+            if self.park(0) { return Ok(BinaryAdmission::Pending); }
+            return Ok(self.refuse(Status::ServiceUnavailable, false));
+        }
+        if self.case.as_slice() == b"deny" {
+            return Ok(self.refuse(Status::Unauthorized, true));
+        }
+        assert!(!matches!(self.case.as_slice(), b"expire" | b"cancel"));
+        self.accepted = true;
+        Ok(BinaryAdmission::Accept)
+    }
+
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        assert!(self.accepted && !data.is_empty());
+        // Consume one byte at a time to exercise both a retained prefix
+        // and the precise boundary before a pipelined ordinary request.
+        assert_eq!(data[0], b"a\0\xff"[self.received]);
+        self.received += 1;
+        Ok(BinaryProgress::Bytes(1))
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        assert!(self.accepted);
+        if matches!(self.case.as_slice(), b"verify" | b"save" | b"direct" | b"expire-save") {
+            assert_eq!(self.received, 3);
+            if matches!(self.case.as_slice(), b"save" | b"expire-save") && !self.paused {
+                assert!(self.park(1));
+                return Ok(BinaryReply::Pending);
+            }
+            return Ok(BinaryReply::Buffered(Response::text("stored")?));
+        }
+        let (status, data, _) = self.representation();
+        let content_length = match self.case.as_slice() {
+            b"git" | b"fail" | b"stall" => None,
+            b"slow" => Some(LARGE),
+            b"mismatch" => Some(data.len() + 1),
+            _ => Some(data.len()),
+        };
+        Ok(BinaryReply::Stream(status, StreamOptions { content_length, ..StreamOptions::default() }))
+    }
+
+    fn headers(&mut self, headers: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        headers.add_header(b"Cache-Control", PRIVATE).unwrap();
+        match self.case.as_slice() {
+            b"git" | b"fail" | b"stall" | b"slow" => headers.content_type(PACK).unwrap(),
+            b"duplicate" => assert!(headers.add_header(b"cache-control", b"public").is_err()),
+            b"framing" => assert!(headers.add_header(b"Content-Length", b"1").is_err()),
+            b"media" => assert!(headers.content_type(b"invalid").is_err()),
+            b"policy" => assert!(headers.add_header(b"Referrer-Policy", b"origin").is_err()),
+            b"quota" => assert!(headers.add_header(b"X-Large", &vec![b'x'; 8193]).is_err()),
+            _ => {
+                headers.content_type(b"application/octet-stream").unwrap();
+                headers.add_header(b"ETag", ETAG).unwrap();
+                headers.add_header(b"Accept-Ranges", b"bytes").unwrap();
+                headers.add_header(b"Content-Disposition", ATTACHMENT).unwrap();
+                headers.add_header(b"X-Checksum-SHA256", DIGEST).unwrap();
+                if let Some(range) = self.representation().2 {
+                    headers.add_header(b"Content-Range", range.as_bytes()).unwrap();
+                }
+            }
+        }
+        // Even ignored metadata errors must invalidate the entire head.
+        Ok(())
+    }
+
+    fn produce(&mut self, out: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        assert!(!self.head);
+        if self.case.as_slice() == b"slow" {
+            let count = (LARGE - self.sent).min(out.len());
+            for byte in &mut out[..count] { *byte = b'a'; }
+            self.sent += count;
+            return Ok(BinaryProgress::Bytes(count));
+        }
+        if self.sent != 0 {
+            if self.case.as_slice() == b"fail" { return Err(ApplicationError::Internal); }
+            if self.case.as_slice() == b"stall" {
+                assert!(self.park(1));
+                return Ok(BinaryProgress::Pending);
+            }
+        }
+        let (_, data, _) = self.representation();
+        let limit = if matches!(self.case.as_slice(), b"fail" | b"stall") { 2 } else { data.len() };
+        let count = (limit - self.sent).min(out.len());
+        out[..count].copy_from_slice(&data[self.sent..self.sent + count]);
+        self.sent += count;
+        Ok(BinaryProgress::Bytes(count))
+    }
+}
+
+// An independent ordinary (buffered) response with the same representation.
+fn buffered_reference(request: &Request) -> Result<Response, ApplicationError> {
+    let mut response = if request.raw_query() == Some(b"git".as_slice()) {
+        Response::binary(Status::Ok, PACK, OBJECT.to_vec())?
+    } else {
+        let (status, data, range) = match request.byte_range(6, ETAG) {
+            ByteRange::Full => (Status::Ok, OBJECT.to_vec(), None),
+            ByteRange::Partial { start, bytes } => {
+                let end = start + bytes;
+                (Status::PartialContent, OBJECT[start as usize..end as usize].to_vec(),
+                    Some(format!("bytes {}-{}/6", start, end - 1)))
+            }
+            ByteRange::Unsatisfiable =>
+                (Status::from_code(416).unwrap(), Vec::new(), Some(String::from("bytes */6"))),
+        };
+        let mut file = Response::binary(status, b"application/octet-stream", data)?;
+        file.add_header(b"ETag", ETAG).unwrap();
+        file.add_header(b"Accept-Ranges", b"bytes").unwrap();
+        file.add_header(b"Content-Disposition", ATTACHMENT).unwrap();
+        file.add_header(b"X-Checksum-SHA256", DIGEST).unwrap();
+        if let Some(value) = range { file.add_header(b"Content-Range", value.as_bytes()).unwrap(); }
+        file
+    };
+    response.add_header(b"Cache-Control", PRIVATE).unwrap();
+    Ok(response)
+}
+
+fn hold_completion(slot: &std::sync::Mutex<Option<CompletionSender>>, sender: CompletionSender) {
+    {
+        let mut pending = slot.lock().unwrap();
+        assert!(pending.is_none());
+        *pending = Some(sender);
+    }
+    io::stdout().write_all(b"JOB\n").unwrap();
+    io::stdout().flush().unwrap();
+}
+
+fn publish_result(mut sender: CompletionSender, decision: &[u8]) {
+    assert!(!sender.see_other(b"//external.invalid"));
+    assert!(sender.set_cookie(b"session", b"before").is_err());
+    match decision {
+        b"redirect" => {
+            assert!(sender.see_other(b"/account?tab=overview"));
+            assert!(sender.set_cookie(b"session", b"x;y").is_err());
+            sender.set_cookie(b"session", b"sample").unwrap();
+            assert!(sender.set_cookie(b"session", b"again").is_err());
+        }
+        b"deny" => {
+            assert!(sender.set_status(Status::Unauthorized));
+            assert!(!sender.append(b"oversized"));
+            assert!(sender.append(b"deny"));
+        }
+        b"busy" => {
+            assert!(sender.set_status(Status::TooManyRequests));
+            sender.retry_after(7).unwrap();
+            assert!(sender.retry_after(8).is_err());
+        }
+        _ => panic!("unknown late outcome"),
+    }
+    assert!(!sender.set_status(Status::Ok));
+    assert!(!sender.see_other(b"/again"));
+    for field in [b"Location".as_slice(), b"Set-Cookie", b"WWW-Authenticate", b"Retry-After",
+                  b"Access-Control-Allow-Origin", b"X-Content-Type-Options", b"Referrer-Policy"] {
+        assert!(sender.add_header(field, b"override").is_err());
+    }
+    assert!(sender.add_header(b"ATUIN-VERSION", b"duplicate").is_err());
+    assert!(sender.add_header(b"X-Clacks-Overhead", b"override").is_err());
+    assert!(sender.publish().unwrap());
+}
+
+fn composed(server: &HttpsServer) -> io::Result<()> {
+    use fang::{CompletionConfig, ReadyHttpConfig, RouterBuilder, run_ready_http1};
+    use std::sync::Mutex;
+    let slots: WorkSlots = Arc::new(Mutex::new(vec![None, None]));
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_nosniff();
+    builder.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    builder.enable_cors(Cors::new().allow_origin(b"https://app.test").unwrap());
+    for method in [b"GET".as_slice(), b"HEAD".as_slice(), b"POST".as_slice()] {
+        let shared = slots.clone();
+        let limit = BodyLimits { bytes: 3, time: Duration::from_secs(10) };
+        builder.add_pattern_with_binary(method, b"/transfer", limit, move |req, _, signal| {
+            assert!(req.body().is_empty());
+            Ok(Exchange { case: req.raw_query().unwrap_or(b"").to_vec(), signal,
+                slots: shared.clone(), range: req.byte_range(6, ETAG), accepted: false,
+                paused: false, received: 0, sent: 0, head: req.method() == b"HEAD" })
+        }, &[]).unwrap();
+    }
+    builder.add_pattern_with_context(b"GET", b"/fixed", |req, _| buffered_reference(req), &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/heartbeat", |_, _| Response::text("alive"), &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/account", |request, _| {
+        assert_eq!(request.raw_query(), Some(b"tab=overview".as_slice()));
+        let cookies = request.cookies().unwrap();
+        if cookies.is_empty() { return Response::text("public"); }
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].0, b"session");
+        assert_eq!(cookies[0].1, b"sample");
+        Response::text("account")
+    }, &[]).unwrap();
+    let controls = slots.clone();
+    builder.add_pattern_with_context(b"POST", b"/signal", move |req, _| {
+        let action = req.raw_query().unwrap_or(b"");
+        let index = if matches!(action, b"finish" | b"abort" | b"retired") { 1 } else { 0 };
+        let signal = controls.lock().unwrap()[index].take().unwrap();
+        match action {
+            b"resume" | b"finish" => assert!(signal.notify().unwrap()),
+            b"cancel" | b"abort" => assert!(signal.cancel().unwrap()),
+            b"expired" | b"retired" => {
+                assert!(signal.is_closed() && signal.is_cancelled());
+                assert!(!signal.notify().unwrap());
+            }
+            _ => panic!("unknown signal"),
+        }
+        Response::text("ok")
+    }, &[]).unwrap();
+
+    // Register the capture first. The exact winner must protect Token,
+    // while the parameterized route uses Bearer and its own fixed fields.
+    let pending: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+    let dynamic = pending.clone();
+    builder.add_pattern_with_completion_policy(b"POST", b"/signin/:profile", 4,
+        CompletionChallenge::Bearer,
+        &[(b"Atuin-Version", b"capture"), (b"X-Clacks-Overhead", b"GNU Terry Pratchett")],
+        move |req, _, sender| {
+            assert!(req.param(b"profile").is_some());
+            hold_completion(&dynamic, sender);
+            Ok(())
+        }, &[]).unwrap();
+    let exact = pending.clone();
+    builder.add_pattern_with_completion_policy(b"POST", b"/signin/token", 4,
+        CompletionChallenge::Token,
+        &[(b"Atuin-Version", b"exact"), (b"X-Clacks-Overhead", b"GNU Terry Pratchett")],
+        move |req, _, sender| {
+            assert!(req.param(b"profile").is_none());
+            hold_completion(&exact, sender);
+            Ok(())
+        }, &[]).unwrap();
+    builder.add_pattern_with_context(b"POST", b"/publish", move |req, _| {
+        let sender = pending.lock().unwrap().take().unwrap();
+        publish_result(sender, req.raw_query().unwrap_or(b""));
+        Response::text("sent")
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    println!("READY {}", server.local_addr()?.port());
+    println!("PLAIN {}", listener.local_addr()?.port());
+    thread::scope(|scope| -> io::Result<()> {
+        let https = scope.spawn(|| server.run_ready(&router, &stop,
+            Some(CompletionConfig { extra_count: 1, initialized_bytes: 16520 })));
+        let http = scope.spawn(|| {
+            let limits = ReadyHttpConfig { connections: 6, max_requests: 3,
+                handshake_timeout: Duration::from_secs(3),
+                completion: Some(CompletionConfig { extra_count: 1, initialized_bytes: 16520 }) };
+            run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), limits, |stream| Ok(stream))
+        });
+        await_descriptor_check(b"COMPOSED_READY\n")?;
+        assert!(slots.lock().unwrap().iter().all(|slot| slot.is_none()));
+        stop.store(true, Ordering::Release);
+        https.join().unwrap()?;
+        http.join().unwrap()?;
+        println!("composed TCP and HTTPS passed");
         Ok(())
     })
 }

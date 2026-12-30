@@ -722,6 +722,349 @@ def exercise_binary(f, port):
             aborted(reader)
 
 
+def composed_head(reader, code):
+    line = reader.readline(256)
+    assert line.startswith((b"HTTP/1.1 ", b"HTTP/1.0 ")) and line.endswith(b"\r\n"), line
+    assert line.split()[1] == str(code).encode(), line
+    if code == 303:
+        assert line == b"HTTP/1.1 303 See Other\r\n", line
+    if code == 417:
+        assert line == b"HTTP/1.1 417 Expectation Failed\r\n", line
+    fields = {}
+    for _ in range(72):
+        line = reader.readline(8192)
+        assert line.endswith(b"\r\n"), line
+        if line == b"\r\n":
+            return fields
+        name, value = line[:-2].split(b": ", 1)
+        name = name.lower()
+        # The fixture sets exactly one cookie and no multi-line fields.
+        assert name not in fields, (name, value)
+        fields[name] = value
+    raise AssertionError("excessive response fields")
+
+
+def policy(fields):
+    assert fields[b"x-content-type-options"] == b"nosniff"
+    assert fields[b"referrer-policy"] == b"no-referrer"
+
+
+def no_interim(sock):
+    # No makefile read has been attempted on this socket. Reading one byte
+    # directly tolerates TLS control records and detects premature HTTP bytes.
+    timeout = sock.gettimeout()
+    try:
+        sock.settimeout(0.08)
+        data = sock.recv(1)
+    except TimeoutError:
+        return
+    finally:
+        sock.settimeout(timeout)
+    raise AssertionError(("early response", data))
+
+
+def truncated(reader):
+    try:
+        assert reader.read(1) == b"", "unexpected bytes after interruption"
+    except (ssl.SSLEOFError, ConnectionResetError):
+        pass
+
+
+class Composed:
+    cont = b"HTTP/1.1 100 Continue\r\n\r\n"
+    expect = b"Expect: 100-continue\r\n"
+    fixed = b"Content-Length: 3\r\n"
+    chunks = b"Transfer-Encoding: chunked\r\n"
+    data = b"a\0\xff"
+    origin = b"Origin: https://app.test\r\n"
+
+    def __init__(self, process, connect):
+        self.process, self.connect = process, connect
+
+    @staticmethod
+    def request(path, method=b"GET", fields=b"", close=True, version=b"1.1"):
+        return (method + b" " + path + b" HTTP/" + version + b"\r\nHost:x\r\n"
+                + fields + (b"Connection: close\r\n" if close else b"") + b"\r\n")
+
+    @contextlib.contextmanager
+    def open(self, request, marker=None):
+        with self.connect() as sock, sock.makefile("rb") as reader:
+            if isinstance(sock, ssl.SSLSocket):
+                assert sock.selected_alpn_protocol() == "http/1.1"
+            sock.settimeout(8)
+            sock.sendall(request)
+            if marker:
+                read_checkpoint(self.process, marker + "\n", 4, strict=True)
+            yield sock, reader
+
+    def final(self, reader, code, body, close=True):
+        fields = composed_head(reader, code)
+        assert b"transfer-encoding" not in fields
+        assert int(fields.get(b"content-length", b"0")) == len(body)
+        assert reader.read(len(body)) == body
+        assert (fields.get(b"connection") == b"close") == close
+        if close:
+            assert reader.read(1) == b""
+        return fields
+
+    def ordinary(self, path=b"/heartbeat", body=b"alive", method=b"GET"):
+        with self.open(self.request(path, method)) as (_, reader):
+            policy(self.final(reader, 200, body))
+
+    def signal(self, action):
+        self.ordinary(b"/signal?" + action, b"ok", b"POST")
+
+    def representations(self):
+        for case, extra, status, body, span in (
+                (b"file", b"", 200, b"abcdef", None),
+                (b"file", b"Range: bytes=1-3\r\n", 206, b"bcd", b"bytes 1-3/6"),
+                (b"file", b"Range: bytes=9-\r\n", 416, b"", b"bytes */6"),
+                (b"git", b"", 200, b"abcdef", None)):
+            with self.open(self.request(b"/fixed?" + case, fields=extra)) as (_, reader):
+                reference = self.final(reader, status, body)
+            with self.open(self.request(b"/transfer?" + case, fields=extra)) as (_, reader):
+                if case == b"git":
+                    fields = composed_head(reader, status)
+                    assert fields.pop(b"transfer-encoding") == b"chunked"
+                    assert b"content-length" not in fields
+                    assert reference.pop(b"content-length") == b"6"
+                    read_chunk(reader, body)
+                    read_chunk(reader, b"")
+                    assert reader.read(1) == b""
+                    assert fields[b"content-type"] == b"application/x-git-upload-pack-result"
+                else:
+                    fields = self.final(reader, status, body)
+                    assert fields[b"etag"] == b'"release-v1"' and fields[b"accept-ranges"] == b"bytes"
+                    assert fields.get(b"content-range") == span
+                    assert fields[b"content-disposition"] == b'attachment; filename="release.bin"'
+                    assert fields[b"x-checksum-sha256"] == hashlib.sha256(b"abcdef").hexdigest().encode()
+                policy(fields)
+                assert fields[b"cache-control"] == b"private, no-store"
+                assert fields == reference, (fields, reference)
+
+        for case, length in ((b"file", b"6"), (b"git", None)):
+            with self.open(self.request(b"/transfer?" + case, b"HEAD")) as (_, reader):
+                fields = composed_head(reader, 200)
+                policy(fields)
+                assert fields.get(b"content-length") == length
+                assert b"transfer-encoding" not in fields and reader.read(1) == b""
+
+        for case in (b"duplicate", b"policy", b"media", b"framing", b"mismatch", b"quota"):
+            extra = b"Range: bytes=1-3\r\n" if case == b"mismatch" else b""
+            with self.open(self.request(b"/transfer?" + case, fields=extra)) as (_, reader):
+                fields = composed_head(reader, 500)
+                assert b"content-range" not in fields and b"cache-control" not in fields
+                size = int(fields[b"content-length"])
+                assert size <= 128 and len(reader.read(size)) == size
+                assert reader.read(1) == b""
+
+        for case in (b"fail", b"stall"):
+            with self.open(self.request(b"/transfer?" + case)) as (_, reader):
+                fields = composed_head(reader, 200)
+                policy(fields)
+                assert fields[b"content-type"] == b"application/x-git-upload-pack-result"
+                assert fields[b"transfer-encoding"] == b"chunked"
+                read_chunk(reader, b"ab")
+                if case == b"stall":
+                    read_checkpoint(self.process, "WORK\n", 4, strict=True)
+                    self.signal(b"abort")
+                truncated(reader)
+
+
+        # Backpressure on a typed fixed-length response must not block a
+        # second request. Abort before the producer can fill the full body.
+        with self.open(self.request(b"/transfer?slow")) as (sock, reader):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            fields = composed_head(reader, 200)
+            policy(fields)
+            assert fields[b"content-type"] == b"application/x-git-upload-pack-result"
+            assert fields[b"content-length"] == b"67125248" and reader.read(2) == b"aa"
+            time.sleep(0.1)
+            self.ordinary()
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+    def uploads(self, baseline):
+        def start(case, fields, version=b"1.1", close=False):
+            return self.request(b"/transfer?" + case, b"POST", fields, close, version)
+
+        for fields, version, status in (
+                (self.fixed + b"Expect: other\r\n", b"1.1", 417),
+                (self.fixed + self.expect + self.expect, b"1.1", 417),
+                (self.fixed + self.expect, b"1.0", 417),
+                (b"Content-Length: 0\r\n" + self.expect, b"1.1", 417),
+                (b"Content-Length: 4\r\n" + self.expect, b"1.1", 413)):
+            with self.open(start(b"direct", fields, version)) as (_, reader):
+                body = b"Content Too Large\n" if status == 413 else b""
+                self.final(reader, status, body)
+        with self.open(self.request(b"/heartbeat", fields=self.expect + self.fixed)) as (_, reader):
+            self.final(reader, 417, b"")
+
+        # The body and a second request are already on the wire. The
+        # application consumes no prefix until the explicit resume.
+        upload = start(b"verify", self.fixed + self.expect) + self.data + self.request(b"/heartbeat")
+        with self.open(upload, "WORK") as (sock, reader):
+            no_interim(sock)
+            self.signal(b"resume")
+            assert reader.read(len(self.cont)) == self.cont
+            self.final(reader, 200, b"stored", close=False)
+            self.final(reader, 200, b"alive")
+
+        with self.open(start(b"direct", self.chunks + b"Expect: 100-Continue\r\n")) as (sock, reader):
+            assert reader.read(len(self.cont)) == self.cont
+            sock.sendall(b"1\r\na\r\n2\r\n\0\xff\r\n0\r\n\r\n" + self.request(b"/heartbeat"))
+            self.final(reader, 200, b"stored", close=False)
+            self.final(reader, 200, b"alive")
+
+        # A chunked message has no total size at admission. Admission
+        # cannot waive the decoded ceiling.
+        with self.open(start(b"direct", self.chunks + self.expect)) as (sock, reader):
+            assert reader.read(len(self.cont)) == self.cont
+            sock.sendall(b"4\r\n")
+            self.final(reader, 413, b"Content Too Large\n")
+
+        with self.open(start(b"deny", self.fixed + self.expect), "WORK") as (sock, reader):
+            no_interim(sock)
+            self.signal(b"resume")
+            fields = self.final(reader, 401, b"")
+            policy(fields)
+            assert fields[b"www-authenticate"] == b"Token"
+            assert fields[b"cache-control"] == b"private, no-store"
+
+        for case in (b"expire", b"cancel"):
+            before = time.monotonic()
+            with self.open(start(case, self.fixed + self.expect), "WORK") as (_, reader):
+                if case == b"cancel":
+                    self.signal(b"cancel")
+                truncated(reader)
+            if case == b"expire":
+                assert 0.25 <= time.monotonic() - before < 2
+                self.signal(b"expired")
+
+        before = time.monotonic()
+        with self.open(start(b"expire-save", self.fixed) + self.data, "WORK") as (_, reader):
+            truncated(reader)
+        assert 0.25 <= time.monotonic() - before < 2
+        self.signal(b"retired")
+
+        # A client can disappear before permission to upload is granted.
+        with self.open(start(b"verify", self.fixed + self.expect), "WORK") as (sock, _):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        wait_fds(self.process, baseline)
+        self.signal(b"expired")
+
+        with self.open(start(b"direct", self.fixed + self.expect)) as (sock, reader):
+            assert reader.read(len(self.cont)) == self.cont
+            sock.sendall(self.data[:1])
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+    def late(self, profile, decision, code):
+        request = self.request(b"/signin/" + profile, b"POST", self.origin)
+        with self.open(request, "JOB") as (sock, reader):
+            no_interim(sock)
+            if decision == b"redirect":
+                # The sender slot is occupied. No new producer may be issued.
+                with self.open(request) as (_, second):
+                    fields = composed_head(second, 503)
+                    assert b"location" not in fields and b"set-cookie" not in fields
+                    assert fields[b"atuin-version"] == b"exact"
+                    assert fields[b"x-clacks-overhead"] == b"GNU Terry Pratchett"
+                    assert fields[b"access-control-allow-origin"] == b"https://app.test"
+                    assert fields[b"vary"] == b"Origin"
+                    size = int(fields[b"content-length"])
+                    assert size <= 128 and len(second.read(size)) == size
+                    assert second.read(1) == b""
+                self.ordinary()
+            self.ordinary(b"/publish?" + decision, b"sent", b"POST")
+            fields = self.final(reader, code, b"deny" if code == 401 else b"")
+            policy(fields)
+            assert fields[b"access-control-allow-origin"] == b"https://app.test"
+            assert fields[b"vary"] == b"Origin"
+            assert fields[b"atuin-version"] == (b"exact" if profile == b"token" else b"capture")
+            assert fields[b"x-clacks-overhead"] == b"GNU Terry Pratchett"
+            if code == 303:
+                assert fields[b"set-cookie"] == b"session=sample; Path=/; Secure; HttpOnly; SameSite=Lax"
+                assert fields[b"location"] == b"/account?tab=overview"
+                # Follow the local redirect with GET. Only the authenticated
+                # TLS client may return the Secure fixture cookie.
+                secure = isinstance(sock, ssl.SSLSocket)
+                cookie = fields[b"set-cookie"].split(b";", 1)[0]
+                extra = b"Cookie: " + cookie + b"\r\n" if secure else b""
+                with self.open(self.request(fields[b"location"], fields=extra)) as (_, follow):
+                    policy(self.final(follow, 200, b"account" if secure else b"public"))
+            else:
+                assert b"set-cookie" not in fields and b"location" not in fields
+            if code == 401:
+                assert fields[b"www-authenticate"] == (b"Token" if profile == b"token" else b"Bearer")
+            else:
+                assert b"www-authenticate" not in fields
+            assert fields.get(b"retry-after") == (b"7" if code == 429 else None)
+
+    def completions(self):
+        fields = self.origin + b"Access-Control-Request-Method: POST\r\n"
+        with self.open(self.request(b"/signin/token", b"OPTIONS", fields)) as (_, reader):
+            response = self.final(reader, 204, b"")
+            policy(response)
+            assert b"atuin-version" not in response and b"x-clacks-overhead" not in response
+            assert response[b"access-control-allow-origin"] == b"https://app.test"
+            assert b"POST" in response[b"access-control-allow-methods"]
+            assert response[b"vary"] == b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+        rejected = b"Origin: https://other.test\r\nAccess-Control-Request-Method: POST\r\n"
+        with self.open(self.request(b"/signin/token", b"OPTIONS", rejected)) as (_, reader):
+            response = self.final(reader, 204, b"")
+            policy(response)
+            assert b"access-control-allow-origin" not in response
+            assert response[b"vary"] == b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+        self.late(b"token", b"deny", 401)
+        self.late(b"other", b"deny", 401)
+        self.late(b"token", b"busy", 429)
+
+    def long_work(self):
+        # Admission and post-upload work both outlive the five-second
+        # socket idle timeout. A third socket actually idle on request data
+        # must still expire in that interval.
+        pending = self.request(b"/transfer?verify", b"POST", self.fixed + self.expect)
+        saved = self.request(b"/transfer?save", b"POST", self.fixed) + self.data
+        idle = self.request(b"/transfer?direct", b"POST", self.fixed + self.expect)
+        with self.open(pending, "WORK") as (waiter, first), self.open(saved, "WORK") as (queued, last):
+            no_interim(waiter)
+            no_interim(queued)
+            with self.open(pending) as (_, refused):
+                fields = self.final(refused, 503, b"")
+                policy(fields)
+                assert fields[b"cache-control"] == b"private, no-store"
+            with self.open(idle) as (_, reader):
+                assert reader.read(len(self.cont)) == self.cont
+                start = time.monotonic()
+                self.late(b"token", b"redirect", 303)
+                truncated(reader)
+                elapsed = time.monotonic() - start
+                assert 4.5 <= elapsed < 7, elapsed
+                time.sleep(max(0, 5.3 - elapsed))
+            self.ordinary()
+            self.signal(b"resume")
+            assert first.read(len(self.cont)) == self.cont
+            waiter.sendall(self.data)
+            self.final(first, 200, b"stored")
+            self.signal(b"finish")
+            self.final(last, 200, b"stored")
+
+
+def exercise_composed(f, port):
+    read_checkpoint(f.process, "COMPOSED_READY\n", 5)
+    plain = Composed(f.process, lambda: socket.create_connection(("127.0.0.1", port), timeout=5))
+    tls = Composed(f.process, lambda: open_tls(f))
+    for peer in (plain, tls):
+        peer.ordinary()
+    baseline = fd_count(f.process)
+    for peer in (plain, tls):
+        peer.representations()
+        peer.uploads(baseline)
+        peer.completions()
+        peer.long_work()
+        wait_fds(f.process, baseline)
+    check_final_fds(f, baseline)
+
+
 def exercise_fixed(f):
     prefix = b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: "
     full = prefix + b"4\r\n\r\n"
@@ -910,11 +1253,11 @@ def main(executable):
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
                             ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7), ("ready", 11), ("binary", 29),
-                            ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
+                            ("composed", 63), ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
-                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams", "ready", "binary") else None,
+                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams", "ready", "binary", "composed") else None,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 ready = process.stdout.readline()
@@ -932,6 +1275,10 @@ def main(executable):
                     plain = process.stdout.readline()
                     assert plain.startswith("PLAIN "), plain
                     exercise_binary(f, int(plain.split()[1]))
+                elif mode == "composed":
+                    plain = process.stdout.readline()
+                    assert plain.startswith("PLAIN "), plain
+                    exercise_composed(f, int(plain.split()[1]))
                 elif mode == "ready":
                     exercise_ready(f)
                 elif mode == "fixed":
@@ -957,6 +1304,8 @@ def main(executable):
                     assert output.count("isolated body deadlines passed") == 1, "missing body-deadline fixture completion"
                 if mode == "binary":
                     assert output.count("binary transfers passed") == 1, output
+                if mode == "composed":
+                    assert output.count("composed TCP and HTTPS passed") == 1, output
                 if mode == "ready":
                     assert output.count("ready completion passed") == 1, repr(output)
                 if mode == "fixed":
