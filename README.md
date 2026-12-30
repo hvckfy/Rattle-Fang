@@ -114,7 +114,7 @@ The independent experimental modules below are available from the default-branch
 | [Static endpoint selection](packages/fang-discovery/README.md) | Optional bounded trusted numerical configuration and explicit-health round robin candidate; no resolver, transport, SSRF policy or default runtime integration. Hosted verification required. |
 | [NATS / JetStream](packages/fang-nats/README.md) and [TLS-first](packages/fang-nats/tls/README.md) | Synchronous publish/subscribe, request/reply, bounded subscriptions, durable pull ACK/NAK and redelivery; optional authenticated TLS-first, not exactly-once. |
 | [RabbitMQ](packages/fang-rabbitmq/README.md) and [TLS](packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, publisher confirms and mandatory returns, manual ACK/NACK, prefetch=1; verified TLS is a separate module. No exactly-once claim. |
-| [Outbound HTTP client](packages/fang-http-client/README.md) | Independent experimental native HTTP/1.1 request/response streaming, bounded per-origin pool and synchronous deadlines; HTTPS and HTTP/2 outbound stages remain planned. |
+| [Outbound HTTP client](packages/fang-http-client/README.md) | Independent experimental native HTTP/1.1 request/response streaming, bounded per-origin pool, synchronous deadlines and an opt-in pure bounded query-pair encoder; HTTPS and HTTP/2 outbound stages remain planned. |
 | [OpenSSL adapter](packages/fang-tls-openssl/README.md) and [HTTPS serving](packages/fang-https-openssl/README.md) | Optional foreign transport and cryptographic contracts; external OpenSSL code and trust configuration remain assumptions, not proved cryptography. |
 
 ### Identity and security

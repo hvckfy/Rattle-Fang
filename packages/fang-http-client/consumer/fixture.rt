@@ -2,7 +2,7 @@
 
 //! Separate application target; Fang does not depend on the outbound client.
 use fang::{App, ApplicationError, Request, RequestValues, Response};
-use fang_http_client::{Method,Origin,Pool,Request as OutboundRequest,TcpConnector,Timeouts};
+use fang_http_client::{encode_query_pairs,Method,Origin,Pool,Request as OutboundRequest,TcpConnector,Timeouts};
 use std::io::{self,Read,Write};
 use std::net::TcpListener;
 use std::thread;
@@ -13,7 +13,50 @@ fn timeouts()->Timeouts{
         read:Duration::from_secs(2),write:Duration::from_secs(2)}
 }
 
+// An independent roundtrip over the existing in-memory request parser.
+// This fixture builds only a fixed synthetic request line, never a URL,
+// origin, connection or network request.
+fn query_pair_roundtrip()->io::Result<()>{
+    let pairs: &[(&[u8], &[u8])] = &[
+        (b"tag", b"one two+%20"),
+        (b"tag", b"&=?#"),
+        (b"\xc3\xa9", b"\xf0\x9f\x98\x80"),
+        (b"blank", b""),
+        (b"a&=+%", b"x y"),
+    ];
+    let encoded=encode_query_pairs(pairs,2048).unwrap();
+    let expected=b"tag=one%20two%2B%2520&tag=%26%3D%3F%23&%C3%A9=%F0%9F%98%80&blank=&a%26%3D%2B%25=x%20y";
+    assert_eq!(encoded.as_slice(),expected);
+
+    let mut app=App::new();
+    app.get(b"/query-fixture",|req:&Request,_:&mut RequestValues|->Result<Response,ApplicationError>{
+        let decoded=req.query_pairs().map_err(|_|ApplicationError::BadRequest)?;
+        assert_eq!(decoded.len(),5);
+        assert_eq!(decoded[0].0.as_slice(),b"tag");
+        assert_eq!(decoded[0].1.as_slice(),b"one two+%20");
+        assert_eq!(decoded[1].0.as_slice(),b"tag");
+        assert_eq!(decoded[1].1.as_slice(),b"&=?#");
+        assert_eq!(decoded[2].0.as_slice(),b"\xc3\xa9");
+        assert_eq!(decoded[2].1.as_slice(),b"\xf0\x9f\x98\x80");
+        assert_eq!(decoded[3].0.as_slice(),b"blank");
+        assert!(decoded[3].1.is_empty());
+        assert_eq!(decoded[4].0.as_slice(),b"a&=+%");
+        assert_eq!(decoded[4].1.as_slice(),b"x y");
+        Ok(Response::new(fang::Status::Ok,b"ok".to_vec()).unwrap())
+    })?;
+    let router=app.into_router()?;
+    let mut wire=b"GET /query-fixture?".to_vec();
+    wire.extend_from_slice(&encoded);
+    wire.extend_from_slice(b" HTTP/1.0\r\n\r\n");
+    assert_eq!(
+        fang::testing::exchange(&router,&wire).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+    );
+    Ok(())
+}
+
 fn main()->io::Result<()>{
+    query_pair_roundtrip()?;
     let listener=TcpListener::bind("127.0.0.1:0")?;
     let origin=Origin::new(listener.local_addr()?,"localhost").unwrap();
     let pool=Pool::new(TcpConnector,origin,2,Duration::from_secs(5)).unwrap();
