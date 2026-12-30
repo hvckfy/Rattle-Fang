@@ -92,3 +92,54 @@ fn range_head_truncation_and_unknown_limit() {
     assert_eq!(unknown.read(&mut out), Ok(1));
     assert_eq!(unknown.read(&mut out), Err(Error::Limit));
 }
+
+struct Sink;
+impl Pending for Sink {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error> { Ok(data.len().min(1)) }
+    fn seal(&mut self) -> Result<(), Error> { Ok(()) }
+    fn publish(&mut self) -> Result<(), Error> { Ok(()) }
+    fn discard(&mut self) {}
+}
+
+#[test]
+fn shared_capacity_includes_finished_uncommitted_objects() {
+    let uploads = Uploads::new(2, 1).unwrap();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| uploads.begin(None, (), || Ok(Sink)).unwrap());
+        let b = scope.spawn(|| uploads.begin(None, (), || Ok(Sink)).unwrap());
+        let first = a.join().unwrap().finish().unwrap();
+        let other = b.join().unwrap();
+        let third = scope.spawn(|| uploads.begin(None, (), || Ok(Sink)));
+        assert!(matches!(third.join().unwrap(), Err(Error::Busy)));
+        drop(other);
+        assert_eq!(uploads.active(), 1);
+        first.commit().unwrap();
+    });
+    let failed = uploads.begin(None, (), || Err::<Sink, Error>(Error::Storage));
+    assert!(matches!(failed, Err(Error::Storage)));
+    assert_eq!(uploads.active(), 0);
+}
+
+// A recording double verifies the handoff independently of any provider.
+struct Recording(Vec<u8>);
+impl Digest for Recording {
+    fn update(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.0.extend_from_slice(data);
+        Ok(())
+    }
+    fn finish(self) -> Result<Option<[u8; 32]>, Error> {
+        if self.0.as_slice() != b"abcd" { return Err(Error::Digest); }
+        Ok(Some([7; 32]))
+    }
+}
+
+#[test]
+fn short_writes_feed_each_byte_once_and_finalizer_can_refuse() {
+    let pool = Uploads::new(1, 4).unwrap();
+    let begin = || pool.begin(None, Recording(Vec::new()), || Ok(Sink)).unwrap();
+    assert!(matches!(begin().append(b"bad").unwrap().finish(), Err(Error::Digest)));
+    let ready = begin().append(b"abc").unwrap().append(b"d").unwrap().finish().unwrap();
+    assert_eq!(ready.info(), Info { bytes: 4, digest: Some([7; 32]) });
+    ready.discard();
+    assert_eq!(pool.active(), 0);
+}
