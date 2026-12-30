@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 //! Optional verified-TLS-only MySQL/MariaDB client.
+mod size;
 mod wire;
 mod client;
 mod pool;

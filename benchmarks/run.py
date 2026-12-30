@@ -60,6 +60,7 @@ TARGET_MATRICES = ("routine", "extended", "latency", "waiting-async")
 FANG_ONLY_MATRICES = ("fang-routine", "fang-extended", "fang-latency")
 MAX_FANG_REVISIONS = 5
 SERVER_TIMEOUT = 10
+MAX_READY_BYTES = 128
 CLIENT_TIMEOUT = 120
 SS_INTERVAL = 0.020
 SS_LIMIT = 512
@@ -86,21 +87,21 @@ def cpu_snapshot(pid):
         return None
 
 
-def measured_ticks(ticks):
-    """Return a CPU difference in clock ticks, or None if it is missing or below one tick."""
-    return ticks if ticks is not None and ticks > 0 else None
+def measured_usage(difference):
+    """Return a CPU difference, or None if it is missing or below the resolution of its counter."""
+    return difference if difference is not None and difference > 0 else None
 
 
 def server_cpu_us_per_request(phase):
     window = phase["server_cpu_window"]
-    ticks = measured_ticks(window["delta_ticks"])
+    ticks = measured_usage(window["delta_ticks"])
     return None if ticks is None else 1e6 * ticks / window["ticks_per_second"] / phase["successes"]
 
 
 def cpu_percent(before, after):
     if before is None or after is None:
         return unavailable("server CPU counters were not readable")
-    ticks = measured_ticks(after[0] - before[0])
+    ticks = measured_usage(after[0] - before[0])
     if ticks is None:
         return unavailable("server CPU delta is below the procfs clock-tick resolution")
     return observed(100 * ticks / os.sysconf("SC_CLK_TCK") / (after[1] - before[1]))
@@ -254,16 +255,45 @@ def process_memory(pid, logs, phase, keep_maps=False, proc=Path("/proc"), attrib
 
 
 def await_port(server, stdout):
-    deadline = time.monotonic() + SERVER_TIMEOUT
-    while time.monotonic() < deadline:
+    """Wait for a complete port announcement in the server's growing log."""
+    def require_running():
         if server.poll() is not None:
             raise RuntimeError(f"server exited before readiness: {server.returncode}")
-        for line in stdout.read_text().splitlines():
-            if line.startswith("READY ") and line[6:].isascii() and line[6:].isdecimal():
-                port = int(line[6:])
-                if 1 <= port <= 65535:
-                    return port
-        time.sleep(0.05)
+
+    deadline = time.monotonic() + SERVER_TIMEOUT
+    pending = b""
+    skipping = False
+    with stdout.open("rb") as stream:
+        while time.monotonic() < deadline:
+            require_running()
+            piece = stream.readline(MAX_READY_BYTES + 1 - len(pending))
+            if not piece:
+                time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+                continue
+            # A suffix of a long diagnostic is never a new announcement.
+            if skipping:
+                skipping = not piece.endswith(b"\n")
+                continue
+            pending += piece
+            if len(pending) > MAX_READY_BYTES:
+                if pending.startswith(b"READY "):
+                    raise RuntimeError("server readiness record exceeds byte limit")
+                skipping = not pending.endswith(b"\n")
+                pending = b""
+                continue
+            if not pending.endswith(b"\n"):
+                continue
+            record, pending = pending, b""
+            if not record.startswith(b"READY "):
+                continue
+            digits = record.removeprefix(b"READY ")[:-1].removesuffix(b"\r")
+            port = int(digits) if digits.isdigit() else 0
+            if not 1 <= port <= 65535:
+                raise RuntimeError("invalid server readiness record")
+            require_running()
+            if time.monotonic() < deadline:
+                return port
+            break
     raise RuntimeError("server did not announce its loopback port")
 
 
@@ -496,8 +526,12 @@ MIXED_PARTS = ("fast_latency_ns", "wait_latency_ns")
 SLOWEST_PERCENT_RULE = "ceil(count / 100) requests, ties to the earlier request"
 
 
-def check_client_result(raw, expected, *, mixed, rated):
-    """Reject malformed client output before it is sorted. Failed and missing requests are valid output."""
+def check_client_result(raw, clients, per_client, batch, expected_connections, *, mixed, rated):
+    """Reject output that the client cannot produce, before it is sorted. A failed request is valid output.
+
+    Each client stops at its first error, so there is at most one error per client, and only a client with an
+    error leaves requests out. Whether a possible result also passes is decided by the caller.
+    """
     if not isinstance(raw, dict):
         raise ValueError("invalid client result: not an object")
 
@@ -512,17 +546,31 @@ def check_client_result(raw, expected, *, mixed, rated):
     if not isinstance(errors, list) or not all(isinstance(error, str) for error in errors):
         raise ValueError("invalid client result: errors")
     latencies = integers("latency_ns", raw.get("latency_ns"), 1, elapsed)
-    if len(latencies) > expected:
-        raise ValueError(f"invalid client result: {len(latencies)} latencies for {expected} requests")
+    successes, failed, connections = len(latencies), len(errors), raw["connections"]
+    if failed > clients or not (clients - failed) * per_client <= successes <= clients * per_client - failed:
+        raise ValueError(f"invalid client result: {successes} successes and {failed} errors "
+                         f"from {clients} clients with {per_client} requests each")
+    # Only the last connection of a client with an error can be without a success.
+    if not math.ceil(successes / batch) <= connections <= min(expected_connections, successes + failed):
+        raise ValueError(f"invalid client result: {connections} connections for {successes} successes and {failed} errors")
     # The client leaves out empty lists.
     fast, waiting = (integers(name, raw.get(name, []), 1, elapsed) for name in MIXED_PARTS)
     if sorted(fast + waiting) != (sorted(latencies) if mixed else []):
         raise ValueError("invalid client result: the mixed latencies are not those of all requests")
+    # Each client alternates. Those with an even index start with a fast request.
+    if not -(clients // 2) <= len(fast) - len(waiting) <= (clients + 1) // 2:
+        raise ValueError(f"invalid client result: {len(fast)} fast and {len(waiting)} waiting requests")
     parts = [integers(name, raw.get(name, []), 0, elapsed) for name in RATED_PARTS]
     if any(len(part) != (len(latencies) if rated else 0) for part in parts):
         raise ValueError("invalid client result: incomplete or unexpected request timings")
     if any(sum(times) > latency for latency, *times in zip(latencies, *parts)):
         raise ValueError("invalid client result: request timings exceed their latency")
+    # A reused connection opens before the schedule, so the first one of a client has no connect time.
+    connects = sum(dial > 0 for dial in parts[2])
+    if rated and not failed and connects != connections - (clients if batch > 1 else 0):
+        raise ValueError(f"invalid client result: {connects} timed connects for {connections} connections")
+    if "heartbeat_error" in raw and (not isinstance(raw["heartbeat_error"], str) or not raw["heartbeat_error"]):
+        raise ValueError("invalid client result: heartbeat_error")
 
 
 def slowest_percent(latencies):
@@ -530,14 +578,20 @@ def slowest_percent(latencies):
     return sorted(range(len(latencies)), key=latencies.__getitem__, reverse=True)[:math.ceil(len(latencies) / 100)]
 
 
-def rate_metrics(raw, offered, client_cpus):
-    """Split the latency since the due time, and tell whether the request generator limits the sample."""
+def rate_metrics(raw, offered, client_cpus, heartbeat=True):
+    """Split the latency since the due time, and tell whether the request generator limits the sample.
+
+    Only a comparison that pins a client from before the heartbeat sets `heartbeat` to False.
+    """
     count = len(raw["latency_ns"])
     parts = [raw["blocked_ns"], raw["late_ns"], raw["dial_ns"]]
     if any(len(part) != count for part in parts):
         raise ValueError("incomplete request timings")
     beat = {name: raw.get(name) for name in HEARTBEAT_FIELDS[:2]}
-    if (any(type(value) is not int or value <= 0 for value in beat.values()) or beat["heartbeat_ns"] != HEARTBEAT_NS
+    if not heartbeat:
+        if any(name in raw for name in HEARTBEAT_FIELDS):
+            raise ValueError("a client without a heartbeat reported one")
+    elif (any(type(value) is not int or value <= 0 for value in beat.values()) or beat["heartbeat_ns"] != HEARTBEAT_NS
             or 2 * HEARTBEAT_NS * beat["heartbeat_expirations"] < raw["elapsed_ns"]):
         raise ValueError(f"the heartbeat of the request generator did not cover the schedule: {beat}")
     if type(raw.get("cpu_ns")) is not int or raw["cpu_ns"] <= 0:
@@ -594,12 +648,12 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         switches_after, client_cpu_after = context_switches(pid), children_cpu_seconds()
         tcp_after = listener["tcp_after"] if listener is not None else tcp_snapshot()
     raw = json.loads(stdout.read_text())
-    check_client_result(raw, clients * per_client, mixed=workload == "mixed", rated=bool(diagnostic and "rate" in diagnostic))
-    times = sorted(raw["latency_ns"])
     expected = clients * per_client
     rated = bool(diagnostic and "rate" in diagnostic)
     expected_connections = (rated_connections(clients, per_client, batch) if rated
                             else clients * math.ceil(per_client / batch))
+    check_client_result(raw, clients, per_client, batch, expected_connections, mixed=workload == "mixed", rated=rated)
+    times = sorted(raw["latency_ns"])
     correct = (
         completed.returncode == 0 and not raw["errors"]
         and len(times) == expected and raw["connections"] == expected_connections
@@ -629,6 +683,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         "latency_ms": {
             "average": statistics.mean(times) / 1e6,
             **{f"p{p}": times[math.ceil(len(times) * p / 100) - 1] / 1e6 for p in (50, 95, 99)},
+            **({"p55": times[(len(times) * 55 + 99) // 100 - 1] / 1e6}
+               if diagnostic and diagnostic.get("include_p55") else {}),
             **({"p99.9": times[math.ceil(len(times) * 0.999) - 1] / 1e6}
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
@@ -638,7 +694,7 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
     if mixed_times is not None:
         result["mixed_latency"] = mixed_times
     if rated and correct:
-        result["load"] = rate_metrics(raw, diagnostic["rate"], len(cpus))
+        result["load"] = rate_metrics(raw, diagnostic["rate"], len(cpus), diagnostic.get("client_heartbeat", True))
     if diagnostic:
         result.update(
             max_latency_ms=max(times) / 1e6 if times else None,
@@ -682,6 +738,26 @@ def server_command(binary, diagnostic):
     return command
 
 
+# The 1,024-client sensitivity control in #578 used 8,192 descriptors.
+# Keep that headroom for reconnects, parked waits and runtime descriptors.
+HIGH_CONCURRENCY_NOFILE = 8192
+
+
+def check_descriptor_budget(report, pid):
+    if report["clients"] < 1024:
+        return
+    budget = report["descriptor_budget"] = {
+        "minimum": HIGH_CONCURRENCY_NOFILE,
+        "driver_soft": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+        "server_soft": None,
+    }
+    # A runtime can change its own inherited limit before announcing readiness.
+    budget["server_soft"] = resource.prlimit(pid, resource.RLIMIT_NOFILE)[0]
+    for key in ("driver_soft", "server_soft"):
+        if budget[key] != resource.RLIM_INFINITY and budget[key] < HIGH_CONCURRENCY_NOFILE:
+            raise RuntimeError(f"insufficient RLIMIT_NOFILE: {key}={budget[key]}, need {HIGH_CONCURRENCY_NOFILE}")
+
+
 def sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic=None, calibration=None):
     prefix = f"{diagnostic['variant']}-" if diagnostic else ""
     logs = output / f"{prefix}{workload}-{mode}-{clients}-{repetition}-{framework}"
@@ -714,6 +790,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                 report["shutdown"] = "started/unknown"
             try:
                 port = await_port(server, stdout)
+                check_descriptor_budget(report, server.pid)
                 for phase, count in (("readiness", 1), ("warmup", max(4, 1024 // clients))):
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,
@@ -858,6 +935,42 @@ def summary(report):
             )
     else:
         lines += ["", "The matrix did not complete; do not treat these rows as a comparison."]
+    if report["status"] == "passed" and report["matrix"] == "routine":
+        # Export only already-observed ordinary resource counters, not process identity.
+        processor = report["metadata"].get("cpu_model")
+        if not isinstance(processor, str) or not re.fullmatch(r"[A-Za-z0-9 ()@+_.:/-]{1,160}", processor):
+            processor = "unavailable"
+        affinity = report["metadata"].get("cpu_affinity")
+        cpu_ids = (", ".join(map(str, affinity))
+                   if isinstance(affinity, list) and affinity and
+                   all(type(cpu) is int and cpu >= 0 for cpu in affinity) else "unavailable")
+        lines += [
+            "", "### Ordinary numeric resource counters", "",
+            f"Processor: {processor} · CPU affinity: {cpu_ids}", "",
+            "| Payload | Mode | Clients | Rep | Server | CPU ticks | Tick Hz | Server CPU µs/req | Peak RSS bytes |",
+            "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+        ]
+        for row in report["samples"]:
+            measurement = row["measurement"] or {}
+            window = measurement.get("server_cpu_window") or {}
+            ticks, hz, requests = (window.get("delta_ticks"), window.get("ticks_per_second"),
+                                  measurement.get("successes"))
+            cpu_per_request = None
+            if (row["server_cpu_percent"]["status"] == "measured" and
+                type(ticks) is int and ticks > 0 and type(hz) is int and hz > 0 and
+                type(requests) is int and requests > 0):
+                cpu_per_request = 1e6 * ticks / hz / requests
+            else:
+                ticks = hz = None
+            rss = row["server_peak_rss_bytes"]["value"]
+            if type(rss) is not int or rss <= 0:
+                rss = None
+            lines.append(
+                f"| {row['workload']} | {row['mode']} | {row['clients']} | {row['repetition']} | {row['framework']} | "
+                f"{ticks if ticks is not None else 'n/a'} | {hz if hz is not None else 'n/a'} | "
+                f"{'n/a' if cpu_per_request is None else f'{cpu_per_request:.6f}'} | "
+                f"{rss if rss is not None else 'n/a'} |"
+            )
     lines += ["", "See `results.json` and the per-sample logs for metadata, raw latency, and unavailable metric reasons."]
     return "\n".join(lines) + "\n"
 
@@ -1127,8 +1240,7 @@ def memory_summary(report):
         def coverage_ratio(row):
             mapping = row.get("memory", {}).get("after", {}).get("stack_mappings", {})
             coverage = (mapping.get("value") or mapping).get("coverage", {})
-            sampled = coverage.get("sampled", 0)
-            return 100 * coverage.get("matched", 0) / sampled if sampled else None
+            return 100 * coverage["matched"] / coverage["sampled"] if coverage.get("sampled") else None
         lines.append("| " + " | ".join(map(str, (delay, clients, workers,
             median([mib(memory_value(row, "after", "status", "VmRSS")) for row in valid]),
             median([mib(memory_value(row, "quiet", "status", "VmRSS")) for row in valid]),
@@ -1370,11 +1482,12 @@ def latency_metrics(row):
     requests = measurement["successes"]
     before, after = (measurement["server_context_switches"][side]["value"] for side in ("before", "after"))
     rss = row["server_peak_rss_bytes"]["value"]
+    client_seconds = measured_usage(measurement["client_cpu"]["seconds"])
     result = dict(
         requests_per_second=measurement["requests_per_second"],
         **{f"{name}_ms": measurement["latency_ms"][name] for name in ("p50", "p95", "p99")},
         server_cpu_us_per_request=server_cpu_us_per_request(measurement),
-        client_cpu_us_per_request=1e6 * measurement["client_cpu"]["seconds"] / requests,
+        client_cpu_us_per_request=None if client_seconds is None else 1e6 * client_seconds / requests,
         server_switches_per_request=None if before is None or after is None else (after - before) / requests,
         server_peak_rss_mib=None if rss is None else rss / 2**20,
     )

@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+rattle_binary(
+    name = "fang_openapi_codegen",
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    fallback = False,
+)

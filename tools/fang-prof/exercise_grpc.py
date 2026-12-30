@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import selectors
 import statistics
 import subprocess
 import time
@@ -205,14 +204,7 @@ def run(binary, core, target, directory, placement_name, placement):
             with ex.affinity(placement["server"]):
                 process = subprocess.Popen([str(binary)] + (["--trace-all"] if target else []),
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=10):
-                    raise RuntimeError("gRPC fixture failed to announce readiness")
-                ready = process.stdout.readline().decode().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid gRPC fixture readiness")
-            port = int(ready[1])
+            port = ex.read_ready_port(process)
             initial_affinity = ex.verify_server_affinity(process.pid, placement["server"])
             if target:
                 result = targeted(port, process)
@@ -242,9 +234,7 @@ def run(binary, core, target, directory, placement_name, placement):
             if process.returncode:
                 raise RuntimeError("gRPC fixture failed")
         finally:
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait()
+            ex.close_fixture(process)
     timeline = ex.parse_timeline(stdout.decode())
     stages = ex.parse_stages(stdout.decode(), "CORE_STAGE", ex.CORE_NAMES)
     if core:

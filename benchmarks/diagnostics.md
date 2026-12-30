@@ -4,6 +4,9 @@ Select `matrix=diagnostic` when dispatching the [benchmark workflow](../.github/
 
 ## Matrix
 
+For HTTP/1 samples with at least 1,024 clients, [run.py](run.py) records `descriptor_budget` after the server announces readiness. The benchmark process and the live server must each have a soft `RLIMIT_NOFILE` of at least 8,192 or an unlimited value. A failed limit lookup or a lower value fails the sample before warmup. The driver limit is the one the client inherits. A runtime may change its own limit later.
+
+The threshold uses the higher budget from the [descriptor sensitivity comparison](https://github.com/hvckfy/Rattle-Fang/issues/578#issuecomment-8145489747). It is a comparison control, not a production sizing rule. Keep raw TCP counters and client utilization when interpreting the tail. Historical samples without these fields provide no evidence about the running server's limit.
 Each condition runs twice per framework with fresh processes. Within a case the first repetition starts with Fang, the second with Gin and reversed variant order. Every process receives the same separate, untraced readiness and synchronized warm-up phases as the comparison benchmark; only `measurement.json` uses the selected variant.
 
 - Baseline: both payloads × both connection modes × 64, 256 and 1024 clients; 4096 requests, synchronized release, client tracing enabled.
@@ -167,7 +170,7 @@ The 204 pairs comprise 408 processes. The fixed condition changes connection tim
 
 The artifact `fang-json-startup-<attempt>` contains raw readiness, warm-up, measurement and process logs, `images.json` with hardware and binary identities, ELF headers, symbols, disassembly and a layout diff. The ordinary build does not request a separate linker map. `startup.json` includes the order, measurements and paired percentage changes. `progress.jsonl` retains completed pairs during the run. Failed samples remain visible and invalidate the run. The summary shows a median of paired changes only for complete six-pair metrics. Timing has no pass threshold.
 
-The fixed-rate results below come from the client before it had a [timer against late sends](../docs/benchmarks.md#effect-of-the-client-timer). Do not compare them with fixed-rate results of the current client. The other conditions do not use the timer.
+The fixed-rate results below come from the client before it had a [timer against late sends](../docs/benchmarks.md#effect-of-the-client-timer). Do not compare them with fixed-rate results of the current client. This diagnostic pins that earlier client, so it records the timer fields as null and rejects a client that reports a timer. The other conditions do not use the timer.
 
 The [phase analysis](startup_phases.py) partitions successful requests by worker and actual batch boundaries. The first request belongs to initial. A later request opening a connection belongs to reconnect. The remaining requests are last before close or interior reuse. A single-request connection counts at its opening only. In the synchronized 1,024-client case the counts are respectively 1,024, 3,072, 4,096 and 57,344. P50, P95 and P99 use nearest ranks. Tail counts select the slowest 656 requests across the entire sample, with the earlier flattened worker/request index first on ties. The [fixed-rate matrix](../docs/benchmarks.md#fixed-rate-matrix) uses the same rule. They do not remove observations from the reported distribution. The fixed-rate time shares in the results below come from the earlier rule, with 655 requests and ties in reverse index order.
 

@@ -6,6 +6,8 @@ pub const MAX_FIELDS: usize = 64;
 pub const MAX_TRAILERS: usize = 8192;
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_TARGET: usize = 2048;
+/// Every request sends Host and Content-Length. They count toward MAX_FIELDS.
+const GENERATED_FIELDS: usize = 2;
 
 fn token(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
@@ -30,16 +32,22 @@ fn forbidden_request(n: &[u8]) -> bool {
         b"proxy-authorization", b"proxy-authenticate"].iter().any(|v| same(n,v))
 }
 
+/// Check a field and return its value without surrounding whitespace.
+fn field_value<'a>(name: &[u8], value: &'a [u8]) -> Result<&'a [u8], Error> {
+    if name.is_empty() || name.len() > 128 || value.len() > MAX_LINE
+        || !name.iter().all(|b| token(*b)) || !value_ok(value) {
+        return Err(Error::Input);
+    }
+    Ok(trim_ows(value))
+}
+
 /// Header values retain bytes. Construction rejects injection and excessive length.
 /// Not Debug: a value can contain a bearer token, cookie or private data.
 pub struct Header { name: Vec<u8>, value: Vec<u8> }
 impl Header {
+    /// A field to send. Its line `name: value` must fit MAX_LINE.
     pub fn new(name: &[u8], value: &[u8]) -> Result<Self, Error> {
-        if name.is_empty() || name.len() > 128 || value.len() > MAX_LINE
-            || !name.iter().all(|b| token(*b)) || !value_ok(value) {
-            return Err(Error::Input);
-        }
-        let value = trim_ows(value);
+        let value = field_value(name, value)?;
         if name.len()+value.len()+2 > MAX_LINE { return Err(Error::Limit); }
         Ok(Self { name: name.to_vec(), value: value.to_vec() })
     }
@@ -76,13 +84,13 @@ impl Request {
     pub fn add_header(&mut self, field: Header) -> Result<(), Error> {
         if forbidden_request(field.name()) { return Err(Error::Input); }
         let length = field.name.len()+field.value.len()+4;
-        if self.fields.len() >= MAX_FIELDS-3 || length > MAX_HEAD-self.bytes { return Err(Error::Limit); }
+        if self.fields.len() >= MAX_FIELDS-GENERATED_FIELDS || length > MAX_HEAD-self.bytes { return Err(Error::Limit); }
         self.bytes += length;
         self.fields.push(field); Ok(())
     }
     pub fn method(&self) -> Method { self.method }
     pub(crate) fn encode(&self, authority: &[u8], length: usize, close: bool) -> Result<Vec<u8>, Error> {
-        if length > MAX_BODY { return Err(Error::Limit); }
+        if length > MAX_BODY || self.fields.len()+GENERATED_FIELDS+usize::from(close) > MAX_FIELDS { return Err(Error::Limit); }
         let mut b=Vec::new();
         b.extend_from_slice(self.method.bytes()); b.push(b' '); b.extend_from_slice(&self.target);
         b.extend_from_slice(b" HTTP/1.1\r\nHost: "); b.extend_from_slice(authority);
@@ -117,19 +125,13 @@ fn decimal(bytes: &[u8]) -> Result<usize, Error> {
     }
     Ok(n)
 }
-/// Read a CRLF-delimited line from an exact bounded block. No bare LF or obs-fold.
-pub(crate) fn line<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
-    let source=*input;
-    let end=source.iter().position(|b| *b==b'\n').ok_or(Error::Protocol)?;
-    if end==0 || end>MAX_LINE+1 || source[end-1]!=b'\r' { return Err(Error::Protocol); }
-    let result=&source[..end-1];
-    if result.contains(&b'\r') { return Err(Error::Protocol); }
-    *input=&source[end+1..];
-    Ok(result)
-}
-pub(crate) fn field(bytes: &[u8]) -> Result<Header,Error> {
-    let colon=bytes.iter().position(|b| *b==b':').ok_or(Error::Protocol)?;
-    Header::new(&bytes[..colon],&bytes[colon+1..]).map_err(|e| if e==Error::Limit { e } else { Error::Protocol })
+/// Parse a received line. Its reader has already bounded the bytes as sent, so
+/// the length of the canonical line that Header::new checks does not apply.
+fn field(line: &[u8]) -> Result<Header,Error> {
+    let colon=line.iter().position(|b| *b==b':').ok_or(Error::Protocol)?;
+    let name=&line[..colon];
+    let value=field_value(name,&line[colon+1..]).map_err(|_| Error::Protocol)?;
+    Ok(Header { name: name.to_vec(), value: value.to_vec() })
 }
 fn connection_close(v: &[u8]) -> Result<bool,Error> {
     let mut close=false;
@@ -140,42 +142,46 @@ fn connection_close(v: &[u8]) -> Result<bool,Error> {
     }
     Ok(close)
 }
-pub(crate) fn head(mut input: &[u8], method: Method) -> Result<ResponseHead,Error> {
-    if input.len()>MAX_HEAD { return Err(Error::Limit); }
-    let start=line(&mut input)?;
-    // HTTP/1.0 accepts only closure framing or an explicit length; never reuse it.
-    if start.len()<13 || start[8]!=b' ' || start[12]!=b' ' || !value_ok(&start[13..]) { return Err(Error::Protocol); }
-    let modern=&start[..8]==b"HTTP/1.1";
-    if !modern && &start[..8]!=b"HTTP/1.0" { return Err(Error::Unsupported); }
-    let status=decimal(&start[9..12])? as u16;
-    if status<100 || status>599 || status==101 { return Err(Error::Protocol); }
-    let mut fields=Vec::new(); let mut length=None; let mut chunked=false; let mut close=false;
-    loop {
-        let bytes=line(&mut input)?;
-        if bytes.is_empty() { break; }
-        if fields.len()>=MAX_FIELDS { return Err(Error::Limit); }
-        let f=field(bytes)?;
-        if same(f.name(),b"content-length") {
-            if length.is_some() { return Err(Error::Protocol); }
-            length=Some(decimal(f.value())?);
-        } else if same(f.name(),b"transfer-encoding") {
-            if chunked || !modern || !same(f.value(),b"chunked") { return Err(Error::Unsupported); }
-            chunked=true;
-        } else if same(f.name(),b"connection") {
-            close=connection_close(f.value())? || close;
-        }
-        fields.push(f);
+/// A response head, parsed as its lines arrive. Lines come bounded and without CRLF.
+pub(crate) struct HeadParser { status: u16, modern: bool, fields: Vec<Header>, length: Option<usize>, chunked: bool, close: bool }
+impl HeadParser {
+    pub(crate) fn new(start: &[u8]) -> Result<Self,Error> {
+        // HTTP/1.0 accepts only closure framing or an explicit length; never reuse it.
+        if start.len()<13 || start[8]!=b' ' || start[12]!=b' ' || !value_ok(&start[13..]) { return Err(Error::Protocol); }
+        let modern=&start[..8]==b"HTTP/1.1";
+        if !modern && &start[..8]!=b"HTTP/1.0" { return Err(Error::Unsupported); }
+        let status=decimal(&start[9..12])? as u16;
+        if status<100 || status>599 || status==101 { return Err(Error::Protocol); }
+        Ok(Self { status, modern, fields: Vec::new(), length: None, chunked: false, close: false })
     }
-    if !input.is_empty() || (chunked && length.is_some()) { return Err(Error::Protocol); }
-    if (status<200 || status==204) && (chunked || length.is_some()) { return Err(Error::Protocol); }
-    // RFC 9110 §15.3.6: Reset Content must not contain content. The
-    // streaming decoder enforces zero content for chunked/close framing.
-    if status==205 && length.is_some_and(|n| n!=0) { return Err(Error::Protocol); }
-    let body=if method==Method::Head || status<200 || status==204 || status==304 { BodyKind::None }
-        else if chunked { BodyKind::Chunked }
-        else if let Some(n)=length { if n>MAX_BODY { return Err(Error::Limit); } BodyKind::Fixed(n) }
-        else { BodyKind::Close };
-    Ok(ResponseHead { status, fields, body, persistent: modern && !close && body!=BodyKind::Close })
+    pub(crate) fn field(mut self, line: &[u8]) -> Result<Self,Error> {
+        if self.fields.len()>=MAX_FIELDS { return Err(Error::Limit); }
+        let f=field(line)?;
+        if same(f.name(),b"content-length") {
+            if self.length.is_some() { return Err(Error::Protocol); }
+            self.length=Some(decimal(f.value())?);
+        } else if same(f.name(),b"transfer-encoding") {
+            if self.chunked || !self.modern || !same(f.value(),b"chunked") { return Err(Error::Unsupported); }
+            self.chunked=true;
+        } else if same(f.name(),b"connection") {
+            self.close=connection_close(f.value())? || self.close;
+        }
+        self.fields.push(f);
+        Ok(self)
+    }
+    pub(crate) fn finish(self, method: Method) -> Result<ResponseHead,Error> {
+        let Self { status, modern, fields, length, chunked, close }=self;
+        if chunked && length.is_some() { return Err(Error::Protocol); }
+        if (status<200 || status==204) && (chunked || length.is_some()) { return Err(Error::Protocol); }
+        // RFC 9110 §15.3.6: Reset Content must not contain content. The
+        // streaming decoder enforces zero content for chunked/close framing.
+        if status==205 && length.is_some_and(|n| n!=0) { return Err(Error::Protocol); }
+        let body=if method==Method::Head || status<200 || status==204 || status==304 { BodyKind::None }
+            else if chunked { BodyKind::Chunked }
+            else if let Some(n)=length { if n>MAX_BODY { return Err(Error::Limit); } BodyKind::Fixed(n) }
+            else { BodyKind::Close };
+        Ok(ResponseHead { status, fields, body, persistent: modern && !close && body!=BodyKind::Close })
+    }
 }
 
 pub(crate) fn chunk_size(line: &[u8]) -> Result<usize,Error> {
@@ -245,24 +251,44 @@ fn syntax_and_ambiguity() {
     assert!(q.add_header(Header::new(b"HOST",b"other").unwrap()).is_err());
     q.add_header(Header::new(b"x-one",b"ok").unwrap()).unwrap();
     assert_eq!(q.encode(b"example.test",3,false).unwrap(),b"POST /a?q=%20 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 3\r\nx-one: ok\r\n\r\n");
-    let r=head(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n",Method::Get).unwrap();
-    assert_eq!(r.body_kind(),BodyKind::Fixed(3)); assert!(r.persistent());
-    assert_eq!(head(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::None);
-    assert_eq!(head(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",Method::Head).unwrap().body_kind(),BodyKind::None);
-    assert_eq!(head(b"HTTP/1.1 200 OK\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::Close);
-    assert_eq!(head(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::Fixed(0));
-    assert!(head(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n",Method::Get).is_err());
-    for bytes in [
-        &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\nContent-Length: 1\n\n"[..],
-        &b"HTTP/1.1 200 OK\r\n Content-Length: 1\r\n\r\n"[..],
-        &b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"[..],
-        &b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..],
-    ] { assert!(head(bytes,Method::Get).is_err()); }
     assert_eq!(chunk_size(b"ff"),Ok(255));
     assert_eq!(chunk_size(b"A; foo=bar ; note=\"quoted; value\""),Ok(10));
     assert!(chunk_size(b"1;unterminated=\"oops").is_err());
     assert!(chunk_size(b"FFFFFFFFFFFFFFFFF").is_err());
     assert!(trailer(b"Content-Length: 1").is_err());
+}
+#[test]
+fn request_field_count() {
+    let with_fields=|count: usize| {
+        let mut q=Request::new(Method::Get,b"/").unwrap();
+        for i in 0..count { q.add_header(Header::new(format!("x-{}",i).as_bytes(),b"v").unwrap()).unwrap(); }
+        q
+    };
+    for (users,close,sent) in [(61,false,63),(61,true,64),(62,false,64)] {
+        let text=String::from_utf8(with_fields(users).encode(b"example.test",0,close).unwrap()).unwrap();
+        let names: Vec<&str>=text.split("\r\n").filter_map(|line| line.split_once(": ")).map(|(name,_)| name).collect();
+        assert_eq!(names.len(),sent);
+        for (name,count) in [("Host",1),("Content-Length",1),("Connection",usize::from(close)),("x-0",1),("x-60",1)] {
+            assert_eq!(names.iter().filter(|n| **n==name).count(),count);
+        }
+    }
+    let mut q=with_fields(62);
+    assert_eq!(q.encode(b"example.test",0,true).err(),Some(Error::Limit));
+    assert_eq!(q.add_header(Header::new(b"x-62",b"v").unwrap()).err(),Some(Error::Limit));
+    assert!(q.encode(b"example.test",0,false).is_ok());
+}
+#[test]
+fn request_byte_bounds() {
+    // The canonical line is "name: value", however the caller spells the value.
+    let mut spaced=b" ".to_vec(); spaced.resize(4094,b'v');
+    assert_eq!(Header::new(b"x",&spaced).unwrap().value().len(),4093);
+    assert_eq!(Header::new(b"x",&vec![b'v';4094]).err(),Some(Error::Limit));
+    // GET /, Host, Content-Length and the last CRLF take 57 bytes, three full lines 12294.
+    for (length,error) in [(4028,None),(4029,Some(Error::Limit))] {
+        let mut q=Request::new(Method::Get,b"/").unwrap();
+        for length in [4093,4093,4093,length] { q.add_header(Header::new(b"x",&vec![b'v';length]).unwrap()).unwrap(); }
+        let encoded=q.encode(b"example.test",0,false);
+        if error.is_none() { assert_eq!(encoded.as_ref().unwrap().len(),MAX_HEAD); }
+        assert_eq!(encoded.err(),error);
+    }
 }

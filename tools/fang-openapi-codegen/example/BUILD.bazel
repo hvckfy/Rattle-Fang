@@ -1,0 +1,173 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+rattle_library(
+    name = "fang_openapi_models",
+    root = "generated/models.rt",
+    srcs = ["generated/models.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_get",
+    root = "generated/literal_get.rt",
+    srcs = ["generated/literal_get.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_root_get",
+    root = "generated/literal_root_get.rt",
+    srcs = ["generated/literal_root_get.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_multi_get",
+    root = "generated/literal_multi_get.rt",
+    srcs = ["generated/literal_multi_get.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_post",
+    root = "generated/literal_post.rt",
+    srcs = ["generated/literal_post.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_operations",
+    root = "generated/literal_operations.rt",
+    srcs = ["generated/literal_operations.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_json_codecs",
+    root = "generated/scalar_codecs.rt",
+    srcs = ["generated/scalar_codecs.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_array_codecs",
+    root = "generated/array_codecs.rt",
+    srcs = ["generated/array_codecs.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_reference_codecs",
+    root = "generated/reference_codecs.rt",
+    srcs = ["generated/reference_codecs.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_reference_array_codecs",
+    root = "generated/reference_array_codecs.rt",
+    srcs = ["generated/reference_array_codecs.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_json_codecs",
+    root = "generated/literal_json_codecs.rt",
+    srcs = ["generated/literal_json_codecs.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_buffered_adapters",
+    root = "generated/literal_buffered_adapters.rt",
+    srcs = ["generated/literal_buffered_adapters.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_buffered_scalar",
+    root = "generated/literal_buffered_scalar.rt",
+    srcs = ["generated/literal_buffered_scalar.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_buffered_client_adapters",
+    root = "generated/literal_buffered_client_adapters.rt",
+    srcs = ["generated/literal_buffered_client_adapters.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_buffered_client_scalar",
+    root = "generated/literal_buffered_client_scalar.rt",
+    srcs = ["generated/literal_buffered_client_scalar.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_buffered_query_adapters",
+    root = "generated/literal_buffered_query_adapters.rt",
+    srcs = ["generated/literal_buffered_query_adapters.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_buffered_query_client_adapters",
+    root = "generated/literal_buffered_query_client_adapters.rt",
+    srcs = ["generated/literal_buffered_query_client_adapters.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_buffered_query_client_required",
+    root = "generated/literal_buffered_query_client_required.rt",
+    srcs = ["generated/literal_buffered_query_client_required.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_templated_buffered_adapters",
+    root = "generated/templated_buffered_adapters.rt",
+    srcs = ["generated/templated_buffered_adapters.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_templated_buffered_client_adapters",
+    root = "generated/templated_buffered_client_adapters.rt",
+    srcs = ["generated/templated_buffered_client_adapters.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
+rattle_binary(
+    name = "consumer",
+    root = "consumer.rt",
+    srcs = ["consumer.rt"],
+    proofs = [],
+    deps = [
+        ":fang_openapi_models",
+        ":fang_literal_get",
+        ":fang_literal_root_get",
+        ":fang_literal_multi_get",
+        ":fang_literal_post",
+        ":fang_literal_operations",
+        ":fang_json_codecs",
+        ":fang_array_codecs",
+        ":fang_reference_codecs",
+        ":fang_reference_array_codecs",
+        ":fang_literal_json_codecs",
+        ":fang_literal_buffered_adapters",
+        ":fang_literal_buffered_scalar",
+        ":fang_literal_buffered_client_adapters",
+        ":fang_literal_buffered_client_scalar",
+        ":fang_literal_buffered_query_adapters",
+        ":fang_literal_buffered_query_client_adapters",
+        ":fang_literal_buffered_query_client_required",
+        ":fang_templated_buffered_adapters",
+        ":fang_templated_buffered_client_adapters",
+        "@fang_http_client//:fang_http_client",
+        "@fang//:fang",
+        "@rattle//library/std",
+    ],
+    fallback = False,
+)
