@@ -53,6 +53,10 @@ struct Migration<'a> {
     kind: Kind,
 }
 impl Migration<'_> {
+    /// PostgreSQL's completion tag for `ddl`.
+    fn command_tag(&self) -> &'static [u8] {
+        match self.operation { Operation::Create=>b"CREATE TABLE", Operation::Add=>b"ALTER TABLE" }
+    }
     fn ddl(&self) -> String {
         match self.operation {
             Operation::Create => format!("CREATE TABLE public.{} ({} {})", self.table.quoted(), self.column.quoted(), self.kind.sql()),
@@ -89,5 +93,7 @@ impl<'a> Manifest<'a> {
     pub fn len(&self) -> usize { self.entries.len() }
 }
 
+#[cfg(test)]
+mod peer_tests;
 #[cfg(test)]
 mod tests;

@@ -13,7 +13,9 @@ For the unmounted `RouterBuilder`/`RouteGroup` registrations in this example, le
 
 ## Execution flow table
 
-The following table traces request execution across middleware layers for both a normal request and early-response short-circuiting:
+Read down the diagram while each pre-handler returns `Ok(None)`. At the first `Ok(Some(response))`, follow the arrow to the right. The remaining pre-handlers and the route handler never run.
+
+<!-- figure: middleware -->
 
 | Scenario | Global | Outer Group | Nested Group | Route Middleware | Route Handler | Response Source |
 | --- | --- | --- | --- | --- | --- | --- |
