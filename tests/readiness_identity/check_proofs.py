@@ -420,6 +420,10 @@ NATIVE_NAMES = (
     "fang::websocket::fragmented_message_errors_and_bound",
     "fang::websocket::fragmented_utf8_and_control_frames",
     "fang::websocket::handshake_requires_single_key_version_and_explicit_origin",
+    "fang::websocket::input_tests::every_pair_of_cuts_preserves_event_offsets_and_fragmented_text",
+    "fang::websocket::input_tests::extended_lengths_and_message_limit_count_only_data",
+    "fang::websocket::input_tests::interleaved_messages_and_stale_continuations_fail_at_every_cut",
+    "fang::websocket::input_tests::scalar_boundaries_and_invalid_final_fragments_at_every_cut",
     "fang::websocket::masked_hello_and_partial_header",
     "fang::websocket::minimally_encoded_lengths",
     "fang::websocket::parked_output_is_bounded_and_releases_capacity",
@@ -983,11 +987,13 @@ STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
 CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt",
                        "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
                        "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
-                       "specs/Whitespace.antt")
+                       "specs/Whitespace.antt", "specs/WsHeader.antt", "specs/WsMessages.antt",
+                       "specs/WsPayload.antt", "specs/WsUtf8.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
                      "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
                      "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
-                     "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")
+                     "proofs/TrustedProxies.antt", "proofs/Whitespace.antt", "proofs/WsHeader.antt",
+                     "proofs/WsPayload.antt", "proofs/WsUtf8.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",

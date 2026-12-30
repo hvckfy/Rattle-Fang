@@ -1,0 +1,24 @@
+#![dialect(Rattle)]
+
+/// The longest client header has two lead bytes, eight length bytes and
+/// four mask bytes. Consult the parser after every successful append.
+#[total]
+pub(super) fn append(header: &mut [u8; 14], count: &mut usize, input: &[u8], used: &mut usize) -> bool
+    ensures cursor { result ≡ (ltb count.old 14 && ltb used.old (length input.now)) }
+    ensures prefix {
+        cond result
+            ((count.new ≡ count.old + 1) × (count.new ≤ 14)
+                × (used.new ≡ used.old + 1) × (used.new ≤ length input.now)
+                × (header.new ≡ specs.header_write header.old count.old input.now used.old))
+            ((header.new ≡ header.old) × (count.new ≡ count.old) × (used.new ≡ used.old))
+    }
+{
+    let position = *count;
+    let offset = *used;
+    if position >= header.len() { return false; }
+    if offset >= input.len() { return false; }
+    header[position] = input[offset];
+    *count = position + 1;
+    *used = offset + 1;
+    true
+}

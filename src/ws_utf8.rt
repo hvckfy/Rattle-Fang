@@ -1,0 +1,51 @@
+#![dialect(Rattle)]
+
+/// State of one text message, retained across network and frame boundaries.
+/// Only the first continuation after E0, ED, F0 or F4 has a narrower range.
+#[derive(Clone, Copy)]
+pub(super) struct Utf8State {
+    left: u8,
+    previous: u8,
+}
+
+#[total]
+fn continuation(previous: u8, byte: u8) -> bool
+    ensures scalar { result ≡ specs.utf8_continuation previous byte }
+{
+    let low: u8 = if previous == 0xe0 { 0xa0 } else if previous == 0xf0 { 0x90 } else { 0x80 };
+    let high: u8 = if previous == 0xed { 0x9f } else if previous == 0xf4 { 0x8f } else { 0xbf };
+    low <= byte && byte <= high
+}
+
+impl Utf8State {
+    #[total]
+    pub(super) fn new() -> Self
+        ensures scalar { result ≡ specs.utf8_start }
+    {
+        Self { left: 0, previous: 0 }
+    }
+
+    /// A false result is terminal. No suffix could repair the rejected prefix.
+    #[total]
+    pub(super) fn push(&mut self, byte: u8) -> bool
+        ensures scalar { cond result (Some self.new) None ≡ specs.utf8_step (Some self.old) byte }
+        ensures { result ≡ false → self.new ≡ self.old }
+    {
+        if self.left == 0 {
+            if byte >= 0x80 && (byte < 0xc2 || byte > 0xf4) { return false; }
+            self.left = if byte < 0x80 { 0 } else if byte < 0xe0 { 1 } else if byte < 0xf0 { 2 } else { 3 };
+        } else {
+            if !continuation(self.previous, byte) { return false; }
+            self.left -= 1;
+        }
+        self.previous = byte;
+        true
+    }
+
+    #[total]
+    pub(super) fn complete(&self) -> bool
+        ensures scalar { result ≡ specs.utf8_complete self.now }
+    {
+        self.left == 0
+    }
+}

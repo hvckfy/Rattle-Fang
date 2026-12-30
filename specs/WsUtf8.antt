@@ -1,0 +1,31 @@
+from Rattle.core.specs.Text.Str use following, highest_after, lowest_after
+from Rattle.fang.types use ws_utf8-Utf8State
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, leb, ltb, ℕ, ◌&&◌, ◌-◌, ◌||◌, ◌∷◌
+
+abbrev pub utf8_start : ws_utf8-Utf8State
+utf8_start = record { left = 0; previous = 0 }
+
+abbrev pub utf8_complete : ws_utf8-Utf8State → Bool
+utf8_complete state = eqb state.left 0
+
+abbrev pub utf8_continuation : (previous byte : ℕ) → Bool
+utf8_continuation previous byte = leb (lowest_after previous) byte && leb byte (highest_after previous)
+
+abbrev pub utf8_allowed : ws_utf8-Utf8State → ℕ → Bool
+utf8_allowed state byte =
+    cond (utf8_complete state) (ltb byte 0x80 || (leb 0xc2 byte && leb byte 0xf4))
+        (utf8_continuation state.previous byte)
+
+abbrev pub utf8_next : ws_utf8-Utf8State → ℕ → ws_utf8-Utf8State
+utf8_next state byte =
+    record { left = cond (utf8_complete state) (following byte) (state.left - 1); previous = byte }
+
+-- None represents the caller's terminal error. A split never restarts a failed scan.
+abbrev pub utf8_step : Option ws_utf8-Utf8State → ℕ → Option ws_utf8-Utf8State
+utf8_step None _ = None
+utf8_step (Some state) byte = cond (utf8_allowed state byte) (Some (utf8_next state byte)) None
+
+abbrev pub utf8_scan : Option ws_utf8-Utf8State → List ℕ → Option ws_utf8-Utf8State
+utf8_scan state [] = state
+utf8_scan state (byte ∷ rest) = utf8_scan (utf8_step state byte) rest

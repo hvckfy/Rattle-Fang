@@ -2151,7 +2151,11 @@ FANG_SOURCE_PATHS = [
     "src/trusted_proxies.rt",
     "src/trusted_proxies/policy.rt",
     "src/websocket.rt",
-    "src/worker_policy.rt"
+    "src/websocket/input_tests.rt",
+    "src/worker_policy.rt",
+    "src/ws_header.rt",
+    "src/ws_payload.rt",
+    "src/ws_utf8.rt"
 ]
 
 
@@ -3044,11 +3048,13 @@ def verify(value, provider, target, ledger, head):
         fang_specs = tuple(fang_root + "specs/" + name for name in
                            ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
                             "InputErrors.antt", "Lib.antt", "Mime.antt", "RecordErrors.antt", "TextInput.antt",
-                            "TrustedProxies.antt", "Whitespace.antt"))
+                            "TrustedProxies.antt", "Whitespace.antt", "WsHeader.antt", "WsMessages.antt",
+                            "WsPayload.antt", "WsUtf8.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
                             ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
                              "InputErrors.antt", "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt",
-                             "TrustedProxies.antt", "Whitespace.antt"))
+                             "TrustedProxies.antt", "Whitespace.antt", "WsHeader.antt", "WsPayload.antt",
+                             "WsUtf8.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",

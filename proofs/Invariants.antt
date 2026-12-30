@@ -17,6 +17,9 @@ from Rattle.fang.specs.Html use escaped
 from Rattle.fang.specs.InputErrors use only_rules
 from Rattle.fang.specs.Mime use last_extension
 from Rattle.fang.specs.TextInput use all, found_first, values
+from Rattle.fang.crate.given use websocket-impl-Decoder-feed-given, ws_payload-append-given
+from Rattle.fang.specs use utf8_scan, ws_collect, ws_plain
+from RattleGenerated.Prelude use Some
 from Rattle.fang.specs.TrustedProxies use Ip, Selects, commaless, hops, trusts, unread
 from Rattle.fang.specs.Whitespace use trim_end, trim_start, trimmed
 from Rattle.fang.types use MAX_STREAM_LIMIT
@@ -156,4 +159,34 @@ trusted_proxies-policy-impl-Networks-client_ip = record {
       (result : Option Ip)
       → Selects now.self.now.entries now.nearest (unread now.hops) result
       → Selects now.self.now.entries (canonical now.peer) (hops now.fields.now) result;
+}
+
+-- The part already appended and the part still in the iterator together
+-- describe the same final bytes and scalar verdict as the original input.
+abbrev pub ws_payload-append {𝓁} : ws_payload-append-given {𝓁, _}
+ws_payload-append = record {
+  loop-byte = λ now.
+      let plain = ws_plain now.mask (length now.payload.old) now.byte-iterator in
+      let original = ws_plain now.mask (length now.args.payload.old) now.bytes.now in
+      (ws_collect now.mask now.payload.old now.byte-iterator
+          ≡ ws_collect now.mask now.args.payload.old now.bytes.now)
+      × (length now.payload.old + length now.byte-iterator
+          ≡ length now.args.payload.old + length now.bytes.now)
+      × (cond now.text (utf8_scan (Some now.state.old) plain) (Some now.state.old)
+          ≡ cond now.text (utf8_scan (Some now.args.state.old) original) (Some now.args.state.old));
+}
+
+abbrev pub websocket-impl-Decoder-feed {𝓁} : websocket-impl-Decoder-feed-given {𝓁, _}
+websocket-impl-Decoder-feed = record {
+  headers = λ now.
+      (now.args.self.old.header ≡ None)
+      × (now.used ≤ length now.input.now)
+      × (now.self.old.header ≡ None)
+      × (now.self.old.payload ≡ now.args.self.old.payload)
+      × (now.self.old.messages ≡ now.args.self.old.messages)
+      × (now.self.old.utf8 ≡ now.args.self.old.utf8)
+      × (take now.self.old.header_count now.self.old.header_bytes
+          ≡ take now.args.self.old.header_count now.args.self.old.header_bytes ++ take now.used now.input.now)
+      × (now.self.old.header_count ≡ now.args.self.old.header_count + now.used)
+      × (now.args.self.old.header_count ≤ 14 → now.self.old.header_count ≤ 14);
 }

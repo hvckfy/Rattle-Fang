@@ -1,0 +1,77 @@
+#![dialect(Rattle)]
+
+use crate::websocket::FRAME_LIMIT;
+use crate::ws_utf8::Utf8State;
+use std::vec::Vec;
+
+#[derive(Clone, Copy)]
+pub(super) struct Mask {
+    pub(super) first: u8,
+    pub(super) second: u8,
+    pub(super) third: u8,
+    pub(super) fourth: u8,
+}
+
+impl Mask {
+    #[total]
+    pub(super) fn decode(self, offset: usize, byte: u8) -> u8
+        ensures offset { result ≡ specs.ws_byte self offset byte }
+    {
+        let key = match offset % 4 {
+            0 => self.first,
+            1 => self.second,
+            2 => self.third,
+            _ => self.fourth,
+        };
+        byte ^ key
+    }
+}
+
+/// Take only this frame's share of a read, after any header bytes.
+#[total]
+pub(super) fn prefix<'a>(input: &'a [u8], used: &mut usize, buffered: usize, declared: usize) -> Option<&'a [u8]>
+    ensures window {
+        let rest = drop used.old input.now in
+        let count = min (declared - buffered) (length rest) in
+        elim result [
+            None ↦ ((length input.now < used.old) ⊎ (declared < buffered) ⊎ (types.websocket-FRAME_LIMIT < declared))
+                × (used.new ≡ used.old)
+          | Some bytes ↦ (used.new ≡ used.old + count) × (used.new ≤ length input.now)
+                × (buffered + count ≤ declared) × (declared ≤ types.websocket-FRAME_LIMIT)
+                × (bytes.now ≡ take count rest) × (length bytes.now ≡ count)
+                × (bytes.now ++ drop used.new input.now ≡ rest)
+                × (take used.new input.now ++ drop used.new input.now ≡ input.now)
+                × ((buffered + count ≡ declared) ⊎ (used.new ≡ length input.now))
+        ]
+    }
+{
+    if *used > input.len() || buffered > declared || declared > FRAME_LIMIT { return None; }
+    let rest = input.split_at(*used).1;
+    let left = declared - buffered;
+    let count = if left < rest.len() { left } else { rest.len() };
+    *used += count;
+    Some(rest.split_at(count).0)
+}
+
+/// The buffer holds only plaintext bytes of the current frame. Its length
+/// supplies the next mask position even after an empty or partial read.
+/// An invalid text byte is terminal. No later read resumes that scan.
+#[total]
+pub(super) fn append(payload: &mut Vec<u8>, mask: Mask, bytes: &[u8], text: bool, state: &mut Utf8State) -> bool
+    ensures content {
+        result ≡ true → (payload.new ≡ specs.ws_collect mask payload.old bytes.now)
+            × (length payload.new ≡ length payload.old + length bytes.now)
+    }
+    ensures scalar {
+        let plain = specs.ws_plain mask (length payload.old) bytes.now in
+        cond result (Some state.new) None ≡
+            cond text (specs.utf8_scan (Some state.old) plain) (Some state.old)
+    }
+{
+    for &byte in bytes {
+        let decoded = mask.decode(payload.len(), byte);
+        if text && !state.push(decoded) { return false; }
+        payload.push(decoded);
+    }
+    true
+}

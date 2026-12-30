@@ -1,0 +1,72 @@
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.fang.specs.WsUtf8 use utf8_complete, utf8_start
+from Rattle.fang.types use
+    websocket-ClientHeader as Header, websocket-DataKind as Kind, websocket-FRAME_LIMIT as cap, websocket-FrameError as Error,
+    websocket-FrameEvent as Event, ws_utf8-Utf8State as State
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, length, ltb, true, ℕ,
+    ⊤, ◌&&◌, ◌+◌, ◌++◌, ◌≡◌, ◌||◌
+
+abbrev pub Pending : Type 0
+Pending = Option (Kind × List ℕ)
+
+abbrev pub Delivery : Type 0
+Delivery = Result Event Error
+
+abbrev text : Kind → Bool
+text Kind.Text = true
+text Kind.Binary = false
+
+-- New data resets the scalar cursor. A continuation inherits the message
+-- kind and cursor, while a control frame bypasses the cursor entirely.
+abbrev pub ws_begin : Pending → ℕ → State → (Result Bool Error × State)
+ws_begin pending opcode state =
+    let bad : Result Bool Error × State = (Err Error.Protocol, state) in
+    cond (eqb opcode 0)
+        (elim pending [ None ↦ bad | Some pair ↦ (Ok (text pair.0), state) ])
+        (cond (eqb opcode 1 || eqb opcode 2)
+            (elim pending [ None ↦ (Ok (eqb opcode 1), utf8_start) | Some _ ↦ bad ])
+            (Ok false, state))
+
+abbrev pub ws_complete : Kind → List ℕ → Delivery → Type 0
+ws_complete Kind.Binary bytes result = result ≡ Ok (Event.Binary bytes)
+ws_complete Kind.Text bytes result =
+    (IsUtf8 bytes → result ≡ Ok (Event.Text bytes))
+    × (¬ (IsUtf8 bytes) → result ≡ Err Error.InvalidUtf8)
+
+abbrev finish : Kind → Bool → List ℕ → Pending → Delivery → Type 0
+finish kind fin bytes after result =
+    cond fin ((after ≡ None) × ws_complete kind bytes result)
+        ((after ≡ Some (kind, bytes)) × (result ≡ Ok Event.Pending))
+
+abbrev initial : Kind → Pending → Bool → List ℕ → Pending → Delivery → Type 0
+initial kind None fin bytes after result = finish kind fin bytes after result
+initial _ (Some pair) _ _ after result = (after ≡ Some pair) × (result ≡ Err Error.Protocol)
+
+abbrev more : Pending → Bool → List ℕ → Pending → Delivery → Type 0
+more None _ _ after result = (after ≡ None) × (result ≡ Err Error.Protocol)
+more (Some pair) fin bytes after result =
+    cond (ltb cap (length pair.1 + length bytes))
+        ((after ≡ None) × (result ≡ Err Error.TooLarge))
+        (finish pair.0 fin (pair.1 ++ bytes) after result)
+
+-- The caller validates the optional Close status and reason before this step.
+abbrev pub ws_push : Pending → Bool → ℕ → ℕ → List ℕ → Pending → Delivery → Type 0
+ws_push before fin opcode declared bytes after result =
+    let reject = (after ≡ before) × (result ≡ Err Error.Protocol) in
+    cond (eqb declared (length bytes))
+        (cond (ltb cap declared) ((after ≡ before) × (result ≡ Err Error.TooLarge))
+            (cond (eqb opcode 0) (more before fin bytes after result)
+                (cond (eqb opcode 1) (initial Kind.Text before fin bytes after result)
+                    (cond (eqb opcode 2) (initial Kind.Binary before fin bytes after result)
+                        (cond (eqb opcode 8) ((after ≡ None) × (result ≡ Ok (Event.Close bytes)))
+                            (cond (eqb opcode 9) ((after ≡ before) × (result ≡ Ok (Event.Ping bytes)))
+                                (cond (eqb opcode 10) ((after ≡ before) × (result ≡ Ok (Event.Pong bytes)))
+                                    reject))))))) reject
+
+-- Invalid close codes and reasons are checked separately by validate_close.
+abbrev pub ws_rejected : Pending → Header → List ℕ → Bool → State → Pending → Error → Type 0
+ws_rejected before header bytes check state after reason =
+    let rejected = cond (eqb header.opcode 8) ⊤
+        (ws_push before header.fin header.opcode header.length bytes after (Err reason)) in
+    cond (check && header.fin) (cond (utf8_complete state) rejected (reason ≡ Error.InvalidUtf8)) rejected
