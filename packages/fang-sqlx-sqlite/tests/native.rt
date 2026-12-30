@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+
+// Private hosted acceptance only. The runner creates a private directory
+// and actual SQLx stock prefix file before this fixture runs. Never an app.
+use fang_sqlite::{Connection, Value};
+use fang_sqlx_sqlite::{apply_atuin_v18_29_0, ApplyReport, Problem};
+
+const CATALOG: &str = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema WHERE name COLLATE NOCASE = '_sqlx_migrations' OR tbl_name COLLATE NOCASE = '_sqlx_migrations' ORDER BY type, name LIMIT 3";
+const LEDGER: &str = "SELECT version, description, installed_on, success, checksum, execution_time FROM main._sqlx_migrations ORDER BY version LIMIT 10";
+const STORE: &str = "SELECT id, client_id, host, idx, timestamp, version, tag, data, cek, user_id, created_at FROM main.store ORDER BY user_id, idx LIMIT 3";
+const OBJECT: &str = "SELECT COUNT(*) FROM main.sqlite_schema WHERE type = ? AND name = ?";
+
+fn text(value: &Value) -> &str {
+    match value { Value::Text(s) => s.as_str(), _ => panic!("ordinary fixture expected text") }
+}
+fn number(value: &Value) -> i64 {
+    match value { Value::Integer(n) => *n, _ => panic!("ordinary fixture expected integer") }
+}
+fn blob(value: &Value) -> &[u8] {
+    match value { Value::Blob(b) => b.as_slice(), _ => panic!("ordinary fixture expected blob") }
+}
+fn hex(bytes: &[u8]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut output = Vec::new();
+    for byte in bytes {
+        output.push(digits[(*byte >> 4) as usize]);
+        output.push(digits[(*byte & 15) as usize]);
+    }
+    String::from_utf8(output).unwrap()
+}
+fn value_text(s: &str) -> Value { Value::Text(String::from(s)) }
+
+fn catalog(db: &mut Connection) -> Vec<Vec<Value>> {
+    let rows = db.query(CATALOG, &[]).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].len(), 4);
+    assert_eq!(rows[1].len(), 4);
+    assert_eq!(text(&rows[0][0]), "index");
+    assert_eq!(rows[0][3], Value::Null);
+    assert_eq!(text(&rows[1][0]), "table");
+    assert_eq!(text(&rows[0][2]), "_sqlx_migrations");
+    assert_eq!(text(&rows[1][2]), "_sqlx_migrations");
+    assert_eq!(text(&rows[1][1]), "_sqlx_migrations");
+    assert!(text(&rows[1][3]).len() <= 1024);
+    rows
+}
+fn ledger(db: &mut Connection, count: usize) -> Vec<Vec<Value>> {
+    let rows = db.query(LEDGER, &[]).unwrap();
+    assert_eq!(rows.len(), count);
+    for row in &rows {
+        assert_eq!(row.len(), 6);
+        assert!(number(&row[0]) > 0);
+        assert!(!text(&row[1]).is_empty());
+        assert!(!text(&row[2]).is_empty());
+        assert_eq!(number(&row[3]), 1);
+        assert_eq!(blob(&row[4]).len(), 48);
+        assert!(number(&row[5]) >= -1);
+    }
+    rows
+}
+fn store(db: &mut Connection, count: usize) -> Vec<Vec<Value>> {
+    let rows = db.query(STORE, &[]).unwrap();
+    assert_eq!(rows.len(), count);
+    for row in &rows {
+        assert_eq!(row.len(), 11);
+        for col in [0usize, 1, 2] { assert_eq!(blob(&row[col]).len(), 16); }
+        assert!(!text(&row[10]).is_empty());
+    }
+    rows
+}
+fn object_count(db: &mut Connection, ty: &str, name: &str) -> i64 {
+    let rows = db.query(OBJECT, &[value_text(ty), value_text(name)]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 1);
+    number(&rows[0][0])
+}
+
+fn emit(catalog_rows: &[Vec<Value>], rows: &[Vec<Value>], ordinary: &[Vec<Value>]) {
+    println!("CATALOG {} {}", hex(text(&catalog_rows[0][1]).as_bytes()),
+        hex(text(&catalog_rows[1][3]).as_bytes()));
+    for row in rows {
+        println!("LEDGER {} {} {} {}", number(&row[0]), text(&row[1]),
+            number(&row[3]), hex(blob(&row[4])));
+    }
+    println!("STORE_COUNT {}", ordinary.len());
+    for row in ordinary {
+        println!("STORE {} {} {} {} {} {} {} {} {} {}", hex(blob(&row[0])),
+            hex(blob(&row[1])), hex(blob(&row[2])), number(&row[3]), number(&row[4]),
+            text(&row[5]), text(&row[6]), text(&row[7]), text(&row[8]), number(&row[9]));
+    }
+    println!("STOCK_SQLITE_COMPLETE");
+}
+
+fn main() {
+    let mut args = std::env::args();
+    let _program = args.next().unwrap();
+    let mode = args.next().unwrap();
+    let path = args.next().unwrap();
+    assert!(args.next().is_none());
+    // Internal caller checks the stock-created file exists inside its
+    // owned directory before invoking this fixture. Missing ledger is
+    // never adopted or initialized by the library.
+    let expected = if mode == "empty" || mode == "rollback" { 0usize } else if mode == "prefix8" { 8usize }
+        else if mode == "complete-retained" { 9usize }
+        else { panic!("ordinary fixture mode") };
+    let mut db = Connection::file(path.as_str(), 20).unwrap();
+    let engine = db.query("SELECT sqlite_version(), sqlite_source_id()", &[]).unwrap();
+    assert_eq!(engine.len(), 1);
+    assert_eq!(engine[0].len(), 2);
+    println!("SQLITE_ENGINE {}|{}", text(&engine[0][0]), text(&engine[0][1]));
+    let before_catalog = catalog(&mut db);
+    let before = ledger(&mut db, expected);
+    let before_store = if expected == 8 {
+        let rows = store(&mut db, 2);
+        assert_eq!(number(&rows[0][9]), 7);
+        assert_eq!(number(&rows[1][9]), 8);
+        rows
+    } else if mode == "complete-retained" {
+        let rows = store(&mut db, 1);
+        assert_eq!(number(&rows[0][9]), 7);
+        rows
+    } else { Vec::new() };
+    if mode == "rollback" {
+        // Stock-owned scratch ledger is empty, with a deliberately ordinary
+        // unrelated index name that conflicts with the second fixed span.
+        assert_eq!(object_count(&mut db, "table", "store"), 0);
+        assert_eq!(object_count(&mut db, "table", "fixture_conflict"), 1);
+        assert_eq!(object_count(&mut db, "index", "record_uniq"), 1);
+        let failure = apply_atuin_v18_29_0(db, 0).unwrap_err();
+        assert_eq!(failure.confirmed_prefix, Some(0));
+        assert_eq!(failure.rollback_error, None);
+        match failure.problem {
+            Problem::Statement(1, _) => (),
+            _ => panic!("fixed stock second span did not report failure"),
+        }
+        let mut after_db = Connection::file(path.as_str(), 20).unwrap();
+        let after_catalog = catalog(&mut after_db);
+        assert_eq!(after_catalog, before_catalog);
+        let after = ledger(&mut after_db, 0);
+        assert_eq!(after, before);
+        assert_eq!(object_count(&mut after_db, "table", "store"), 0);
+        assert_eq!(object_count(&mut after_db, "table", "fixture_conflict"), 1);
+        assert_eq!(object_count(&mut after_db, "index", "record_uniq"), 1);
+        emit(&after_catalog, &after, &[]);
+        drop(after_db);
+        return;
+    }
+    assert_eq!(apply_atuin_v18_29_0(db, expected),
+        Ok(ApplyReport { confirmed_prefix: 9 }));
+
+    let mut after_db = Connection::file(path.as_str(), 20).unwrap();
+    let after_catalog = catalog(&mut after_db);
+    assert_eq!(after_catalog, before_catalog);
+    let after = ledger(&mut after_db, 9);
+    // Compare all six typed values, including the actual installed_on and
+    // execution_time, for each pre-existing row in this same database.
+    for i in 0..expected { assert_eq!(after[i], before[i]); }
+    for i in expected..9 { assert_eq!(number(&after[i][5]), -1); }
+    let ordinary = if expected == 8 || mode == "complete-retained" {
+        let rows = store(&mut after_db, 1);
+        assert_eq!(number(&rows[0][9]), 7);
+        assert_eq!(rows[0], before_store[0]);
+        rows
+    } else { store(&mut after_db, 0) };
+    assert_eq!(object_count(&mut after_db, "table", "store"), 1);
+    assert_eq!(object_count(&mut after_db, "index", "record_uniq"), 1);
+    assert_eq!(object_count(&mut after_db, "table", "history"), 1);
+    assert_eq!(object_count(&mut after_db, "table", "store_idx_cache"), 0);
+    assert_eq!(object_count(&mut after_db, "index", "store_idx_cache_uniq"), 0);
+    emit(&after_catalog, &after, &ordinary);
+    drop(after_db);
+}

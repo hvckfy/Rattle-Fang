@@ -29,3 +29,15 @@ rattle_binary(
     foreign_stack = 524288,
     fallback = False,
 )
+
+rattle_binary(
+    name = "sync_probe",
+    const_eval = True,
+    root = "tests/sync_probe.rt",
+    srcs = ["tests/sync_probe.rt"],
+    deps = [":fang_postgres_secure", "@fang_postgres//:fang_postgres", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)

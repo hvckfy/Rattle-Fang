@@ -60,6 +60,7 @@ TARGET_MATRICES = ("routine", "extended", "latency", "waiting-async")
 FANG_ONLY_MATRICES = ("fang-routine", "fang-extended", "fang-latency")
 MAX_FANG_REVISIONS = 5
 SERVER_TIMEOUT = 10
+MAX_READY_BYTES = 128
 CLIENT_TIMEOUT = 120
 SS_INTERVAL = 0.020
 SS_LIMIT = 512
@@ -243,16 +244,45 @@ def process_memory(pid, logs, phase, keep_maps=False, proc=Path("/proc"), attrib
 
 
 def await_port(server, stdout):
-    deadline = time.monotonic() + SERVER_TIMEOUT
-    while time.monotonic() < deadline:
+    """Wait for a complete port announcement in the server's growing log."""
+    def require_running():
         if server.poll() is not None:
             raise RuntimeError(f"server exited before readiness: {server.returncode}")
-        for line in stdout.read_text().splitlines():
-            if line.startswith("READY ") and line[6:].isascii() and line[6:].isdecimal():
-                port = int(line[6:])
-                if 1 <= port <= 65535:
-                    return port
-        time.sleep(0.05)
+
+    deadline = time.monotonic() + SERVER_TIMEOUT
+    pending = b""
+    skipping = False
+    with stdout.open("rb") as stream:
+        while time.monotonic() < deadline:
+            require_running()
+            piece = stream.readline(MAX_READY_BYTES + 1 - len(pending))
+            if not piece:
+                time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+                continue
+            # A suffix of a long diagnostic is never a new announcement.
+            if skipping:
+                skipping = not piece.endswith(b"\n")
+                continue
+            pending += piece
+            if len(pending) > MAX_READY_BYTES:
+                if pending.startswith(b"READY "):
+                    raise RuntimeError("server readiness record exceeds byte limit")
+                skipping = not pending.endswith(b"\n")
+                pending = b""
+                continue
+            if not pending.endswith(b"\n"):
+                continue
+            record, pending = pending, b""
+            if not record.startswith(b"READY "):
+                continue
+            digits = record.removeprefix(b"READY ")[:-1].removesuffix(b"\r")
+            port = int(digits) if digits.isdigit() else 0
+            if not 1 <= port <= 65535:
+                raise RuntimeError("invalid server readiness record")
+            require_running()
+            if time.monotonic() < deadline:
+                return port
+            break
     raise RuntimeError("server did not announce its loopback port")
 
 
@@ -577,6 +607,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         "latency_ms": {
             "average": statistics.mean(times) / 1e6,
             **{f"p{p}": times[math.ceil(len(times) * p / 100) - 1] / 1e6 for p in (50, 95, 99)},
+            **({"p55": times[(len(times) * 55 + 99) // 100 - 1] / 1e6}
+               if diagnostic and diagnostic.get("include_p55") else {}),
             **({"p99.9": times[math.ceil(len(times) * 0.999) - 1] / 1e6}
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
@@ -630,6 +662,26 @@ def server_command(binary, diagnostic):
     return command
 
 
+# The 1,024-client sensitivity control in #578 used 8,192 descriptors.
+# Keep that headroom for reconnects, parked waits and runtime descriptors.
+HIGH_CONCURRENCY_NOFILE = 8192
+
+
+def check_descriptor_budget(report, pid):
+    if report["clients"] < 1024:
+        return
+    budget = report["descriptor_budget"] = {
+        "minimum": HIGH_CONCURRENCY_NOFILE,
+        "driver_soft": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+        "server_soft": None,
+    }
+    # A runtime can change its own inherited limit before announcing readiness.
+    budget["server_soft"] = resource.prlimit(pid, resource.RLIMIT_NOFILE)[0]
+    for key in ("driver_soft", "server_soft"):
+        if budget[key] != resource.RLIM_INFINITY and budget[key] < HIGH_CONCURRENCY_NOFILE:
+            raise RuntimeError(f"insufficient RLIMIT_NOFILE: {key}={budget[key]}, need {HIGH_CONCURRENCY_NOFILE}")
+
+
 def sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic=None, calibration=None):
     prefix = f"{diagnostic['variant']}-" if diagnostic else ""
     logs = output / f"{prefix}{workload}-{mode}-{clients}-{repetition}-{framework}"
@@ -662,6 +714,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                 report["shutdown"] = "started/unknown"
             try:
                 port = await_port(server, stdout)
+                check_descriptor_budget(report, server.pid)
                 for phase, count in (("readiness", 1), ("warmup", max(4, 1024 // clients))):
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,
@@ -806,6 +859,42 @@ def summary(report):
             )
     else:
         lines += ["", "The matrix did not complete; do not treat these rows as a comparison."]
+    if report["status"] == "passed" and report["matrix"] == "routine":
+        # Export only already-observed ordinary resource counters, not process identity.
+        processor = report["metadata"].get("cpu_model")
+        if not isinstance(processor, str) or not re.fullmatch(r"[A-Za-z0-9 ()@+_.:/-]{1,160}", processor):
+            processor = "unavailable"
+        affinity = report["metadata"].get("cpu_affinity")
+        cpu_ids = (", ".join(map(str, affinity))
+                   if isinstance(affinity, list) and affinity and
+                   all(type(cpu) is int and cpu >= 0 for cpu in affinity) else "unavailable")
+        lines += [
+            "", "### Ordinary numeric resource counters", "",
+            f"Processor: {processor} · CPU affinity: {cpu_ids}", "",
+            "| Payload | Mode | Clients | Rep | Server | CPU ticks | Tick Hz | Server CPU µs/req | Peak RSS bytes |",
+            "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+        ]
+        for row in report["samples"]:
+            measurement = row["measurement"] or {}
+            window = measurement.get("server_cpu_window") or {}
+            ticks, hz, requests = (window.get("delta_ticks"), window.get("ticks_per_second"),
+                                  measurement.get("successes"))
+            cpu_per_request = None
+            if (row["server_cpu_percent"]["status"] == "measured" and
+                type(ticks) is int and ticks > 0 and type(hz) is int and hz > 0 and
+                type(requests) is int and requests > 0):
+                cpu_per_request = 1e6 * ticks / hz / requests
+            else:
+                ticks = hz = None
+            rss = row["server_peak_rss_bytes"]["value"]
+            if type(rss) is not int or rss <= 0:
+                rss = None
+            lines.append(
+                f"| {row['workload']} | {row['mode']} | {row['clients']} | {row['repetition']} | {row['framework']} | "
+                f"{ticks if ticks is not None else 'n/a'} | {hz if hz is not None else 'n/a'} | "
+                f"{'n/a' if cpu_per_request is None else f'{cpu_per_request:.6f}'} | "
+                f"{rss if rss is not None else 'n/a'} |"
+            )
     lines += ["", "See `results.json` and the per-sample logs for metadata, raw latency, and unavailable metric reasons."]
     return "\n".join(lines) + "\n"
 

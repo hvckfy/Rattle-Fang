@@ -1,12 +1,16 @@
 """Independent HTTPS clients for the hosted optional server fixture."""
 import base64
+import contextlib
 import hashlib
+import io
 import pathlib
+import select
 import socket
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
 
@@ -163,6 +167,10 @@ HEALTH = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; cha
 ECHO = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"
 
 
+STREAM_HEAD = b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+STREAM_BODY = b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+
+
 def exercise(f, first, second, wrong):
     for version, name in [(ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")]:
         wire, cert, selected, negotiated = f.request(GET, version=version, alpn=["http/1.1"])
@@ -198,8 +206,8 @@ def exercise(f, first, second, wrong):
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc")[0] == ECHO
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")[0] == ECHO
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 65\r\n\r\n")[0].startswith(b"HTTP/1.0 413")
-    assert f.request(b"POST /read-stream HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\n\r\na")[0].startswith(b"HTTP/1.0 501")
-    assert f.request(b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")[0].startswith(b"HTTP/1.0 501")
+    assert f.request(b"POST /read-stream HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc")[0] == ECHO
+    assert f.request(b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")[0] == STREAM_HEAD + STREAM_BODY
     head = f.request(b"HEAD /health HTTP/1.1\r\nHost:x\r\n\r\n")[0]
     assert head == b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
     wire, cert, _, _ = f.request(b"POST /bad-reload HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\n")
@@ -299,7 +307,8 @@ def exercise_persistent(f, first, second):
     with open_tls(f) as tls, tls.makefile("rb") as reader:
         tls.sendall(GET + b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")
         expect_response(reader, b"healthy")
-        assert read_response(reader)[0].startswith(b"HTTP/1.0 501")
+        assert reader.read(len(STREAM_HEAD)) == STREAM_HEAD
+        assert reader.read(len(STREAM_BODY)) == STREAM_BODY
         assert reader.read(1) == b""
     with open_tls(f) as tls, tls.makefile("rb") as reader:
         tls.sendall(GET + b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\n" +
@@ -311,12 +320,10 @@ def exercise_persistent(f, first, second):
         assert reader.read(1) == b""
     for framing in (b"Content-Length: 0\r\n", b""):
         with open_tls(f) as tls, tls.makefile("rb") as reader:
-            tls.sendall(GET + b"POST /read-stream HTTP/1.1\r\nHost:x\r\n" + framing + b"\r\n"
-                        b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n")
+            tls.sendall(GET + b"POST /read-stream HTTP/1.1\r\nHost:x\r\n" + framing + b"\r\n" + CLOSE_GET)
             expect_response(reader, b"healthy")
-            status, headers, body = read_response(reader)
-            assert status.startswith(b"HTTP/1.0 501") and headers[b"connection"] == b"close"
-            assert body == b"Not Implemented\n"
+            expect_response(reader, b"")
+            expect_response(reader, b"healthy", close=True)
             assert reader.read(1) == b""
     wait_fds(f.process, baseline)
     # This synchronous transport has two workers and keeps both occupied while
@@ -365,6 +372,218 @@ def exercise_persistent(f, first, second):
     print("persistent TLS descriptor cleanup and 14 connections passed")
 
 
+def read_chunk(reader, expected):
+    # This fixture knows the canonical lowercase framing emitted by Fang.
+    # Require the entire bounded size line, including CRLF, and the final CRLF.
+    size_line = f"{len(expected):x}\r\n".encode("ascii")
+    assert reader.readline(32) == size_line, "unexpected chunk size line"
+    assert reader.read(len(expected)) == expected
+    assert reader.read(2) == b"\r\n", "incomplete chunk terminator"
+
+
+def check_chunk_decoder():
+    # Finite synthetic response bytes only, never sent to any listener.
+    for raw, expected in ((b"a\r\n0123456789\r\n", b"0123456789"),
+                          (b"0\r\n\r\n", b"")):
+        reader = io.BytesIO(raw)
+        read_chunk(reader, expected)
+        assert reader.read(1) == b""
+    for raw in (b"00\r\n\r\n", b"0\r\n", b"0\n\r\n"):
+        try:
+            read_chunk(io.BytesIO(raw), b"")
+        except AssertionError:
+            continue
+        raise AssertionError("incorrect terminal framing admitted by fixture decoder")
+
+
+def read_checkpoint(process, marker, seconds):
+    # Pass on the ordinary output before the marker. At the deadline the fixture is
+    # killed, which ends its output, so a missing marker always fails in bounded time.
+    timer = threading.Timer(seconds, process.kill)
+    timer.start()
+    try:
+        for line in process.stdout:
+            if line == marker:
+                return
+            print(line, end="")
+    finally:
+        timer.cancel()
+    raise AssertionError(f"missing FD checkpoint, fixture exit code {process.wait(timeout=5)}")
+
+
+def check_checkpoint_reader():
+    # Marker present, fixture alive without a marker, fixture exited without a marker.
+    for source, seconds, code in (("print('served\\nREADY', flush=True); input()", 10, None),
+                                  ("print('served', flush=True); input()", 3, -9),
+                                  ("print('served')", 10, 0)):
+        with subprocess.Popen([sys.executable, "-I", "-c", source], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as process:
+            output, failure = io.StringIO(), None
+            try:
+                with contextlib.redirect_stdout(output):
+                    read_checkpoint(process, "READY\n", seconds)
+                assert process.poll() is None, "checkpoint reader stopped a ready fixture"
+            except AssertionError as error:
+                failure = str(error)
+            finally:
+                process.kill()
+        expected = None if code is None else f"missing FD checkpoint, fixture exit code {code}"
+        assert failure == expected, (failure, expected)
+        assert output.getvalue() == "served\n", output.getvalue()
+
+
+def check_final_fds(f, baseline):
+    # The fixture has served its last connection and waits for one byte, so this
+    # check does not race with its exit. Do not retry or waive a failed observation.
+    assert f.process.poll() is None, "fixture exited before FD verification"
+    wait_fds(f.process, baseline)
+    assert f.process.poll() is None, "fixture exited during FD verification"
+    assert f.process.stdin.write("y") == 1
+    f.process.stdin.flush()
+
+
+def expect_failed_stream(f):
+    never = b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n"
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.sendall(b"GET /fail HTTP/1.1\r\nHost:x\r\n\r\n" + never)
+        assert reader.read(len(STREAM_HEAD)) == STREAM_HEAD
+        read_chunk(reader, b"abc")
+        try:
+            assert reader.read(1) == b"", "failed stream sent a final chunk or second response"
+        except (ssl.SSLEOFError, ConnectionResetError):
+            pass
+
+
+def expect_body_interruption(tls):
+    try:
+        assert tls.recv(1) == b"", "interrupted upload unexpectedly got a response"
+    except (ssl.SSLError, ConnectionResetError):
+        pass
+
+
+def exercise_body_deadlines(f):
+    # The companion fixture serves these two connections sequentially and
+    # independently checks its actual decoded progress and Interrupted result.
+    baseline = fd_count(f.process)
+    post = b"POST /read-stream HTTP/1.1\r\nHost:x\r\n"
+    with open_tls(f) as tls:
+        started = time.monotonic()
+        tls.sendall(post + b"Content-Length: 8\r\n\r\na")
+        expect_body_interruption(tls)
+        delay = time.monotonic() - started
+        assert 0.65 <= delay < 2, f"unexpected isolated idle deadline {delay:.3f}s"
+    wait_fds(f.process, baseline)
+    with open_tls(f) as tls:
+        # Keep a legal, incomplete fixed body progressing at short intervals.
+        # The final byte arrives about 2.5 s into the 3 s total-body budget.
+        started = time.monotonic()
+        tls.sendall(post + b"Content-Length: 64\r\n\r\na")
+        last = time.monotonic()
+        for step in range(1, 11):
+            target = started + step * 0.25
+            time.sleep(max(0, target - time.monotonic()))
+            tls.sendall(b"a")
+            current = time.monotonic()
+            assert current - last < 0.75, "client did not maintain bounded body progress"
+            last = current
+        assert 2.3 <= last - started < 2.8, "client missed the final progress window"
+        expect_body_interruption(tls)
+        closed = time.monotonic()
+        assert 2.5 <= closed - started < 3.8, "unexpected isolated overall deadline"
+        assert closed - last < 1, "overall case could instead be idle expiry"
+    assert select.select([f.process.stdout], [], [], 2)[0], "missing body-deadline FD checkpoint"
+    assert f.process.stdout.readline() == "BODY_DEADLINES_FDS_READY\n", "invalid body-deadline FD checkpoint"
+    check_final_fds(f, baseline)
+
+
+def exercise_producer_results(f):
+    # The server handles just these two connections in order and asserts
+    # each marker and serve outcome directly, before exiting successfully.
+    assert f.request(b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")[0] == STREAM_HEAD + STREAM_BODY
+    expect_failed_stream(f)
+
+
+def exercise_streams(f):
+    baseline = fd_count(f.process)
+    never = b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n"
+    post = b"POST /read-stream HTTP/1.1\r\nHost:x\r\n"
+    # Two distinct body encodings and a follow-up request on one TLS session.
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        fixed = post + b"Content-Length: 64\r\n\r\n" + b"x" * 64
+        chunked = post + b"Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n"
+        for start in range(0, len(fixed), 9):
+            tls.sendall(fixed[start:start+9])
+        expect_response(reader, b"x" * 64)
+        tls.sendall(chunked[:-4])
+        tls.sendall(chunked[-4:] + CLOSE_GET)
+        expect_response(reader, b"abc")
+        expect_response(reader, b"healthy", close=True)
+        assert reader.read(1) == b""
+
+    for fields, code in ((b"Content-Length: 65\r\n\r\n", 413),
+                         (b"Transfer-Encoding: chunked\r\n\r\n41\r\n", 413),
+                         (b"Transfer-Encoding: chunked\r\n\r\nz\r\n", 400)):
+        wire = f.request(post + fields + never)[0]
+        assert wire.startswith(f"HTTP/1.0 {code} ".encode()), wire
+        assert wire.count(b"HTTP/") == 1 and b"Connection: close\r\n" in wire
+
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.sendall(b"POST /early HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc" + never)
+        expect_response(reader, b"unread", close=True)
+        assert reader.read(1) == b""
+
+    head = f.request(b"HEAD /write-stream HTTP/1.1\r\nHost:x\r\n\r\n" + never)[0]
+    assert head == b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+    legacy = f.request(b"GET /write-stream HTTP/1.0\r\n\r\n")[0]
+    assert legacy.startswith(b"HTTP/1.0 500 "), legacy
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.sendall(b"GET /events HTTP/1.1\r\nHost:x\r\n\r\n" + never)
+        status, headers, _ = read_response(reader)
+        assert status == b"HTTP/1.1 200 OK\r\n"
+        assert headers[b"content-type"] == b"text/event-stream"
+        assert headers[b"connection"] == b"close" and headers[b"transfer-encoding"] == b"chunked"
+        read_chunk(reader, b"data: one\n\n")
+        # A buffered producer would wait forever for this acknowledgement.
+        release = f.request(b"POST /release HTTP/1.1\r\nHost:x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")[0]
+        assert release.endswith(b"\r\n\r\nreleased")
+        read_chunk(reader, b"data: two\n\n")
+        read_chunk(reader, b"")
+        assert reader.read(1) == b""
+
+    # Never retain the whole body on either side of the transfer.
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.settimeout(25)
+        block = b"x" * 65536
+        blocks = 1025
+        started = time.monotonic()
+        tls.sendall(b"POST /large HTTP/1.1\r\nHost:x\r\nContent-Length: " +
+                    str(len(block) * blocks).encode() + b"\r\n\r\n")
+        for _ in range(blocks):
+            tls.sendall(block)
+        assert reader.read(len(STREAM_HEAD)) == STREAM_HEAD
+        for _ in range(blocks):
+            read_chunk(reader, block)
+        read_chunk(reader, b"")
+        assert reader.read(1) == b""
+        print(f"TLS {len(block) * blocks} bytes each way in {time.monotonic() - started:.3f}s")
+
+    expect_failed_stream(f)
+    with open_tls(f) as tls:
+        tls.sendall(b"GET /download HTTP/1.1\r\nHost:x\r\n\r\n")
+        assert tls.recv(1) == b"H"
+        # Disconnect while the large response is still being written.
+    with open_tls(f) as tls:
+        tls.sendall(post + b"Content-Length: 8\r\n\r\na")
+        started = time.monotonic()
+        expect_body_interruption(tls)
+        delay = time.monotonic() - started
+        assert 0.65 <= delay < 2, f"unexpected streaming idle deadline {delay:.3f}s"
+    assert f.request(CLOSE_GET)[0] == HEALTH
+    # Both workers print their outcomes and finish before the checkpoint.
+    read_checkpoint(f.process, "STREAMS_FDS_READY\n", 10)
+    check_final_fds(f, baseline)
+
+
 def exercise_cancel(f):
     with open_tls(f) as idle, idle.makefile("rb") as idle_reader:
         idle.sendall(GET)
@@ -380,13 +599,18 @@ def exercise_cancel(f):
 
 
 def main(executable):
+    check_chunk_decoder()
+    check_checkpoint_reader()
     with tempfile.TemporaryDirectory() as temporary:
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
-        for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("cancel", 2), ("accept-cancel", 1)):
+        for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
+                            ("body-deadlines", 2), ("producer-results", 2),
+                            ("cancel", 2), ("accept-cancel", 1), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
+                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams") else None,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 ready = process.stdout.readline()
@@ -396,17 +620,31 @@ def main(executable):
                     exercise(f, *fingerprints, wrong)
                 elif mode == "persistent":
                     exercise_persistent(f, *fingerprints)
+                elif mode == "streams":
+                    exercise_streams(f)
+                elif mode == "body-deadlines":
+                    exercise_body_deadlines(f)
+                elif mode == "producer-results":
+                    exercise_producer_results(f)
                 elif mode == "cancel":
+                    exercise_cancel(f)
+                elif mode == "shutdown":
+                    # The next admission must wake after both polling windows.
+                    time.sleep(0.4)
                     exercise_cancel(f)
                 expected = 0 if mode == "accept-cancel" else count
                 assert f.count == expected, (f.count, expected)
                 output, _ = process.communicate(timeout=10)
                 print(output, end="")
                 assert process.returncode == 0
+                if mode == "body-deadlines":
+                    assert output.count("isolated body deadlines passed") == 1, "missing body-deadline fixture completion"
                 if mode == "cancel":
                     assert output.count("cancelled") == 2, output
                 if mode == "accept-cancel":
                     assert "accept cancelled" in output
+                if mode == "shutdown":
+                    assert output.count("shutdown passed") == 1, output
                 print(f"{mode}: {f.count} actual HTTPS connections passed")
             finally:
                 if process.poll() is None:
