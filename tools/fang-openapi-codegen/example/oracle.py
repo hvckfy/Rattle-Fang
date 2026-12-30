@@ -1542,6 +1542,124 @@ for old, new in (
         raise AssertionError("malformed query fixture replacement did not apply")
     reject_query(invalid)
 
+# The outbound query profile interprets exactly the same declared scalar
+# query parameters as the inbound profile; only the adapter direction
+# differs. All prior expected outputs above remain unchanged.
+QUERY_CLIENT_MODE = "--literal-buffered-query-client-adapters"
+query_client_expected = (HERE / "literal-buffered-query-client-adapters.expected.rt.txt").read_bytes()
+
+
+def accept_query_client(data):
+    return accept(data, QUERY_CLIENT_MODE)
+
+
+def reject_query_client(data):
+    reject(data, QUERY_CLIENT_MODE)
+
+
+if accept_query_client(query_fixture) != query_client_expected or accept_query_client(query_fixture) != query_client_expected:
+    raise AssertionError("fixed outbound query source mismatch")
+if accept_query_client(encode(reversed_query)) != query_client_expected:
+    raise AssertionError("outbound query source changed under reordered parameter or member lists")
+if accept_query(query_fixture) != query_expected:
+    raise AssertionError("existing inbound query adapter source changed")
+reject(query_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE):
+    reject(query_fixture, old_mode, QUERY_CLIENT_MODE)
+    reject(query_fixture, QUERY_CLIENT_MODE, old_mode)
+reject(query_fixture, QUERY_CLIENT_MODE, QUERY_CLIENT_MODE)
+for no_query_fixture in (get_fixture, post_fixture, mixed_fixture, combined_fixture, codec_fixture):
+    reject_query_client(no_query_fixture)
+
+padded_query_client = query_fixture + b" " * (65536 - len(query_fixture))
+if accept_query_client(padded_query_client) != query_client_expected:
+    raise AssertionError("exact outbound query input cap did not retain the same source")
+reject_query_client(padded_query_client + b" ")
+
+eight_client_query_params = accept_query_client(counted_query_params(8))
+offset = -1
+for i in range(8):
+    declaration = f"    pub q_p{i}: Option<bool>,\n".encode()
+    if eight_client_query_params.count(declaration) != 1 or eight_client_query_params.index(declaration) <= offset:
+        raise AssertionError("outbound query parameter cap lost or reordered declaration")
+    offset = eight_client_query_params.index(declaration)
+reject_query_client(counted_query_params(9))
+reject_query_client(counted_query_params(0))
+
+eight_client_query_operations = accept_query_client(counted_query_operations(4, False))
+if eight_client_query_operations.count(b"pub fn to_request(") != 8 or eight_client_query_operations.count(b"pub fn from_response<") != 8:
+    raise AssertionError("outbound query operation cap lost or duplicated declaration")
+reject_query_client(counted_query_operations(4, True))
+
+# The outbound query adapter preserves the same generated-source and model
+# expansion limits as the inbound combined codec/query profile.
+reject_query_client(encode(wide_query))
+reject_query_client(encode(bounded_query))
+bounded_query_client = copy.deepcopy(bounded_combined)
+bounded_query_client["paths"]["/batch"]["get"]["parameters"] = [query_param("limit", {"type": "integer", "format": "int32", "minimum": 0})]
+accept_query_client(encode(bounded_query_client))
+
+for edit in (
+    lambda doc: doc["paths"]["/unit"]["post"].update({"parameters": query_parameters(doc)}),
+    lambda doc: doc["paths"]["/unit"].update({"parameters": query_parameters(doc)}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"parameters": {}}),
+    lambda doc: query_parameters(doc).append(copy.deepcopy(selected_parameter(doc, "limit"))),
+    lambda doc: selected_parameter(doc, "limit").pop("required"),
+    lambda doc: selected_parameter(doc, "limit").pop("name"),
+    lambda doc: selected_parameter(doc, "limit").pop("in"),
+    lambda doc: selected_parameter(doc, "limit").pop("schema"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("required", 1),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("in", "path"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "a" * 65),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "bad-name"),
+    lambda doc: selected_parameter(doc, "limit").update({"style": "form"}),
+    lambda doc: selected_parameter(doc, "cursor").update({"explode": True}),
+    lambda doc: selected_parameter(doc, "enabled").update({"allowEmptyValue": False}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"security": []}),
+    lambda doc: doc["paths"]["/optional"]["get"].__setitem__("operationId", "update"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "string"}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "string", "minLength": 2}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "boolean", "default": True}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "integer", "format": "int32"}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "integer", "format": "int32", "minimum": -1}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "integer", "format": "int32", "minimum": 7, "maximum": 6}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "integer", "format": "int32", "minimum": 1, "maximum": 2147483648}),
+    lambda doc: selected_parameter(doc, "offset").__setitem__("schema", {"type": "integer", "format": "int64", "minimum": 0, "maximum": 9223372036854775808}),
+    lambda doc: selected_parameter(doc, "cursor").__setitem__("schema", {"type": "array", "items": {"type": "string"}, "maxItems": 1}),
+    lambda doc: selected_parameter(doc, "cursor").__setitem__("schema", ref("Snapshot")),
+):
+    reject_query_client(changed_query(edit))
+
+for old, new in (
+    (b'"name":"limit"', b'"name":"limit","name":"limit"'),
+    (b'"name":"limit"', b'"name":"\\u006cimit"'),
+    (b'"minimum":1', b'"minimum":1e0'),
+    (b'"maximum":100', b'"maximum":100.0'),
+    (b'"minLength":1', b'"minLength":1e0'),
+):
+    invalid = query_compact.replace(old, new, 1)
+    if invalid == query_compact:
+        raise AssertionError("malformed outbound query replacement did not apply")
+    reject_query_client(invalid)
+
+# Compile the other required/optional scalar query branches from the same
+# schema by changing only the explicit required flags on /unit GET.
+required_query_client = copy.deepcopy(query_document)
+for parameter in required_query_client["paths"]["/unit"]["get"]["parameters"]:
+    parameter["required"] = parameter["name"] != "limit"
+required_query_client_fixture = encode(required_query_client)
+required_query_client_expected = (HERE / "literal-buffered-query-client-required.expected.rt.txt").read_bytes()
+if accept_query_client(required_query_client_fixture) != required_query_client_expected or accept_query_client(required_query_client_fixture) != required_query_client_expected:
+    raise AssertionError("fixed required query scalar source mismatch")
+required_query_client_reversed = reverse_members(required_query_client)
+for item in required_query_client_reversed["paths"].values():
+    if "get" in item and "parameters" in item["get"]:
+        item["get"]["parameters"].reverse()
+if accept_query_client(encode(required_query_client_reversed)) != required_query_client_expected:
+    raise AssertionError("required query scalar source changed under reordering")
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -1608,4 +1726,12 @@ actual = accept_query(query_fixture)
 if actual != query_expected:
     raise AssertionError("buffered query source changed after qualification")
 (generated / "literal_buffered_query_adapters.rt").write_bytes(actual)
+actual = accept_query_client(query_fixture)
+if actual != query_client_expected:
+    raise AssertionError("buffered outbound query source changed after qualification")
+(generated / "literal_buffered_query_client_adapters.rt").write_bytes(actual)
+actual = accept_query_client(required_query_client_fixture)
+if actual != required_query_client_expected:
+    raise AssertionError("required outbound query source changed after qualification")
+(generated / "literal_buffered_query_client_required.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
