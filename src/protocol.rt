@@ -571,7 +571,7 @@ pub enum Redirect {
     PermanentRedirect,
 }
 
-pub(super) type Producer = Box<dyn Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static>;
+pub(super) type Producer = Box<dyn crate::stream::Produce + Send + Sync + 'static>;
 
 /// An owned response draft with a buffered body or a deferred synchronous producer.
 pub struct Response {
@@ -793,8 +793,19 @@ impl Response {
     pub fn stream<F>(producer: F) -> Self
     where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
         let mut response = Self::empty_headers(b"200 OK", Vec::new());
-        response.producer = Some(Box::new(producer));
+        response.producer = Some(crate::stream::task(crate::StreamOptions::default(), producer));
         response
+    }
+
+    /// Select a payload-bearing status and optional exact wire length and deadlines.
+    /// This uses the same terminal HTTP/1.1 exchange as stream(). HEAD suppresses
+    /// production and may advertise a declared length. No range selection is implied.
+    pub fn stream_with<F>(status: Status, options: crate::StreamOptions, producer: F) -> Result<Self, RequestError>
+    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+        if status.forbids_content() || !options.valid() { return Err("invalid stream metadata"); }
+        let mut response = Self::new(status, Vec::new()).ok_or("invalid stream status")?;
+        response.producer = Some(crate::stream::task(options, producer));
+        Ok(response)
     }
 
     /// Create a stream with the SSE media type. Use `send_data` for UTF-8 events.
@@ -1543,9 +1554,13 @@ fn head_prefix(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], 
     wire
 }
 
-pub(super) fn stream_head(version: Version, response: &Response, is_head: bool) -> Vec<u8> {
+pub(super) fn stream_head(version: Version, response: &Response, is_head: bool, length: Option<usize>) -> Vec<u8> {
     let mut wire = head_prefix(version, response.reason, &response.headers, false);
-    if !is_head { wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n"); }
+    if let Some(size) = length {
+        wire.extend_from_slice(b"Content-Length: ");
+        wire.extend_from_slice(size.to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    } else if !is_head { wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n"); }
     wire.extend_from_slice(b"\r\n");
     wire
 }

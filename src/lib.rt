@@ -62,7 +62,7 @@ pub use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{AdaptiveConfig, CompletionConfig, ConcurrentConfig, Server, ServerConfig};
-pub use crate::stream::StreamWriter;
+pub use crate::stream::{StreamOptions, StreamWriter};
 pub use crate::text_input::{TextValue, TextValues};
 pub use crate::websocket::{WebSocketError, WebSocketEvent, WebSocketMessage, WebSocketWriter};
 pub use crate::trusted_proxies::TrustedProxies;
@@ -493,7 +493,7 @@ fn special_wire<F: Fn() -> bool>(version: protocol::Version, request: &protocol:
     if !is_head && matches!(version, protocol::Version::V10) {
         return Some(Wire::Buffered(protocol::application_error(version, ApplicationError::Internal, false)?, next));
     }
-    let head = protocol::stream_head(version, &response, is_head);
+    let head = protocol::stream_head(version, &response, is_head, producer.options().content_length);
     Some(Wire::Stream(head, is_head, producer))
 }
 
