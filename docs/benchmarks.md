@@ -794,7 +794,7 @@ The slowest 1% are `ceil(count / 100)` requests. If latencies are equal, the ear
 
 A sample below 99% of the offered rate counts as missed.
 
-**Request accounting.** In every matrix, a client stops at its first error. A result is rejected if it has more than one error per client, if requests are missing without an error, or if its connections do not fit its requests. A possible result with errors stays in the report as failed, with its counts. A sample passes only if all requests succeed over exactly the expected connections.
+**Request accounting.** In every matrix, a client stops at its first error. A result is rejected if it has more than one error per client, if requests are missing without an error, or if its connections do not fit its requests. A possible result with errors stays in the report as failed, with its counts. So does a fixed-rate result without a valid client CPU time or heartbeat, and it names the missing observation as unavailable. A sample passes only if all requests succeed over exactly the expected connections.
 
 #### Fixed-rate results
 

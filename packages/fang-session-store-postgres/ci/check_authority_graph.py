@@ -267,6 +267,10 @@ def controls(value,report):
     for suffix in (".rti",".rtb",".contracts",".theorem"):
         for leaf in ("src/lib.rt","src/catalog.rt","src/policy.rt","src/tests.rt"):
             input_remove("source-"+suffix+"-"+leaf,lib+suffix,leaf)
+    secure=d+"/external/fang_postgres_secure+/fang_postgres_secure"
+    for suffix in (".rti",".rtb",".contracts",".theorem"):
+        input_remove("secure-readiness-source-"+suffix,secure+suffix,
+                     "external/fang_postgres_secure+/src/readiness.rt")
     input_remove("native-list-source",lib+".tests.test-list","src/tests.rt")
     input_remove("linked-contract-records",lib+".tests.linked-theorem",lib+".tests.contracts.records")
     for target in ALL:
@@ -308,6 +312,6 @@ def controls(value,report):
             mutate("configuration-"+path.rsplit("/",1)[-1],maker(path),"configurationId",duplicate["id"],"wrong exact A1 same native configuration")
     finally:
         value["configuration"].pop()
-    require(len(results)==len(set(results))==48,"wrong finite A1 graph control inventory")
+    require(len(results)==len(set(results))==52,"wrong finite A1 graph control inventory")
     require(checked(value)==report,"A1 graph changed after controls")
     return results
