@@ -47,4 +47,3 @@ pub(crate) fn run(kind: &[u8], n: usize, fast: bool, count: usize, counters: boo
         });
     }
 }
-

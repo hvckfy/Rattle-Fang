@@ -102,9 +102,13 @@ The same-candidate anonymous difference at steady and released was identical in 
 | Batch 10 | +12 (8–16) | +8 (8–20) |
 | Batch 100 | +24 (20–28) | +24 (20–28) |
 
-The explicitly tracked latency capacity was 8,192 B for all samples; the reference JSON vector or batch argument capacities were identical across compared arms (the batch-100 vector was 1,600 B), and prepared had no tracked workload vector. The actual request pipeline builds a bounded request vector and a returned counts vector; no direct private driver-capacity or allocator-live-byte measurement was made. The persistent 24 KiB batch-100 difference is therefore a real path-linked anonymous footprint in this run, not proven permanent live storage or proven allocator retention. The five-phase trim observation is added specifically to test the reclaimable part of this residual before proposing a production buffer change. It has not yet been measured. No production memory reduction or universal fixed-cost guarantee is claimed.
+The explicitly tracked latency capacity was 8,192 B for all samples; the reference JSON vector or batch argument capacities were identical across compared arms (the batch-100 vector was 1,600 B), and prepared had no tracked workload vector. The actual request pipeline builds a bounded request vector and a returned counts vector; no direct private driver-capacity or allocator-live-byte measurement was made. The persistent 24 KiB batch-100 difference is therefore a real path-linked anonymous footprint in this run, not proven permanent live storage or proven allocator retention.
 
-The first run's general benchmark suite failed before measurement in the older request-log mock without a CORS listener; [#727](https://github.com/hvckfy/Rattle-Fang/pull/727) fixes that on master. The first run's dedicated sync result stands for its exact head only; a new exact candidate needs the general suite and the five-phase measurement.
+### Five-phase follow-up
+
+The [six-pair repeat](https://github.com/hvckfy/Rattle-Fang/actions/runs/52775926329) at `0771b1c9` added a snapshot after `std::alloc::release_kept()`. For a batch of 100 rows, the median paired difference in anonymous RSS between the fast and control paths of the same candidate remained +24 KiB in both profiles. The combined profile ranged from +20 to +28 KiB and the PostgreSQL-only profile from +16 to +28 KiB. These ranges and medians were the same before and after the call. The paired difference in executable mapping RSS was zero in both profiles.
+
+The call did not eliminate the measured gap. These snapshots cannot identify which allocations account for the pages, how long they live or how much memory could be saved in production. Keep [#645](https://github.com/hvckfy/Rattle-Fang/issues/645) open for attribution. The [general benchmark suite](https://github.com/hvckfy/Rattle-Fang/actions/runs/52775926248) also passed on this revision after the earlier fixture corrections.
 
 ## Check ordinary HTTP traffic
 

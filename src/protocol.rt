@@ -3,6 +3,7 @@ mod framing;
 mod head_lines;
 mod multipart;
 mod unsigned;
+mod validators;
 mod whitespace;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
@@ -306,6 +307,29 @@ impl Request {
         values
     }
 
+    /// Test an explicit selected representation's If-None-Match condition.
+    ///
+    /// Call only after selecting an existing representation and evaluating any
+    /// earlier applicable preconditions. For GET and HEAD, a valid matching list
+    /// or sole wildcard returns true; absent, nonmatching, malformed and unsupported
+    /// fields return false. Other methods return false without evaluating the condition.
+    /// The application supplies the current printable-ASCII entity tag, with
+    /// its quotes and optional weak marker. An invalid tag returns a fixed error.
+    /// This read-only query neither sets metadata nor chooses a response status.
+    /// It does not evaluate other conditional fields or Range.
+    pub fn matches_if_none_match(&self, entity_tag: &[u8]) -> Result<bool, RequestError> {
+        let method = self.method();
+        if method != b"GET" && method != b"HEAD" { return Ok(false); }
+        let current = validators::parse_entity_tag(entity_tag).ok_or("invalid entity tag")?;
+        let mut condition = validators::IfNoneMatch::new(current);
+        for (field, value) in &self.headers {
+            if field.eq_ignore_ascii_case(b"If-None-Match") {
+                condition.observe(value.as_slice());
+            }
+        }
+        Ok(condition.decision() == validators::MatchDecision::Matched)
+    }
+
     /// Borrow at most 64 ordered name and value pairs from all `Cookie` fields.
     /// Names are case-sensitive and can repeat. Values are raw, including any quotes.
     pub fn cookies(&self) -> Result<Vec<(&[u8], &[u8])>, RequestError> {
@@ -443,7 +467,8 @@ pub enum Status {
     /// `Content-Length: 0`; a HEAD response omits the length.
     ResetContent,
     /// Send `304 Not Modified` without a payload or content length. Fang does not
-    /// evaluate conditional request fields; the application decides when to send it.
+    /// automatically evaluate conditional fields; the application can query
+    /// `Request::matches_if_none_match` and decide when to send it.
     NotModified,
     /// Send `400 Bad Request`.
     BadRequest,

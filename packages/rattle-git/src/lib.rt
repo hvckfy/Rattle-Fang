@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+//! Local bare repositories. The caller authorizes the repository and every
+//! snapshot. Object IDs are immutable addresses, never access grants.
+
+mod decode;
+mod process;
+mod validate;
+
+use std::sync::atomic::AtomicBool;
+
+pub const MAX_BLOB_BYTES: usize = 1_048_576;
+pub const MAX_LIST_BYTES: usize = 1_048_576;
+pub const MAX_REFS: usize = 1024;
+pub const MAX_ENTRIES: usize = 4096;
+pub const MAX_COMMITS: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput,
+    NotBare,
+    Limit,
+    Truncated,
+    InvalidData,
+    Git,
+    Spawn,
+    Io,
+    Cancelled,
+    Timeout,
+    Cleanup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub name: String,
+    /// The actual ref target, including the tag object for annotated tags.
+    pub oid: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub oid: String,
+    pub author: String,
+    pub timestamp: i64,
+    pub subject: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct History {
+    pub commits: Vec<Commit>,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub mode: String,
+    pub kind: String,
+    pub oid: String,
+    pub name: String,
+}
+
+pub struct Repository<'a> {
+    path: &'a str,
+    width: usize,
+    stop: Option<&'a AtomicBool>,
+}
+
+impl<'a> Repository<'a> {
+    /// The owner must keep the directory hierarchy stable throughout the borrow.
+    pub fn open(path: &'a str) -> Result<Self, Error> {
+        Self::open_with_stop(path, None)
+    }
+
+    /// The one-way stop flag applies to opening and every subsequent operation.
+    pub fn open_with_stop(path: &'a str, stop: Option<&'a AtomicBool>) -> Result<Self, Error> {
+        validate::directory(path)?;
+        let data = process::run(path, stop, &["rev-parse", "--is-bare-repository", "--show-object-format"], 32)?;
+        let width = match data.as_slice() {
+            b"true\nsha1\n" => 40,
+            b"true\nsha256\n" => 64,
+            b"false\nsha1\n" | b"false\nsha256\n" => return Err(Error::NotBare),
+            _ => return Err(Error::InvalidData),
+        };
+        Ok(Self { path, width, stop })
+    }
+
+    fn git(&self, args: &[&str], bytes: usize) -> Result<Vec<u8>, Error> {
+        process::run(self.path, self.stop, args, bytes)
+    }
+
+    fn refs(&self, prefix: &str) -> Result<Vec<Reference>, Error> {
+        let count = format!("--count={}", MAX_REFS + 1);
+        let data = self.git(&[
+            "for-each-ref", "--sort=refname", count.as_str(),
+            "--format=%(objectname)%00%(refname)", prefix,
+        ], MAX_LIST_BYTES)?;
+        decode::refs(&data, self.width, prefix)
+    }
+
+    pub fn branches(&self) -> Result<Vec<Reference>, Error> {
+        self.refs("refs/heads/")
+    }
+
+    pub fn tags(&self) -> Result<Vec<Reference>, Error> {
+        self.refs("refs/tags/")
+    }
+
+    fn lookup(&self, prefix: &str, name: &str) -> Result<String, Error> {
+        if !validate::name(name) { return Err(Error::InvalidInput); }
+        let full = format!("{}{}", prefix, name);
+        let data = self.git(&["show-ref", "--verify", "--hash", full.as_str()], self.width + 1)?;
+        decode::oid(decode::line(&data)?, self.width)
+    }
+
+    pub fn resolve(&self, branch: &str) -> Result<String, Error> {
+        self.lookup("refs/heads/", branch)
+    }
+
+    /// Peel the captured ID, so a concurrent tag update cannot change the result.
+    pub fn resolve_tag(&self, tag: &str) -> Result<String, Error> {
+        let target = self.lookup("refs/tags/", tag)?;
+        let spec = format!("{}^{{commit}}", target);
+        let data = self.git(&["rev-parse", "--verify", spec.as_str()], self.width + 1)?;
+        decode::oid(decode::line(&data)?, self.width)
+    }
+
+    pub fn log(&self, oid: &str, count: usize) -> Result<History, Error> {
+        if !validate::oid(oid, self.width) || count == 0 { return Err(Error::InvalidInput); }
+        if count > MAX_COMMITS { return Err(Error::Limit); }
+        let max_count = format!("--max-count={}", count + 1);
+        let data = self.git(&[
+            "log", "--no-patch", "--no-notes", "--no-show-signature", "--encoding=UTF-8",
+            "-z", "--format=tformat:%H%x00%at%x00%an%x00%s", max_count.as_str(), oid, "--",
+        ], MAX_LIST_BYTES)?;
+        decode::history(&data, self.width, count)
+    }
+
+    fn object(&self, oid: &str, path: &str) -> Result<String, Error> {
+        if !validate::oid(oid, self.width) || !validate::path(path) { return Err(Error::InvalidInput); }
+        Ok(format!("{}:{}", oid, path))
+    }
+
+    /// A blank path selects the root. Paths are literal Git object lookups.
+    pub fn tree(&self, oid: &str, path: &str) -> Result<Vec<Entry>, Error> {
+        if !validate::oid(oid, self.width) { return Err(Error::InvalidInput); }
+        let spec = if path.is_empty() { oid.to_string() } else { self.object(oid, path)? };
+        let data = self.git(&["ls-tree", "--full-tree", "-z", spec.as_str()], MAX_LIST_BYTES)?;
+        decode::entries(&data, self.width)
+    }
+
+    /// Size-check before requesting binary content. A symlink returns target bytes.
+    pub fn blob(&self, oid: &str, path: &str) -> Result<Vec<u8>, Error> {
+        let spec = self.object(oid, path)?;
+        let size = self.git(&["cat-file", "-s", spec.as_str()], 32)?;
+        let length = decode::line(&size)?.parse::<usize>().map_err(|_| Error::InvalidData)?;
+        if length > MAX_BLOB_BYTES { return Err(Error::Limit); }
+        let content = self.git(&["cat-file", "blob", spec.as_str()], length)?;
+        if content.len() != length { return Err(Error::InvalidData); }
+        Ok(content)
+    }
+}
