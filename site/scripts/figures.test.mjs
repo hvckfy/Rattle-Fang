@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { figures } from './figures.mjs';
+import { figures, nativeHttpFigures } from './figures.mjs';
 
 const { render } = figures.get('routine');
 const data = `| Payload | Mode | Clients | Fang req/s | Gin req/s | Req/s Δ | Fang/Gin P99 ms | P99 Δ |
@@ -30,6 +30,62 @@ test('reject altered units, missing series and malformed numeric cells', () => {
   for (const bad of ['5,00', 'NaN', '1e5', '-1', '']) {
     assert.throws(() => render(data.replace('500', bad)), /Invalid chart value/);
   }
+});
+
+test('plaintext P99 compares the three servers on one scale across all four client counts', () => {
+  const { render } = nativeHttpFigures.get('latency');
+  const source = `| Clients | Fang P99 ms | Axum P99 ms | Gin P99 ms |
+| ---: | ---: | ---: | ---: |
+| 16 | 1 | 2 | 4 |
+| 64 | 2 | 3 | 4 |
+| 256 | 4 | 4 | 6 |
+| 1,024 | 4 | 6 | 8 |`;
+  const { svg } = render(source);
+  assert.match(svg, />Fang<.*>Axum<.*>Gin</);
+  assert.match(svg, />16 clients<.*>1,024 clients</);
+  const widths = Array.from(svg.matchAll(/width="([\d.]+)" height="11"/g), (m) => Number(m[1]));
+  assert.equal(widths.length, 12);
+  assert.equal(widths[11], 8 * widths[0]);
+  assert.throws(() => render(source.replace('Fang P99 ms', 'Fang P50 ms')), /Expected a benchmark table/);
+  assert.throws(() => render(source.replace('| 16 |', '| 64 |')), /Expected client counts/);
+});
+
+test('split CPU charts show peak RSS and separate P99 observations from one run', () => {
+  const memory = nativeHttpFigures.get('memory');
+  const rss = `| Clients | Fang peak RSS MiB | Axum peak RSS MiB | Gin peak RSS MiB |
+| ---: | ---: | ---: | ---: |
+| 64 | 3.80 | 5 | 12 |
+| 256 | 4 | 9 | 22 |
+| 1,024 | 4 | 22 | 40 |`;
+  const { svg } = memory.render(rss);
+  assert.match(svg, /Run 1 · split CPUs · 80% rate/);
+  assert.match(svg, />Peak RSS \(MiB\) ↓<.*>3\.80</);
+  assert.throws(() => memory.render(rss.replace('peak RSS', 'PSS')), /Expected a benchmark table/);
+  assert.throws(() => memory.render(rss.slice(0, rss.lastIndexOf('\n'))), /Expected client counts/);
+
+  const client = nativeHttpFigures.get('client');
+  const timings = `| Clients | Wire P99 ms | Receive P99 ms | End-to-end P99 ms |
+| ---: | ---: | ---: | ---: |
+| 64 | 0.21 | 0.04 | 0.23 |
+| 256 | 0.35 | 0.09 | 0.41 |
+| 1,024 | 0.55 | 0.14 | 0.64 |`;
+  const chart = client.render(timings).svg;
+  assert.match(chart, /Fang · Run 1 · split CPUs · 80% rate/);
+  assert.match(chart, />Wire<.*>Receive<.*>End-to-end</);
+  assert.match(chart, />0\.21<.*>0\.04<.*>0\.23</);
+  assert.throws(() => client.render(timings.replace('0.21', '0.21 / 0.22')), /Invalid chart value/);
+});
+
+test('shared CPU series use run order without assuming a processor model', () => {
+  const { render } = figures.get('rate');
+  const source = `| Placement | Clients | Requests per second | Fang | Axum | Gin | Keratine |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 64 | 100 / 110 / 120 | 1 / 2 / 3 | 4 / 5 / 6 | 7 / 8 / 9 | 10 / 11 / 12 |
+| Shared | 256 | 100 / 110 / 120 | 2 / 3 / 4 | 4 / 5 / 6 | 7 / 8 / 9 | 10 / 11 / 12 |
+| Shared | 1,024 | 100 / 110 / 120 | 3 / 4 / 5 | 4 / 5 / 6 | 7 / 8 / 9 | 10 / 11 / 12 |`;
+  const { svg } = render(source);
+  assert.match(svg, />Run 1<.*>Run 2<.*>Run 3</);
+  assert.throws(() => render(source.replace('1 / 2 / 3', '1 / 2')), /Unexpected series/);
 });
 
 test('sync comparison keeps throughput and tail latency in separate columns', () => {

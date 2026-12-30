@@ -102,6 +102,14 @@ function comparison(title, source) {
     })));
 }
 
+function byClientCount(source, header, counts) {
+  const rows = table(source, header);
+  if (rows.length !== counts.length || rows.some(([clients], i) => number(clients) !== counts[i])) {
+    throw new Error(`Expected client counts ${counts.join(', ')} in ${header}`);
+  }
+  return rows.map(([clients, ...values]) => ({ label: `${clients} clients`, values: [values] }));
+}
+
 function flow(title, steps) {
   let content = text(18, 30, title, 'label');
   steps.forEach(([label, detail], i) => {
@@ -167,6 +175,29 @@ function atuinWorkloads(title, header, metrics, source) {
     }));
 }
 
+// Register these charts together with their measured source tables.
+export const nativeHttpFigures = new Map([
+  ['latency', {
+    page: 'benchmarks',
+    alt: 'Median P99 latency for Fang, Axum and Gin serving plaintext over keep-alive connections at 16 to 1,024 clients.',
+    render: (source) => bars('Plaintext · keep-alive', ['Fang', 'Axum', 'Gin'], ['P99 latency (ms) ↓'],
+      byClientCount(source, '| Clients | Fang P99 ms | Axum P99 ms | Gin P99 ms |', [16, 64, 256, 1024])),
+  }],
+  ['memory', {
+    page: 'benchmarks',
+    alt: 'Peak resident memory for Fang, Axum and Gin by client count in run 1 on split CPUs at 80% rate.',
+    render: (source) => bars('Run 1 · split CPUs · 80% rate', ['Fang', 'Axum', 'Gin'], ['Peak RSS (MiB) ↓'],
+      byClientCount(source, '| Clients | Fang peak RSS MiB | Axum peak RSS MiB | Gin peak RSS MiB |', [64, 256, 1024])),
+  }],
+  ['client', {
+    page: 'benchmarks',
+    alt: 'Fang wire, receive and end-to-end P99 latency in run 1 on split CPUs at 80% rate. Do not add the percentiles.',
+    render: (source) => bars('Fang · Run 1 · split CPUs · 80% rate', ['Wire', 'Receive', 'End-to-end'],
+      ['P99 latency (ms) ↓'],
+      byClientCount(source, '| Clients | Wire P99 ms | Receive P99 ms | End-to-end P99 ms |', [64, 256, 1024])),
+  }],
+]);
+
 export const figures = new Map([
   ['rattleforge-showcase', {
     page: 'built-with-fang',
@@ -207,7 +238,7 @@ export const figures = new Map([
   }],
   ['extended', {
     page: 'benchmarks',
-    alt: 'Extended medians by payload, client count and connection mode. The 256-client plaintext result stretches the P99 scale.',
+    alt: 'Median throughput and P99 latency for Fang and Gin by payload, client count and connection mode.',
     render: (source) => comparison('Extended workload · 64 to 1,024 clients', source),
   }],
   ['sync-traffic', {
@@ -240,7 +271,7 @@ export const figures = new Map([
       const shared = rows.filter(([placement]) => placement === 'Shared');
       if (shared.length !== 3) throw new Error('Expected three shared-CPU client counts');
       const servers = ['Fang', 'Axum', 'Gin', 'Keratine'];
-      return bars('P99 latency (ms) · shared CPUs at 80% rate', ['Run 1 · Xeon', 'Run 2 · Xeon', 'Run 3 · EPYC'],
+      return bars('P99 latency (ms) · shared CPUs at 80% rate', ['Run 1', 'Run 2', 'Run 3'],
         shared.map(([, clients]) => `${clients} clients`), servers.map((label, i) => ({
           label, values: shared.map((row) => row[i + 3].split(' / ')),
         })), { sharedScale: true });
