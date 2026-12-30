@@ -1,0 +1,176 @@
+#![dialect(Rattle)]
+
+//! Which addresses a proxy policy trusts, and which address it takes for the client.
+
+use crate::content_length;
+use crate::protocol::trim_ows;
+use std::net::IpAddr;
+use std::vec::Vec;
+
+ghost { from Rattle.std.specs.System.NetRanges use canonical };
+
+const NETWORK_LIMIT: usize = 64;
+
+#[never_panics]
+pub(super) fn address(text: &[u8]) -> Option<IpAddr>
+    ensures {
+        elim result [
+            None ↦ specs.trusted_proxies.IsMalformed text.now
+          | Some ip ↦ specs.trusted_proxies.Spells text.now ip
+        ]
+    }
+{
+    let Ok(text) = std::str::from_utf8(text) else { return None };
+    text.parse::<IpAddr>().ok()
+}
+
+/// The number of leading bits that `digits` declares. A leading zero is not allowed.
+#[total]
+pub(super) fn prefix_length(digits: &[u8]) -> Option<usize>
+    ensures { result ≡ cond (specs.trusted_proxies.starts_with_zero digits.now) None (specs.declared_length digits.now) }
+{
+    if digits.is_empty() || digits[0] == b'0' { return None; }
+    content_length::decode(digits)
+}
+
+/// One address or CIDR network. The prefix is never zero.
+#[derive(Drop)]
+pub(super) struct Network {
+    address: IpAddr,
+    prefix: u32,
+    ghost admitted: { specs.trusted_proxies.admits address prefix ≡ true },
+}
+
+impl Network {
+    /// Fails for a prefix that is zero or too long, and for address bits after the prefix.
+    #[total]
+    pub(super) fn new(address: IpAddr, prefix: usize) -> Option<Network>
+        ensures {
+            elim result [
+                None ↦ specs.trusted_proxies.admits address prefix ≡ false
+              | Some network ↦ (specs.trusted_proxies.admits address prefix ≡ true)
+                  × (network.address ≡ address) × (network.prefix ≡ prefix)
+            ]
+        }
+    {
+        if prefix == 0 { return None; }
+        let admitted = match address {
+            IpAddr::V4(ip) => prefix <= 32 && ip.to_bits() % (1u32 << (32 - prefix)) == 0,
+            // A mapped address would never match, because peers are compared in their IPv4 form.
+            IpAddr::V6(ip) => {
+                ip.to_ipv4_mapped().is_none() && prefix <= 128 && ip.to_bits() % (1u128 << (128 - prefix)) == 0
+            }
+        };
+        if admitted { Some(Network { address, prefix: prefix as u32 }) } else { None }
+    }
+
+    #[total]
+    fn contains(&self, address: IpAddr) -> bool
+        ensures { result ≡ specs.trusted_proxies.contains self.now address }
+    {
+        match (self.address, address) {
+            (IpAddr::V4(network), IpAddr::V4(ip)) => (network.to_bits() ^ ip.to_bits()) >> (32 - self.prefix) == 0,
+            (IpAddr::V6(network), IpAddr::V6(ip)) => (network.to_bits() ^ ip.to_bits()) >> (128 - self.prefix) == 0,
+            _ => false,
+        }
+    }
+}
+
+/// The trusted networks, at most `NETWORK_LIMIT` of them.
+#[derive(Drop)]
+pub(super) struct Networks {
+    entries: Vec<Network>,
+    ghost bounded: { length entries ≤ 64 },
+}
+
+impl Networks {
+    #[total]
+    pub(super) fn new() -> Networks
+        ensures { result.entries ≡ [] }
+    {
+        Networks { entries: Vec::new() }
+    }
+
+    /// Returns whether there was room for `network`.
+    #[total]
+    pub(super) fn push(&mut self, network: Network) -> bool
+        ensures { result ≡ ltb (length self.old.entries) 64 }
+        ensures entries { self.new.entries ≡ cond result (self.old.entries ++ [ network ]) self.old.entries }
+    {
+        if self.entries.len() >= NETWORK_LIMIT { return false; }
+        self.entries.push(network);
+        true
+    }
+
+    #[total]
+    pub(super) fn contains(&self, address: IpAddr) -> bool
+        ensures { result ≡ specs.trusted_proxies.trusts self.now.entries address }
+    {
+        for network in &self.entries {
+            if network.contains(address) { return true; }
+        }
+        false
+    }
+
+    /// Walk from the peer towards the client and stop at the first address that is not a trusted
+    /// proxy. Whatever stands before it is that host's own claim and is not read.
+    #[never_panics]
+    pub(super) fn client_ip(&self, peer: IpAddr, fields: &[&[u8]]) -> Option<IpAddr>
+        ensures {
+            specs.trusted_proxies.Selects self.now.entries (canonical peer)
+                (specs.trusted_proxies.hops fields.now) result
+        }
+    {
+        let mut nearest = peer.to_canonical();
+        let mut hops = Hops { fields, rest: None };
+        'walk: while self.contains(nearest) {
+            let Some(hop) = hops.next() else { break 'walk };
+            nearest = address(trim_ows(hop))?.to_canonical();
+        }
+        Some(nearest)
+    }
+}
+
+/// The comma-separated entries of repeated fields, from the last to the first.
+#[derive(Drop)]
+struct Hops<'a> {
+    fields: &'a [&'a [u8]],
+    /// What stands before the last entry that was taken, in the same field.
+    rest: Option<&'a [u8]>,
+}
+
+impl<'a> Hops<'a> {
+    #[total]
+    fn next(&mut self) -> Option<&'a [u8]>
+        ensures {
+            elim result [
+                None ↦ specs.trusted_proxies.unread self.old ≡ []
+              | Some hop ↦ specs.trusted_proxies.unread self.old ≡ hop.now ∷ specs.trusted_proxies.unread self.new
+            ]
+        }
+    {
+        let text = match self.rest {
+            Some(text) => text,
+            None => {
+                let (last, earlier) = self.fields.split_last()?;
+                self.fields = earlier;
+                *last
+            }
+        };
+        let start = last_entry(text);
+        self.rest = if start == 0 { None } else { Some(&text[..start - 1]) };
+        Some(&text[start..])
+    }
+}
+
+/// Where the last comma-separated entry of `text` starts.
+#[total]
+fn last_entry(text: &[u8]) -> usize
+    ensures { specs.trusted_proxies.StartsLast text.now result }
+{
+    let mut start = text.len();
+    while start > 0 && text[start - 1] != b',' {
+        start -= 1;
+    }
+    start
+}

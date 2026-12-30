@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+
+// Slices are borrowed for this call only. The shim checks both lengths
+// and publishes the digest only on complete provider success.
+unsafe extern "C" {
+    pub safe fn fang_sha384_digest(input: &[u8], output: &mut [u8]) -> bool;
+}

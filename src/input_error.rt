@@ -1,6 +1,8 @@
-use crate::{ApplicationError, JsonArray, JsonError, JsonWriter, Response, Status};
+mod report;
 
-const ERROR_LIMIT: usize = 32;
+use crate::{ApplicationError, JsonError, Response, Status};
+#[cfg(test)]
+use self::report::ERROR_LIMIT;
 
 /// The rule that a submitted value breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +20,8 @@ pub enum InputErrorKind {
 /// One rejected value. It names the field and never contains the submitted value.
 #[derive(Debug)]
 pub struct InputError {
-    kind: InputErrorKind,
-    path: Vec<u8>,
+    pub(crate) kind: InputErrorKind,
+    pub(crate) path: Vec<u8>,
 }
 
 impl InputError {
@@ -32,23 +34,7 @@ impl InputError {
 
     /// Build `{"error":<kind>,"field":<path>}` with status 422 for `Invalid` and 400 otherwise.
     /// An empty path is omitted.
-    pub fn response(&self) -> Result<Response, ApplicationError> {
-        let body = self.writer().map_err(|_| ApplicationError::Internal)?.finish();
-        Response::json(status(self.kind == InputErrorKind::Invalid), body).map_err(|_| ApplicationError::Internal)
-    }
-
-    fn writer(&self) -> Result<JsonWriter, JsonError> {
-        let kind = match self.kind {
-            InputErrorKind::Document => "invalid_document",
-            InputErrorKind::Missing => "missing",
-            InputErrorKind::Duplicate => "duplicate",
-            InputErrorKind::WrongType => "wrong_type",
-            InputErrorKind::OutOfRange => "out_of_range",
-            InputErrorKind::Invalid => "invalid",
-        };
-        let writer = JsonWriter::new().string("error", kind.as_bytes())?;
-        if self.path.is_empty() { Ok(writer) } else { writer.string("field", &self.path) }
-    }
+    pub fn response(&self) -> Result<Response, ApplicationError> { respond(report::one(self)) }
 }
 
 /// Collects rejected values, so that one response can report several fields.
@@ -63,33 +49,21 @@ impl InputErrors {
 
     /// Return an accepted value, or record its error and return `None`.
     pub fn keep<T>(&mut self, result: Result<T, InputError>) -> Option<T> {
-        match result {
-            Ok(value) => Some(value),
-            Err(error) => {
-                if self.errors.len() < ERROR_LIMIT { self.errors.push(error); }
-                None
-            }
-        }
+        report::keep(&mut self.errors, result)
     }
 
     pub fn as_slice(&self) -> &[InputError] { &self.errors }
 
     /// Build `{"errors":[...]}` with the objects of `InputError::response`, in the order of the calls.
     /// The status is 422 if every error is `Invalid` and 400 otherwise.
-    pub fn response(&self) -> Result<Response, ApplicationError> {
-        let mut list = JsonArray::new();
-        let mut is_rule = true;
-        for error in &self.errors {
-            if error.kind != InputErrorKind::Invalid { is_rule = false; }
-            let item = error.writer().map_err(|_| ApplicationError::Internal)?;
-            list = list.object(item).map_err(|_| ApplicationError::Internal)?;
-        }
-        let body = JsonWriter::new().array("errors", list).map_err(|_| ApplicationError::Internal)?.finish();
-        Response::json(status(is_rule), body).map_err(|_| ApplicationError::Internal)
-    }
+    pub fn response(&self) -> Result<Response, ApplicationError> { respond(report::several(&self.errors)) }
 }
 
-fn status(is_rule: bool) -> Status { if is_rule { Status::UnprocessableContent } else { Status::BadRequest } }
+/// A body that cannot be written, such as a path that is not UTF-8, is never sent in part.
+fn respond(answer: Result<(Status, Vec<u8>), JsonError>) -> Result<Response, ApplicationError> {
+    let (status, body) = answer.map_err(|_| ApplicationError::Internal)?;
+    Response::json(status, body).map_err(|_| ApplicationError::Internal)
+}
 
 #[test]
 fn collected_errors_are_bounded() {
@@ -101,4 +75,65 @@ fn collected_errors_are_bounded() {
     }
     assert_eq!(errors.as_slice().len(), ERROR_LIMIT);
     assert!(errors.response().is_ok());
+}
+
+#[cfg(test)]
+fn check(answer: Result<Response, ApplicationError>, status: u16, body: &[u8]) {
+    let response = answer.ok().unwrap();
+    assert_eq!(response.request_log_status(), Some(status));
+    assert_eq!(response.into_http2_parts().unwrap().2.as_slice(), body);
+}
+
+#[cfg(test)]
+fn collect(kinds: &[InputErrorKind]) -> InputErrors {
+    let mut errors = InputErrors::new();
+    for &kind in kinds { errors.keep::<u64>(Err(InputError::new(kind, Vec::new()))); }
+    errors
+}
+
+#[test]
+fn first_errors_are_kept_in_order() {
+    for count in [31usize, 32, 33] {
+        let mut errors = InputErrors::new();
+        for i in 0..count {
+            errors.keep::<u64>(Err(InputError::new(InputErrorKind::Invalid, i.to_string().into_bytes())));
+        }
+        assert_eq!(errors.as_slice().len(), count.min(32));
+        for (i, error) in errors.as_slice().iter().enumerate() {
+            assert_eq!(error.path(), i.to_string().as_bytes());
+        }
+    }
+    // An error past the limit is not reported, so it does not change the status either.
+    let mut errors = collect(&[InputErrorKind::Invalid; 32]);
+    errors.keep::<u64>(Err(InputError::new(InputErrorKind::Missing, Vec::new())));
+    assert_eq!(errors.response().ok().unwrap().request_log_status(), Some(422));
+}
+
+#[test]
+fn only_rules_are_unprocessable() {
+    let (rule, other) = (InputErrorKind::Invalid, InputErrorKind::Missing);
+    check(InputErrors::new().response(), 422, b"{\"errors\":[]}");
+    check(collect(&[rule, rule]).response(), 422, b"{\"errors\":[{\"error\":\"invalid\"},{\"error\":\"invalid\"}]}");
+    check(collect(&[other, rule]).response(), 400, b"{\"errors\":[{\"error\":\"missing\"},{\"error\":\"invalid\"}]}");
+    check(collect(&[rule, other]).response(), 400, b"{\"errors\":[{\"error\":\"invalid\"},{\"error\":\"missing\"}]}");
+    check(InputError::new(rule, b"a".to_vec()).response(), 422, b"{\"error\":\"invalid\",\"field\":\"a\"}");
+    let codes: &[(InputErrorKind, &[u8])] = &[(InputErrorKind::Document, b"{\"error\":\"invalid_document\"}"),
+        (InputErrorKind::Missing, b"{\"error\":\"missing\"}"), (InputErrorKind::Duplicate, b"{\"error\":\"duplicate\"}"),
+        (InputErrorKind::WrongType, b"{\"error\":\"wrong_type\"}"),
+        (InputErrorKind::OutOfRange, b"{\"error\":\"out_of_range\"}")];
+    for &(kind, body) in codes { check(InputError::new(kind, Vec::new()).response(), 400, body); }
+}
+
+#[test]
+fn unusual_paths_are_escaped_or_refused() {
+    let path = "\"\\\n\u{e9}".as_bytes().to_vec();
+    check(InputError::new(InputErrorKind::Missing, path).response(), 400,
+        b"{\"error\":\"missing\",\"field\":\"\\\"\\\\\\u000a\xc3\xa9\"}");
+    // One path that cannot be written refuses the whole response.
+    for path in [b"\xff".to_vec(), vec![b'x'; crate::BODY_LIMIT]] {
+        let mut errors = collect(&[InputErrorKind::Missing]);
+        errors.keep::<u64>(Err(InputError::new(InputErrorKind::Missing, path.clone())));
+        assert!(matches!(errors.response(), Err(ApplicationError::Internal)));
+        assert!(matches!(InputError::new(InputErrorKind::Missing, path).response(), Err(ApplicationError::Internal)));
+    }
 }

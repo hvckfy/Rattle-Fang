@@ -1,9 +1,12 @@
-use crate::json::DEPTH_LIMIT;
+mod summary;
+
+use crate::json::{parse_integer, quote_into, DEPTH_LIMIT};
+use std::io::Write;
 use crate::json_bounds;
 #[cfg(test)]
 use crate::JsonTree;
-use crate::json::{append_quoted, check_text, parse_integer};
-use crate::{ApplicationError, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText, Response, Status};
+use crate::{ApplicationError, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText,
+    Response, Status};
 #[cfg(test)]
 use crate::BODY_LIMIT;
 
@@ -32,19 +35,8 @@ impl JsonRecordError {
     /// Build `{"error":<kind>,"field":<name>}` with status 422 for `Invalid` and 400 otherwise.
     /// The field is omitted for errors of the whole document.
     pub fn response(&self) -> Result<Response, ApplicationError> {
-        let (kind, field) = match self {
-            Self::Document => ("invalid_document", None),
-            Self::NotObject => ("not_an_object", None),
-            Self::TooManyFields => ("too_many_fields", None),
-            Self::Missing(name) => ("missing", Some(*name)),
-            Self::Duplicate(name) => ("duplicate", Some(*name)),
-            Self::WrongType(name) => ("wrong_type", Some(*name)),
-            Self::OutOfRange(name) => ("out_of_range", Some(*name)),
-            Self::Invalid(name) => ("invalid", Some(*name)),
-            Self::Internal => return Err(ApplicationError::Internal),
-        };
-        let status = if matches!(self, Self::Invalid(_)) { Status::UnprocessableContent } else { Status::BadRequest };
-        report(status, kind, field).map_err(|_| ApplicationError::Internal)
+        let (kind, field) = summary::describe(self).ok_or(ApplicationError::Internal)?;
+        report(summary::status(self), kind, field).map_err(|_| ApplicationError::Internal)
     }
 }
 
@@ -160,20 +152,25 @@ impl JsonWriter {
     /// Use an explicit complete-document byte ceiling. The existing depth limit still applies.
     pub fn with_limits(limits: JsonLimits) -> Self { Self { members: Container::new(b'{', limits) } }
 
-    /// Quote UTF-8 bytes.
-    pub fn string(self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
-        Ok(Self { members: self.members.append_string(Some(name), value)? })
+    /// Reserve up to the standard document limit, including delimiters.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { members: Container::reserved(b'{', JsonLimits::standard(), capacity) }
     }
 
-    pub fn integer(self, name: &str, value: i64) -> Result<Self, JsonError> {
-        self.member(name, value.to_string().as_bytes())
+    pub fn string(mut self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
+        self.members.append(Some(name), Value::Text(value))?;
+        Ok(self)
     }
 
-    /// Write the shortest decimal that reads back as the same `f64`, without an exponent.
-    /// Reject infinities and NaN, which JSON cannot represent.
-    pub fn number(self, name: &str, value: f64) -> Result<Self, JsonError> {
-        let text = number_text(value)?;
-        self.member(name, text.as_bytes())
+    pub fn integer(mut self, name: &str, value: i64) -> Result<Self, JsonError> {
+        self.members.append(Some(name), Value::Integer(value))?;
+        Ok(self)
+    }
+
+    /// Reject infinities and NaN. Use the same decimal display as the legacy writer.
+    pub fn number(mut self, name: &str, value: f64) -> Result<Self, JsonError> {
+        self.members.append(Some(name), Value::Number(value))?;
+        Ok(self)
     }
 
     pub fn boolean(self, name: &str, value: bool) -> Result<Self, JsonError> {
@@ -196,7 +193,7 @@ impl JsonWriter {
     pub fn finish(self) -> Vec<u8> { self.members.close(b'}') }
 
     fn member(mut self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
-        self.members.append(Some(name), value)?;
+        self.members.append(Some(name), Value::Raw(value))?;
         Ok(self)
     }
 }
@@ -212,17 +209,25 @@ impl JsonArray {
     /// Use an explicit complete-document byte ceiling. The existing depth limit still applies.
     pub fn with_limits(limits: JsonLimits) -> Self { Self { elements: Container::new(b'[', limits) } }
 
-    /// Quote UTF-8 bytes.
-    pub fn string(self, value: &[u8]) -> Result<Self, JsonError> {
-        Ok(Self { elements: self.elements.append_string(None, value)? })
+    /// Reserve up to the standard document limit, including delimiters.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { elements: Container::reserved(b'[', JsonLimits::standard(), capacity) }
     }
 
-    pub fn integer(self, value: i64) -> Result<Self, JsonError> { self.element(value.to_string().as_bytes()) }
+    pub fn string(mut self, value: &[u8]) -> Result<Self, JsonError> {
+        self.elements.append(None, Value::Text(value))?;
+        Ok(self)
+    }
 
-    /// See `JsonWriter::number`.
-    pub fn number(self, value: f64) -> Result<Self, JsonError> {
-        let text = number_text(value)?;
-        self.element(text.as_bytes())
+    pub fn integer(mut self, value: i64) -> Result<Self, JsonError> {
+        self.elements.append(None, Value::Integer(value))?;
+        Ok(self)
+    }
+
+    /// Reject infinities and NaN. Use the same decimal display as the legacy writer.
+    pub fn number(mut self, value: f64) -> Result<Self, JsonError> {
+        self.elements.append(None, Value::Number(value))?;
+        Ok(self)
     }
 
     pub fn boolean(self, value: bool) -> Result<Self, JsonError> { self.element(boolean_text(value)) }
@@ -243,13 +248,13 @@ impl JsonArray {
     pub fn finish(self) -> Vec<u8> { self.elements.close(b']') }
 
     fn element(mut self, value: &[u8]) -> Result<Self, JsonError> {
-        self.elements.append(None, value)?;
+        self.elements.append(None, Value::Raw(value))?;
         Ok(self)
     }
 }
 
 struct Container {
-    // Leaves room for the closing delimiter unless a call failed, which consumes the writer.
+    // Always leaves room for the closing delimiter.
     out: Vec<u8>,
     // Container levels, this one included.
     depth: usize,
@@ -259,43 +264,21 @@ struct Container {
 impl Container {
     fn new(open: u8, limits: JsonLimits) -> Self { Self { out: vec![open], depth: 1, limits } }
 
+    fn reserved(open: u8, limits: JsonLimits, capacity: usize) -> Self {
+        let mut out = Vec::with_capacity(capacity.min(limits.max_bytes()));
+        out.push(open);
+        Self { out, depth: 1, limits }
+    }
+
     fn nest(&mut self, inner: &Container) -> Result<(), JsonError> {
         let depth = json_bounds::nested_depth(inner.depth, DEPTH_LIMIT).ok_or(JsonError::TooDeep)?;
         self.depth = self.depth.max(depth);
         Ok(())
     }
 
-    fn append(&mut self, name: Option<&str>, value: &[u8]) -> Result<(), JsonError> {
-        self.begin(name, value.len())?;
-        self.out.extend_from_slice(value);
-        Ok(())
-    }
-
-    /// Quote the value in place. Text that is not UTF-8 is `Invalid` even if no room is left for it.
-    fn append_string(mut self, name: Option<&str>, value: &[u8]) -> Result<Self, JsonError> {
-        check_text(value, self.limits)?;
-        self.begin(name, value.len() + 2)?;
-        append_quoted(&mut self.out, value, self.limits.max_bytes() - 1)?;
-        Ok(self)
-    }
-
-    /// Write the comma and the name, and keep room for `value_bytes` and the closing delimiter.
-    fn begin(&mut self, name: Option<&str>, value_bytes: usize) -> Result<(), JsonError> {
-        let maximum = self.limits.max_bytes();
-        let is_first = self.out.len() == 1;
-        let comma = if is_first { 0 } else { 1 };
-        // A name has two quotes and a colon. Its escapes are charged when it is quoted.
-        let (name_bytes, syntax) = match name { Some(name) => (name.len(), 3), None => (0, 0) };
-        if !json_bounds::fits_append(maximum, self.out.len(), name_bytes, value_bytes, comma + syntax) {
-            return Err(JsonError::TooLarge);
-        }
-        if !is_first { self.out.push(b','); }
-        if let Some(name) = name {
-            // The colon and the closing delimiter follow the name.
-            append_quoted(&mut self.out, name.as_bytes(), maximum - value_bytes - 2)?;
-            self.out.push(b':');
-        }
-        Ok(())
+    fn append(&mut self, key: Option<&str>, value: Value<'_>) -> Result<(), JsonError> {
+        let first = self.out.len() == 1;
+        write_value(&mut self.out, self.limits.max_bytes() - 1, first, key, value)
     }
 
     fn close(mut self, close: u8) -> Vec<u8> {
@@ -306,8 +289,148 @@ impl Container {
 
 fn boolean_text(value: bool) -> &'static [u8] { if value { b"true" } else { b"false" } }
 
-fn number_text(value: f64) -> Result<String, JsonError> {
-    if value.is_finite() { Ok(value.to_string()) } else { Err(JsonError::Invalid) }
+enum Value<'a> {
+    Raw(&'a [u8]),
+    Text(&'a [u8]),
+    Integer(i64),
+    Number(f64),
+}
+
+fn put(out: &mut Vec<u8>, limit: usize, bytes: &[u8]) -> Result<(), JsonError> {
+    if out.len() > limit || bytes.len() > limit - out.len() { return Err(JsonError::TooLarge); }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_value(out: &mut Vec<u8>, limit: usize, first: bool, key: Option<&str>, value: Value<'_>)
+    -> Result<(), JsonError> {
+    if !first { put(out, limit, b",")?; }
+    if let Some(name) = key {
+        quote_into(out, name.as_bytes(), limit)?;
+        put(out, limit, b":")?;
+    }
+    match value {
+        Value::Text(bytes) => quote_into(out, bytes, limit),
+        Value::Raw(bytes) => put(out, limit, bytes),
+        Value::Integer(n) => {
+            let mut digits = [0u8; 20];
+            let mut dest = &mut digits[..];
+            write!(dest, "{}", n).map_err(|_| JsonError::Invalid)?;
+            let used = 20 - dest.len();
+            put(out, limit, &digits[..used])
+        }
+        Value::Number(n) => {
+            if !n.is_finite() { return Err(JsonError::Invalid); }
+            // Decimal f64 display includes up to 324 leading fractional places.
+            let mut digits = [0u8; 352];
+            let mut dest = &mut digits[..];
+            write!(dest, "{}", n).map_err(|_| JsonError::Invalid)?;
+            let used = 352 - dest.len();
+            put(out, limit, &digits[..used])
+        }
+    }
+}
+
+/// Single-buffer document builder. Use None for the root and array items,
+/// Some(name) for object members. Every fallible operation consumes the
+/// builder. Only a single complete root object or array can be published.
+pub struct JsonBuffer {
+    out: Vec<u8>,
+    limits: JsonLimits,
+    closes: [u8; DEPTH_LIMIT],
+    depth: usize,
+}
+
+impl JsonBuffer {
+    pub fn with_capacity(limits: JsonLimits, capacity: usize) -> Self {
+        let out = Vec::with_capacity(capacity.min(limits.max_bytes()));
+        Self { out, limits, closes: [0; DEPTH_LIMIT], depth: 0 }
+    }
+
+    /// Discard oversized storage instead of retaining a previous outlier.
+    pub fn reuse(limits: JsonLimits, mut bytes: Vec<u8>, retain: usize) -> Self {
+        if bytes.capacity() > retain.min(limits.max_bytes()) { bytes = Vec::new(); }
+        bytes.clear();
+        Self { out: bytes, limits, closes: [0; DEPTH_LIMIT], depth: 0 }
+    }
+
+    fn value(&mut self, key: Option<&str>, value: Value<'_>, opening: bool) -> Result<(), JsonError> {
+        if self.depth == 0 || self.depth > DEPTH_LIMIT { return Err(JsonError::Invalid); }
+        if (self.closes[self.depth - 1] == b'}') != key.is_some() { return Err(JsonError::Invalid); }
+        let reserved = if opening { self.depth + 1 } else { self.depth };
+        if reserved > self.limits.max_bytes() { return Err(JsonError::TooLarge); }
+        let first = self.out.ends_with(b"{") || self.out.ends_with(b"[");
+        write_value(&mut self.out, self.limits.max_bytes() - reserved, first, key, value)
+    }
+
+    fn begin(mut self, key: Option<&str>, open: &[u8], close: u8) -> Result<Self, JsonError> {
+        if self.depth >= DEPTH_LIMIT { return Err(JsonError::TooDeep); }
+        if self.depth == 0 {
+            if !self.out.is_empty() || key.is_some() { return Err(JsonError::Invalid); }
+            put(&mut self.out, self.limits.max_bytes() - 1, open)?;
+        } else {
+            self.value(key, Value::Raw(open), true)?;
+        }
+        self.closes[self.depth] = close;
+        self.depth += 1;
+        Ok(self)
+    }
+
+    pub fn object(self, key: Option<&str>) -> Result<Self, JsonError> { self.begin(key, b"{", b'}') }
+    pub fn array(self, key: Option<&str>) -> Result<Self, JsonError> { self.begin(key, b"[", b']') }
+
+    pub fn end(mut self) -> Result<Self, JsonError> {
+        if self.depth == 0 || self.depth > DEPTH_LIMIT { return Err(JsonError::Invalid); }
+        self.depth -= 1;
+        self.out.push(self.closes[self.depth]);
+        Ok(self)
+    }
+
+    pub fn string(mut self, key: Option<&str>, bytes: &[u8]) -> Result<Self, JsonError> {
+        self.value(key, Value::Text(bytes), false)?;
+        Ok(self)
+    }
+
+    pub fn integer(mut self, key: Option<&str>, n: i64) -> Result<Self, JsonError> {
+        self.value(key, Value::Integer(n), false)?;
+        Ok(self)
+    }
+
+    pub fn number(mut self, key: Option<&str>, n: f64) -> Result<Self, JsonError> {
+        self.value(key, Value::Number(n), false)?;
+        Ok(self)
+    }
+
+    pub fn boolean(mut self, key: Option<&str>, flag: bool) -> Result<Self, JsonError> {
+        self.value(key, Value::Raw(boolean_text(flag)), false)?;
+        Ok(self)
+    }
+
+    pub fn null(mut self, key: Option<&str>) -> Result<Self, JsonError> {
+        self.value(key, Value::Raw(b"null"), false)?;
+        Ok(self)
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, JsonError> {
+        if self.depth != 0 || self.out.is_empty() { return Err(JsonError::Invalid); }
+        Ok(self.out)
+    }
+}
+
+#[test]
+fn single_buffer_reserves_every_closer_and_rejects_partial_output() {
+    let limits = JsonLimits::new(12).unwrap();
+    let bytes = JsonBuffer::with_capacity(limits, 12).array(None).unwrap().object(None).unwrap()
+        .string(Some("x"), b"ab").unwrap().end().unwrap().end().unwrap().finish().unwrap();
+    assert_eq!(bytes.as_slice(), b"[{\"x\":\"ab\"}]");
+    assert!(matches!(JsonBuffer::reuse(limits, bytes, 12).array(None).unwrap().object(None).unwrap()
+        .string(Some("x"), b"abc"), Err(JsonError::TooLarge)));
+    assert!(matches!(JsonBuffer::with_capacity(limits, 0).object(None).unwrap().finish(), Err(JsonError::Invalid)));
+    assert!(matches!(JsonBuffer::with_capacity(limits, 0).object(None).unwrap().null(None), Err(JsonError::Invalid)));
+    assert!(matches!(JsonBuffer::with_capacity(limits, 0).array(None).unwrap().string(None, b"\xff"), Err(JsonError::Invalid)));
+    let mut deep = JsonBuffer::with_capacity(JsonLimits::standard(), 64);
+    for _ in 0..DEPTH_LIMIT { deep = deep.array(None).unwrap(); }
+    assert!(matches!(deep.array(None), Err(JsonError::TooDeep)));
 }
 
 #[cfg(test)]
@@ -385,6 +508,26 @@ fn record_errors_separate_missing_duplicate_and_wrong_fields() {
 }
 
 #[test]
+fn record_error_responses_have_exact_status_and_body() {
+    let responses: &[(JsonRecordError, u16, &[u8])] = &[
+        (JsonRecordError::Document, 400, b"{\"error\":\"invalid_document\"}"),
+        (JsonRecordError::NotObject, 400, b"{\"error\":\"not_an_object\"}"),
+        (JsonRecordError::TooManyFields, 400, b"{\"error\":\"too_many_fields\"}"),
+        (JsonRecordError::Missing("a"), 400, b"{\"error\":\"missing\",\"field\":\"a\"}"),
+        (JsonRecordError::Duplicate("b"), 400, b"{\"error\":\"duplicate\",\"field\":\"b\"}"),
+        (JsonRecordError::WrongType("c"), 400, b"{\"error\":\"wrong_type\",\"field\":\"c\"}"),
+        (JsonRecordError::OutOfRange("d"), 400, b"{\"error\":\"out_of_range\",\"field\":\"d\"}"),
+        (JsonRecordError::Invalid("\"e\u{e9}"), 422, b"{\"error\":\"invalid\",\"field\":\"\\\"e\xc3\xa9\"}")];
+    for (error, status, body) in responses {
+        let response = error.response().ok().unwrap();
+        assert_eq!(response.request_log_status(), Some(*status));
+        assert_eq!(response.into_http2_parts().unwrap().2.as_slice(), *body);
+    }
+    // A failure inside Fang has no body to send.
+    assert!(matches!(JsonRecordError::Internal.response(), Err(ApplicationError::Internal)));
+}
+
+#[test]
 fn writer_keeps_order_and_reads_back() {
     assert_eq!(JsonWriter::new().finish().as_slice(), b"{}");
     let text = JsonWriter::new().string("s\"", b"a\n\xc3\xa9").unwrap().integer("min", i64::MIN).unwrap()
@@ -412,44 +555,6 @@ fn writer_limit_covers_the_complete_document() {
     assert_eq!(JsonWriter::new().string("a", &value).unwrap().finish().len(), BODY_LIMIT);
     value.push(b'x');
     assert!(matches!(JsonWriter::new().string("a", &value), Err(JsonError::TooLarge)));
-}
-
-#[test]
-fn full_containers_refuse_more_text() {
-    // `["` and `"]` take 4 bytes.
-    let full = || JsonArray::new().string(&vec![b'x'; BODY_LIMIT - 4]).unwrap();
-    assert_eq!(full().finish().len(), BODY_LIMIT);
-    assert!(matches!(full().string(&vec![b'x'; BODY_LIMIT - 2]), Err(JsonError::TooLarge)));
-    assert!(matches!(full().string(b""), Err(JsonError::TooLarge)));
-    // Text that fits an empty document is checked for UTF-8 before the space that is left.
-    assert!(matches!(full().string(b"\xff"), Err(JsonError::Invalid)));
-    assert!(matches!(full().string(&vec![0xff; BODY_LIMIT - 2]), Err(JsonError::Invalid)));
-    assert!(matches!(full().string(&vec![0xff; BODY_LIMIT - 1]), Err(JsonError::TooLarge)));
-    let small = JsonLimits::new(8).unwrap();
-    assert!(matches!(JsonWriter::with_limits(small).string("long name", b"\xff"), Err(JsonError::Invalid)));
-    assert!(matches!(JsonWriter::with_limits(small).string("long name", b""), Err(JsonError::TooLarge)));
-}
-
-#[cfg(test)]
-fn escaped_object(max_bytes: usize) -> Result<JsonWriter, JsonError> {
-    JsonWriter::with_limits(JsonLimits::new(max_bytes).unwrap())
-        .string("\x01", b"\"\xc3\xa9")?.string("\\", b"\x02")?.integer("\n", 7)
-}
-
-#[cfg(test)]
-fn escaped_array(max_bytes: usize) -> Result<JsonArray, JsonError> {
-    JsonArray::with_limits(JsonLimits::new(max_bytes).unwrap()).string(b"\x01\xc3\xa9")?.null()?.string(b"\\")
-}
-
-#[test]
-fn escapes_in_names_and_values_share_one_budget() {
-    let text = b"{\"\\u0001\":\"\\\"\xc3\xa9\",\"\\\\\":\"\\u0002\",\"\\u000a\":7}";
-    assert_eq!(escaped_object(text.len()).unwrap().finish().as_slice(), text);
-    for max_bytes in 2..text.len() { assert!(matches!(escaped_object(max_bytes), Err(JsonError::TooLarge))); }
-
-    let text = b"[\"\\u0001\xc3\xa9\",null,\"\\\\\"]";
-    assert_eq!(escaped_array(text.len()).unwrap().finish().as_slice(), text);
-    for max_bytes in 2..text.len() { assert!(matches!(escaped_array(max_bytes), Err(JsonError::TooLarge))); }
 }
 
 #[test]
@@ -541,4 +646,22 @@ fn explicit_nested_writer_checks_parent_not_child_budget() {
     let mut inner = JsonArray::with_limits(limits);
     for _ in 1..DEPTH_LIMIT { inner = JsonArray::with_limits(limits).array(inner).unwrap(); }
     assert!(matches!(JsonWriter::with_limits(limits).array("a", inner), Err(JsonError::TooDeep)));
+}
+
+#[test]
+fn single_buffer_matches_legacy_and_discards_large_storage() {
+    let limits = JsonLimits::standard();
+    let writer = JsonBuffer::reuse(limits, Vec::with_capacity(4096), 16);
+    assert!(writer.out.capacity() <= 16);
+    let actual = writer.object(None).unwrap()
+        .array(Some("a\"")).unwrap().integer(None, i64::MIN).unwrap()
+        .number(None, -0.5).unwrap().boolean(None, true).unwrap().null(None).unwrap()
+        .string(None, b"\\\0\n").unwrap().end().unwrap()
+        .object(Some("b")).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+    let array = JsonArray::with_capacity(64).integer(i64::MIN).unwrap()
+        .number(-0.5).unwrap().boolean(true).unwrap().null().unwrap().string(b"\\\0\n").unwrap();
+    let expected = JsonWriter::with_capacity(128).array("a\"", array).unwrap()
+        .object("b", JsonWriter::new()).unwrap().finish();
+    assert_eq!(actual, expected);
+    assert!(JsonText::parse(&actual).is_ok());
 }

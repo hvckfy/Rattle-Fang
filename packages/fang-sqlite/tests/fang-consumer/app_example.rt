@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use fang::{testing::exchange, App, ApplicationError, Response, Status};
-use fang_sqlite::{Connection, Value};
+use fang_sqlite::{Connection, Row, Value};
 use std::io;
 
 fn main() -> io::Result<()> {
@@ -16,10 +16,10 @@ fn main() -> io::Result<()> {
         let mut connection = Connection::file(&path, 100).map_err(|_| ApplicationError::ServiceUnavailable)?;
         let rows = connection.query("SELECT ?", &[Value::Text(String::from(name))])
             .map_err(|_| ApplicationError::ServiceUnavailable)?;
-        let body = match rows.get(0).and_then(|row| row.get(0)) {
-            Some(Value::Text(text)) => text.as_bytes().to_vec(),
-            _ => return Err(ApplicationError::Internal),
-        };
+        let cells = rows.get(0).ok_or(ApplicationError::Internal)?;
+        let row = Row::new(cells, 1).map_err(|_| ApplicationError::Internal)?;
+        let text = row.text(0).map_err(|_| ApplicationError::Internal)?;
+        let body = text.as_bytes().to_vec();
         Response::new(Status::Ok, body).ok_or(ApplicationError::Internal)
     })?;
     let router = app.into_router()?;
