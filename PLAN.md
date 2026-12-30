@@ -195,7 +195,7 @@ The [hosted package run](https://github.com/hvckfy/Rattle-Fang/actions/runs/5277
 | [Process streams #731](packages/fang-process-stream/README.md) | Synchronous HTTP and HTTPS fixtures | Measure slow downloads and unrelated request latency. Non-blocking support belongs to #690. |
 | [Git Smart HTTP #732](packages/fang-git-http/README.md) | Real Git over HTTP and HTTPS | Compare throughput, server and child CPU and RSS, and concurrent request latency with RattleForge. |
 | [Files #733](packages/fang-files/README.md) | Staging and snapshots with an independent consumer | Review the [Linux adapter](packages/fang-files/linux/README.md) and [single-range consumer](packages/fang-files/http/README.md) independently of the official runtime contract. Measure disk transfers at 100 MiB and 5 GiB. |
-| [Jobs #734](packages/fang-jobs/README.md) | Leases, SQLite and restart recovery | Compare claim and renewal latency, throughput, contention and recovery at multiple worker counts. |
+| [Jobs #734](packages/fang-jobs/README.md) | Leases, SQLite and restart recovery | See [SQLite lease results](benchmarks/optional/jobs.md) for FIFO and eligible selection. Keep the application comparison separate. |
 | [AES-GCM #735](packages/fang-crypto/aes_gcm/README.md) | Detached authenticated records and import ledger | Review the provider boundary and compare CPU and allocations with the RattleForge adapter. |
 
 ### HTTP/1 transfer qualification
