@@ -178,4 +178,3 @@ def validate_logic_chain(ctx, shared):
         records[root_name + "_logic"].update(compiler=eid, logic_root_count=len(roots),
             logic_source_ids=sorted(sources), hash_id=hash_id,
             predecessor_id=core_id if is_linux else None)
-

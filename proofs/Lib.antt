@@ -1,32 +1,50 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod ContextSlots
+pub mod Cors
 pub mod Framing
 pub mod HeadLines
 pub mod Html
 pub mod InputErrors
 pub mod Mime
 pub mod TextInput
+pub mod TrustedProxies
+pub mod Whitespace
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Bool use true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from native.Bits use two-pow-pos
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
+from Rattle.fang.crate.proofs.ContextSlots use refuses_one_more, same_answer
+from Rattle.fang.crate.proofs.Cors use any_appended, distinct_appended, first_field, first_member, joined_appended,
+    same_but_case, sole_field, sole_is_one
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.crate.proofs.Html use escaped_is_no_shorter
 from Rattle.fang.crate.proofs.Mime use last_dot, no_dot_before, same_but_case_is_tested
+from Rattle.fang.crate.proofs.TrustedProxies use difference_shows_prefix, entry_after_comma_is_nearest, goes_on,
+    last_field_ends_the_list, nothing_has_a_comma, one_more_without_comma, only_entry_is_nearest, stops_at_malformed,
+    stops_at_untrusted
+from Rattle.fang.crate.proofs.Whitespace use first_goes, first_stays, last_goes, last_stays, nothing_to_trim
+from Rattle.fang.specs.TrustedProxies use Spells
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
-from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.core.specs.Lemmas.Auto use with_lists, with_powers
+from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-impl-Chunks-take_payload-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as context-slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
@@ -134,12 +152,78 @@ pub server-poll_one-poll-answer-requires-clause-buffer_1_form {𝓁} :
     needs.server-poll_one-poll-answer-requires-clause-buffer_1_form-goal {𝓁}
 server-poll_one-poll-answer-requires-clause-buffer_1_form _ = next_entry no_entries
 
+pub readiness-poll_pair-poll-answer-requires-clause-buffer_1_not_empty {𝓁} :
+    needs.readiness-poll_pair-poll-answer-requires-clause-buffer_1_not_empty-goal {𝓁}
+readiness-poll_pair-poll-answer-requires-clause-buffer_1_not_empty known = grind_qf
+
+pub readiness-poll_pair-poll-answer-requires-clause-buffer_1 {𝓁} :
+    needs.readiness-poll_pair-poll-answer-requires-clause-buffer_1-goal {𝓁}
+readiness-poll_pair-poll-answer-requires-clause-buffer_1 _ = refl
+
+pub readiness-poll_pair-poll-answer-requires-clause-buffer_1_form {𝓁} :
+    needs.readiness-poll_pair-poll-answer-requires-clause-buffer_1_form-goal {𝓁}
+readiness-poll_pair-poll-answer-requires-clause-buffer_1_form _ = next_entry (next_entry no_entries)
+
 -- Linux timerfd_settime consumes and returns fixed-size x86-64 itimerspecs.
 -- The input is a literal of 32 bytes and the output is a zeroed 32-byte array.
-pub suspend-timer-timerfd_settime-requires-clause-bytes_3 {𝓁} :
-    needs.suspend-timer-timerfd_settime-requires-clause-bytes_3-goal {𝓁}
-suspend-timer-timerfd_settime-requires-clause-bytes_3 _ = refl
+pub suspend-arm_timer-timerfd_settime-requires-clause-bytes_3 {𝓁} :
+    needs.suspend-arm_timer-timerfd_settime-requires-clause-bytes_3-goal {𝓁}
+suspend-arm_timer-timerfd_settime-requires-clause-bytes_3 _ = refl
 
-pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
-    needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
-suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
+pub suspend-arm_timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
+    needs.suspend-arm_timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
+suspend-arm_timer-timerfd_settime-requires-clause-buffer_4 _ = refl
+
+pub context-slots-place-loop-index-preserved {𝓁} : needs.context-slots-place-loop-index-preserved-goal {𝓁}
+context-slots-place-loop-index-preserved g known =
+    let index = known.loop-index.index in
+    let slot = known.element-value.value in
+    let found : HasAt known.args.slots.old index slot = grind known.element-value.is in
+    (grind, refuses_one_more (g.F-Fn.post known.args.accepts) known.args.slots.old index known.index.result
+      slot known.accepts.result grind found known.if-accepts.is known.accepts.ensures.value known.loop-index.invariant.1)
+
+pub context-slots-place-returns-then-accepts-clause-lends {𝓁} :
+    needs.context-slots-place-returns-then-accepts-clause-lends-goal {𝓁}
+context-slots-place-returns-then-accepts-clause-lends _ known =
+    (known.loop-index.index, (grind known.element-value-2.is, grind known.end-value))
+
+pub context-slots-place-returns-then-accepts-clause-answers {𝓁} :
+    needs.context-slots-place-returns-then-accepts-clause-answers-goal {𝓁}
+context-slots-place-returns-then-accepts-clause-answers g known =
+    same_answer (g.F-Fn.post known.args.accepts) known.element-value.value known.element-value-2.value
+      known.accepts.result true (grind (known.element-value.is, known.element-value-2.is)) known.if-accepts.is
+      known.accepts.ensures.value
+
+pub ruleset protocol-whitespace-default_tactic = (auto, nothing_to_trim, first_goes, first_stays, last_goes, last_stays)
+
+pub ruleset cors-lists-default_tactic = (auto, first_member, sole_field, sole_is_one)
+
+pub ruleset cors-field_list-default_tactic =
+    (auto, append_assoc, append-nil, any_appended, byte_copy, distinct_appended, joined_appended)
+
+pub ruleset cors-origins-default_tactic =
+    (auto, any_appended, byte_copy, distinct_appended, first_field, sole_field, sole_is_one)
+
+pub cors-lists-has-returns {𝓁} : needs.cors-lists-has-returns-goal {𝓁}
+cors-lists-has-returns known = any_passes known.any.ensures.value (items known.iter.ensures.value) grind
+
+pub cors-lists-has_name-returns {𝓁} : needs.cors-lists-has_name-returns-goal {𝓁}
+cors-lists-has_name-returns known =
+    any_passes known.any.ensures.value (items known.iter.ensures.value) (grind same_but_case)
+
+pub ruleset trusted_proxies-policy-default_tactic = (with_powers, difference_shows_prefix)
+pub ruleset trusted_proxies-policy-last_entry-default_tactic = (auto, nothing_has_a_comma, one_more_without_comma)
+pub ruleset trusted_proxies-policy-impl-Hops-default_tactic =
+    (auto, append-nil, entry_after_comma_is_nearest, last_field_ends_the_list, only_entry_is_nearest)
+pub ruleset trusted_proxies-policy-impl-Networks-client_ip-default_tactic =
+    (auto, append-nil, goes_on, stops_at_malformed, stops_at_untrusted)
+
+pub trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits {𝓁} :
+    needs.trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits-goal {𝓁}
+trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits known =
+    grind (one_shifted (32 - known.args.prefix) 32, two-pow-pos (32 - known.args.prefix))
+
+-- The standard library's contracts say what a text spells.
+pub trusted_proxies-policy-address {𝓁} : needs.trusted_proxies-policy-address-needs {𝓁}
+unfolding Spells
+trusted_proxies-policy-address = grind

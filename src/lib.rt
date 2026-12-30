@@ -53,11 +53,12 @@ pub use crate::http2_session::Http2Context;
 pub use crate::mime::mime_type_for_name;
 pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
 pub use crate::json::{quote_json_string, quote_json_string_with_limits, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText};
-pub use crate::json_record::{JsonArray, JsonObject, JsonRecordError, JsonWriter};
+pub use crate::json_record::{JsonArray, JsonBuffer, JsonObject, JsonRecordError, JsonWriter};
 pub use crate::json_tree::{JsonTree, JsonValue};
 pub use crate::pool::completion::CompletionSender;
 pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,
     Request, Response, Status, StatusCode};
+pub use crate::readiness::Shutdown;
 pub use crate::referrer_policy::ReferrerPolicy;
 pub use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
@@ -71,7 +72,7 @@ pub use crate::trusted_proxies::TrustedProxies;
 use crate::body_budget::{BodyBudget, Reservation};
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -98,6 +99,14 @@ fn hex(b: u8) -> Option<u8> {
 fn remaining(start: Instant, total: Duration, per_call: Duration) -> Option<Duration> {
     let elapsed = Instant::try_now().ok()?.checked_duration_since(start)?;
     budget_left(elapsed, total, per_call)
+}
+
+/// Time left for the next read of a request. The bytes so far may have been there without a wait.
+/// Then no start is known yet, and the budget begins here.
+fn read_left(start: &mut Option<Instant>, config: &ServerConfig) -> Option<Duration> {
+    if let Some(start) = *start { return remaining(start, config.read_timeout, config.idle_timeout); }
+    *start = Some(Instant::try_now().ok()?);
+    Some(config.read_timeout.min(config.idle_timeout))
 }
 
 fn budget_left(elapsed: Duration, total: Duration, per_call: Duration) -> Option<Duration> {
@@ -173,14 +182,16 @@ struct Input {
     bytes: [u8; 1024],
     next: usize,
     end: usize,
+    /// A clock reading at the end of the last exchange, for the turn of the worker.
+    seen: Option<Instant>,
 }
 
 impl Input {
-    fn ready<T: BufferedHttpTransport, F: Fn() -> bool>(&mut self, stream: &mut T, start: Instant, config: &ServerConfig,
+    fn ready<T: BufferedHttpTransport, F: Fn() -> bool>(&mut self, stream: &mut T, start: &mut Option<Instant>, config: &ServerConfig,
         may_read: &F) -> Option<()> {
         if self.next < self.end { return Some(()); }
         if !may_read() { return None; }
-        self.fill(stream, remaining(start, config.read_timeout, config.idle_timeout)?)
+        self.fill(stream, read_left(start, config)?)
     }
 
     fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {
@@ -200,7 +211,7 @@ impl Input {
 // Bytes in next..end belong to this connection, not necessarily this message.
 // Not inlined, so that the exchange loop does not keep this frame while a handler runs.
 #[inline(never)]
-fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, routed: bool,
+fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: &mut Option<Instant>, routed: bool,
     config: &ServerConfig, may_read: F, allow_upgrade: bool) -> Option<(Head, Progress)> {
     let mut head = Head::new(routed);
     if allow_upgrade { head.enable_upgrade(); }
@@ -222,7 +233,7 @@ fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
 /// Complete a request with its whole body. Other decisions stay as they are.
 // Not inlined for the same reason as `read_head`.
 #[inline(never)]
-fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, config: &ServerConfig,
+fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: &mut Option<Instant>, config: &ServerConfig,
     held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {
     let (version, mut request) = match decision {
         Progress::Complete(version, request) => (version, request),
@@ -239,8 +250,7 @@ fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
     while offset < length {
         if !may_read() { return None; }
         if offset == request.body.len() { request.body.resize(length.min(2 * offset), 0); }
-        let count = stream.read_with_timeout(&mut request.body[offset..],
-            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;
+        let count = stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?;
         if count == 0 || count > request.body.len() - offset { return None; }
         offset += count;
     }
@@ -250,11 +260,12 @@ fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
 /// Read one request with its whole body.
 #[cfg(test)]
 fn read_request(stream: &mut TcpStream, input: &mut Input, start: Instant, config: &ServerConfig) -> Option<Progress> {
-    let (head, decision) = read_head(stream, input, start, true, config, || true, false)?;
-    read_body(stream, input, start, config, &mut Reservation::new(None), || true, &head, decision)
+    let mut start = Some(start);
+    let (head, decision) = read_head(stream, input, &mut start, true, config, || true, false)?;
+    read_body(stream, input, &mut start, config, &mut Reservation::new(None), || true, &head, decision)
 }
 
-fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, config: &ServerConfig,
+fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: &mut Option<Instant>, config: &ServerConfig,
     held: &mut Reservation, may_read: &F, version: protocol::Version, mut request: Request) -> Option<Progress> {
     let mut chunks = protocol::Chunks::new(config.request_body_limit);
     loop {
@@ -262,6 +273,18 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
         while input.next < input.end {
             if !held.grow(request.body.len(), config.request_body_limit) {
                 return Some(Progress::Busy(request.method() == b"HEAD"));
+            }
+            // Stop at the next reservation boundary, even in the middle of a fill.
+            // The next byte (including framing) still goes through grow first.
+            let available = (input.end - input.next).min(held.room(request.body.len()));
+            let count = chunks.take_payload(available);
+            if count != 0 {
+                if count > request.body.capacity() - request.body.len() {
+                    reserve_chunk_capacity(&mut request.body, held, count);
+                }
+                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);
+                input.next += count;
+                continue;
             }
             let byte = input.bytes[input.next];
             input.next += 1;
@@ -272,6 +295,14 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
             }
         }
     }
+}
+
+// Keep a short first fill from setting an odd capacity that doubles past the reservation.
+#[inline(never)]
+fn reserve_chunk_capacity(body: &mut Vec<u8>, held: &Reservation, count: usize) {
+    let used = body.len();
+    let target = (used + count).next_power_of_two();
+    body.reserve_exact((target - used).min(held.room(used)));
 }
 
 fn chunk_rejection(error: protocol::ChunkError, request: &Request) -> Progress {
@@ -294,7 +325,7 @@ fn exchange(stream: TcpStream, peer: SocketAddr, start: Instant, service: &Servi
 
 fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketAddr>, start: Instant, service: &Service,
     config: &ServerConfig, max_requests: usize, may_continue: F) -> Option<()> {
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
     let mut wrote = false;
     let mut result = Some(());
     for index in 0..max_requests {
@@ -334,12 +365,13 @@ fn handler_deadline(config: &ServerConfig) -> io::Result<Option<Instant>> {
 fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
-    exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
+    exchange_message_mode(stream, input, peer, Some(start), service, config, budget, followup, below_cap,
         may_continue, may_dispatch, false, false, None, None)
 }
 
+/// `start` is when the read budget of a first request began. A follow-up has none yet.
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
-    peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
+    peer: Option<SocketAddr>, mut start: Option<Instant>, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
     allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
     mut completion: Option<pool::CompletionAdmission<'_>>) -> Option<Next> {
@@ -351,10 +383,10 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             remaining(idle_start, config.idle_timeout, config.idle_timeout)?;
             if !may_continue() { return None; }
         }
-        start = Instant::try_now().ok()?;
+        start = None;
     }
     let websocket = allow_upgrade && matches!(service, Service::Compiled(router) if router.websocket_enabled());
-    let (head, mut decision) = read_head(stream, input, start, !matches!(service, Service::Fixed), config,
+    let (head, mut decision) = read_head(stream, input, &mut start, !matches!(service, Service::Fixed), config,
         || may_dispatch(), websocket)?;
     let limits = match (&decision, service) {
         (Progress::Complete(_, request), Service::Compiled(router)) if head.has_body() => router.body_limits(request),
@@ -362,9 +394,10 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     };
     let mut held = Reservation::new(budget);
     if limits.is_none() {
-        decision = read_body(stream, input, start, config, &mut held, || may_dispatch(), &head, decision)?;
+        decision = read_body(stream, input, &mut start, config, &mut held, || may_dispatch(), &head, decision)?;
     }
-    remaining(start, config.read_timeout, config.idle_timeout)?;
+    // Without a wait the request cannot be late.
+    if let Some(start) = start { remaining(start, config.read_timeout, config.idle_timeout)?; }
     if !may_dispatch() { return None; }
     if let Progress::Complete(_, request) = &mut decision {
         request.set_peer(peer);
@@ -382,9 +415,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     drop(held);
     match wire {
         Wire::Buffered(wire, next) => {
-            let write_start = Instant::try_now().ok()?;
-            let reuse = write_response(stream, &wire, matches!(next, Next::Request),
-                || remaining(write_start, config.write_timeout, config.write_timeout))?;
+            let reuse = send_response(stream, &wire, matches!(next, Next::Request), config)?;
             if reuse { return Some(Next::Request); }
             // Closing with unread bytes would reset the response.
             let may_close = matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream);
@@ -568,7 +599,7 @@ fn staged_close(stream: &mut TcpStream, config: &ServerConfig, scratch: &mut [u8
 
 fn staged_close_with_clock<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, config: &ServerConfig,
     scratch: &mut [u8], mut now: F) -> Option<()> {
-    stream.shutdown(Shutdown::Write).ok()?;
+    stream.shutdown(std::net::Shutdown::Write).ok()?;
     let start = now()?;
     discard_unread(stream, start, close_budget(config), CLOSE_DRAIN_BYTES, scratch, now)
 }
@@ -592,17 +623,36 @@ fn discard_unread<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, start: 
     Some(())
 }
 
+/// Send a response whose write budget starts now. The result is that of `write_response`.
+fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig) -> Option<bool> {
+    // A response usually fits the send buffer. Without a wait it cannot be late, so it needs no clock.
+    let sent = send_now(stream, wire)?;
+    if sent == wire.len() { return Some(reuse); }
+    let start = Instant::try_now().ok()?;
+    write_rest(stream, wire, sent, reuse, || remaining(start, config.write_timeout, config.write_timeout))
+}
+
 // None means incomplete. A full but late write still requires staged close,
 // even if this was the first response and the head advertised persistence.
 fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
     mut budget: F) -> Option<bool> {
     // A response usually fits the send buffer, so only a full one needs a timeout.
     budget()?;
-    let mut offset = match readiness::send(stream, wire) {
-        Ok(count) => count,
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
-        Err(_) => return None,
-    };
+    let sent = send_now(stream, wire)?;
+    write_rest(stream, wire, sent, reuse, budget)
+}
+
+/// Send what fits the send buffer.
+fn send_now(stream: &TcpStream, wire: &[u8]) -> Option<usize> {
+    match readiness::send(stream, wire) {
+        Ok(count) => Some(count),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Some(0),
+        Err(_) => None,
+    }
+}
+
+fn write_rest<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], mut offset: usize, reuse: bool,
+    mut budget: F) -> Option<bool> {
     while offset < wire.len() {
         stream.set_write_timeout(Some(budget()?)).ok()?;
         let n = stream.write(&wire[offset..]).ok()?;
@@ -672,6 +722,49 @@ fn a_full_send_buffer_does_not_change_the_response() {
 }
 
 #[test]
+fn only_a_response_that_waits_spends_its_write_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    let hurried = ServerConfig { write_timeout: Duration::from_nanos(1), ..ServerConfig::default() };
+    assert_eq!(send_response(&mut stream, b"x", true, &hurried), Some(true));
+    assert_eq!(send_response(&mut stream, b"y", false, &hurried), Some(false));
+    let mut received = [0; 2];
+    client.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"xy");
+    // Both socket buffers together hold less than this while nobody reads.
+    let patient = ServerConfig { write_timeout: Duration::from_millis(50), ..ServerConfig::default() };
+    let start = Instant::now();
+    assert_eq!(send_response(&mut stream, &vec![b'z'; 16 * 1024 * 1024], true, &patient), None);
+    assert!(start.elapsed() >= Duration::from_millis(50));
+}
+
+#[test]
+fn only_a_followup_that_waits_spends_its_read_budget() {
+    let request = b"GET / HTTP/1.1\r\nHost:x\r\n\r\n";
+    let check = |bytes: &[u8], start: Option<Instant>, read_timeout: Duration| {
+        let config = ServerConfig { read_timeout, ..ServerConfig::default() };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut input = Input { bytes: [0; 1024], next: 0, end: bytes.len(), seen: None };
+        input.bytes[..bytes.len()].copy_from_slice(bytes);
+        let next = exchange_message_mode(&mut stream, &mut input, None, start, &Service::Exact(&[], &[]), &config, None,
+            false, true, &|| true, &|| true, false, false, None, None);
+        next.is_some()
+    };
+    let instant = Duration::from_nanos(1);
+    assert!(check(request, None, instant));
+    // The budget of a first request began at accept, even if all its bytes are here.
+    assert!(!check(request, Some(Instant::now()), instant));
+    assert!(check(request, Some(Instant::now()), Duration::from_secs(5)));
+    let start = Instant::now();
+    assert!(!check(&request[..20], None, Duration::from_millis(50)));
+    assert!(start.elapsed() >= Duration::from_millis(50));
+}
+
+#[test]
 fn only_a_silent_client_that_announced_its_last_request_is_closed_at_once() {
     let config = ServerConfig::default();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -687,7 +780,7 @@ fn only_a_silent_client_that_announced_its_last_request_is_closed_at_once() {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         client.write_all(request).unwrap();
-        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
         let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&[], &[]), &config,
             None, false, true, &|| {
                 let mut writer = &client;
@@ -710,10 +803,10 @@ fn exchange_under(budget: &BodyBudget, request: &[u8]) -> (Option<Next>, Vec<u8>
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (mut stream, _) = listener.accept().unwrap();
     client.write_all(request).unwrap();
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
     let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&routes, &[]), &config,
         Some(budget), false, true, &|| true, &|| true);
-    stream.shutdown(Shutdown::Write).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
     let mut wire = Vec::new();
     client.read_to_end(&mut wire).unwrap();
     (next, wire)
@@ -823,7 +916,7 @@ fn check_pipeline_splits(first: &[u8], first_body: &[u8], second: &[u8], second_
     for split in 0..=pipeline.len() {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        let mut input = Input { bytes: [0; 1024], next: 0, end: split };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: split, seen: None };
         for i in 0..split { input.bytes[i] = pipeline[i]; }
         client.set_write_timeout(Some(config.write_timeout)).unwrap();
         client.write_all(&pipeline[split..]).unwrap();
@@ -866,7 +959,7 @@ fn check_kernel_tail(cancel_after_write: bool) {
     requests.extend_from_slice(b"GET /final HTTP/1.1\r\nHost:x\r\n\r\n");
     for _ in 0..512 { requests.extend_from_slice(b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n"); }
     client.write_all(&requests).unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
     // Even two independent head reads could consume only 2 KiB. Witness more
     // in the actual receive queue, without consuming any of it.
     let mut peek = [0; 4096];
@@ -935,7 +1028,7 @@ fn terminal_drain_progress_does_not_restart_total_budget() {
         base.checked_add(Duration::from_millis(u64::from(tick) * 25))
     }).unwrap();
     assert_eq!(ticks, 5);
-    client.shutdown(Shutdown::Write).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
     stream.set_read_timeout(Some(config.read_timeout)).unwrap();
     let mut unread = Vec::new();
     stream.read_to_end(&mut unread).unwrap();
@@ -1045,10 +1138,10 @@ fn check_cancelled_refill(seed: &[u8], suffix: &[u8]) {
     stream.set_read_timeout(Some(config.read_timeout)).unwrap();
     client.set_write_timeout(Some(config.write_timeout)).unwrap();
     client.write_all(suffix).unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
     // Seed exactly the bytes available after the idle receive; segmentation
     // cannot turn the complete head of the body case into a partial head.
-    let mut input = Input { bytes: [0; 1024], next: 0, end: seed.len() };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: seed.len(), seen: None };
     for i in 0..seed.len() { input.bytes[i] = seed[i]; }
     let entered = AtomicBool::new(false);
     let routes = [
@@ -1200,7 +1293,7 @@ fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool, S: StreamAccess<T>
     if config.request_body_budget.is_some() || max_requests == 0 || max_requests > 100 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
     for index in 0..max_requests {
         if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
         if index != 0 && input.next == input.end {
@@ -1214,7 +1307,8 @@ fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool, S: StreamAccess<T>
             input.end = got;
         }
         let start = Instant::try_now()?;
-        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)
+        let mut read_start = Some(start);
+        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)
             .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
         let limits = match &decision {
             Progress::Complete(_, request) => router.body_limits(request),
@@ -1222,7 +1316,7 @@ fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool, S: StreamAccess<T>
         };
         let mut held = Reservation::new(None);
         if limits.is_none() {
-            decision = read_body(transport, &mut input, start, config, &mut held, || may_continue(), &head, decision)
+            decision = read_body(transport, &mut input, &mut read_start, config, &mut held, || may_continue(), &head, decision)
                 .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
         }
         remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;

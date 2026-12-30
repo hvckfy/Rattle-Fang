@@ -4,6 +4,9 @@
 //! not a verification of the database engine or OS storage semantics.
 mod charge;
 mod ffi;
+mod row;
+
+pub use row::{Row, RowError};
 
 pub const MAX_SQL_BYTES: usize = 65_536;
 pub const MAX_VALUE_BYTES: usize = 1_048_576;

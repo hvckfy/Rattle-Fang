@@ -51,6 +51,10 @@ def controls(value, target, head, sources, baseline, Witness, verify, Graph, req
     contract = records[source_role]["artifact_id"]
     reject("detached-compiler", lambda c: change_inputs(c, verdict, lambda ids: ids.remove(compiler)))
     reject("detached-actual-source", lambda c: change_inputs(c, contract, lambda ids: ids.remove(source_id)))
+    handshake = expected.exact(str(expected.directory / "h2/generated/handshake.rt")
+                               if expected.package else "src/handshake.rt")
+    reject("detached-handshake-contract-source", lambda c: change_inputs(c, contract,
+               lambda ids: ids.remove(handshake)))
     reject("fallback-weakened", lambda c: set_args(c, verdict, lambda args:
                                  [a for a in args if a != "--no-fallback"]))
     reject("wrong-publication-verdict", lambda c: change_inputs(c, publication, lambda ids: ids.remove(verdict)))
@@ -142,6 +146,8 @@ def controls(value, target, head, sources, baseline, Witness, verify, Graph, req
         reject("split-projection-maker", split)
         original = records["exact_projection"]["source_ids"][0]
         reject("detached-projection-source", lambda c: change_inputs(c, projection, lambda ids: ids.remove(original)))
+        reject("detached-handshake-projection-source", lambda c: change_inputs(c, projection,
+                   lambda ids: ids.remove(expected.exact("src/handshake.rt"))))
         reject("detached-projection-setup", lambda c: change_inputs(c, projection,
                    lambda ids: ids.remove(records["exact_projection"]["setup_id"])))
         reject("projection-extra-input", lambda c: change_inputs(c, projection, lambda ids: ids.add(image)))
@@ -152,4 +158,3 @@ def controls(value, target, head, sources, baseline, Witness, verify, Graph, req
     equivalent["actions"].reverse()
     require(verify(equivalent, target, head, sources) == baseline, "reordered graph is not equivalent")
     return counts + ["action-order-equivalent"]
-

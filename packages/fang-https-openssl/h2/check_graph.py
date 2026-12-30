@@ -214,7 +214,7 @@ class Witness:
             "arguments_sha256": command_digest(self.graph.command(action)), **(extra or {})}
 
     def projection(self):
-        names = ("generated/lib.rt", "generated/ffi.rt", "generated/h2.rt", "proofs/Lib.antt")
+        names = ("generated/lib.rt", "generated/ffi.rt", "generated/handshake.rt", "generated/h2.rt", "proofs/Lib.antt")
         paths = {name: str(self.directory / "h2" / name) for name in names}
         ids = {name: self.exact(path) for name, path in paths.items()}
         action = self.only_producer(ids[names[0]])
@@ -223,7 +223,7 @@ class Witness:
                 and self.outputs(action) == expected
                 and all(self.only_producer(i) is action for i in expected),
                 "split or wrong projection output maker")
-        original = ("src/lib.rt", "src/ffi.rt", "proofs/Lib.antt",
+        original = ("src/lib.rt", "src/ffi.rt", "src/handshake.rt", "proofs/Lib.antt",
                     "h2/exports.inc", "h2/foreign.inc", "h2/transport.rt")
         source_ids = {self.declared(action, p, source=True) for p in original}
         require(source_ids == {i for i in self.graph.inputs(action)
@@ -232,6 +232,7 @@ class Witness:
         expected_command = (
             "cat src/lib.rt h2/exports.inc > " + paths["generated/lib.rt"] +
             " && cat src/ffi.rt h2/foreign.inc > " + paths["generated/ffi.rt"] +
+            " && cp src/handshake.rt " + paths["generated/handshake.rt"] +
             " && cp h2/transport.rt " + paths["generated/h2.rt"] +
             " && cp proofs/Lib.antt " + paths["proofs/Lib.antt"])
         setup_id = genrule_command(self, action, expected_command, source_ids)
@@ -292,7 +293,7 @@ class Witness:
             elif self.package:
                 paths = {path for path in self.projected if path.endswith(".rt")}
             else:
-                paths = {"src/lib.rt", "src/ffi.rt"}
+                paths = {"src/lib.rt", "src/ffi.rt", "src/handshake.rt"}
             require(all_ids == {self.declared(action, p, source=p not in self.projected) for p in paths},
                     "wrong exact scoped crate source inventory")
         old = self.memo.setdefault(("source", role), all_ids)
@@ -692,6 +693,7 @@ def projection_bytes(directory):
     pairs = {
         "generated/lib.rt": ["src/lib.rt", "h2/exports.inc"],
         "generated/ffi.rt": ["src/ffi.rt", "h2/foreign.inc"],
+        "generated/handshake.rt": ["src/handshake.rt"],
         "generated/h2.rt": ["h2/transport.rt"],
         "proofs/Lib.antt": ["proofs/Lib.antt"],
     }

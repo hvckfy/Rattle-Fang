@@ -1,0 +1,9 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- 46 is the dot between a scope and a name. An empty scope adds none.
+abbrev pub full_name : (scope name : List ℕ) → List ℕ
+full_name scope name = cond (eqb (length scope) 0) name ((scope ++ [ 46 ]) ++ name)

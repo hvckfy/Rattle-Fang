@@ -43,17 +43,26 @@ PROF = {
     "profiler/mixed-prior-current-anchors": ("test_h2_session_variants_pin_context_and_positive_write_progress",),
     "profiler/MOD-branch-not-exact": ("test_mod_anchors_require_exact_tls_method_and_four_calls",),
 }
-# Complete 49-case inventory reconciled to source and the actual positive
-# profiler gate on this branch. A missing test cannot hide in all mutants.
+# Keep the full 73-case inventory independent of discovery so that a missing
+# test cannot hide in the positive run and all mutants.
 PROFILER_INVENTORY = (
+    "test_absent_tables_and_nonadmitted_symbols_do_not_invent_ranges",
     "test_actual_h2_source_has_all_selected_instrumentation_anchors",
     "test_anchor_rejects_missing_or_ambiguous_source",
     "test_body_socket_span_wraps_read_once",
+    "test_bounded_and_unsupported_metadata_refused",
     "test_churn_and_counter_decrease",
     "test_collection_bound",
+    "test_compiled_fixed_elf_readelf_table_oracle",
+    "test_completion_owner_layout_keeps_exact_legacy_wait_and_dispatch_anchors",
     "test_cpu_uses_ticks_and_wall_seconds",
     "test_deferred_publication_and_disposal_scope_anchors",
     "test_deferred_wait_completion_and_pipeline_identity",
+    "test_every_anchor_matches_the_current_sources",
+    "test_exact_table_aliases_and_section_overlap_are_nonadditive",
+    "test_fixture_readiness_leaves_following_output_for_communicate",
+    "test_fixture_readiness_rechecks_deadline_and_process_before_acceptance",
+    "test_fixture_readiness_refuses_invalid_or_unfinished_first_records",
     "test_generated_meter_proof_import_precedes_definitions",
     "test_grpc_bridge_and_terminal_cursor_boundary",
     "test_grpc_domain_and_exact_pre_grpc_vocabulary",
@@ -64,7 +73,10 @@ PROFILER_INVENTORY = (
     "test_http2_explicit_domains_and_queue_dispositions",
     "test_http2_queue_scope_stays_with_work_owner",
     "test_identity_validation_rejects_dead_or_unreadable_process",
+    "test_incomplete_or_unmatched_tables_do_not_establish_a_match",
     "test_legacy_actual_websocket_vocabulary_and_mixed_rejection",
+    "test_load_clock_stops_before_the_percentile",
+    "test_logical_chunk_growth_across_input_splits",
     "test_logical_counter_anchors_observe_actual_mutation",
     "test_logical_counter_schema_loss_and_bounds",
     "test_logical_target_checks_complete_rows_even_with_other_loss",
@@ -74,8 +86,12 @@ PROFILER_INVENTORY = (
     "test_memory_fields_do_not_invent_pss",
     "test_mod_anchors_require_exact_tls_method_and_four_calls",
     "test_mod_anchors_require_expected_legacy_and_lasting_counts",
+    "test_noncanonical_selection_and_refusal_do_not_expose_input",
     "test_numbered_stage_identifiers_include_protocol_digit",
+    "test_optional_receipt_write_failure_does_not_change_ordinary_result",
+    "test_owned_regular_fixture_and_report_privacy",
     "test_paired_statistics_not_ratio_of_unpaired_medians",
+    "test_percentile_is_the_nearest_rank_of_unsorted_values",
     "test_perf_counters_and_symbols",
     "test_perf_discards_data_after_pid_reuse",
     "test_perf_discards_even_if_intermediate_identity_was_lost",
@@ -84,15 +100,23 @@ PROFILER_INVENTORY = (
     "test_perf_subprocess_limit_errors_fall_back",
     "test_perf_syscall_counter_vocabulary",
     "test_pipelined_response_parser_is_bounded_and_exact",
+    "test_program_flags_and_overlapping_projection_are_not_section_flags",
+    "test_program_interpreter_annotation_and_zero_alignment",
     "test_schedstat_and_cpu_identity",
     "test_schedstats_control_unavailable_is_not_zero_wait",
+    "test_selected_table_tuples_and_independent_coverage",
     "test_shared_and_split_cpu_selection",
     "test_stat_comm_parentheses",
+    "test_static_layout_aliases_overlap_and_relative_projection",
     "test_tail_handoffs_end_old_request_context",
     "test_timeline_bounds_correlation_and_distribution",
+    "test_timer_delay_bounds_require_one_ordered_generation",
     "test_tls_bridge_stages_and_request_boundary",
     "test_tls_domains_and_exact_prior_h2_vocabulary",
+    "test_tls_poll_covers_both_listener_waits",
     "test_trace_config_and_supported_readiness_anchors",
+    "test_unterminated_fixture_startup_is_bounded_and_never_measured",
+    "test_wait_vocabulary_appends_stages_without_synthesizing_history",
     "test_websocket_correlation_is_session_only",
     "test_websocket_lifetime_uses_separate_owner",
 )
@@ -494,9 +518,20 @@ def positive(work, inventory=None):
     return native(native_run(work), work, inventory) | {"proof_log_sha256": digest(result.stdout.encode())}
 
 def profiler(work, witness=None):
-    result = run(work, ["python3", "-I", "-m", "unittest", "discover",
-                        "-s", "tools/fang-prof", "-p", "test_fang_prof.py", "-v"], timeout=180)
-    s = result.stdout
+    # The compiled ELF oracle writes its receipt to stdout. Keep that stream
+    # separate so buffering cannot put the receipt after unittest's footer.
+    result = subprocess.run(["python3", "-I", "-m", "unittest", "discover",
+                             "-s", "tools/fang-prof", "-p", "test_fang_prof.py", "-v"],
+                            cwd=work, capture_output=True, text=True, timeout=180)
+    print(result.stdout, result.stderr, sep="", flush=True)
+    prefix = "Owned compiled ELF oracle: "
+    rows = result.stdout.splitlines()
+    if len(rows) != 1 or not rows[0].startswith(prefix):
+        raise AssertionError("missing or unexpected profiler oracle output")
+    receipts = json.loads(rows[0][len(prefix):])
+    if [row["type"] for row in receipts] != ["ET_EXEC", "ET_DYN"]:
+        raise AssertionError("wrong profiler ELF variants")
+    s = result.stderr
     total = re.findall(r"(?m)^Ran (\d+) tests? in [0-9.]+s$", s)
     names = re.findall(r"(?m)^(\w+) \(test_fang_prof\.\w+\.\w+\) \.\.\. (ok|FAIL|ERROR)$", s)
     if (total != [str(len(PROFILER_INVENTORY))]

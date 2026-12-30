@@ -116,7 +116,90 @@ function flow(title, steps) {
   return image(title, 484, 44 + 68 * steps.length, content);
 }
 
+// Application metrics have different units, so each pair has its own zero-based
+// scale. The table remains the authoritative source of every displayed value.
+function showcaseMetrics(title, series, header, metrics, source) {
+  const rows = table(source, header);
+  if (rows.length !== metrics.length ||
+      rows.some(([label, unit], i) => label !== metrics[i][0] || unit !== metrics[i][1])) {
+    throw new Error(`Unexpected metric rows in ${title}`);
+  }
+  const width = 640, left = 220, track = 270, step = 60;
+  let content = text(16, 28, title, 'label');
+  series.forEach((name, i) => {
+    const x = 16 + i * 210;
+    content += `<rect x="${x}" y="46" width="16" height="10" rx="2" class="s${i}"/>`;
+    content += text(x + 24, 56, name);
+  });
+  rows.forEach(([label, unit, ...values], i) => {
+    const numbers = values.map(number);
+    if (numbers.length !== series.length || numbers.some((n) => n <= 0)) {
+      throw new Error(`Unexpected metric values in ${title}: ${label}`);
+    }
+    const maximum = Math.max(...numbers);
+    const top = 76 + i * step;
+    content += `<rect x="16" y="${top}" width="${width - 32}" height="1" class="rule"/>`;
+    content += text(16, top + 23, label, 'label');
+    content += text(16, top + 42, `${unit} ${metrics[i][2]}`, 'detail');
+    values.forEach((value, j) => {
+      const y = top + 12 + j * 20;
+      const length = numbers[j] / maximum * track;
+      content += `<rect x="${left}" y="${y}" width="${length.toFixed(2)}" height="11" rx="2" class="s${j}"/>`;
+      content += text(width - 18, y + 11, value, '', 'end');
+    });
+  });
+  return image(title, width, 82 + step * rows.length, content);
+}
+
+function atuinWorkloads(title, header, metrics, source) {
+  const rows = table(source, header);
+  const workloads = ['Upload', 'Download', 'Mixed'];
+  if (rows.length !== workloads.length || rows.some(([label], i) => label !== workloads[i])) {
+    throw new Error(`Unexpected workload rows in ${title}`);
+  }
+  return bars(title, ['Fang-Atuin', 'Atuin'], metrics,
+    rows.map(([label, a, b, c, d]) => {
+      const values = [[a, b], [c, d]];
+      if (values.flat().some((value) => number(value) <= 0)) {
+        throw new Error(`Unexpected metric values in ${title}: ${label}`);
+      }
+      return { label, values };
+    }));
+}
+
 export const figures = new Map([
+  ['rattleforge-showcase', {
+    page: 'built-with-fang',
+    alt: 'RattleForge and Forgejo mixed 32-client throughput, P99 latency, CPU time and peak resident memory, plus separately measured idle memory and executable size. Each row has an independent zero-based scale.',
+    render(source) {
+      return showcaseMetrics('Mixed · 32 clients + footprint', ['RattleForge alpha.11', 'Forgejo 17.0.5'],
+        '| Metric | Unit | RattleForge | Forgejo |', [
+          ['Operations/s', 'ops/s', '↑'],
+          ['P99 latency', 'ms', '↓'],
+          ['CPU time per operation', 'µs/op', '↓'],
+          ['Idle process-tree RSS', 'MiB', '↓'],
+          ['Peak process-tree RSS', 'MiB', '↓'],
+          ['Executable size', 'MiB', '↓'],
+        ], source);
+    },
+  }],
+  ['atuin-showcase-traffic', {
+    page: 'built-with-fang',
+    alt: 'Fang-Atuin and original Atuin throughput and P99 latency for upload, download and mixed record synchronization. Upload tail latency is similar in this test.',
+    render(source) {
+      return atuinWorkloads('Record sync · four clients', '| Workload | Fang-Atuin ops/s | Atuin ops/s | Fang-Atuin P99 ms | Atuin P99 ms |',
+        ['Operations/s ↑', 'P99 latency (ms) ↓'], source);
+    },
+  }],
+  ['atuin-showcase-resource', {
+    page: 'built-with-fang',
+    alt: 'Server CPU time per operation and peak resident memory for the same three record synchronization workloads.',
+    render(source) {
+      return atuinWorkloads('Record sync · server resources', '| Workload | Fang-Atuin CPU µs/op | Atuin CPU µs/op | Fang-Atuin peak RSS MiB | Atuin peak RSS MiB |',
+        ['CPU (µs/op) ↓', 'Peak RSS (MiB) ↓'], source);
+    },
+  }],
+
   ['routine', {
     page: 'benchmarks',
     alt: 'Routine medians by payload, client count and connection mode. Higher throughput and lower P99 are preferable.',
@@ -126,6 +209,17 @@ export const figures = new Map([
     page: 'benchmarks',
     alt: 'Extended medians by payload, client count and connection mode. The 256-client plaintext result stretches the P99 scale.',
     render: (source) => comparison('Extended workload · 64 to 1,024 clients', source),
+  }],
+  ['sync-traffic', {
+    page: 'benchmarks',
+    alt: 'Loopback traffic before and after the sync changes. Each group compares Fang before and after the change with Axum at the same concurrency. Higher throughput and lower P99 are preferable.',
+    render(source) {
+      const rows = table(source, '| Workload | Clients | Base req/s | PR req/s | Axum req/s | Base P99 ms | PR P99 ms | Axum P99 ms |');
+      return bars('HTTP traffic · paired Debian runs', ['Fang base', 'Fang PR', 'Axum'],
+        ['Requests / second', 'P99 (ms)'], rows.map(([label, clients, base, head, axum, p99, next, axumP99]) => ({
+          label, detail: `${clients} clients`, values: [[base, head, axum], [p99, next, axumP99]],
+        })));
+    },
   }],
   ['memory', {
     page: 'benchmarks',
@@ -218,6 +312,26 @@ export const figures = new Map([
   }],
 ]);
 
+/** Base-prefixed site URL of a generated figure. */
+export function figureUrl(name) {
+  return `${SITE_BASE}/figures/${name}.svg`;
+}
+
+/** Names of the figures that a page must show. */
+export function figuresOf(page) {
+  return [...figures].filter(([, figure]) => figure.page === page).map(([name]) => name);
+}
+
+/** Check the generated diagrams of the given pages. `readDiagram` returns '' for a missing file. */
+export function diagramFailures(pages, readDiagram) {
+  const isValid = (svg) =>
+    svg.startsWith('<svg ') && svg.includes('<title>') && !/NaN|Infinity|undefined/.test(svg);
+  return pages
+    .flatMap(figuresOf)
+    .filter((name) => !isValid(readDiagram(name)))
+    .map((name) => `Missing or invalid diagram: ${figureUrl(name)}`);
+}
+
 export async function stageFigures(page, body, directory) {
   const seen = new Set();
   const source = body;
@@ -229,7 +343,7 @@ export async function stageFigures(page, body, directory) {
     const { width, height, svg } = figure.render(source.slice(match.index + marker.length));
     await mkdir(directory, { recursive: true });
     await writeFile(path.join(directory, `${name}.svg`), svg);
-    const url = `${SITE_BASE}/figures/${name}.svg`;
+    const url = figureUrl(name);
     const html = [
       `<figure class="fang-figure" style="--figure-min:${Math.round(width * 0.9)}px">`,
       '<div class="figure-scroll" tabindex="0" role="region" aria-label="Scrollable figure">',
@@ -240,8 +354,8 @@ export async function stageFigures(page, body, directory) {
     ].join('');
     body = body.replace(marker, html);
   }
-  for (const [name, figure] of figures) {
-    if (figure.page === page && !seen.has(name)) throw new Error(`Missing figure: ${name} in ${page}`);
+  for (const name of figuresOf(page)) {
+    if (!seen.has(name)) throw new Error(`Missing figure: ${name} in ${page}`);
   }
   return body;
 }

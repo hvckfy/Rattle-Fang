@@ -21,6 +21,11 @@ fn done(reply: Reply) -> u64 {
     match reply { Reply::Done(done) => done.affected, _ => panic!("expected command completion") }
 }
 
+fn assert_retired(conn: &mut Connection) {
+    assert_eq!((conn.is_open(), conn.in_transaction()), (false, false));
+    assert_eq!([conn.begin(), conn.commit(), conn.rollback()], [Err(Error::Closed); 3]);
+}
+
 fn no_tls_greeting(ca: &str, password: &[u8]) -> Result<(), Error> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Io)?;
     let address = listener.local_addr().map_err(|_| Error::Io)?;
@@ -87,7 +92,12 @@ fn main() -> Result<(), Error> {
     assert_eq!(read, vec![vec![Value::I64(1), Value::Text(label.as_bytes().to_vec()), Value::Bytes(b"\x00\xff".to_vec()), Value::Null]]);
     assert_eq!(rows(conn.execute("SELECT CAST(? AS UNSIGNED)", &[Parameter::U64(u64::MAX)])?),
         vec![vec![Value::U64(u64::MAX)]]);
-    println!("Verified typed statement values, NULL and unsigned results");
+    for length in [250usize, 251, 65535, 65536] {
+        let value = vec![0xff; length];
+        assert_eq!(rows(conn.execute("SELECT CAST(LENGTH(?) AS SIGNED)", &[Parameter::Bytes(&value)])?),
+            vec![vec![Value::I64(length as i64)]]);
+    }
+    println!("Verified typed statement values, NULL, unsigned results and value length boundaries");
     conn.begin()?;
     assert!(conn.in_transaction());
     conn.execute("INSERT INTO items VALUES (2, 'rollback', X'00', NULL)", &[])?;
@@ -98,12 +108,14 @@ fn main() -> Result<(), Error> {
     conn.commit()?;
     assert_eq!(rows(conn.execute("SELECT id FROM items ORDER BY id", &[])?), vec![vec![Value::I64(1)], vec![Value::I64(3)]]);
     println!("Verified transaction commit and rollback");
-    let slow = Duration::from_millis(100);
+    let slow = Duration::from_millis(500);
     let mut short = Connection::connect(&config(port, "localhost", &ca, &password)?, wait(), slow)?;
+    short.begin()?;
     assert!(matches!(short.execute("SELECT SLEEP(1)", &[]), Err(Error::Timeout)));
-    assert!(!short.is_open());
+    assert_retired(&mut short);
 
     println!("Verified operation deadline and retirement");
+    let duplicate = "INSERT INTO items VALUES (1, 'duplicate', X'00', NULL)";
     let pool = Pool::new(config(port, "localhost", &ca, &password)?, 1, wait())?;
     let mut lease = pool.checkout(wait())?;
     let before = rows(lease.execute("SELECT CONNECTION_ID()", &[])?);
@@ -127,10 +139,16 @@ fn main() -> Result<(), Error> {
     assert_ne!(rows(lease.execute("SELECT CONNECTION_ID()", &[])?), before);
     assert_eq!(rows(lease.execute("SELECT id FROM items ORDER BY id", &[])?),
         vec![vec![Value::I64(1)], vec![Value::I64(3)]]);
-    lease.release()?;
-    assert!(matches!(conn.execute("INSERT INTO items VALUES (1, 'duplicate', X'00', NULL)", &[]), Err(Error::Server(1062))));
-    assert!(!conn.is_open());
+    lease.begin()?;
+    assert!(matches!(lease.execute(duplicate, &[]), Err(Error::Server(1062))));
+    assert!(matches!(lease.release(), Err(Error::Closed)));
+    pool.checkout(wait())?.release()?;
+    conn.begin()?;
+    conn.execute("INSERT INTO items VALUES (5, 'unfinished', X'01', NULL)", &[])?;
+    assert!(matches!(conn.execute(duplicate, &[]), Err(Error::Server(1062))));
+    assert_retired(&mut conn);
     let mut conn = Connection::connect(&config(port, "localhost", &ca, &password)?, wait(), wait())?;
+    assert_eq!(rows(conn.execute("SELECT id FROM items ORDER BY id", &[])?), vec![vec![Value::I64(1)], vec![Value::I64(3)]]);
     assert!(matches!(conn.execute("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<257) SELECT n FROM seq", &[]), Err(Error::Limit)));
     assert!(!conn.is_open());
     println!("Verified real MySQL-compatible TLS, bound values, transactions and pool lifecycle");

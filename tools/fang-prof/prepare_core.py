@@ -35,8 +35,11 @@ INJECTIONS = {
         (HEAD_LOOP, "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
-        ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
+        ("        let count = stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?;", "SOCKET_BODY_READ", "0"),
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
+         "SOCKET_WRITE", "wire.len()"),
+        # An ordinary buffered response has its own sender. Neither calls the other.
+        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -83,7 +86,7 @@ INJECTIONS = {
         ("        let source = active.fd();\n        let buffered = input.bytes[input.next..input.end].to_vec();", "DEFERRED_BUFFER_COPY", "0"),
         ("        input.end = buffered.len();\n        input.bytes[..input.end].copy_from_slice(&buffered);", "DEFERRED_BUFFER_RESTORE", "0"),
         ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
-        ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
+        ("            let served = lease.connection.served;", "EXCHANGE", "0"),
     ],
     "src/websocket.rt": [
         ("pub(super) fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<FrameEvent>), FrameError> {", "WS_DECODER_FEED", "input.len()"),
@@ -149,8 +152,7 @@ SPECIAL = {
     "EXCHANGE": (
         "            let served = lease.connection.served;\n"
         "            let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, served.saturating_add(1));\n"
-        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);\n"
-        "            let start = lease.connection.since;"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);"
     ),
     "RESUME": (
         "fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {\n"
@@ -164,8 +166,7 @@ SPECIAL = {
     "SOCKET_BODY_READ": (
         "        let count = {\n"
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::SOCKET_BODY_READ, request.body.len() - offset);\n"
-        "            stream.read_with_timeout(&mut request.body[offset..],\n"
-        "                remaining(start, config.read_timeout, config.idle_timeout)?).ok()?\n"
+        "            stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?\n"
         "        };"
     ),
     "CONTEXT_PRE": (
@@ -288,16 +289,56 @@ def deferred_layout(text):
     raise ValueError("ambiguous deferred owner layout")
 
 
+# Keep the timer owner alive during the callback, as in the original match
+# arm. Measure its normal drop separately from callback execution. Early
+# returns and cancellation still use the original implicit destructor.
 DEFERRED_CALLBACKS = {
     "                resume()":
-        "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
-        "                resume()",
+        "                let result = {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
+        "                    resume()\n"
+        "                };\n"
+        "                {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::TIMER_RESUME_DROP, 0);\n"
+        "                    drop(fd);\n"
+        "                }\n"
+        "                result",
     "            ActiveWait::Readable(stream, resume) => resume(stream),":
         "            ActiveWait::Readable(stream, resume) => {\n"
         "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
         "                resume(stream)\n"
         "            },",
 }
+
+
+# These operations are nested in existing spans. The two timer helpers are
+# shared with listener admission, so attribute only correlated HTTP events
+# to a particular continuation. Scope guards must not span a condvar wait.
+WAIT_OPERATIONS = {
+    "src/suspend.rt": (
+        ("TIMER_CREATE", "linux::timerfd_create(CLOCK_MONOTONIC, CLOSE_ON_EXEC | NONBLOCKING)"),
+        ("TIMER_ARM", "linux::timerfd_settime(descriptor.as_raw_fd() as u32, 0, Some(&value), &mut old)"),
+        ("TIMER_READ", "linux::read(fd.as_raw_fd() as u32, &mut expirations)"),
+    ),
+    "src/pool.rt": (
+        ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
+        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let index = room.free.pop()?"),
+        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
+        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
+        ("DEFERRED_RESERVE", "self.reserve_deferred()"),
+        ("DEFERRED_REFUND", "pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge()"),
+    ),
+}
+
+
+def instrument_wait_operations(text, path):
+    for name, anchor in WAIT_OPERATIONS.get(path, ()):
+        expression, separator, suffix = anchor.partition(";\n")
+        # Parentheses also disambiguate a block on the RHS of let-else.
+        measured = ("({ let _profile = crate::profile_meter::span(&crate::profile_meter::"
+                    + name + ", 0); " + expression + " })")
+        text = replace_once(text, anchor, measured + separator + suffix)
+    return text
 
 
 # WS is a session, not a continuation of its HTTP upgrade request. This
@@ -650,11 +691,13 @@ TLS_CORE = {
         "                }\n"
         "                got\n"
         "            };",
-    "        let start = Instant::try_now()?;\n        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
+    "        let start = Instant::try_now()?;\n        let mut read_start = Some(start);\n"
+    "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)":
         "        let start = Instant::try_now()?;\n"
+        "        let mut read_start = Some(start);\n"
         "        let _tls_context = crate::profile_meter::enter_tls_request(index + 1);\n"
         "        let _tls_exchange = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::Exchange, 0);\n"
-        "        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
+        "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)",
     "    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;":
         "    let mut offset = {\n"
         "        let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::BodyCopy, 0);\n"
@@ -758,9 +801,14 @@ TLS_PROVIDER = {
     "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {":
         "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {\n"
         "        let _profile = profile_tls_span(TlsPhase::Reload, 0);",
-    "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
-        "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
+    "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
+        "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
         "        let _profile = profile_tls_span(TlsPhase::AcceptWait, 0);",
+    "                    hinted = signal.wait(&self.listener)?;":
+        "                    hinted = {\n"
+        "                        let _profile = profile_tls_span(TlsPhase::AcceptPoll, 0);\n"
+        "                        signal.wait(&self.listener)?\n"
+        "                    };",
     "            match self.listener.accept() {":
         "            let accepted = {\n"
         "                let _profile = profile_tls_span(TlsPhase::AcceptCall, 0);\n"
@@ -774,9 +822,9 @@ TLS_PROVIDER = {
     "        let _permit = self.reserve()?;":
         "        let _permit = self.reserve()?;\n"
         "        let _permit_profile = profile_tls_span(TlsPhase::PermitHold, 0);",
-    "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+    "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
     "        let start = Instant::try_now()?;":
-        "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+        "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
         "        let _tls_context = profile_tls_enter(profile_tls_connection_id());\n"
         "        let _connection = profile_tls_span(TlsPhase::Connection, 0);\n"
         "        let start = Instant::try_now()?;",
@@ -789,13 +837,12 @@ TLS_PROVIDER = {
 }
 
 TLS_OUTCOMES = (
-    ("Ok(Outcome::Cancelled)", "Ok(profile_outcome(Outcome::Cancelled))", 5),
-    ("Ok(Outcome::HandshakeRejected)", "Ok(profile_outcome(Outcome::HandshakeRejected))", 2),
+    ("Ok(Outcome::Cancelled)", "Ok(profile_outcome(Outcome::Cancelled))", 4),
+    ("Ok(Outcome::HandshakeRejected)", "Ok(profile_outcome(Outcome::HandshakeRejected))", 1),
     ("Ok(Outcome::ExchangeFailed)", "Ok(profile_outcome(Outcome::ExchangeFailed))", 1),
     ("Ok(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed })",
      "Ok(profile_outcome(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed }))", 1),
-    ("Ok(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled })",
-     "Ok(profile_outcome(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled }))", 1),
+    ("            return Ok(outcome);", "            return Ok(profile_outcome(outcome));", 1),
 )
 
 
@@ -1092,6 +1139,10 @@ LOGICAL_COUNTERS = {
         ("    let mut chunks = protocol::Chunks::new(config.request_body_limit);",
          "    let mut chunks = protocol::Chunks::new(config.request_body_limit);\n"
          "    let mut logical_growth = crate::profile_meter::ChunkGrowth::new();"),
+        ("                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);",
+         "                let before = request.body.len();\n"
+         "                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);\n"
+         "                logical_growth.observe(before, request.body.len());"),
         ("            match chunks.push(byte, &mut request.body, config.request_body_limit) {",
          "            let before = request.body.len();\n"
          "            let decision = chunks.push(byte, &mut request.body, config.request_body_limit);\n"
@@ -1121,6 +1172,16 @@ def add_meter_proof_import(text):
                         anchor + "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
 
 
+def instrument_tls_provider(text):
+    for old, new in TLS_PROVIDER.items():
+        text = replace_once(text, old, new)
+    for old, new, count in TLS_OUTCOMES:
+        if text.count(old) != count:
+            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
+        text = text.replace(old, new)
+    return text
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -1146,7 +1207,8 @@ def transform(root, sample_rate=16, capacity=16384):
                           ("ROUTE_LOOKUP", "DISPATCH", "SOCKET_FILL") else "    ")
                 replacement = anchor + f"\n{indent}let _profile = crate::profile_meter::span(&crate::profile_meter::{stage}, {size});"
             text = replace_mod_calls(text, anchor, replacement) if stage == "EPOLL_CTL_MOD" else replace_once(text, anchor, replacement)
-            stages.append(stage)
+            if stage not in stages:
+                stages.append(stage)
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
@@ -1192,21 +1254,18 @@ def transform(root, sample_rate=16, capacity=16384):
                                 "lease.connection.served.saturating_add(1));")
         for old, new in LOGICAL_COUNTERS.get(path, []):
             text = replace_once(text, old, new)
+        text = instrument_wait_operations(text, path)
         # Every span has a fixed numeric vocabulary entry in the isolated copy.
         text = number_spans(text)
         source.write_text(text)
 
     stages.extend(name for _, name in TLS_STAGES)
     stages.extend(name for _, name in GRPC_STAGES)
+    # Append only. Existing stage IDs are part of the stored trace format.
+    stages.extend(name for operations in WAIT_OPERATIONS.values() for name, _ in operations)
+    stages.append("TIMER_RESUME_DROP")
     provider = root / "packages/fang-https-openssl/src/lib.rt"
-    text = provider.read_text()
-    for old, new in TLS_PROVIDER.items():
-        text = replace_once(text, old, new)
-    for old, new, count in TLS_OUTCOMES:
-        if text.count(old) != count:
-            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
-        text = text.replace(old, new)
-    provider.write_text(text)
+    provider.write_text(instrument_tls_provider(provider.read_text()))
 
     grpc = root / "packages/fang-grpc/server/src/lib.rt"
     text = grpc.read_text()
@@ -1367,11 +1426,11 @@ pub fn print_core_profile() {
                             "        fang::print_core_profile();\n"
                             "        return result;\n"
                             "    }\n    let result = thread::scope(|scope| {")
-    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })\n}\n",
+    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })?;\n",
                                 "        b.join().unwrap()\n    });\n"
                                 "    drop(router);\n    drop(server);\n"
                                 "    fang::print_core_profile();\n"
-                                "    result\n}\n"))
+                                "    result?;\n"))
 
 
 

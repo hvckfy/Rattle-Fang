@@ -26,10 +26,12 @@ HTTPS_H2_FOREIGN = [
 # no runtime/code-generation tool or duplicated H1 implementation.
 genrule(
     name = "h2_sources",
-    srcs = ["//:src/lib.rt", "//:src/ffi.rt", "//:proofs/Lib.antt", "exports.inc", "foreign.inc", "transport.rt"],
-    outs = ["generated/lib.rt", "generated/ffi.rt", "generated/h2.rt", "proofs/Lib.antt"],
+    srcs = ["//:src/lib.rt", "//:src/ffi.rt", "//:src/handshake.rt", "//:proofs/Lib.antt",
+            "exports.inc", "foreign.inc", "transport.rt"],
+    outs = ["generated/lib.rt", "generated/ffi.rt", "generated/handshake.rt", "generated/h2.rt", "proofs/Lib.antt"],
     cmd = "cat $(location //:src/lib.rt) $(location exports.inc) > $(location generated/lib.rt) && " +
           "cat $(location //:src/ffi.rt) $(location foreign.inc) > $(location generated/ffi.rt) && " +
+          "cp $(location //:src/handshake.rt) $(location generated/handshake.rt) && " +
           "cp $(location transport.rt) $(location generated/h2.rt) && " +
           "cp $(location //:proofs/Lib.antt) $(location proofs/Lib.antt)",
 )
@@ -45,7 +47,7 @@ cc_library(
 rattle_library(
     name = "fang_https_openssl",
     root = "generated/lib.rt",
-    srcs = ["generated/lib.rt", "generated/ffi.rt", "generated/h2.rt"],
+    srcs = ["generated/lib.rt", "generated/ffi.rt", "generated/handshake.rt", "generated/h2.rt"],
     proofs = ["proofs/Lib.antt"],
     deps = ["@fang//:fang", "@rattle//library/std"],
     cc_deps = [":https_h2_shim"],
