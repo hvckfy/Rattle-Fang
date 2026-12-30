@@ -620,8 +620,26 @@ def exercise_binary(f, port):
             expect_response(reader, b"ordinary", close=True)
             assert reader.read(1) == b""
 
+        # A pending reply has consumed the entire body but has not committed
+        # a status. Release permits reuse, cancellation suppresses the pipeline.
+        for case in (b"reply", b"withdraw"):
+            with connect() as sock, sock.makefile("rb") as reader:
+                sock.sendall(b"GET /binary?" + case + b" HTTP/1.1\r\nHost:x\r\n\r\n" + ordinary)
+                read_checkpoint(f.process, "PAUSED\n", 4)
+                short(connect)
+                if case == b"reply":
+                    short(connect, b"/control?release", b"ok")
+                    expect_response(reader, b"accepted")
+                    expect_response(reader, b"ordinary", close=True)
+                    assert reader.read(1) == b""
+                else:
+                    short(connect, b"/control?cancel", b"ok")
+                    aborted(reader)
+            wait_fds(f.process, baseline)
+
         for case in (b"hold", b"cancel", b"expire", b"fail", b"disconnect"):
             with connect() as sock, sock.makefile("rb") as reader:
+                started = time.monotonic()
                 sock.sendall(b"GET /binary?" + case + close + ordinary)
                 status, headers, _ = read_response(reader)
                 assert status == b"HTTP/1.1 200 OK\r\n" and headers[b"transfer-encoding"] == b"chunked"
@@ -641,6 +659,9 @@ def exercise_binary(f, port):
                     if case == b"cancel":
                         short(connect, b"/control?cancel", b"ok")
                     aborted(reader)
+                    if case == b"expire":
+                        elapsed = time.monotonic() - started
+                        assert 0.25 <= elapsed < 2, f"unexpected 300 ms binary idle timeout {elapsed:.3f}s"
             if case in (b"expire", b"disconnect"):
                 wait_fds(f.process, baseline)
                 short(connect, b"/control?closed", b"ok")
@@ -684,6 +705,21 @@ def exercise_binary(f, port):
             assert reader.read(len(full)) == full and reader.read(1) == b""
         wait_fds(f.process, baseline)
     check_final_fds(f, baseline)
+    read_checkpoint(f.process, "STOP_READY\n", 5)
+    with contextlib.ExitStack() as stack:
+        readers = []
+        for connect in (plain, tls):
+            sock = stack.enter_context(connect())
+            reader = stack.enter_context(sock.makefile("rb"))
+            sock.sendall(b"GET /binary?stop" + close + ordinary)
+            status, headers, _ = read_response(reader)
+            assert status == b"HTTP/1.1 200 OK\r\n" and headers[b"transfer-encoding"] == b"chunked"
+            read_chunk(reader, b"\0\xff")
+            read_checkpoint(f.process, "PAUSED\n", 4)
+            readers.append(reader)
+        acknowledge(f)
+        for reader in readers:
+            aborted(reader)
 
 
 def exercise_fixed(f):
@@ -873,7 +909,7 @@ def main(executable):
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
-                            ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7), ("ready", 11), ("binary", 22),
+                            ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7), ("ready", 11), ("binary", 29),
                             ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),

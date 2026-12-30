@@ -153,7 +153,7 @@ fn main() -> io::Result<()> {
         (mode.as_str() == "handshake-cancel" && count != 4) ||
         (mode.as_str() == "fixed" && count != 7) ||
         (mode.as_str() == "ready" && count != 11) ||
-        (mode.as_str() == "binary" && count != 22) ||
+        (mode.as_str() == "binary" && count != 29) ||
         (mode.as_str() == "measure" && count != 100) ||
         (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -523,6 +523,7 @@ struct Transfer {
     case: Vec<u8>,
     signal: BinarySignal,
     slot: Arc<std::sync::Mutex<Option<BinarySignal>>>,
+    stopping: Arc<std::sync::Mutex<Vec<BinarySignal>>>,
     received: usize,
     sent: usize,
     paused: bool,
@@ -530,10 +531,17 @@ struct Transfer {
 
 impl Transfer {
     fn pause(&mut self) -> Result<BinaryProgress, ApplicationError> {
+        assert!(!self.paused);
         self.paused = true;
-        let mut slot = self.slot.lock().unwrap();
-        assert!(slot.is_none());
-        *slot = Some(self.signal.clone());
+        if self.case.as_slice() == b"stop" {
+            let mut held = self.stopping.lock().unwrap();
+            assert!(held.len() < 2);
+            held.push(self.signal.clone());
+        } else {
+            let mut slot = self.slot.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some(self.signal.clone());
+        }
         io::stdout().write_all(b"PAUSED\n").unwrap();
         io::stdout().flush().unwrap();
         Ok(BinaryProgress::Pending)
@@ -554,6 +562,15 @@ impl BinaryStream for Transfer {
 
     fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
         let content_length = match self.case.as_slice() {
+            b"reply" | b"withdraw" => {
+                if !self.paused {
+                    self.pause()?;
+                    return Ok(BinaryReply::Pending);
+                }
+                assert_eq!(self.case.as_slice(), b"reply");
+                assert!(self.slot.lock().unwrap().is_none());
+                return Ok(BinaryReply::Buffered(Response::text("accepted")?));
+            }
             b"gate" | b"upload" => {
                 let expected = if self.case.as_slice() == b"gate" { 3 } else { LARGE };
                 assert_eq!(self.received, expected);
@@ -593,6 +610,7 @@ impl BinaryStream for Transfer {
                 _ => (),
             }
             if !self.paused { return self.pause(); }
+            assert!(self.case.as_slice() != b"stop");
             self.sent = 3;
             out[0] = 17;
             return Ok(BinaryProgress::Bytes(1));
@@ -605,14 +623,16 @@ fn binary_transfers(server: &HttpsServer, measure: bool) -> io::Result<()> {
     use fang::{ReadyHttpConfig, RouterBuilder, run_ready_http1};
     use std::sync::Mutex;
     let slot: Arc<Mutex<Option<BinarySignal>>> = Arc::new(Mutex::new(None));
+    let stopping: Arc<Mutex<Vec<BinarySignal>>> = Arc::new(Mutex::new(Vec::new()));
     let mut builder = RouterBuilder::new(&[]);
     let limits = BodyLimits { bytes: LARGE, time: Duration::from_secs(30) };
     for method in [b"GET".as_slice(), b"HEAD".as_slice(), b"POST".as_slice()] {
         let shared = slot.clone();
+        let held = stopping.clone();
         builder.add_pattern_with_binary(method, b"/binary", limits, move |request, _, signal| {
             assert!(request.body().is_empty());
             Ok(Transfer { case: request.raw_query().unwrap_or(b"").to_vec(), signal,
-                slot: shared.clone(), received: 0, sent: 0, paused: false })
+                slot: shared.clone(), stopping: held.clone(), received: 0, sent: 0, paused: false })
         }, &[]).unwrap();
     }
     builder.add_pattern_with_context(b"GET", b"/ok", |_, _| Response::text("ordinary"), &[]).unwrap();
@@ -673,9 +693,18 @@ fn binary_transfers(server: &HttpsServer, measure: bool) -> io::Result<()> {
             run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), limits, |stream| Ok(stream))
         });
         await_descriptor_check(b"BINARY_READY\n")?;
+        // The client has checked the quiescent descriptor baseline. It now
+        // leaves one active response parked on each owner before requesting stop.
+        await_descriptor_check(b"STOP_READY\n")?;
+        assert_eq!(stopping.lock().unwrap().len(), 2);
         stop.store(true, Ordering::Release);
         https.join().unwrap()?;
         http.join().unwrap()?;
+        let held = stopping.lock().unwrap();
+        for signal in held.iter() {
+            assert!(signal.is_closed() && signal.is_cancelled());
+            assert!(!signal.notify()?);
+        }
         println!("binary transfers passed");
         Ok(())
     })
