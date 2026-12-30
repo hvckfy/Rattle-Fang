@@ -1,0 +1,238 @@
+use super::frame::{event_size, piece, size_line, unsent, Ending, Part};
+use super::Latch;
+
+/// The size line as the writer offers it.
+fn shown(length: usize, limit: usize) -> Option<Vec<u8>> {
+    size_line(length, limit).map(|(line, start)| line[start..].to_vec())
+}
+
+#[test]
+fn size_line_is_the_lowercase_number_at_each_boundary() {
+    let most = usize::MAX;
+    let cases: [(usize, &[u8]); 13] = [(1, b"1\r\n"), (9, b"9\r\n"), (10, b"a\r\n"), (15, b"f\r\n"), (16, b"10\r\n"),
+        (255, b"ff\r\n"), (256, b"100\r\n"), (4095, b"fff\r\n"), (65535, b"ffff\r\n"), (65536, b"10000\r\n"),
+        (0xabcdef, b"abcdef\r\n"), (0x4000000, b"4000000\r\n"), (0xfffffff, b"fffffff\r\n")];
+    for (length, line) in cases {
+        assert_eq!(shown(length, most).as_deref(), Some(line), "{length}");
+        assert_eq!(shown(length, length).as_deref(), Some(line), "{length} at its limit");
+    }
+}
+
+#[test]
+fn size_line_refuses_empty_over_limit_and_an_eighth_digit() {
+    for limit in [0, 1, 8, 65536, 0x4000000, usize::MAX] { assert!(size_line(0, limit).is_none(), "{limit}"); }
+    for limit in [1, 8, 65536, 0x4000000] {
+        assert!(size_line(limit, limit).is_some(), "{limit}");
+        assert!(size_line(limit + 1, limit).is_none(), "{limit}");
+    }
+    assert!(size_line(0xfffffff, usize::MAX).is_some());
+    assert!(size_line(0x10000000, usize::MAX).is_none());
+    assert!(size_line(usize::MAX, usize::MAX).is_none());
+}
+
+#[test]
+fn size_line_reads_back_as_the_length() {
+    let mut lengths: Vec<usize> = (1..=70000).collect();
+    for power in 1..7 { for near in 0..5 { lengths.push((1usize << (4 * power)) + near - 2); } }
+    lengths.extend([0xfffffff - 1, 0xfffffff]);
+    for length in lengths {
+        let line = shown(length, usize::MAX).unwrap();
+        let (digits, end) = line.split_at(line.len() - 2);
+        assert_eq!(end, b"\r\n");
+        assert_ne!(digits[0], b'0', "{length}");
+        assert!(digits.iter().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)), "{length}");
+        assert_eq!(usize::from_str_radix(std::str::from_utf8(digits).unwrap(), 16).unwrap(), length);
+    }
+}
+
+/// The event of a text, written another way: split at CR LF first, then at either byte.
+fn reference(text: &[u8]) -> Vec<u8> {
+    let mut lines = vec![Vec::new()];
+    let mut at = 0;
+    while at < text.len() {
+        if text[at] == b'\r' || text[at] == b'\n' {
+            if text[at] == b'\r' && text.get(at + 1) == Some(&b'\n') { at += 1; }
+            lines.push(Vec::new());
+        } else {
+            lines.last_mut().unwrap().push(text[at]);
+        }
+        at += 1;
+    }
+    let mut event = Vec::new();
+    for line in lines {
+        event.extend_from_slice(b"data: ");
+        event.extend_from_slice(&line);
+        event.push(b'\n');
+    }
+    event.push(b'\n');
+    event
+}
+
+/// Every piece of the event of a text, in order.
+fn pieces(text: &[u8]) -> Vec<Vec<u8>> {
+    let (mut part, mut rest) = (Part::Label, text);
+    let mut all = Vec::new();
+    while !matches!(part, Part::Done) {
+        let (piece, next, left) = piece(part, rest);
+        all.push(piece.to_vec());
+        part = next;
+        rest = left;
+        assert!(all.len() <= 3 * text.len() + 5, "the pieces do not end");
+    }
+    all
+}
+
+/// Every text of up to `longest` bytes over a letter and the two separators.
+fn texts(longest: usize) -> Vec<Vec<u8>> {
+    let mut all = vec![Vec::new()];
+    let mut from = 0;
+    for _ in 0..longest {
+        let end = all.len();
+        for index in from..end {
+            for byte in [b'a', b'\r', b'\n'] {
+                let mut text = all[index].clone();
+                text.push(byte);
+                all.push(text);
+            }
+        }
+        from = end;
+    }
+    all
+}
+
+#[test]
+fn named_events_have_exact_bytes() {
+    let cases: [(&[u8], &[u8]); 12] = [(b"", b"data: \n\n"), (b"x", b"data: x\n\n"), (b"\n", b"data: \ndata: \n\n"),
+        (b"\r", b"data: \ndata: \n\n"), (b"\r\n", b"data: \ndata: \n\n"), (b"a\r\nb", b"data: a\ndata: b\n\n"),
+        (b"\n\n", b"data: \ndata: \ndata: \n\n"), (b"a\r", b"data: a\ndata: \n\n"),
+        (b"\r\r\n", b"data: \ndata: \ndata: \n\n"), (b"\n\r", b"data: \ndata: \ndata: \n\n"),
+        (b"\r\n\r\n", b"data: \ndata: \ndata: \n\n"),
+        ("one\r\ntwo\n\n\u{e9}\r".as_bytes(), "data: one\ndata: two\ndata: \ndata: \u{e9}\ndata: \n\n".as_bytes())];
+    for (text, event) in cases {
+        assert_eq!(reference(text), event, "the reference for {text:?}");
+        let mut offered = pieces(text).concat();
+        assert_eq!(offered.split_off(offered.len() - 2), b"\r\n", "{text:?}");
+        assert_eq!(offered, event, "{text:?}");
+        assert_eq!(event_size(text, event.len()), Some(event.len()), "{text:?}");
+    }
+}
+
+#[test]
+fn pieces_and_size_follow_the_same_rule_for_every_short_text() {
+    let all = texts(7);
+    assert_eq!(all.len(), 3280);
+    for text in all {
+        let event = reference(&text);
+        let offered = pieces(&text);
+        // What the writer offers after the size line is the event and the end of the chunk, and nothing else.
+        let mut joined = offered.concat();
+        assert_eq!(joined.split_off(joined.len() - 2), b"\r\n", "{text:?}");
+        assert_eq!(joined, event, "{text:?}");
+        // The pieces are the writes of the writer: a label, a line and a line feed for each line, then the tail.
+        assert_eq!(offered.len() % 3, 1, "{text:?}");
+        assert_eq!(offered.last().unwrap(), b"\n\r\n", "{text:?}");
+        for line in offered[..offered.len() - 1].chunks(3) {
+            assert_eq!(line[0], b"data: ", "{text:?}");
+            assert!(!line[1].contains(&b'\r') && !line[1].contains(&b'\n'), "{text:?}");
+            assert_eq!(line[2], b"\n", "{text:?}");
+        }
+        // The count is the length of the event, exactly at the limit and not one byte under it.
+        assert_eq!(event_size(&text, event.len()), Some(event.len()), "{text:?}");
+        assert_eq!(event_size(&text, usize::MAX), Some(event.len()), "{text:?}");
+        assert_eq!(event_size(&text, event.len() - 1), None, "{text:?}");
+        // No carriage return reaches the event, and every line of it is a data field or the empty last line.
+        assert!(!event.contains(&b'\r'), "{text:?}");
+        let mut fields: Vec<&[u8]> = event.split(|byte| *byte == b'\n').collect();
+        assert_eq!(fields.split_off(fields.len() - 2), [b"" as &[u8], b""], "{text:?}");
+        assert!(fields.iter().all(|field| field.starts_with(b"data: ")), "{text:?}");
+    }
+}
+
+#[test]
+fn event_size_refuses_before_it_reads_far_past_the_limit() {
+    for limit in 0..8 { assert_eq!(event_size(b"", limit), None, "{limit}"); }
+    assert_eq!(event_size(b"", 8), Some(8));
+    assert_eq!(event_size(b"x", 8), None);
+    assert_eq!(event_size(b"x", 9), Some(9));
+    assert_eq!(event_size(b"\r\n", 14), None);
+    assert_eq!(event_size(b"\r\n", 15), Some(15));
+    let long = vec![b'x'; 1 << 20];
+    assert_eq!(event_size(&long, 65536), None);
+    assert_eq!(event_size(&long, (1 << 20) + 7), None);
+    assert_eq!(event_size(&long, (1 << 20) + 8), Some((1 << 20) + 8));
+}
+
+#[test]
+fn a_write_report_goes_on_only_within_what_was_offered() {
+    let reports: [(usize, Option<usize>, Option<usize>); 9] = [(1, None, None), (1, Some(0), None), (5, Some(0), None),
+        (1, Some(1), Some(1)), (5, Some(1), Some(1)), (5, Some(5), Some(5)), (5, Some(6), None),
+        (5, Some(usize::MAX), None), (0, Some(0), None)];
+    for (offered, report, went) in reports {
+        let mut latch = Latch::open();
+        assert_eq!(latch.took(offered, report), went, "{offered} {report:?}");
+        assert_eq!(latch.is_shut(), went.is_none(), "{offered} {report:?}");
+        // Once shut, the same report is refused, and so is one that an open latch takes.
+        let mut shut = Latch::open();
+        shut.close();
+        assert_eq!(shut.took(offered, report), None);
+        assert_eq!(shut.took(5, Some(5)), None);
+        assert!(shut.is_shut());
+    }
+}
+
+#[test]
+fn after_a_short_write_the_rest_starts_at_the_count() {
+    let bytes = b"abcdef";
+    let cases: [(usize, &[u8]); 7] = [(0, b"abcdef"), (1, b"bcdef"), (2, b"cdef"), (5, b"f"), (6, b""), (7, b""),
+        (usize::MAX, b"")];
+    for (count, rest) in cases { assert_eq!(unsent(bytes, count), rest, "{count}"); }
+    assert_eq!(unsent(b"", 0), b"");
+    assert_eq!(unsent(b"", 1), b"");
+    // Short writes in a row: what the socket took and what is left are always the bytes, in order.
+    let unit: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+    for step in [1usize, 2, 7, 333, 999, 1000] {
+        let (mut left, mut taken, mut latch) = (&unit[..], Vec::new(), Latch::open());
+        while !left.is_empty() {
+            let count = latch.took(left.len(), Some(step.min(left.len()))).unwrap();
+            taken.extend_from_slice(&left[..count]);
+            left = unsent(left, count);
+        }
+        assert_eq!(taken, unit, "{step}");
+    }
+}
+
+#[test]
+fn nothing_goes_on_after_the_first_refusal_in_any_history() {
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    for _ in 0..2000 {
+        let mut latch = Latch::open();
+        let mut refused = false;
+        for _ in 0..(1 + next() % 40) {
+            let offered = (next() % 6) as usize;
+            let report = match next() % 8 { 0 => None, kind => Some((next() % (2 + kind)) as usize) };
+            let went = latch.took(offered, report);
+            let within = matches!(report, Some(count) if count > 0 && count <= offered);
+            assert_eq!(went.is_some(), within && !refused, "{offered} {report:?} after a refusal: {refused}");
+            if let Some(count) = went { assert_eq!(Some(count), report); }
+            refused |= went.is_none();
+            assert_eq!(latch.is_shut(), refused);
+            assert!(!matches!(latch.ending(false, true), Ending::Terminal) || !refused);
+        }
+    }
+}
+
+#[test]
+fn the_body_ends_only_after_a_producer_that_succeeded_on_an_open_latch() {
+    for is_head in [false, true] {
+        for produced in [false, true] {
+            for shut in [false, true] {
+                let mut latch = Latch::open();
+                if shut { latch.close(); }
+                let ending = latch.ending(is_head, produced);
+                assert_eq!(matches!(ending, Ending::HeadOnly), is_head, "{is_head} {produced} {shut}");
+                assert_eq!(matches!(ending, Ending::Terminal), !is_head && produced && !shut, "{is_head} {produced} {shut}");
+            }
+        }
+    }
+}

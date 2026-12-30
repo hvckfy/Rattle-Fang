@@ -7,6 +7,7 @@ pub mod InputErrors
 pub mod Mime
 pub mod RecordErrors
 pub mod TextInput
+pub mod StreamFrame
 pub mod TrustedProxies
 pub mod Whitespace
 
@@ -30,6 +31,7 @@ pub use Rattle.fang.specs.InputErrors as input_errors
 pub use Rattle.fang.specs.Mime as mime
 pub use Rattle.fang.specs.RecordErrors as record_errors
 pub use Rattle.fang.specs.TextInput as text_input
+pub use Rattle.fang.specs.StreamFrame as stream_frame
 pub use Rattle.fang.specs.TrustedProxies as trusted_proxies
 pub use Rattle.fang.specs.Whitespace as whitespace
 

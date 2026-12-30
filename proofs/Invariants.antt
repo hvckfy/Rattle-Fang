@@ -11,12 +11,15 @@ from Rattle.fang.crate.given use content_length-decode-given, context-slots-plac
     trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
 from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
 from Rattle.fang.specs.ContextSlots use Refuses
+from Rattle.fang.crate.given use stream-frame-event_size-given, stream-frame-plain-given
+use Rattle.fang.specs.StreamFrame as stream_frame
 from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
 from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.specs.Html use escaped
 from Rattle.fang.specs.InputErrors use only_rules
 from Rattle.fang.specs.Mime use last_extension
 from Rattle.fang.specs.TextInput use all, found_first, values
+from Rattle.fang.specs.StreamFrame use spend
 from Rattle.fang.specs.TrustedProxies use Ip, Selects, commaless, hops, trusts, unread
 from Rattle.fang.specs.Whitespace use trim_end, trim_start, trimmed
 from Rattle.fang.types use MAX_STREAM_LIMIT
@@ -156,4 +159,21 @@ trusted_proxies-policy-impl-Networks-client_ip = record {
       (result : Option Ip)
       → Selects now.self.now.entries now.nearest (unread now.hops) result
       → Selects now.self.now.entries (canonical now.peer) (hops now.fields.now) result;
+}
+
+-- Spending on the lines still to come from what is left gives what spending on the whole text from the start does.
+abbrev pub stream-frame-event_size {𝓁} : stream-frame-event_size-given {𝓁, _}
+stream-frame-event_size = record {
+  lines = λ now.
+      (spend now.left false now.rest.now ≡ spend (now.limit - 8) false now.text.now)
+      × now.left ≤ now.limit;
+  lines-measure = λ now. length now.rest;
+}
+
+-- The bytes so far were all plain, so the first separator of the rest is that of the text.
+abbrev pub stream-frame-plain {𝓁} : stream-frame-plain-given {𝓁, _}
+stream-frame-plain = record {
+  loop-byte = λ now.
+      (now.count + stream_frame.plain now.byte-iterator ≡ stream_frame.plain now.text.now)
+      × (now.count + length now.byte-iterator ≡ length now.text.now);
 }
