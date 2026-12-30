@@ -638,3 +638,58 @@ fn single_buffer_matches_legacy_and_discards_large_storage() {
     assert_eq!(actual, expected);
     assert!(JsonText::parse(&actual).is_ok());
 }
+
+#[cfg(test)]
+fn mcp_content(limits: JsonLimits, text: &[u8]) -> Result<Vec<u8>, JsonError> {
+    JsonBuffer::with_capacity(limits, 0).object(None)?
+        .string(Some("jsonrpc"), b"2.0")?.integer(Some("id"), i64::MIN)?
+        .object(Some("result"))?.array(Some("content"))?.object(None)?
+        .string(Some("type"), b"text")?.string(Some("text"), text)?
+        .end()?.end()?.end()?.end()?.finish()
+}
+
+#[test]
+fn nested_rpc_writers_reserve_every_closer_after_escaping() {
+    let text = "λ🌍\0\n\"\\".as_bytes();
+    let expected = r#"{"jsonrpc":"2.0","id":-9223372036854775808,"result":{"content":[{"type":"text","text":"λ🌍\u0000\u000a\"\\"}]}}"#.as_bytes();
+    let exact = JsonLimits::new(expected.len()).unwrap();
+    let short = JsonLimits::new(expected.len() - 1).unwrap();
+    let actual = mcp_content(exact, text).unwrap();
+    assert_eq!(actual.as_slice(), expected);
+    assert!(matches!(mcp_content(short, text), Err(JsonError::TooLarge)));
+    assert!(matches!(mcp_content(exact, b"\xc0\x80"), Err(JsonError::Invalid)));
+    let tree = JsonTree::parse_with_limits(&actual, exact).unwrap();
+    let content = tree.root().field("result").unwrap().field("content").unwrap().items().unwrap();
+    assert_eq!(content[0].field("text").unwrap().string().unwrap().as_slice(), text);
+
+    let item = JsonWriter::new().string("type", b"text").unwrap().string("text", text).unwrap();
+    let items = JsonArray::new().object(item).unwrap();
+    let result = JsonWriter::new().array("content", items).unwrap();
+    let nested = JsonWriter::with_limits(exact).string("jsonrpc", b"2.0").unwrap()
+        .integer("id", i64::MIN).unwrap().object("result", result).unwrap().finish();
+    assert_eq!(nested.as_slice(), expected);
+}
+
+#[test]
+fn nested_actions_writers_preserve_dynamic_names_and_empty_objects() {
+    let expected = br#"{"id":9223372036854775807,"attempt":1,"owner":"owner","name":"demo","branch":"main","oid":"abc","label":"","env":{"X\"Y\u0009":"\\path"},"secrets":{}}"#;
+    let limits = JsonLimits::new(expected.len()).unwrap();
+    let env = JsonWriter::new().string("X\"Y\t", b"\\path").unwrap();
+    let nested = JsonWriter::with_limits(limits).integer("id", i64::MAX).unwrap()
+        .integer("attempt", 1).unwrap().string("owner", b"owner").unwrap()
+        .string("name", b"demo").unwrap().string("branch", b"main").unwrap()
+        .string("oid", b"abc").unwrap().string("label", b"").unwrap()
+        .object("env", env).unwrap().object("secrets", JsonWriter::new()).unwrap().finish();
+    assert_eq!(nested.as_slice(), expected);
+    let buffered = JsonBuffer::with_capacity(limits, expected.len()).object(None).unwrap()
+        .integer(Some("id"), i64::MAX).unwrap().integer(Some("attempt"), 1).unwrap()
+        .string(Some("owner"), b"owner").unwrap().string(Some("name"), b"demo").unwrap()
+        .string(Some("branch"), b"main").unwrap().string(Some("oid"), b"abc").unwrap()
+        .string(Some("label"), b"").unwrap().object(Some("env")).unwrap()
+        .string(Some("X\"Y\t"), b"\\path").unwrap().end().unwrap()
+        .object(Some("secrets")).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+    assert_eq!(buffered.as_slice(), expected);
+    let tree = JsonTree::parse_with_limits(&buffered, limits).unwrap();
+    let value = tree.root().field("env").unwrap().field("X\"Y\t").unwrap();
+    assert_eq!(value.string().unwrap().as_slice(), b"\\path");
+}
