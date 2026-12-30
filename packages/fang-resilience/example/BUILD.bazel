@@ -11,6 +11,8 @@ rattle_binary(
     name = "policy_overhead",
     root = "overhead.rt",
     srcs = ["overhead.rt"],
+    # The static atomic observation counter needs the codegen interfaces.
+    const_eval = True,
     deps = ["@fang_resilience//:fang_resilience", "@rattle//library/std"],
     fallback = False,
     o3 = True,
