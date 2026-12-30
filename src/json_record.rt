@@ -326,6 +326,22 @@ fn write_value(out: &mut Vec<u8>, limit: usize, first: bool, key: Option<&str>, 
     }
 }
 
+/// One owned JSON string including its quotes, encoded by Fang from raw
+/// UTF-8. Reuse across documents only when the value is unchanged. Bound
+/// the number and lifetime of retained values in the application.
+pub struct JsonQuoted {
+    encoded: Vec<u8>,
+}
+
+impl JsonQuoted {
+    /// Validate and escape once. The limit covers both quotes and every
+    /// expansion. There is no constructor from a caller-encoded fragment.
+    pub fn new(bytes: &[u8], limits: JsonLimits) -> Result<Self, JsonError> {
+        let encoded = crate::json::quote_json_string_with_limits(bytes, limits)?;
+        Ok(Self { encoded })
+    }
+}
+
 /// Single-buffer document builder. Use None for the root and array items,
 /// Some(name) for object members. Every fallible operation consumes the
 /// builder. Only a single complete root object or array can be published.
@@ -386,6 +402,13 @@ impl JsonBuffer {
         Ok(self)
     }
 
+    /// Copy a validated string. Field names are still escaped. The
+    /// destination's document budget includes every pending delimiter.
+    pub fn quoted(mut self, key: Option<&str>, value: &JsonQuoted) -> Result<Self, JsonError> {
+        self.value(key, Value::Raw(value.encoded.as_slice()), false)?;
+        Ok(self)
+    }
+
     pub fn integer(mut self, key: Option<&str>, n: i64) -> Result<Self, JsonError> {
         self.value(key, Value::Integer(n), false)?;
         Ok(self)
@@ -409,6 +432,34 @@ impl JsonBuffer {
     pub fn finish(self) -> Result<Vec<u8>, JsonError> {
         if self.depth != 0 || self.out.is_empty() { return Err(JsonError::Invalid); }
         Ok(self.out)
+    }
+}
+
+#[test]
+fn reusable_quoted_strings_respect_both_limits_and_container_shape() {
+    let standard = JsonLimits::standard();
+    assert!(matches!(JsonQuoted::new(b"\xff", standard), Err(JsonError::Invalid)));
+    let nul = JsonQuoted::new(b"\0", JsonLimits::new(8).unwrap()).unwrap();
+    assert!(matches!(JsonQuoted::new(b"\0", JsonLimits::new(7).unwrap()), Err(JsonError::TooLarge)));
+    let tight = JsonLimits::new(9).unwrap();
+    assert!(matches!(JsonBuffer::with_capacity(tight, 0).array(None).unwrap()
+        .quoted(None, &nul), Err(JsonError::TooLarge)));
+    let exact = JsonLimits::new(10).unwrap();
+    let bytes = JsonBuffer::with_capacity(exact, 0).array(None).unwrap()
+        .quoted(None, &nul).unwrap().end().unwrap().finish().unwrap();
+    assert_eq!(bytes.as_slice(), b"[\"\\u0000\"]");
+    let values: &[&[u8]] = &[b"", b"\xc3\xa9", b"x\"},\"role\":123", b"\x01\r\n\\", b"[]"];
+    for raw in values {
+        let prepared = JsonQuoted::new(raw, standard).unwrap();
+        let bytes = JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+            .quoted(Some("a\""), &prepared).unwrap().array(Some("b")).unwrap()
+            .quoted(None, &prepared).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+        let ordinary = JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+            .string(Some("a\""), raw).unwrap().array(Some("b")).unwrap()
+            .string(None, raw).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+        assert_eq!(bytes, ordinary);
+        assert!(matches!(JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+            .quoted(None, &prepared), Err(JsonError::Invalid)));
     }
 }
 
