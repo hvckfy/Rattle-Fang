@@ -184,7 +184,19 @@ class SampleTest(SmallPhases):
     def execute(self, directory, payload, code=0, checkpoint=True, server=None):
         """Run one sample whose client writes `payload`, and require that its saved form can be replayed."""
         client = self.script(directory.name + "-client", CLIENT, payload=payload, code=code, checkpoint=checkpoint)
-        row = run.sample(self.identity, directory, {"fang": server or self.server, "client": client}, 100, BACKLOG)
+        children = []
+        popen = run.subprocess.Popen
+
+        def start(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with patch.object(run.subprocess, "Popen", side_effect=start):
+            row = run.sample(self.identity, directory, {"fang": server or self.server, "client": client}, 100, BACKLOG)
+        for child in children:
+            self.assertIsNotNone(child.returncode)
+            self.assertTrue(child.stdin.closed)
         self.assertEqual(run.parse_sample(run.encode(row), self.identity), row)
         return row
 

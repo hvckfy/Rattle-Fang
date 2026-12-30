@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare matched WebSocket routes on the exact same hosted Linux runner."""
 import argparse
+import contextlib
 import functools
 import hashlib
 import itertools
@@ -359,6 +360,11 @@ def sample(identity, output, binaries, ticks, backlog):
                 if server.poll() is None:
                     server.kill()
                     server.wait()
+        # A child can exit before the shutdown handshake closes its pipe.
+        for child in (load, server):
+            if child is not None and child.stdin is not None and not child.stdin.closed:
+                with contextlib.suppress(BrokenPipeError):
+                    child.stdin.close()
     if server is not None:
         row["ServerExitCode"] = server.returncode
     if load is not None:
