@@ -1,7 +1,16 @@
 name: Optional package measurements
 on:
   workflow_call:
+    inputs:
+      profiles:
+        type: string
+        required: true
   workflow_dispatch:
+    inputs:
+      profiles:
+        type: string
+        description: JSON array of measurement profiles
+        default: '["json","workers","secrets","postgres","jobs","git","resilience"]'
 
 permissions:
   contents: read
@@ -13,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [json, workers, secrets, postgres, jobs]
+        profile: ${{ fromJSON(inputs.profiles) }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -53,6 +62,21 @@ jobs:
             bazel --version
             sha256sum "$(command -v rattle)"
           } > "$OUT/inputs.txt"
+          case "$PROFILE" in
+            git) bash benchmarks/optional/git.sh; exit 0 ;;
+            resilience)
+              source .github/package-suite/common.sh
+              cd packages/fang-resilience
+              suite_test //:policy_test
+              cd example
+              suite_build //:resilience_example //:policy_overhead
+              timeout 50s python3 -I -B ../tests/peer.py ./bazel-bin/resilience_example
+              sha256sum bazel-bin/policy_overhead > "$OUT/binary.sha256"
+              timeout 60s ./bazel-bin/policy_overhead > "$OUT/summary.csv"
+              test -s "$OUT/summary.csv"
+              (cd "$OUT" && sha256sum summary.csv > samples.sha256)
+              exit 0 ;;
+          esac
           bash benchmarks/optional/run.sh "$PROFILE"
           test -s "$OUT/samples.jsonl"
           (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
