@@ -110,12 +110,11 @@ fn project(raw: &[u8]) -> Result<&str, Status> {
 }
 
 fn protocol(req: &Request) -> Result<Option<&[u8]>, Status> {
-    let values = req.header_values(b"Git-Protocol");
-    if values.is_empty() { return Ok(None); }
-    if values.len() == 1 && matches!(values[0], b"version=0" | b"version=1" | b"version=2") {
-        return Ok(Some(values[0]));
+    match req.unique_header(b"Git-Protocol") {
+        Ok(None) => Ok(None),
+        Ok(Some(value)) if matches!(value, b"version=0" | b"version=1" | b"version=2") => Ok(Some(value)),
+        _ => Err(Status::BadRequest),
     }
-    Err(Status::BadRequest)
 }
 
 type Reply = Result<Response, ApplicationError>;
@@ -153,9 +152,8 @@ impl<R: Repositories> Server<R> {
         if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
         let grant = self.grant(req, operation.access())?;
         let version = protocol(req)?;
-        let coding = req.header_values(b"Content-Encoding");
-        if coding.len() > 1 || (coding.len() == 1 && !coding[0].eq_ignore_ascii_case(b"identity")) {
-            return Err(Status::UnsupportedMediaType);
+        if let Some(coding) = req.unique_header(b"Content-Encoding").map_err(|_| Status::UnsupportedMediaType)? {
+            if !coding.eq_ignore_ascii_case(b"identity") { return Err(Status::UnsupportedMediaType); }
         }
         let old = self.active.fetch_add(1, Ordering::AcqRel);
         let slot = Slot(self.active.clone());
@@ -173,8 +171,7 @@ impl<R: Repositories> Server<R> {
                     Operation::Push => (b"application/x-git-receive-pack-request", self.limits.max_push_bytes),
                     _ => return Err(Status::BadRequest),
                 };
-                let media = req.header_values(b"Content-Type");
-                if media.len() != 1 || !media[0].eq_ignore_ascii_case(expected) {
+                if !matches!(req.unique_header(b"Content-Type"), Ok(Some(value)) if value.eq_ignore_ascii_case(expected)) {
                     return Err(Status::UnsupportedMediaType);
                 }
                 let input = staging::read(req, body, &self.root, max)?;

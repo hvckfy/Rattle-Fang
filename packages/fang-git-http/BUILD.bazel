@@ -28,6 +28,7 @@ rattle_binary(
     deps = [
         ":fang_git_http",
         "@fang//:fang",
+        "@fang_auth//:fang_auth",
         "@fang_https_openssl//:fang_https_openssl",
         "@rattle//library/std",
     ],

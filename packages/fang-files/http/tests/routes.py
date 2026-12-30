@@ -150,7 +150,16 @@ def run(server, root, port):
     for condition in ('W/"object-1"', '"old"', "Wed, 21 Oct 2015 07:28:00 GMT"):
         headers, body = exchange("GET", url, 200, headers={"Range": "bytes=2-4", "If-Range": condition})
         expect(body == b"abcdefghij" and not headers["Content-Range"], "validator fallback")
-    exchange("GET", url, 304, headers={"Range": "bytes=2-4", "If-None-Match": get["ETag"]})
+    for field in ("bytes=2-4", "bytes=10-"):
+        headers, body = exchange("GET", url, 304, headers={"Range": field, "If-None-Match": get["ETag"]})
+        expect(not body and not headers["Content-Length"] and not headers["Content-Range"], "precondition before range")
+        expect(headers["ETag"] == get["ETag"], "304 version")
+    for field in ("bytes=-0", "bytes=18446744073709551616-"):
+        headers, body = exchange("GET", url, 416, headers={"Range": field})
+        expect(not body and headers["Content-Length"] == "0" and headers["Content-Range"] == "bytes */10",
+               "unsatisfiable interval")
+    headers, body = exchange("GET", url, 206, headers={"Range": "bytes=8-18446744073709551616"})
+    expect(body == b"ij" and headers["Content-Range"] == "bytes 8-9/10", "saturated end")
     exchange("GET", url, 200, headers={"Range": "bytes=2-4,5-7"})
     for path, size in ((url, 10), ("/static/empty", 0)):
         headers, body = exchange("GET", path, 416, headers={"Range": "bytes=10-"})
@@ -168,11 +177,36 @@ def run(server, root, port):
     start = (b'--example\r\nContent-Disposition: form-data; name="file"; filename="../outside"'
              b"\r\nContent-Type: application/octet-stream\r\n\r\n")
     close = b"\r\n--example--\r\n"
-    for tail in (b"", b"\r\n--example\r\nsecond", close + b"unexpected"):
+    for tail in (b"", b"\r\n--example\r\nsecond", b"\r\n" + start + b"second" + close,
+                 close[:-2], close[:-1], close + b"unexpected", b"\r\n--example-\r\n"):
         exchange("POST", "/multipart", 400, start + b"x" * 8191 + tail, multipart)
         expect(not (root / "object-2").exists(), "partial multipart publication")
+    for bad in (start.replace(b"Content-Disposition", b"content-disposition"),
+                start.replace(b'name="file"', b'name="other"'),
+                start.replace(b"../outside", b""), start.replace(b"../outside", b"f" * 257),
+                start.replace(b"../outside", b"a\\b"), start.replace(b"octet-stream", b"json"),
+                start[:-2] + b"X-Extra: value\r\n\r\n"):
+        exchange("POST", "/multipart", 400, bad + b"x" + close, multipart)
+    exchange("POST", "/multipart", 400, b"--example--\r\n", multipart)
+    exchange("POST", "/multipart", 400, start + b"x" + close,
+             {"Content-Type": 'multipart/form-data; boundary="example"'})
     exchange("POST", "/multipart", 400, start + b"x" * 8201 + close, multipart)
-    payload = b"x" * 8191
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+        client.sendall(b"POST /multipart HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                       b"Content-Type: multipart/form-data; boundary=example\r\n"
+                       b"Content-Length: 8500\r\n\r\n" + start + b"x" * 8100)
+        client.shutdown(socket.SHUT_WR)
+        # A dropped transport may yield an HTTP error or a clean EOF.
+        try:
+            while client.recv(4096):
+                pass
+        except ConnectionResetError:
+            pass
+    exchange("GET", "/static/part.bin", 404)
+    expect(not (root / "object-2").exists(), "cancelled multipart publication")
+    # A single upload lease is available. Successful reuse proves it was released.
+    prefix = b"x" * (8192 - len(start) - 4)
+    payload = (prefix + b"\r\n--examplX\x00\xff").ljust(8200, b"x")
     exchange("POST", "/multipart", 204, start + payload + close, multipart)
     headers, body = exchange("GET", "/static/part.bin", 200)
     expect(body == payload and headers["Content-Type"] == "application/octet-stream", "multipart content")

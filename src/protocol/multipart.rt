@@ -1,4 +1,6 @@
 mod stream;
+#[cfg(test)]
+mod stream_tests;
 pub use self::stream::{MultipartEvent, MultipartStream, MultipartStreamError};
 
 use super::{method_token, trim_ows, WireCursor, BODY_LIMIT};

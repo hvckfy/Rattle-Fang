@@ -184,3 +184,26 @@ impl MultipartStream {
         if !self.failed && self.framer.finished() { Ok(()) } else { Err(MultipartError::Malformed) }
     }
 }
+
+#[test]
+fn parser_buffers_stay_fixed_while_the_sink_receives_a_mebibyte() {
+    let limits = MultipartLimits { fields: 0, files: 1, field_bytes: 0, file_bytes: 1048576, total_bytes: 1048576 };
+    let mut parser = MultipartStream::new(b"b", &limits);
+    let head = parser.part.headers.capacity();
+    let delimiter = parser.framer.delimiter.capacity();
+    let mut size = 0;
+    let mut sink = |event: MultipartEvent<'_>| {
+        if let MultipartEvent::Data(bytes) = event { size += bytes.len(); }
+        Ok::<(), ()>(())
+    };
+    parser.push(b"--b\r\nContent-Disposition: form-data; name=f; filename=x\r\n\r\n", &mut sink).unwrap();
+    let block = [b'x'; 4096];
+    for _ in 0..256 {
+        parser.push(&block, &mut sink).unwrap();
+        assert_eq!(parser.part.headers.capacity(), head);
+        assert_eq!(parser.framer.delimiter.capacity(), delimiter);
+    }
+    parser.push(b"\r\n--b--", &mut sink).unwrap();
+    parser.finish().unwrap();
+    assert_eq!(size, 1048576);
+}

@@ -1,10 +1,35 @@
 # Fang resilience policies (experimental)
 
-An independent, opt-in Rattle package for application-owned outbound calls. It does not depend on Fang, an HTTP client, database driver, network transport, random-number library, or a scheduler. It is not a generally reliable retrying client, service discovery system or distributed circuit breaker. Nothing is enabled in the ordinary framework.
+An independent, opt-in Rattle package for incoming transfer limits and application-owned outbound calls. Its only library dependency is the Rattle standard library. The application owns the transport, scheduling and mapping of overload to an HTTP response. Nothing is enabled in the ordinary framework.
+
+## Incoming transfers
+
+Construct a `PermitPool` once for a budget and clone its handle into the participating routes. Keep unrelated work on separate pools. This [placement decision](ADMISSION.md) compares six consumers.
+
+```rust
+use fang_resilience::PermitPool;
+
+let git = PermitPool::new(1).unwrap();
+let archive = git.clone();
+let files = PermitPool::new(1).unwrap();
+let rpc = git.try_acquire().unwrap();
+assert!(archive.try_acquire().is_none());
+let upload = files.try_acquire().unwrap();
+drop(rpc);
+assert_eq!(archive.active(), 0);
+assert_eq!(files.active(), 1);
+drop(upload);
+```
+
+`new` accepts capacities from 1 through `u32::MAX`. Each pool owns one reference-counted atomic counter and an immutable limit. `active()` is a snapshot, unsuitable for a check followed by a reservation. Call `try_acquire()` directly. A full observation returns `None` immediately. An atomic update lost to another thread is retried. There is no queue, sleep, fairness or bounded-step guarantee. A service can map refusal to 503 for shared capacity or 429 for a caller-specific limit.
+
+Move the non-cloneable `OwnedPermit` with its protected resources. It is `Send + 'static` and survives the issuing handles. Reserve once before setup. On successful handoff the response or cleanup owner takes that same permit. On refusal clean up any returned resources before dropping the permit. A deadline, cancellation signal or closed client socket does not release it. Arrange for child reaping, descriptor closure and any deferred work to finish before destruction. Forgetting the permit leaks capacity. A lease timer cannot safely reclaim it.
+
+The [independent process consumer](transfer/README.md) demonstrates this lifetime on loopback. The [inbound benchmark](example/ADMISSION.md) covers successful and refused work separately. The pool makes no outbound retry, circuit or health decisions. The outbound attempt below borrows its operation and must remain within that lifetime.
 
 ## Build and use
 
-Use the repository's pinned Rattle revision and Bazel 9.3.1. The [package workflow](../../.github/workflows/fang-resilience.yml) builds the independent package, proof-enabled tests, and a separate consumer workspace. The consumer uses an independent loopback peer written with Python's standard library. Run verification on the project's standard hosted GitHub Linux runner only.
+Use the repository's pinned Rattle revision and Bazel 9.3.1 on an approved Linux runner. The [package workflow](../../.github/workflows/fang-resilience.yml) builds the independent package, proof-enabled tests, and a separate consumer workspace. The consumer uses an independent loopback peer written with Python's standard library.
 
 ```rust
 use fang_resilience::{Config, PolicySet, Safety, Health, Replay, Decision};

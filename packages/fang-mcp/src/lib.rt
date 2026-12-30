@@ -116,11 +116,11 @@ impl<A: Application> Server<A> {
     }
 
     pub fn post(&self, req: &Request, cancelled: &AtomicBool) -> Result<Response, ApplicationError> {
-        let origins = req.header_values(b"Origin");
-        if !origins.is_empty() && (origins.len() != 1 || self.origin.is_empty() ||
-            origins[0] != self.origin.as_bytes()) { return Err(ApplicationError::Forbidden); }
+        if let Some(origin) = req.unique_header(b"Origin").map_err(|_| ApplicationError::Forbidden)? {
+            if self.origin.is_empty() || origin != self.origin.as_bytes() { return Err(ApplicationError::Forbidden); }
+        }
         if req.method() != b"POST" || req.raw_query().is_some() ||
-            req.header_values(b"Authorization").len() > 1 { return Err(ApplicationError::BadRequest); }
+            req.unique_header(b"Authorization").is_err() { return Err(ApplicationError::BadRequest); }
         let mut count = self.active.load(Ordering::Acquire);
         loop {
             if count >= self.limit { return wire::empty(Status::TooManyRequests); }

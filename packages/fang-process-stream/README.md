@@ -37,6 +37,14 @@ fn main() -> std::io::Result<()> {
 
 ## Ownership and limits
 
+The adapter needs Fang's one-shot synchronous `FnOnce` producer. The
+response owns the child and any retained prefix until the worker calls
+the producer or discards the draft. The producer moves the job directly
+into the write loop without locking. The permit only needs `Send`.
+Rattle's [TakeOnce](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/core/src/sync/take_once.rt)
+keeps it private inside a shareable draft until the child owner drops.
+No call takes the permit out during cleanup.
+
 - Authorize, choose the executable, working directory, arguments, environment and media type, and acquire admission before spawning. Pass an owned `Send + 'static` permit with a destructor. The example uses `()` on a serial server. Bound total simultaneous children separately from the byte limit.
 - `new` consumes the permit and unreaped child even on rejection. It takes the only stdout reader and closes any remaining stdin writer. Supply a prepared input file, closed input or null stdin. Use null or separately managed stderr. An attached stderr pipe is rejected to avoid deadlock. Any detached descriptors, readers and their limits stay with the caller.
 - Use a new process group for commands with helpers. Discarding an unconsumed draft, replacing its body, HEAD, failed headers, cancellation or failed streaming drops the owner. For an unreaped child it requests SIGKILL on the child's own group, falls back to the child, closes the read end and waits before dropping the permit. A completed wait caches status. Cleanup is synchronous and best effort on OS errors. The caller must retain permission to signal the child, avoid competing reapers and exclude detached or daemonizing descendants. There is no cleanup guarantee after process abort.
@@ -49,6 +57,10 @@ fn main() -> std::io::Result<()> {
 The caller can still choose an HTTP error before returning the draft. After the HTTP/1.1 200 head, successful completion requires EOF, any declared exact length, a successful child exit and a live writer within the deadlines. A failed transfer ends without the terminal zero chunk. Clients must reject incomplete chunked bodies. HEAD suppresses the producer. Non-HEAD HTTP/1.0 follows Fang's fixed 500 policy. No HTTP/2 streaming is offered.
 
 ## Hosted integration and measurement
+
+The [response ownership benchmark](../fang-files/http/bench/README.md)
+compares the mutex handoff and direct move with identical synthetic bytes.
+It excludes process setup and pipe I/O.
 
 The [paired Linux harness](../fang-git-http/bench/README.md) serves matching
 ZIP archives with the pinned RattleForge producer and this package. It runs

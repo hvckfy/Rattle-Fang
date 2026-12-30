@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 
 //! Synchronous, bounded forwarding of one prepared child's stdout into Fang.
+use core::sync::TakeOnce;
 use fang::{Request, RequestError, Response, StreamWriter};
 use rattle_process::{Child, Fd, Progress, child, signal, status};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,9 @@ pub struct ProcessStream<P> {
     chunk_bytes: usize,
     preflight_left: Option<usize>,
     cancel: Option<Arc<AtomicBool>>,
-    _permit: P,
+    // Keep Send-only permits behind a Sync owner for Response. Never take
+    // the permit out. Its destructor runs after the child has been handled.
+    _permit: TakeOnce<P>,
 }
 
 impl<P> Drop for ProcessStream<P> {
@@ -51,7 +54,7 @@ impl<P: Send + 'static> ProcessStream<P> {
         let stdout = child.take_stdout();
         let mut stream = Self {
             child, stdout, deadline, max_bytes, chunk_bytes: MAX_CHUNK_BYTES,
-            preflight_left: Some(MAX_CHUNK_BYTES), cancel: None, _permit: permit,
+            preflight_left: Some(MAX_CHUNK_BYTES), cancel: None, _permit: TakeOnce::new(permit),
         };
         if stream.child.take_stderr().is_some() || stream.stdout.is_none() || stream.child.status().is_some() {
             return Err("invalid process stream pipes or status");
@@ -117,12 +120,9 @@ impl<P: Send + 'static> ProcessStream<P> {
             return Err("invalid process stream bounds");
         }
         self.budget()?;
-        // Fang accepts an Fn. Move the only job out before blocking, or let the
-        // uncalled draft drop it on HEAD, middleware replacement or failed head.
-        let pending = Mutex::new(Some((self, initial)));
         Ok(Response::stream(move |writer: &mut StreamWriter| {
-            let (mut task, prefix) = pending.lock().map_err(|_| FAILED)?.take().ok_or(FAILED)?;
-            task.run(writer, &prefix, limit, expected.is_some())
+            let mut task = self;
+            task.run(writer, &initial, limit, expected.is_some())
         }))
     }
 

@@ -2,7 +2,7 @@
 
 //! A bounded raw body and a strict single-file multipart/form-data profile.
 //! The caller decides whether to commit only after parsing reaches body EOF.
-use fang::{ApplicationError, BodyReader, Request};
+use fang::{ApplicationError, BodyReader, MultipartEvent, MultipartLimits, MultipartStreamError, Request};
 use fang_files::{Error, Staged, Uploads};
 use fang_files_linux::{Draft, Root};
 
@@ -41,88 +41,65 @@ pub fn stage_body<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Requ
     }
 }
 
-fn boundary(request: &Request) -> Result<Vec<u8>, ApplicationError> {
-    let fields = request.header_values(b"Content-Type");
+fn boundary_size(request: &Request) -> Result<usize, ApplicationError> {
+    let Ok(Some(field)) = request.unique_header(b"Content-Type") else { return Err(ApplicationError::BadRequest); };
     let prefix = b"multipart/form-data; boundary=";
-    if fields.len() != 1 || !fields[0].starts_with(prefix) { return Err(ApplicationError::BadRequest); }
-    let value = &fields[0][prefix.len()..];
+    let value = field.strip_prefix(prefix).ok_or(ApplicationError::BadRequest)?;
     if value.is_empty() || value.len() > 70 ||
         !value.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
         return Err(ApplicationError::BadRequest);
     }
-    Ok(value.to_vec())
+    Ok(value.len())
 }
 
-fn header(request: &Request, body: &mut BodyReader, boundary: &[u8]) -> Result<(), ApplicationError> {
-    let mut head = Vec::new();
-    let mut byte = [0; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() == PART_HEADER || receive(request, body, &mut byte)? == 0 {
-            return Err(ApplicationError::BadRequest);
-        }
-        head.push(byte[0]);
-    }
-    let mut prefix = b"--".to_vec();
-    prefix.extend_from_slice(boundary);
-    prefix.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
-    if !head.starts_with(&prefix) { return Err(ApplicationError::BadRequest); }
-    let rest = &head[prefix.len()..];
+fn header(head: &[u8], boundary: usize) -> Result<(), ApplicationError> {
+    // Include the opening delimiter, its CRLF and the final CRLF pair.
+    if head.len() + boundary + 8 > PART_HEADER { return Err(ApplicationError::BadRequest); }
+    let prefix = b"Content-Disposition: form-data; name=\"file\"; filename=\"";
+    let rest = head.strip_prefix(prefix).ok_or(ApplicationError::BadRequest)?;
     let end = rest.iter().position(|b| *b == b'"').ok_or(ApplicationError::BadRequest)?;
     // Untrusted display text is validated and discarded. No storage lookup uses it.
     if end == 0 || end > 256 || !rest[..end].iter().all(|b| *b >= 32 && *b <= 126 && *b != b'\\') {
         return Err(ApplicationError::BadRequest);
     }
     let tail = &rest[end + 1..];
-    if tail != b"\r\n\r\n" && tail != b"\r\nContent-Type: application/octet-stream\r\n\r\n" {
+    if !tail.is_empty() && tail != b"\r\nContent-Type: application/octet-stream" {
         return Err(ApplicationError::BadRequest);
     }
     Ok(())
-}
-
-fn find(input: &[u8], marker: &[u8]) -> Option<usize> {
-    if input.len() < marker.len() { return None; }
-    for i in 0..=input.len() - marker.len() {
-        if input[i] == b'\r' && input[i..].starts_with(marker) { return Some(i); }
-    }
-    None
 }
 
 /// Admit exactly one file field and its final CRLF. Any extra part, malformed
 /// closing boundary, epilogue or read failure drops the anonymous inode.
 pub fn stage_part<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Request, body: &mut BodyReader)
     -> Result<Staged<Draft<'a>>, ApplicationError> {
-    let boundary = boundary(request)?;
-    let mut item = root.begin(uploads, id, None, ()).map_err(failure)?;
-    header(request, body, &boundary)?;
-    let mut marker = b"\r\n--".to_vec();
-    marker.extend_from_slice(&boundary);
-    let mut pending = Vec::with_capacity(BUFFER + marker.len() + 4);
+    let boundary = boundary_size(request)?;
+    let limits = MultipartLimits { fields: 0, files: 1, field_bytes: 0,
+        file_bytes: crate::MAX_STREAM_BYTES, total_bytes: crate::MAX_STREAM_BYTES };
+    let mut parser = request.multipart_stream(&limits).map_err(|_| ApplicationError::BadRequest)?;
+    let mut item = Some(root.begin(uploads, id, None, ()).map_err(failure)?);
+    let mut received = false;
     let mut block = [0; BUFFER];
     loop {
         let n = receive(request, body, &mut block)?;
-        pending.extend_from_slice(&block[..n]);
-        if let Some(position) = find(&pending, &marker) {
-            let tail = &pending[position + marker.len()..];
-            if !b"--\r\n".starts_with(tail) { return Err(ApplicationError::BadRequest); }
-            if n == 0 {
-                if tail != b"--\r\n" { return Err(ApplicationError::BadRequest); }
-                item = item.append(&pending[..position]).map_err(failure)?;
-                return finish(request, item);
+        if n == 0 { break; }
+        parser.push(&block[..n], &mut |event: MultipartEvent<'_>| {
+            if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+            match event {
+                MultipartEvent::Begin { headers, .. } => header(headers, boundary)?,
+                MultipartEvent::Data(bytes) => {
+                    let current = item.take().ok_or(ApplicationError::Internal)?;
+                    item = Some(current.append(bytes).map_err(failure)?);
+                }
+                MultipartEvent::End => received = true,
             }
-            if position > 0 {
-                item = item.append(&pending[..position]).map_err(failure)?;
-                pending = pending[position..].to_vec();
-            }
-        } else {
-            if n == 0 { return Err(ApplicationError::BadRequest); }
-            // Keep every possible prefix of a delimiter across chunk boundaries.
-            if pending.len() >= marker.len() {
-                let ready = pending.len() - (marker.len() - 1);
-                item = item.append(&pending[..ready]).map_err(failure)?;
-                let retained = pending[ready..].to_vec();
-                pending.clear();
-                pending.extend_from_slice(&retained);
-            }
-        }
+            Ok(())
+        }).map_err(|error| match error {
+            MultipartStreamError::Input(_) => ApplicationError::BadRequest,
+            MultipartStreamError::Sink(reason) => reason,
+        })?;
     }
+    if !received || !parser.has_final_crlf() { return Err(ApplicationError::BadRequest); }
+    parser.finish().map_err(|_| ApplicationError::BadRequest)?;
+    finish(request, item.ok_or(ApplicationError::Internal)?)
 }
