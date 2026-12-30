@@ -1876,6 +1876,151 @@ for old, new in (
         raise AssertionError("malformed templated fixture replacement did not apply")
     reject_template(invalid)
 
+# The outbound template mode uses the very same admitted path templates,
+# parameter bijection and model codec schema as the inbound profile.
+TEMPLATE_CLIENT_MODE = "--templated-buffered-client-adapters"
+
+
+def accept_template_client(data):
+    return accept(data, TEMPLATE_CLIENT_MODE)
+
+
+def reject_template_client(data):
+    reject(data, TEMPLATE_CLIENT_MODE)
+
+
+template_client_source = accept_template_client(template_fixture)
+if accept_template_client(template_fixture) != template_client_source:
+    raise AssertionError("outbound templated source changed between generations")
+if accept_template_client(encode(template_reordered)) != template_client_source:
+    raise AssertionError("outbound template source changed under reordered members/parameters")
+if accept_template(template_fixture) != template_source:
+    raise AssertionError("existing inbound template source changed")
+
+# Independently check fixed public declarations rather than predicting
+# private helpers. Compile the exact qualified actual source below.
+for public in (
+    b"pub struct GetRequest_readPath {\n    pub p_slug: String,\n    pub p_enabled: bool,\n    pub p_limit: i32,\n    pub p_offset: i64,\n}",
+    b"pub struct PostRequest_writePath {\n    pub p_slug: String,\n    pub p_enabled: bool,\n    pub p_limit: i32,\n    pub p_offset: i64,\n    pub body: Model_Change,\n}",
+    b"pub const PATH: &'static str = \"/unit/{slug}/{enabled}/{limit}/{offset}\";",
+    b"pub struct GetResponse_readPath {\n    pub body: Model_Snapshot,\n}",
+    b"pub struct PostResponse_writePath {\n    pub body: Model_UpdateResult,\n}",
+    b"pub struct GetRequest_fixedPrecedence {}",
+    b"    PathConflict,\n",
+    b"pub struct GetRequest_read {}",
+    b"pub struct PostRequest_update {\n    pub body: Model_Change,\n}",
+    b"pub fn to_request(&self) -> Result<(OutboundRequest, Vec<u8>), OpenApiBufferedClientAdapterError>",
+    b"pub fn from_response<T: TimedTransport>(response: &OutboundResponse<'_, T>, bytes: &[u8]) -> Result<Self, OpenApiBufferedClientAdapterError>",
+):
+    if public not in template_client_source:
+        raise AssertionError("outbound template public declaration missing or changed")
+if b"pub const ROUTE:" in template_client_source:
+    raise AssertionError("outbound template emitted inbound route syntax")
+
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE, TEMPLATE_MODE):
+    reject(template_fixture, old_mode, TEMPLATE_CLIENT_MODE)
+    reject(template_fixture, TEMPLATE_CLIENT_MODE, old_mode)
+reject(template_fixture, TEMPLATE_CLIENT_MODE, TEMPLATE_CLIENT_MODE)
+for no_template in (get_fixture, post_fixture, mixed_fixture, combined_fixture, query_fixture, codec_fixture):
+    reject_template_client(no_template)
+padded_template_client = template_fixture + b" " * (65536 - len(template_fixture))
+if accept_template_client(padded_template_client) != template_client_source:
+    raise AssertionError("exact outbound template input cap did not retain the same source")
+reject_template_client(padded_template_client + b" ")
+
+eight_template_client = accept_template_client(counted_templates(4, False))
+if eight_template_client.count(b"pub fn to_request(") != 8 or eight_template_client.count(b"pub fn from_response<") != 8:
+    raise AssertionError("outbound template operation count changed")
+reject_template_client(counted_templates(4, True))
+
+for count in (1, 8):
+    names = ["p" + str(i) for i in range(count)]
+    path = "/p/" + "/".join("{" + name + "}" for name in names)
+    admitted = accept_template_client(with_template_paths({
+        path: template_get("many", [template_param(name) for name in reversed(names)]),
+    }))
+    offset = -1
+    for name in names:
+        declaration = f"    pub p_{name}: String,\n".encode()
+        if admitted.count(declaration) != 1 or admitted.index(declaration) <= offset:
+            raise AssertionError("outbound template field order changed")
+        offset = admitted.index(declaration)
+names = ["p" + str(i) for i in range(9)]
+reject_template_client(with_template_paths({
+    "/p/" + "/".join("{" + name + "}" for name in names):
+        template_get("many", [template_param(name) for name in names]),
+}))
+for length in (58, 59):
+    path = "/" + "x" * length + "/{id}"
+    data = with_template_paths({path: template_get("wide", [template_param("id")])})
+    if length == 58:
+        accept_template_client(data)
+    else:
+        reject_template_client(data)
+
+for first, second in (
+    ("/a/{x}", "/a/{y}"), ("/a/{x}", "/{y}/b"),
+):
+    reject_template_client(with_template_paths({
+        first: template_get("first", [template_param("x")]),
+        second: template_get("second", [template_param("y")]),
+    }))
+accept_template_client(with_template_paths({
+    "/a/{x}": template_get("first", [template_param("x")]),
+    "/b/{y}": template_get("second", [template_param("y")]),
+    "/a/b": copy.deepcopy(template_document["paths"]["/unit/literal/true/7/0"]),
+}))
+
+for bad in (
+    "/a/{id}/", "/a//{id}", "/a/prefix{id}", "/a/{id}suffix", "/a/{id}/{id}",
+    "/a/{}", "/a/{9id}", "/a/{bad-name}", "/a/{id}/.", "/a/{id}/..",
+    "/a/{id}/*tail", "/a/{id}/:other", "/a/{id}/%20", "/a/{id}?query",
+):
+    reject_template_client(with_template_paths({bad: template_get("bad", [template_param("id")])}))
+
+for edit in (
+    lambda doc: doc["paths"][template_path].update({"parameters": template_parameters(doc)}),
+    lambda doc: doc["paths"][template_path]["get"].pop("parameters"),
+    lambda doc: doc["paths"][template_path]["post"].pop("parameters"),
+    lambda doc: template_parameters(doc).pop(),
+    lambda doc: template_parameters(doc).append(template_param("extra")),
+    lambda doc: template_parameters(doc).append(copy.deepcopy(template_parameter(doc, "slug"))),
+    lambda doc: template_parameter(doc, "slug").__setitem__("name", "other"),
+    lambda doc: template_parameter(doc, "slug").__setitem__("required", False),
+    lambda doc: template_parameter(doc, "slug").__setitem__("in", "query"),
+    lambda doc: template_parameter(doc, "slug").update({"style": "simple"}),
+    lambda doc: doc["paths"][template_path]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"][template_path]["post"]).__setitem__("required", False),
+    lambda doc: post_response_media(doc["paths"][template_path]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"][template_path]["post"].update({"security": []}),
+    lambda doc: doc["paths"][template_path]["post"].__setitem__("operationId", "readPath"),
+    lambda doc: doc.update({"security": []}),
+):
+    reject_template_client(changed_template(edit))
+
+for bad_schema in (
+    {"type": "string"}, {"type": "string", "minLength": 0}, {"type": "string", "minLength": 2},
+    {"type": "boolean", "default": True},
+    {"type": "integer", "format": "int32"},
+    {"type": "integer", "format": "int32", "minimum": -1},
+    {"type": "integer", "format": "int32", "minimum": 1, "maximum": 0},
+    {"type": "integer", "format": "int32", "minimum": 0, "maximum": 2147483648},
+    {"type": "integer", "format": "int64", "minimum": 0, "maximum": 9223372036854775808},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1}, ref("Snapshot"),
+):
+    reject_template_client(changed_template(lambda doc: template_parameter(doc, "limit").__setitem__("schema", bad_schema)))
+
+for old, new in (
+    (b'"name":"slug"', b'"name":"slug","name":"slug"'),
+    (b'"name":"slug"', b'"name":"\\u0073lug"'),
+    (b'"in":"path"', b'"in":"\\u0070ath"'),
+    (b'"minimum":1', b'"minimum":1e0'),
+):
+    invalid = template_compact.replace(old, new, 1)
+    if invalid == template_compact:
+        raise AssertionError("malformed outbound template fixture replacement did not apply")
+    reject_template_client(invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -1954,4 +2099,8 @@ actual = accept_template(template_fixture)
 if actual != template_source:
     raise AssertionError("templated adapter source changed after qualification")
 (generated / "templated_buffered_adapters.rt").write_bytes(actual)
+actual = accept_template_client(template_fixture)
+if actual != template_client_source:
+    raise AssertionError("outbound templated source changed after qualification")
+(generated / "templated_buffered_client_adapters.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
