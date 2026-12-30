@@ -67,6 +67,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: ${{ matrix.backend == 'MySQL' && matrix.provider == 'system' && '0' || '1' }}
       - name: Verify the exact checkout
         env:
           EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -93,8 +94,9 @@ jobs:
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
-            --sandbox_default_allow_network=false //:backend_test
+            --sandbox_default_allow_network=false //:backend_test //:peer_test
           bash ci/check-verdict.sh bazel-bin/backend_test.verdict.axioms
+          bash ci/check-verdict.sh bazel-bin/peer_test.verdict.axioms
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false --test_output=errors //:mysql_test
       - name: Keep the native test log
@@ -104,13 +106,26 @@ jobs:
           name: fang-mysql-test-log-${{ matrix.backend }}-${{ matrix.provider }}-${{ github.run_attempt }}
           path: packages/fang-mysql/bazel-testlogs/mysql_test/test.log
           retention-days: 30
+      - name: Check packet size proof rejection on size changes or manual runs
+        if: matrix.backend == 'MySQL' && matrix.provider == 'system' && github.event_name != 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
+              packages/fang-mysql/{BUILD.bazel,MODULE.bazel,.bazelversion} packages/fang-mysql/src/{size,wire}.rt \
+              packages/fang-mysql/proofs packages/fang-mysql/tests/check_size_proofs.py \
+              .github/workflows/fang-mysql.yml; then
+            echo "No packet size proof changes"
+            exit 0
+          fi
+          python3 -I packages/fang-mysql/tests/check_size_proofs.py
       - name: Build independent Fang application with same conditional verdict
         working-directory: packages/fang-mysql/consumer
         run: |
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false //:fixture
           bash ../ci/check-verdict.sh bazel-bin/fixture.verdict.axioms
-      - name: Run the same semantic fixture against the pinned backend
+      - name: Run the scripted peer and the same semantic fixture against the pinned backend
         env:
           BACKEND: ${{ matrix.backend }}
           IMAGE: ${{ matrix.image }}

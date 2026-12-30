@@ -5,12 +5,13 @@ from Prim.Native.Nat use max, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
 use Rattle.fang_redis.crate.given as given
 from Rattle.fang_redis.crate.given use command-append_command-given, decimal-digits-given, slots-Slots-is_parametric-goal
 from Rattle.fang_redis.specs use
-    advanced, arguments, collected, command, decimal_digits, decimal_fold, forest_height, forest_nodes,
-    largest, valid_command
+    advanced, arguments, at_depth, collected, command, cursor, decimal_digits, decimal_fold, forest_height,
+    forest_nodes, largest, many, parse, scan, todo, valid_command
 from Rattle.fang_redis.types use
     resp-MAX_COMMAND_ARGS, resp-MAX_FRAME_BYTES, resp-MAX_LINE_BYTES, resp-MAX_NESTING, resp-MAX_VALUE_BYTES
 from native.List use length, length-map
 from std.Bool use true
+from std.List use []
 from std.Path use ◌≡◌
 
 pub slots-Slots-is_parametric {𝓁} : slots-Slots-is_parametric-goal {𝓁}
@@ -41,7 +42,12 @@ resp-impl-Decoder-S-line g = record {
       × (length now.line ≤ resp-MAX_LINE_BYTES)
       × (now.self.old.source.new ≡ now.args.self.old.source.new)
       × advanced g.S-Source.finite (length now.line)
-          (g.S-Source.unread now.args.self.old.source.old) (g.S-Source.unread now.self.old.source.old);
+          (g.S-Source.unread now.args.self.old.source.old) (g.S-Source.unread now.self.old.source.old)
+      × (g.S-Source.finite ≡ true →
+          scan (g.S-Source.unread now.args.self.old.source.old)
+              now.args.self.old.budget.left now.args.self.old.budget.nodes []
+          ≡ scan (g.S-Source.unread now.self.old.source.old)
+              now.self.old.budget.left now.self.old.budget.nodes now.line);
 }
 
 abbrev pub resp-impl-Decoder-S-value {𝓁} : (g : _) → given.resp-impl-Decoder-S-value-given {𝓁, _} g
@@ -56,5 +62,11 @@ resp-impl-Decoder-S-value g = record {
           ≤ now.args.self.old.budget.left)
       × (now.self.old.source.new ≡ now.args.self.old.source.new)
       × advanced g.S-Source.finite (now.args.self.old.budget.left - now.self.old.budget.left)
-          (g.S-Source.unread now.args.self.old.source.old) (g.S-Source.unread now.self.old.source.old);
+          (g.S-Source.unread now.args.self.old.source.old) (g.S-Source.unread now.self.old.source.old)
+      × (g.S-Source.finite ≡ true →
+          at_depth now.args.depth (cursor (g.S-Source.unread now.args.self.old.source.old)
+              now.args.self.old.budget.left now.args.self.old.budget.nodes)
+          ≡ many (parse (resp-MAX_NESTING - now.next)) (todo now.children) (collected now.children)
+              (cursor (g.S-Source.unread now.self.old.source.old)
+                  now.self.old.budget.left now.self.old.budget.nodes));
 }

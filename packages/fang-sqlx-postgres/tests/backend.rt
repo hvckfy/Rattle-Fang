@@ -11,6 +11,8 @@ const ONE:&[u8]=b"CREATE TABLE should_not_exist(id integer);\n";
 const TWO:&[u8]=b"ALTER TABLE should_not_exist ADD COLUMN unused text;\n";
 const D1:[u8;48]=[0x7c,0xaf,0xa4,0x97,0xbd,0xe5,0x54,0x51,0x42,0xdf,0x6c,0x85,0xcf,0x9e,0x88,0x7d,0x88,0xd2,0x13,0x87,0x8b,0x01,0x9f,0x92,0x46,0x43,0x0e,0xa7,0xdf,0xf1,0x07,0xc1,0xac,0x95,0x9f,0x32,0x52,0x46,0x65,0xac,0x85,0x51,0x78,0xa3,0x23,0x99,0x0a,0xa5];
 const D2:[u8;48]=[0x13,0x61,0xe7,0x50,0xfa,0x24,0xa2,0x0c,0x19,0x75,0x91,0x56,0x96,0x20,0xfd,0xb7,0xfb,0x9d,0xb3,0x80,0xb6,0x89,0x18,0x67,0x18,0xcf,0xb8,0x48,0x6d,0x29,0xa5,0x05,0x46,0x86,0xf6,0xbb,0x10,0x66,0x49,0x9f,0xcd,0x5a,0x18,0x47,0xf8,0x60,0x6d,0x22];
+const BOTH:&[u8]=b"CREATE TABLE should_not_exist(id integer);\nALTER TABLE should_not_exist ADD COLUMN unused text;\n";
+const D_BOTH:[u8;48]=[0xfd,0xec,0xda,0xb1,0x6b,0xc0,0x4e,0xb2,0x53,0x7f,0xc3,0x74,0xc7,0xc7,0xb0,0xda,0x7b,0x57,0xdd,0x05,0x9d,0x2f,0x93,0x42,0x87,0xa6,0x68,0x3f,0xe3,0xbf,0x74,0x20,0x88,0x5d,0x2d,0xf7,0x58,0x3f,0xb3,0x5b,0x5f,0x40,0x0b,0x40,0x2e,0xec,0xba,0x45];
 const LOCK_KEY:i64=450411424364334454;
 const LOCK:&str="SELECT pg_catalog.pg_try_advisory_lock($1::bigint)";
 const UNLOCK:&str="SELECT pg_catalog.pg_advisory_unlock($1::bigint)";
@@ -37,6 +39,26 @@ fn check(migrations:&[Migration<'_>])->Result<fang_sqlx_postgres::Report,Error> 
     let db=connect();
     let scope=Scope::from_trusted_identity("fang_sqlx","fang_sqlx").unwrap();
     inspect(db,&scope,migrations,Duration::from_secs(10),&AtomicBool::new(false))
+}
+
+// The source and each of its two spans have separate expected digests. A wrong
+// value in any of them is refused, and the source is compared first.
+fn multiple_spans() {
+    let d1=Digest384::from_bytes(D1);let d2=Digest384::from_bytes(D2);let both=Digest384::from_bytes(D_BOTH);
+    let cases=[(both,d1,d2,None),
+        (both,d2,d2,Some(fang_sqlx_profile::Error::SpanDigest)),
+        (both,d1,d1,Some(fang_sqlx_profile::Error::SpanDigest)),
+        (d1,d1,d2,Some(fang_sqlx_profile::Error::SourceDigest)),
+        (d1,d2,d1,Some(fang_sqlx_profile::Error::SourceDigest))];
+    for (digest,first,second,refusal) in cases {
+        let spans=[Span{start:0,end:ONE.len(),digest:first},Span{start:ONE.len(),end:BOTH.len(),digest:second}];
+        let migrations=[Migration{version:1,description:"both statements",source:BOTH,digest,spans:&spans}];
+        let result=check(&migrations);
+        match refusal {
+            None=>assert_eq!(result.unwrap().applied(),0),
+            Some(reason)=>assert_eq!(result,Err(Error::Profile(reason))),
+        }
+    }
 }
 
 // An isolated inherited role/database path can put an attacker-controlled
@@ -112,6 +134,11 @@ fn main() {
     let wrong_span=[Span{start:0,end:ONE.len(),digest:d2}];
     let bad=[Migration{version:1,description:"create fixture",source:ONE,digest:d1,spans:&wrong_span}];
     assert_eq!(check(&bad),Err(Error::Profile(fang_sqlx_profile::Error::SpanDigest)));
+    let bad=[Migration{version:1,description:"create fixture",source:ONE,digest:d2,spans:&wrong_span}];
+    assert_eq!(check(&bad),Err(Error::Profile(fang_sqlx_profile::Error::SourceDigest)));
+    assert_unlocked(&mut admin);
+    multiple_spans();
+    assert_eq!(check(&[]),Err(Error::Profile(fang_sqlx_profile::Error::ManifestCount)));
     assert_unlocked(&mut admin);
 
     statement(&mut admin,"INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES (1,'create fixture',true,$1,-1)",&[Parameter::Bytes(&D1)]);
@@ -127,6 +154,11 @@ fn main() {
     assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::LedgerTiming)));
     statement(&mut admin,"UPDATE public._sqlx_migrations SET execution_time=-1,checksum=$1 WHERE version=1",&[Parameter::Bytes(&D2)]);
     assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::LedgerMismatch)));
+    let mut long=D1.to_vec();long.push(0);
+    for malformed in [&D1[..0],&D1[..47],long.as_slice()] {
+        statement(&mut admin,"UPDATE public._sqlx_migrations SET checksum=$1 WHERE version=1",&[Parameter::Bytes(malformed)]);
+        assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::DigestWidth)));
+    }
     statement(&mut admin,"UPDATE public._sqlx_migrations SET checksum=$1 WHERE version=1",&[Parameter::Bytes(&D1)]);
     statement(&mut admin,"INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES (3,'future',true,$1,0)",&[Parameter::Bytes(&D2)]);
     assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::LedgerLength)));

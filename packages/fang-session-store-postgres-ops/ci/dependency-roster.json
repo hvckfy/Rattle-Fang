@@ -154,7 +154,7 @@
     {
       "path": "packages/fang-postgres-secure/BUILD.bazel",
       "mode": "100644",
-      "sha": "c3e79b36182afbc597b135670b7175d33e7ef17b"
+      "sha": "c5f5f832ba392ebf3d0e2462d9313f3226922b8b"
     },
     {
       "path": "packages/fang-postgres-secure/MODULE.bazel",
@@ -164,7 +164,7 @@
     {
       "path": "packages/fang-postgres-secure/src/lib.rt",
       "mode": "100644",
-      "sha": "3e96b5e472e8cc8d5788220d0eb929cc8135c073"
+      "sha": "ffb6553f330e416092a3abd5d59b79a24b36b02d"
     },
     {
       "path": "packages/fang-postgres-secure/src/scram.rt",
@@ -204,27 +204,27 @@
     {
       "path": "packages/fang-postgres/src/accounting.rt",
       "mode": "100644",
-      "sha": "ac2eed45d22164ca7fbaa72aee92ed17aaf2a876"
+      "sha": "e9bc219e847131bfe0f8ec8047f2c6bc5d32d2f5"
     },
     {
       "path": "packages/fang-postgres/src/connection.rt",
       "mode": "100644",
-      "sha": "536dffd0841f365f359a892b58e7d68ea97ae8b1"
+      "sha": "bcac0345616e020e0d9617baf63ca125719f89eb"
     },
     {
       "path": "packages/fang-postgres/src/dml.rt",
       "mode": "100644",
-      "sha": "840bc2820653c241fa83e48577d18c31b9d001a0"
+      "sha": "02b6eb21ed2d6553de61622771146cb904cdb010"
     },
     {
       "path": "packages/fang-postgres/src/lib.rt",
       "mode": "100644",
-      "sha": "81cc6cc8f74d785410c21f20604d031ade1f8c77"
+      "sha": "8b7e7f9c9bef0a5fe306fac633150a4fbd2601bf"
     },
     {
       "path": "packages/fang-postgres/src/pool.rt",
       "mode": "100644",
-      "sha": "56982fe7cdda8f05e01e8032174668bee7bfaa8d"
+      "sha": "3ba68488b2a8c56e69741fd4c1262410aa3ba2b4"
     },
     {
       "path": "packages/fang-postgres/src/protocol.rt",
@@ -239,7 +239,7 @@
     {
       "path": "packages/fang-postgres/src/wire.rt",
       "mode": "100644",
-      "sha": "c0b45305e9b26f2ca75eac23c9d84b3c0753f8c3"
+      "sha": "173450c221be34e45745aac59146881681e426ce"
     },
     {
       "path": "packages/fang-session-store-postgres/ci/check_authority_graph.py",
@@ -399,7 +399,7 @@
     {
       "path": "packages/fang-tls-openssl/shim.c",
       "mode": "100644",
-      "sha": "fd1134a16e31cab4ee52e315e11ca2a01c871a57"
+      "sha": "c64a49c7c4028f5c46f02ffcc28efef013507530"
     },
     {
       "path": "packages/fang-tls-openssl/src/crypto.rt",

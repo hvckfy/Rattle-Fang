@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+//! Session retirement against the scripted server in peer.py.
+use fang_mysql::{Config, Connection, Error, Parameter, MAX_VALUE};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn wait() -> Duration { Duration::from_secs(8) }
+
+struct Peer { address: SocketAddr, ca: String }
+
+impl Peer {
+    fn connect(&self, script: &str, operation_timeout: Duration) -> Result<Connection, Error> {
+        let config = Config::new(self.address, "localhost", self.ca.as_str(), "fang", script, b"scripted")?;
+        Connection::connect(&config, wait(), operation_timeout)
+    }
+
+    fn begun(&self, script: &str, operation_timeout: Duration) -> Result<Connection, Error> {
+        let mut conn = self.connect(script, operation_timeout)?;
+        conn.begin()?;
+        assert!(conn.is_open() && conn.in_transaction());
+        Ok(conn)
+    }
+}
+
+/// A retired session claims no transaction and refuses every operation alike.
+fn assert_retired(script: &str, conn: &mut Connection) {
+    println!("{}: retired", script);
+    let state = (conn.is_open(), conn.in_transaction());
+    let calls = [conn.begin(), conn.commit(), conn.rollback(), conn.execute("SELECT 1", &[]).map(|_| ())];
+    assert_eq!((state, calls), ((false, false), [Err(Error::Closed); 4]));
+}
+
+fn main() -> Result<(), Error> {
+    let mut args = std::env::args();
+    args.next_bytes();
+    let ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
+    let port = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
+    let peer = Peer { address: format!("127.0.0.1:{}", port).parse().unwrap(), ca };
+
+    for (script, error) in [("prepare-error", Error::Server(1062)), ("prepare-lost", Error::Io),
+        ("execute-error", Error::Server(1062)), ("execute-lost", Error::Io)] {
+        let mut conn = peer.begun(script, wait())?;
+        assert_eq!(conn.execute("SELECT 1", &[]).map(|_| ()), Err(error));
+        assert_retired(script, &mut conn);
+    }
+    for (script, error) in [("commit-error", Error::Server(1062)), ("commit-lost", Error::Io),
+        ("commit-active", Error::Protocol), ("commit-malformed", Error::Protocol)] {
+        let mut conn = peer.begun(script, wait())?;
+        assert_eq!(conn.commit(), Err(error));
+        assert_retired(script, &mut conn);
+    }
+    let mut conn = peer.begun("commit-silent", Duration::from_secs(1))?;
+    assert_eq!(conn.commit(), Err(Error::Timeout));
+    assert_retired("commit-silent", &mut conn);
+    for (script, error) in [("rollback-error", Error::Server(1062)), ("rollback-lost", Error::Io),
+        ("rollback-active", Error::Protocol)] {
+        let mut conn = peer.begun(script, wait())?;
+        assert_eq!(conn.rollback(), Err(error));
+        assert_retired(script, &mut conn);
+    }
+    for (script, error) in [("begin-error", Error::Server(1062)), ("begin-idle", Error::Protocol)] {
+        let mut conn = peer.connect(script, wait())?;
+        assert_eq!(conn.begin(), Err(error));
+        assert_retired(script, &mut conn);
+    }
+
+    // Input rejected before the exchange keeps the session and its transaction.
+    let mut conn = peer.begun("committed", wait())?;
+    let large = vec![0; MAX_VALUE + 1];
+    assert_eq!(conn.execute("SELECT ?", &[Parameter::Bytes(&large)]).map(|_| ()), Err(Error::Limit));
+    assert_eq!(conn.execute("", &[Parameter::Bytes(&large)]).map(|_| ()), Err(Error::InvalidInput));
+    assert_eq!(conn.begin(), Err(Error::InvalidInput));
+    assert!(conn.is_open() && conn.in_transaction());
+    conn.commit()?;
+    assert!(conn.is_open() && !conn.in_transaction());
+    assert_eq!(conn.commit(), Err(Error::InvalidInput));
+    assert_eq!(conn.rollback(), Err(Error::InvalidInput));
+    println!("Verified session retirement and input refusal against the scripted peer");
+    Ok(())
+}

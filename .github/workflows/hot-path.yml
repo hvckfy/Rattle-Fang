@@ -70,6 +70,7 @@ jobs:
         run: |
           test "$(git -C measured rev-parse HEAD)" = "$REVISION"
           python3 -I tools/hot-path/test_hot_path.py
+          python3 -I tools/hot-path/test_diagnostic.py
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -98,6 +99,7 @@ jobs:
           sudo apt-get install -y -qq valgrind
           valgrind --version
       - name: Measure one request
+        id: measure
         run: |
           gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
           python3 -I tools/hot-path/hot_path.py measure "$RUNNER_TEMP/fang_server" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/hot-path"
@@ -128,6 +130,29 @@ jobs:
             echo "::error title=Ordinary request path over budget::See the step summary for the functions that changed and docs/CODE_STYLE.md for the procedure."
           fi
           exit "$status"
+      # Version 2 reads the same profiles. Neither its values nor its errors decide this job.
+      - name: Report the version 2 diagnostic
+        id: diagnostic
+        if: ${{ !cancelled() && steps.measure.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          options=()
+          if [[ -n "${PREVIOUS:-}" ]]; then
+            options=(--previous "$RUNNER_TEMP/master/diagnostic.json" --revision "${PREVIOUS:0:8}")
+          fi
+          python3 -I tools/hot-path/diagnostic.py measure "$RUNNER_TEMP/fang_server" "$RUNNER_TEMP/hot-path"
+          python3 -I tools/hot-path/diagnostic.py report "$RUNNER_TEMP/hot-path/diagnostic.json" \
+            --server "$RUNNER_TEMP/fang_server" "${options[@]}" > "$RUNNER_TEMP/hot-path/diagnostic.md"
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/hot-path/diagnostic.md"
+      # A step with `continue-on-error` leaves the job green, so its failure needs its own message.
+      - name: Show that the version 2 diagnostic failed
+        if: ${{ !cancelled() && steps.diagnostic.outcome == 'failure' }}
+        run: |
+          echo "::warning title=Version 2 diagnostic failed::There is no version 2 report. The budget check is not affected. See the log of the diagnostic step."
+          printf '## Ordinary request path: version 2 diagnostic\n\n%s\n' \
+            "The diagnostic failed, so there is no report. The budget check is not affected." |
+            tee "$RUNNER_TEMP/hot-path/diagnostic.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -135,5 +160,7 @@ jobs:
           path: |
             ${{ runner.temp }}/hot-path/result.json
             ${{ runner.temp }}/hot-path/summary.md
+            ${{ runner.temp }}/hot-path/diagnostic.json
+            ${{ runner.temp }}/hot-path/diagnostic.md
           if-no-files-found: warn
           retention-days: 90

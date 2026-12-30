@@ -1,0 +1,44 @@
+use crate::driver::{INSERT, READS, ROWS, TIMEOUT};
+use fang::{CompletionSender, JsonBuffer, JsonLimits};
+use fang_postgres::{Connection, FieldRef, Parameter, Pool};
+
+pub fn configure(pool: Pool, kind: &[u8], fast: bool) -> Pool {
+    // Hold reset policy constant for the within-candidate Parse comparison.
+    if kind == b"prepared" {
+        pool.with_controlled_reads(READS, if fast { 4 } else { 0 }).unwrap()
+    } else if fast {
+        pool.with_controlled_reads(READS, 0).unwrap()
+    } else { pool }
+}
+
+pub fn document(n: usize, limits: JsonLimits, tag: &[u8]) -> Vec<u8> {
+    let mut out = JsonBuffer::with_capacity(limits, 96 * n + 2).array(None).unwrap();
+    for _ in 0..n {
+        out = out.object(None).unwrap().integer(Some("id"), 42).unwrap()
+            .object(Some("host")).unwrap().string(Some("tag"), tag).unwrap().end().unwrap()
+            .object(Some("record")).unwrap().string(Some("data"), b"payload").unwrap().end().unwrap()
+            .end().unwrap();
+    }
+    out.end().unwrap().finish().unwrap()
+}
+
+pub fn body(sender: &mut CompletionSender, data: Vec<u8>) -> bool { sender.set_body_owned(data) }
+
+pub fn decode(conn: &mut Connection, params: &[Parameter<'_>]) -> usize {
+    let mut size = 0;
+    conn.query_each(ROWS, params, TIMEOUT, |_, fields| {
+        for field in fields {
+            let FieldRef::Text(bytes) = field else { panic!("expected text"); };
+            size += bytes.len();
+        }
+        Ok(())
+    }).unwrap();
+    size
+}
+
+pub fn insert(conn: &mut Connection, rows: &[&[Parameter<'_>]]) -> usize {
+    let counts = conn.execute_many(INSERT, rows, TIMEOUT).unwrap();
+    assert!(counts.iter().all(|v| *v == 1));
+    assert_eq!(counts.len(), rows.len());
+    counts.len()
+}

@@ -1,0 +1,37 @@
+#![dialect(Rattle)]
+
+// The logical result charge that `Statement::collect` keeps. It limits what a
+// result may allocate, but is not an exact allocator measurement.
+use crate::{MAX_COLUMNS, MAX_RESULT_CHARGE, MAX_VALUE_BYTES};
+
+const ROW_OVERHEAD: usize = 32;
+const CELL_OVERHEAD: usize = 48;
+
+/// Charge the fixed overhead of one row before its cells are allocated.
+#[total]
+pub(crate) fn add_row(charged: usize, columns: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb columns 64)
+          (cond (leb (charged + (32 + columns * 48)) 4194304) (Some (charged + (32 + columns * 48))) None)
+          None
+    }
+{
+    if columns > MAX_COLUMNS { return None; }
+    let overhead = ROW_OVERHEAD + columns * CELL_OVERHEAD;
+    if charged > MAX_RESULT_CHARGE - overhead { return None; }
+    Some(charged + overhead)
+}
+
+/// Charge the payload bytes of one value before its buffer is allocated.
+#[total]
+pub(crate) fn add_payload(charged: usize, length: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb length 1048576)
+          (cond (leb (charged + length) 4194304) (Some (charged + length)) None)
+          None
+    }
+{
+    if length > MAX_VALUE_BYTES { return None; }
+    if charged > MAX_RESULT_CHARGE - length { return None; }
+    Some(charged + length)
+}
