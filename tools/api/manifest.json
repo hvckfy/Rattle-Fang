@@ -4329,6 +4329,22 @@
       "path": "fang::Request::json",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Request::matches_if_none_match|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "Request": "crate::protocol::Request",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl Request ; pub fn matches_if_none_match ( & self , entity_tag : & [ u8 ] ) -> Result < bool , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::matches_if_none_match",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Request::method|method|impl Request": {
       "attributes": [],
       "bindings": {

@@ -10,6 +10,10 @@ mod protocol;
 mod slots;
 mod pool;
 mod dml;
+mod transaction;
+
+pub use crate::transaction::{Decision, StatementError, Transaction, TransactionMode,
+    TransactionOutcome, TransactionReport, MAX_TRANSACTION_STATEMENTS};
 
 pub use crate::connection::{AuthResponse, Authenticator, CommandResult, Connection, CountedSessionOperations, DmlResult, LoopbackTransport, Session, SessionOperations, SessionStats, TransactionStatus, Transport};
 pub use crate::dml::DmlPolicy;

@@ -1,0 +1,96 @@
+//! Synchronous process ownership. Only this module starts or signals Git.
+
+use crate::Error;
+use rattle_process::{Buffer, Child, Command, ExitStatus, Group, Keep, Progress, Stdio, signal};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const CHILD_TIMEOUT_SECS: u64 = 10;
+const POLL_MS: u64 = 25;
+
+fn command(path: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(b"git");
+    command.cwd(b"/")
+        .group(Group::NewGroup)
+        .stdin(Stdio::Null)
+        .stdout(Stdio::Pipe)
+        .stderr(Stdio::Null)
+        .env(b"LC_ALL", b"C")
+        .env(b"PATH", b"/usr/bin:/bin")
+        .env(b"GIT_CONFIG_GLOBAL", b"/dev/null")
+        .env(b"GIT_CONFIG_NOSYSTEM", b"1")
+        .env(b"GIT_NO_REPLACE_OBJECTS", b"1")
+        .env(b"GIT_ALLOW_PROTOCOL", b"")
+        .env(b"GIT_TERMINAL_PROMPT", b"0")
+        .arg(b"--no-pager")
+        .arg(b"-c").arg(b"core.hooksPath=/dev/null")
+        .arg(b"--git-dir").arg(path.as_bytes());
+    for arg in args {
+        command.arg(arg.as_bytes());
+    }
+    command
+}
+
+fn check_stop(stop: Option<&AtomicBool>) -> Result<(), Error> {
+    if let Some(flag) = stop {
+        if flag.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+    }
+    Ok(())
+}
+
+fn now() -> Result<Instant, Error> {
+    Instant::try_now().map_err(|_| Error::Io)
+}
+
+// A slice timeout leaves the child and partial capture owned by the caller.
+// The absolute deadline is fixed across all resumed reads.
+fn drain(child: &mut Child, output: &mut Buffer, deadline: Instant, stop: Option<&AtomicBool>)
+    -> Result<ExitStatus, Error> {
+    let mut discard = Buffer::new(Keep::Nothing);
+    loop {
+        check_stop(stop)?;
+        let current = now()?;
+        if current >= deadline { return Err(Error::Timeout); }
+        let next = current.checked_add(Duration::from_millis(POLL_MS)).ok_or(Error::Io)?;
+        let until = if next < deadline { next } else { deadline };
+        match child.communicate(output, &mut discard, Some(until)) {
+            Ok(Progress::Exited(code)) => return Ok(code),
+            Ok(Progress::TimedOut) => {
+                if output.total() > output.bytes().len() as u64 { return Err(Error::Truncated); }
+            }
+            Err(_) => return Err(Error::Io),
+        }
+    }
+}
+
+// drain only reports errors while the child is still awaitable. Never signal
+// an already reaped process group when validating a completed capture.
+fn abort(child: &mut Child) -> Result<(), Error> {
+    let group_failed = child.signal_group(signal::SIGKILL).is_err();
+    if group_failed { let _ = child.signal(signal::SIGKILL); }
+    drop(child.take_stdout());
+    if child.wait().is_err() || group_failed { return Err(Error::Cleanup); }
+    Ok(())
+}
+
+pub(crate) fn run(path: &str, stop: Option<&AtomicBool>, args: &[&str], limit: usize)
+    -> Result<Vec<u8>, Error> {
+    check_stop(stop)?;
+    let deadline = now()?.checked_add(Duration::from_secs(CHILD_TIMEOUT_SECS)).ok_or(Error::Io)?;
+    let mut output = Buffer::new(Keep::Head(limit));
+    let mut child = command(path, args).spawn().map_err(|_| Error::Spawn)?;
+    let status = match drain(&mut child, &mut output, deadline, stop) {
+        Ok(code) => code,
+        Err(error) => {
+            abort(&mut child)?;
+            return Err(error);
+        }
+    };
+    check_stop(stop)?;
+    if now()? >= deadline { return Err(Error::Timeout); }
+    if output.total() > output.bytes().len() as u64 { return Err(Error::Truncated); }
+    match status {
+        ExitStatus::Exited(0) => Ok(output.into_bytes()),
+        _ => Err(Error::Git),
+    }
+}
