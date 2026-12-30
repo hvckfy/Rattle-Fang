@@ -133,6 +133,7 @@ The independent experimental modules below are available from the default-branch
 | Module | Scope |
 | --- | --- |
 | [Protocol Buffers](packages/fang-protobuf/README.md) | Bounded native scalar, nested and repeated wire codec; independently verified, no HTTP/2 or gRPC serving. |
+| [Distributed tracing primitives](packages/fang-otel/README.md) | Staged optional codec for explicit W3C propagation, bounded trace queue and OTLP protobuf encoding; no automatic instrumentation or collector transport; fresh exact hosted verification required. |
 | [UUID values](packages/fang-uuid/README.md) | Optional native fixed-octet value and exact ASCII codec with explicit legacy spellings; checked UUIDv7 layout and timestamp extraction for supplied fields are separately [verified](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361). No clock or entropy dependency in this value module. |
 | [Random UUIDv7 adapter](packages/fang-uuid-random/README.md) | Separate optional generator using one existing provider fill and a caller-supplied timestamp; no default Fang dependency, fallback or monotonicity guarantee. Dedicated proof/dual-provider consumer and real-failure CI checks remain pending. |
 | [Fang protoc](tools/fang-protoc/README.md) | Optional native developer tool generating bounded proto3 codecs and RPC metadata; no generator or gRPC transport in runtime. |
