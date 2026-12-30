@@ -23,8 +23,8 @@ Each I/O call receives the lesser of its configured stage timeout and the remain
 | Logical resource | Limit |
 | --- | --- |
 | Request/response head including interim heads | 16 KiB |
-| Individual head/chunk/trailer line | 4 KiB |
-| Initial fields / trailer fields | 64 / 32 |
+| Individual head/chunk/trailer line without its CRLF | 4 KiB; a received line counts as sent by the peer, a request field as `name: value` |
+| Initial fields / trailer fields | 64 / 32; a request includes its generated Host and Content-Length, so `add_header` accepts 62 |
 | Request target | 2 KiB |
 | Request or response body | 16 MiB, streamed in caller buffers |
 | Chunk count / cumulative chunk size-line bytes | 65,536 / 1 MiB |
@@ -35,6 +35,30 @@ Each I/O call receives the lesser of its configured stage timeout and the remain
 | Read-ahead buffer per connection | 8 KiB |
 
 Limits are logical, not allocator, kernel socket or TLS buffer measurements. Strict parsing rejects bare LF, folded headers, duplicate Content-Length, conflicting transfer/length headers, unsupported transfer coding, protocol switch, malformed chunk sizes/extensions, disallowed trailer controls, unbounded allocations and premature EOF. HTTP/1.0 response sockets are not reused. HEAD, informational, 204 and 304 responses have no body. A 205 Reset Content response may only have zero content, including zero-length chunked and close-delimited forms; nonzero framing or observed content is rejected. A close-delimited response has no intrinsic length-integrity guarantee. Extra bytes already buffered after the expected final boundary are rejected; a peer can send delayed excess bytes after that check. This is not a guarantee of pooled isolation against a malicious peer. Reuse only within the configured origin and trust/security context; use separate pools or close the lease after one exchange for untrusted or differently privileged peers. Trailers never overwrite headers.
+
+## Encode decoded query pairs
+
+`encode_query_pairs(pairs, limit)` is an additive pure helper in this optional module. It takes an ordered slice of decoded byte-slice name/value pairs and returns an owned ASCII query component, without a leading question mark, path, authority, origin or request. It does not construct an HTTP target or send anything.
+
+- Admit at most 32 pairs. Each name must be nonempty; an empty value is permitted and still emits the equals separator. Names and values must be valid UTF-8 and contain no ASCII C0 control or DEL byte, matching Fang's supported query decoder domain. Repeated names and supplied pair order are preserved; the application owns any schema or duplicate-name policy.
+- Pass only unreserved ASCII letters, digits and `-._~` unchanged. Encode every other byte as an uppercase percent triplet. A space becomes `%20`, a literal plus becomes `%2B`, and a literal percent becomes `%25`. Supply decoded data, not pre-encoded text. The helper does not decode or reinterpret escape spellings.
+- The caller's encoded-byte limit must be at most 2,048, including every equals/ampersand separator and each three-byte percent triplet. Check bounded component lengths and the exact whole output size before allocating the output. Zero pairs return an empty vector, including under a zero limit. Any invalid or over-limit input returns a fixed `Error::Input` or `Error::Limit` without returned bytes or submitted data in diagnostics. When an input violates several constraints, the particular error depends on the failed admission check.
+- The output budget is for the query component only. The caller budgets its complete already-encoded origin-form target, including path and any question mark, separately. The existing `Request::new` and the remote protocol have independent target/request-line limits; encoding a query does not validate its eventual use as a complete request.
+
+For example, decoded pairs `("a&b", "x+y")` and `("tag", " ")` produce `a%26b=x%2By&tag=%20`. Delimiter-like characters remain encoded value data, and the existing Fang query decoder recovers the original admitted pairs in order. The helper is not a general URI encoder/parser, query decoder, path composer, transport, destination selector or application policy.
+
+The package unit fixtures check exact bytes, all supported boundaries and refusals. A separate in-memory section of the existing Fang consumer uses a fixed synthetic request line to check round-trip decoding with the existing public `Request::query_pairs()`, without a socket. This is finite compatibility evidence when qualified by the exact hosted run, not a full URI/form standard or transport theorem. [#710](https://github.com/hvckfy/Rattle-Fang/issues/710) tracks the additive helper.
+
+## Encode one decoded path segment
+
+`encode_path_segment(decoded, limit)` is an additive pure component encoder. It accepts a single nonempty decoded UTF-8 byte string and returns owned ASCII bytes for that one segment, without a leading slash or any path, query, authority, origin or request. It reuses the query helper's checked component length and emission logic but has a deliberately narrower input domain.
+
+- Refuse invalid UTF-8, ASCII C0 controls or DEL, an empty value, a slash, backslash or literal percent anywhere in the input, and the complete dot segments `.` and `..`. Other dots within a nonempty value are ordinary data (for example `a.b` or `.hidden`). The caller must pass decoded data, never an escape sequence. This excludes the slash and percent values that Fang's inbound `Request::param_value` can decode as data.
+- Pass only unreserved ASCII letters, digits and `-._~` unchanged. Canonically encode every other admitted byte as an uppercase percent triplet. For example, space, plus, question mark and hash become `%20`, `%2B`, `%3F` and `%23`, respectively; a UTF-8 value is encoded byte by byte. No input is decoded, normalized or reinterpreted.
+- Require an explicit encoded-byte limit of at most 2,048 and check exact expansion before allocating any output. The same fixed `Error::Input` and `Error::Limit` categories are returned without a partial segment or submitted data in diagnostics. When several admission constraints fail, the particular error depends on the check that refuses input first.
+- This is a segment budget, not the complete target budget. The caller budgets all fixed path parts and separators separately and uses the existing `Request::new` to validate an already encoded complete target. This helper never builds a URL or target, selects an origin, sends a request, or changes the server router. Its strict segment subset does not establish how a peer or intermediary might decode or normalize a path.
+
+The existing query API remains unchanged: unlike the path helper, it still permits slash, backslash, percent and dot segments as ordinary query value data and preserves repeated names and empty values. Unit fixtures check independently authored expected encoding bytes, strict refusal and exact size boundaries, and a separate in-memory section of the public consumer exercises the existing raw capture and decoded value APIs using a fixed synthetic path. No new socket or network operation is part of these path fixtures. Exact hosted qualification belongs to [#716](https://github.com/hvckfy/Rattle-Fang/issues/716), a prerequisite to outbound typed path adapters in [#383](https://github.com/hvckfy/Rattle-Fang/issues/383).
 
 ## Proof and hosted gates
 

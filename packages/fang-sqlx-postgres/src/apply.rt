@@ -4,7 +4,7 @@
 //! must independently review each immutable source/range/command and the
 //! application-specific starting-schema admission statements. This is not a
 //! parser, SQL sandbox, startup hook, or permission to run arbitrary input.
-use super::{boolean, one, Budget, Error, Run, Scope};
+use super::{boolean, one, Budget, CheckedManifest, Error, Run, Scope};
 use crate::policy;
 use fang_postgres::{Field, Parameter, Session, TransactionStatus, Transport};
 use fang_sqlx_profile::{self, Digest384, Migration, Span};
@@ -134,10 +134,11 @@ impl<'a> TrustedPlan<'a> {
         expected_prefix:usize,target_prefix:usize,start:LedgerStart,checks:&'a [&'static str])
         -> Result<Self,ApplyProblem> {
         let plan=Self{migrations,expected_prefix,target_prefix,start,checks};
-        let _=plan.descriptors()?;
+        plan.check(&plan.descriptors()?)?;
         Ok(plan)
     }
 
+    // The result is unchecked. Only `check` makes it usable for a run.
     fn descriptors(&self)->Result<Vec<Migration<'_>>,ApplyProblem> {
         if !policy::prefix_range(self.expected_prefix,self.target_prefix,self.migrations.len())
             || !policy::witness_count(self.checks.len()) {
@@ -159,7 +160,11 @@ impl<'a> TrustedPlan<'a> {
             descriptors.push(Migration{version:entry.version,description:entry.description,
                 source:entry.source,digest:entry.digest,spans:entry.spans});
         }
-        fang_sqlx_profile::check_manifest(&descriptors)
+        Ok(descriptors)
+    }
+
+    fn check<'m>(&self,descriptors:&'m [Migration<'m>])->Result<CheckedManifest<'m>,ApplyProblem> {
+        let manifest=CheckedManifest::check(descriptors)
             .map_err(|reason|ApplyProblem::Operation(Error::Profile(reason)))?;
         // Pure admission above established the exact nonempty in-bounds
         // UTF-8 byte partition. Reject mismatched leading DDL classes before
@@ -171,7 +176,7 @@ impl<'a> TrustedPlan<'a> {
                 }
             }
         }
-        Ok(descriptors)
+        Ok(manifest)
     }
 }
 
@@ -329,11 +334,11 @@ fn empty_public<T:Transport>(run:&mut Run<'_,T>)->Result<(),ApplyProblem> {
     else {Err(ApplyProblem::InitializationRefused)}
 }
 
-fn admit<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,plan:&TrustedPlan<'_>,entries:&[Migration<'_>])
+fn admit<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,plan:&TrustedPlan<'_>,manifest:&CheckedManifest<'_>)
     ->Result<usize,ApplyProblem> {
     start(run,scope,key,false)?;
-    run.verify_digests(entries).map_err(ApplyProblem::Operation)?;
-    let actual=run.read_ledger(entries).map_err(ApplyProblem::Operation)?;
+    run.verify_digests(manifest).map_err(ApplyProblem::Operation)?;
+    let actual=run.read_ledger(manifest).map_err(ApplyProblem::Operation)?;
     match (plan.start,actual) {
         (LedgerStart::Existing,Some(count)) if count==plan.expected_prefix=>(),
         (LedgerStart::InitializeEmpty,None)=>empty_public(run)?,
@@ -366,24 +371,24 @@ fn commit<T:Transport>(run:&mut Run<'_,T>,stage:CommitStage)->Result<(),ApplyPro
     Ok(())
 }
 
-fn create_ledger<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,entries:&[Migration<'_>])
+fn create_ledger<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,manifest:&CheckedManifest<'_>)
     ->Result<(),ApplyProblem> {
     start(run,scope,key,true)?;
-    if run.read_ledger(entries).map_err(ApplyProblem::Operation)?.is_some() {
+    if run.read_ledger(manifest).map_err(ApplyProblem::Operation)?.is_some() {
         return Err(ApplyProblem::InitializationRefused);
     }
     empty_public(run)?;
     command(run,CREATE,&[],b"CREATE TABLE",TransactionStatus::InTransaction,false)?;
-    if run.read_ledger(entries).map_err(ApplyProblem::Operation)?!=Some(0) {
+    if run.read_ledger(manifest).map_err(ApplyProblem::Operation)?!=Some(0) {
         return Err(ApplyProblem::InitializationRefused);
     }
     commit(run,CommitStage::InitializeLedger)
 }
 
 fn apply_file<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,index:usize,
-    entry:&ReviewedMigration<'_>,entries:&[Migration<'_>])->Result<(),ApplyProblem> {
+    entry:&ReviewedMigration<'_>,manifest:&CheckedManifest<'_>)->Result<(),ApplyProblem> {
     start(run,scope,key,true)?;
-    if run.read_ledger(entries).map_err(ApplyProblem::Operation)?!=Some(index) {
+    if run.read_ledger(manifest).map_err(ApplyProblem::Operation)?!=Some(index) {
         return Err(ApplyProblem::UnexpectedPrefix);
     }
     ddl_path(run,scope,key,true)?;
@@ -403,7 +408,7 @@ fn apply_file<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,index:usi
     ddl_path(run,scope,key,false)?;
     command(run,INSERT,&[Parameter::I64(entry.version),Parameter::Text(entry.description),
         Parameter::Bytes(entry.digest.as_bytes())],b"INSERT 0 1",TransactionStatus::InTransaction,false)?;
-    if run.read_ledger(entries).map_err(ApplyProblem::Operation)?!=Some(index+1) {
+    if run.read_ledger(manifest).map_err(ApplyProblem::Operation)?!=Some(index+1) {
         return Err(ApplyProblem::UnexpectedPrefix);
     }
     commit(run,CommitStage::Migration(entry.version))
@@ -422,17 +427,17 @@ fn timing<T:Transport>(run:&mut Run<'_,T>,version:i64,started:Instant)->Result<(
 }
 
 fn apply_locked<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,plan:&TrustedPlan<'_>,
-    entries:&[Migration<'_>],progress:&mut Progress)->Result<(),ApplyProblem> {
-    let observed=admit(run,scope,key,plan,entries)?;
+    manifest:&CheckedManifest<'_>,progress:&mut Progress)->Result<(),ApplyProblem> {
+    let observed=admit(run,scope,key,plan,manifest)?;
     progress.prefix=Some(observed);
     if plan.start==LedgerStart::InitializeEmpty {
-        create_ledger(run,scope,key,entries)?;
+        create_ledger(run,scope,key,manifest)?;
         progress.created=true;
     }
     for index in observed..plan.target_prefix {
         let entry=&plan.migrations[index];
         let timer=Instant::now();
-        apply_file(run,scope,key,index,entry,entries)?;
+        apply_file(run,scope,key,index,entry,manifest)?;
         // Advance only after actual exact COMMIT acknowledgement.
         progress.prefix=Some(index+1);
         timing(run,entry.version,timer)?;
@@ -463,11 +468,12 @@ pub fn apply<T:Transport>(session:Session<T>,scope:&Scope<'_>,plan:&TrustedPlan<
     timeout:Duration,cancelled:&AtomicBool)->Result<ApplyReport,ApplyFailure> {
     let mut progress=Progress{prefix:None,created:false};
     let budget=Budget::new(timeout,cancelled).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
-    let entries=plan.descriptors().map_err(|reason|progress.failure(reason,false))?;
+    let descriptors=plan.descriptors().map_err(|reason|progress.failure(reason,false))?;
+    let manifest=plan.check(&descriptors).map_err(|reason|progress.failure(reason,false))?;
     let mut run=Run{db:session,budget};
     let key=run.identity(scope).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
     run.acquire(key).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
-    match apply_locked(&mut run,scope,key,plan,&entries,&mut progress) {
+    match apply_locked(&mut run,scope,key,plan,&manifest,&mut progress) {
         Ok(())=>{
             if run.release(key).is_err() {
                 return Err(progress.failure(ApplyProblem::Operation(Error::Finish),false));
@@ -501,6 +507,36 @@ fn exact_reviewed_command_leading_classes() {
     assert!(witness_head(b"SELECT true AS admitted"));
     assert!(!witness_head(b"ROLLBACK"));
     assert!(!witness_head(b"SELECTED"));
+}
+
+#[cfg(test)]
+fn file<'a>(version:i64,source:&'static [u8],spans:&'a [Span],commands:&'static [DdlCommand])->ReviewedMigration<'a> {
+    ReviewedMigration{version,description:"file",source,digest:Digest384::from_bytes([7;48]),spans,commands}
+}
+#[cfg(test)]
+fn refusal(migrations:&[ReviewedMigration<'_>])->Option<ApplyProblem> {
+    let checks=["SELECT true AS admitted"];
+    TrustedPlan::from_reviewed_sources(migrations,0,migrations.len(),LedgerStart::Existing,&checks).err()
+}
+
+#[test]
+fn plan_refusal_order() {
+    const TABLE:&[DdlCommand]=&[DdlCommand::CreateTable];
+    const TWO_TABLES:&[DdlCommand]=&[DdlCommand::CreateTable,DdlCommand::CreateTable];
+    const GOOD:&[u8]=b"CREATE TABLE x(id int)";
+    const NUL:&[u8]=b"DROP TABLE x\0";
+    let digest=Digest384::from_bytes([7;48]);
+    let good=[Span{start:0,end:GOOD.len(),digest}];
+    let nul=[Span{start:0,end:NUL.len(),digest}];
+    let profile=|reason|Some(ApplyProblem::Operation(Error::Profile(reason)));
+    assert_eq!(refusal(&[]),profile(fang_sqlx_profile::Error::ManifestCount));
+    assert_eq!(refusal(&[file(1,GOOD,&good,TABLE),file(2,GOOD,&good,TABLE)]),None);
+    assert_eq!(refusal(&[file(1,GOOD,&good,TABLE),file(1,GOOD,&good,TABLE)]),
+        profile(fang_sqlx_profile::Error::VersionOrder));
+    // The command count of every file is checked before any source, and every
+    // source before any leading keyword.
+    assert_eq!(refusal(&[file(1,NUL,&nul,TABLE)]),profile(fang_sqlx_profile::Error::Source));
+    assert_eq!(refusal(&[file(1,NUL,&nul,TABLE),file(2,GOOD,&good,TWO_TABLES)]),Some(ApplyProblem::InvalidPlan));
 }
 
 #[test]

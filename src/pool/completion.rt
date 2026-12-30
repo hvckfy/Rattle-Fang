@@ -172,7 +172,21 @@ impl CompletionSender {
             !cell.charge().permits_append(response.completion_body_len(), data.len()) {
             return false;
         }
-        response.completion_append(data)
+        response.completion_append(data, cell.charge().body_cap())
+    }
+
+    /// Move a complete body into an empty draft. Both initialized bytes and
+    /// retained capacity must fit the issuer's cap, even for HEAD. Refusal
+    /// consumes the supplied buffer and leaves the draft unchanged.
+    pub fn set_body_owned(&mut self, data: Vec<u8>) -> bool {
+        let Some(cell) = &self.cell else { return false; };
+        let Some(response) = &mut self.response else { return false; };
+        if cell.cancelled.load(Ordering::Acquire)
+            || !cell.charge().permits_append(0, data.len())
+            || data.capacity() > cell.charge().body_cap() {
+            return false;
+        }
+        response.completion_owned(data)
     }
 
     /// Add one validated application field after status selection. Protected
@@ -374,7 +388,7 @@ mod tests {
             let (mut client, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
             let first = pool.readiness.wait().unwrap().unwrap();
-            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
             pool.serve(pool.claim(first).unwrap(), &mut input);
             let cell = held.lock().unwrap().take().unwrap();
             let source = cell.wake().fd();
@@ -457,7 +471,7 @@ mod tests {
                 // MOD of the peer descriptor must fail because it is absent.
                 pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();
             }
-            pool.park_completion(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },
+            pool.park_completion(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None },
                 Box::new(Reply { owner, version: Version::V10, is_head: false, reuse: false, may_close: false }));
             assert_unanswered(&mut client);
             assert!(pool.is_empty());
@@ -510,7 +524,7 @@ mod tests {
             client.write_all(b"GET /health HTTP/1.1\r\nHost:x\r\n\r\nGET /held HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n").unwrap();
             let (stream, _) = listener.accept().unwrap();
             pool.admit(stream, None, Instant::now());
-            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
             // The first successful synchronous response leaves unread data
             // at the peer, so abandoning it really resets the connection.
             let started = Instant::now();
@@ -613,7 +627,7 @@ mod tests {
             let (mut client, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
             let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
-            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
             pool.serve(pool.claim(first).unwrap(), &mut input);
             let mut sender = handoff.lock().unwrap().take().unwrap();
             assert!(sender.set_status(Status::Created));
@@ -683,6 +697,38 @@ mod tests {
             drop(cell);
             assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
         }
+    }
+
+    #[test]
+    fn owned_completion_checks_capacity_draft_and_cancellation() {
+        let issuer = ExtraBudget::with_completion_limits(2, 16518, 3).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let (mut sender, mut receiver) = pair(issuer.reserve_completion(3, &open, &stop).unwrap()).unwrap();
+        // The same three bytes must be rejected or accepted based on the
+        // actual reservation. A slice conversion may reserve spare space.
+        let mut oversized = Vec::with_capacity(4);
+        oversized.extend_from_slice(b"abc");
+        assert_eq!(oversized.capacity(), 4);
+        assert!(!sender.set_body_owned(oversized));
+        let mut exact = Vec::with_capacity(3);
+        exact.extend_from_slice(b"abc");
+        assert_eq!(exact.capacity(), 3);
+        assert!(sender.set_body_owned(exact));
+        assert!(!sender.set_body_owned(Vec::new()));
+        assert!(!sender.append(b"d"));
+        assert!(sender.publish().unwrap());
+        let Receive::Ready(body) = receiver.take_after_event().unwrap() else { panic!("expected response"); };
+        assert_eq!(body.bytes(), b"abc");
+        drop(body);
+        drop(receiver);
+        let (mut sender, mut receiver) = pair(issuer.reserve_completion(3, &open, &stop).unwrap()).unwrap();
+        let mut permitted = Vec::with_capacity(1);
+        permitted.push(b'x');
+        assert_eq!(permitted.capacity(), 1);
+        receiver.cancel();
+        assert!(!sender.set_body_owned(permitted));
+        assert!(!sender.publish().unwrap());
     }
 
     #[test]

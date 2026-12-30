@@ -1,23 +1,23 @@
 #![dialect(Rattle)]
 
-//! Optional whitespace around a field value: spaces and horizontal tabs.
+//! Optional whitespace around field values and the members of comma-separated lists.
 
 #[total]
-pub(super) fn ows(b: u8) -> bool
-    ensures { result ≡ specs.whitespace.is_ows b }
+pub(super) fn ows(byte: u8) -> bool
+    ensures { result ≡ specs.whitespace.is_ows byte }
 {
-    b == b' ' || b == b'\t'
+    byte == b' ' || byte == b'\t'
 }
 
-/// The value without the optional whitespace at its ends.
+/// Drop every leading and trailing space and tab.
 #[total]
 pub(crate) fn trim_ows(mut value: &[u8]) -> &[u8]
     ensures { result.now ≡ specs.whitespace.trimmed value.now }
 {
-    while !value.is_empty() && ows(value[0]) {
+    'front: while !value.is_empty() && ows(value[0]) {
         value = &value[1..];
     }
-    while !value.is_empty() && ows(value[value.len() - 1]) {
+    'back: while !value.is_empty() && ows(value[value.len() - 1]) {
         value = &value[..value.len() - 1];
     }
     value

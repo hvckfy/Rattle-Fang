@@ -50,6 +50,8 @@ THREADS = 4
 # that are open together is another one.
 STREAMS = 32
 TIMEOUT = 5
+STARTUP_TIMEOUT = 10
+MAX_READY_BYTES = 128
 # A close case stops after this many silent connections, because each one costs the whole timeout.
 TIMEOUT_LIMIT = 5
 SATURATED = 0.85
@@ -227,7 +229,7 @@ class Load:
 
     def __init__(self, port, ticks=lambda: 0, sockets=lambda: 0):
         self.port, self.ticks, self.sockets = port, ticks, sockets
-        self.expected = self.completed = 0
+        self.expected = self.completed = self.timeouts = 0
         self.latency_ns, self.connections, self.probes, self.interval, self.idle = {}, [], [], None, None
         # Without a connection, a server has only its listener.
         self.listeners = sockets()
@@ -260,22 +262,30 @@ class Load:
         if end is not None:
             self.latency_ns.setdefault(name, []).append(end - start)
 
-    def ended(self, client, send, **more):
-        """Record a measured ending. A failed send may take the reset away from the next read, so it counts first."""
+    def record(self, client, send, row=None, **more):
+        """Record what is known of a measured connection and return its row. A connection seen again passes that row, which is
+        then updated in its place. It counts once, when its ending is first known. A failed send may take the reset away from
+        the next read, so it comes first in the ending."""
         if client.goaway not in (None, PROTOCOL_ERROR):
             raise Failure(f"GOAWAY code {client.goaway} after a protocol error")
-        ending = send or client.ending
-        self.connections.append(dict(goaway=client.goaway is not None, ending=ending, send=send, read=client.ending, **more))
-        self.completed += 1
-        self.limit_timeouts()
+        if row is None:
+            row = {}
+            self.connections.append(row)
+        ended = client.ending is not None and row.get("read") is None
+        row.update(goaway=client.goaway is not None, ending=send or client.ending, send=send, read=client.ending, **more)
+        if ended:
+            self.completed += 1
+            self.limit_timeouts(row["ending"], row.get("release"))
+        return row
 
     def time_ending(self, client, start):
         self.observe("goaway", start, client.goaway_ns)
         self.observe("end", start, client.ended_ns if client.ending != "timeout" else None)
 
-    def limit_timeouts(self):
-        if sum("timeout" in (row.get("ending"), row.get("release"), row.get("outcome"))
-               for row in (*self.connections, *self.probes)) >= TIMEOUT_LIMIT:
+    def limit_timeouts(self, *outcomes):
+        """Count one connection by all its outcomes, and stop the case at the limit. Call it once for each connection."""
+        self.timeouts += "timeout" in outcomes
+        if self.timeouts >= TIMEOUT_LIMIT:
             raise Failure(f"{TIMEOUT_LIMIT} connections timed out")
 
 
@@ -369,7 +379,7 @@ def close_after_error(load, count=200):
                 start, send = client.offend()
                 client.read_end()
                 load.time_ending(client, start)
-                load.ended(client, send)
+                load.record(client, send)
 
 
 def close_held(load, count=64):
@@ -384,7 +394,7 @@ def close_held(load, count=64):
                 released = load.settle(0) == 0
                 load.observe("release", start, time.perf_counter_ns() if released else None)
                 load.time_ending(client, start)
-                load.ended(client, send, release="released" if released else "timeout")
+                load.record(client, send, release="released" if released else "timeout")
 
 
 def attempt(load, held, occupied):
@@ -399,7 +409,7 @@ def attempt(load, held, occupied):
             outcome = kind_of(error)
         load.observe("probe" if outcome == "answered" else "refusal", start, time.perf_counter_ns())
         load.probes.append(dict(held=held, occupied=occupied, outcome=outcome))
-        load.limit_timeouts()
+        load.limit_timeouts(outcome)
         if outcome == "answered":
             client.finish()
     finally:
@@ -412,20 +422,21 @@ def closing_slots(load, rounds=20, slots=SLOTS):
     load.expected = rounds * slots
     with load.measure():
         for _ in range(rounds):
-            held = []
+            held, rows = [], []
             try:
                 for _ in range(slots):
                     held.append(Client(load.port))
                 starts = [client.offend() for client in held]
                 # Before the server has ended them all, it may refuse another connection. That is the case `slot-boundary`.
-                for client in held:
+                for client, (_, send) in zip(held, starts):
                     client.read_end(until_goaway=True)
+                    rows.append(load.record(client, send))
                 occupied = load.occupied()
                 load.observe("setup", starts[0][0], time.perf_counter_ns())
                 attempt(load, slots, occupied)
-                for client, (_, send) in zip(held, starts):
+                for client, (_, send), row in zip(held, starts, rows):
                     client.read_end()
-                    load.ended(client, send)
+                    load.record(client, send, row)
             finally:
                 for client in held:
                     client.close()
@@ -605,12 +616,32 @@ def problem(row):
 
 
 def ready(server):
-    if not select.select([server.stdout], [], [], 10)[0]:
-        raise Failure("the server did not announce its port")
-    line = server.stdout.readline().decode()
-    if not line.startswith("READY "):
-        raise Failure(f"the server announced {line!r}")
-    return int(line[6:])
+    """Wait for one complete line, even when only a prefix makes the pipe readable."""
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    record = b""
+    while len(record) < MAX_READY_BYTES:
+        if server.poll() is not None:
+            raise Failure("the server exited before readiness")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([server.stdout], [], [], remaining)[0]:
+            raise Failure("the server did not announce its port in time")
+        piece = os.read(server.stdout.fileno(), MAX_READY_BYTES - len(record))
+        if not piece:
+            raise Failure(f"the server announced {record.decode('ascii', errors='replace')!r} before EOF")
+        record += piece
+        line, newline, _ = record.partition(b"\n")
+        if not newline:
+            continue
+        match = re.fullmatch(rb"READY ([0-9]+)[ \t]*\r?", line)
+        port = int(match[1]) if match else 0
+        if not 1 <= port <= 65535:
+            raise Failure(f"invalid server readiness record: {line!r}")
+        if server.poll() is not None:
+            raise Failure("the server exited before readiness")
+        if time.monotonic() >= deadline:
+            raise Failure("the server did not announce its port in time")
+        return port
+    raise Failure("server readiness record exceeds byte limit")
 
 
 def stop(server):

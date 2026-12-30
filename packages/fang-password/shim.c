@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <malloc.h>
 #include <openssl/crypto.h>
 #include <openssl/opensslv.h>
 #include <openssl/kdf.h>
@@ -10,6 +11,7 @@
 #define PASSWORD_MAX_BYTES 1024u
 #define SALT_BYTES 16u
 #define TAG_BYTES 32u
+#define MEMORY_KIB 19456u
 #define RESULT_OK 0u
 #define RESULT_INVALID 1u
 #define RESULT_UNAVAILABLE 2u
@@ -23,6 +25,20 @@
     defined(OSSL_KDF_PARAM_ARGON2_VERSION) && \
     defined(OSSL_KDF_PARAM_EARLY_CLEAN) && defined(OSSL_KDF_PARAM_THREADS)
 #define FANG_ARGON2_API 1
+#endif
+
+#if defined(FANG_ARGON2_API) && defined(__GLIBC__)
+/* OpenSSL allocates the Argon2 work area with malloc. By default glibc maps
+ * the first one, and freeing it raises the mapping threshold to its size and
+ * the trim threshold to twice that. Each later area then comes from the arena
+ * of its thread and stays resident there. Select the same thresholds before
+ * main, while no other thread can allocate: other allocations behave as they
+ * do after a first hash, but every work area is mapped and returned to the
+ * kernel when it is freed. */
+__attribute__((constructor)) static void return_work_areas(void) {
+    (void)mallopt(M_MMAP_THRESHOLD, (int)(MEMORY_KIB * 1024u));
+    (void)mallopt(M_TRIM_THRESHOLD, (int)(2u * MEMORY_KIB * 1024u));
+}
 #endif
 
 /* Exact byte lengths and fixed cost. In this interface no untrusted
@@ -41,7 +57,7 @@ uint32_t fang_password_argon2id_atuin(const uint8_t *password, size_t password_l
     uint8_t salt_copy[SALT_BYTES] = {0};
     if (password_len != 0) memcpy(password_copy, password, password_len);
     memcpy(salt_copy, salt, salt_len);
-    uint32_t memory = 19456, passes = 2, lanes = 1, threads = 1;
+    uint32_t memory = MEMORY_KIB, passes = 2, lanes = 1, threads = 1;
     uint32_t version = 0x13, early_clean = 1;
     OSSL_PARAM params[] = {
         OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD, password_copy, password_len),

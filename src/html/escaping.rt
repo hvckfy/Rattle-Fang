@@ -1,0 +1,31 @@
+#![dialect(Rattle)]
+
+ghost { from Rattle.core.specs.Text.Utf8 use IsUtf8 };
+
+/// Escapes UTF-8 `bytes` as ordinary HTML text of at most `cap` bytes. Invalid UTF-8 and longer text yield `None`.
+#[total]
+pub(super) fn escape(bytes: &[u8], cap: usize) -> Option<Vec<u8>>
+    ensures refuses { ¬ (IsUtf8 bytes.now) → result ≡ None }
+    ensures escapes { IsUtf8 bytes.now → result ≡ specs.html.bounded cap bytes.now }
+{
+    if bytes.len() > cap { return None; }
+    if std::str::from_utf8(bytes).is_err() { return None; }
+    let mut out = Vec::new();
+    for &byte in bytes {
+        let entity: &[u8] = match byte {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&#x27;",
+            _ => {
+                if out.len() == cap { return None; }
+                out.push(byte);
+                continue;
+            }
+        };
+        if entity.len() > cap - out.len() { return None; }
+        out.extend_from_bytes(entity);
+    }
+    Some(out)
+}

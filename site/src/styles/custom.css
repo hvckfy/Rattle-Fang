@@ -1,9 +1,4 @@
-/*
- * Fang visual identity: a venom-green accent on green-tinted neutrals.
- * Only Starlight custom properties are overridden; layout, components, and
- * built-in light/dark/auto behavior stay stock. Lightness values match
- * Starlight's defaults so text contrast is preserved in both themes.
- */
+/* Shared palette for Starlight and the documentation content. */
 
 :root,
 ::backdrop {
@@ -34,4 +29,177 @@
   --sl-color-gray-6: hsl(160, 20%, 94%);
   --sl-color-gray-7: hsl(160, 24%, 97%);
   --sl-color-backdrop-overlay: hsla(160, 9%, 36%, 0.66);
+}
+
+:root {
+  --sl-content-width: 55rem;
+  --sl-sidebar-width: clamp(15rem, 19vw, 18rem);
+  --sl-text-h1: clamp(1.85rem, 3.2vw, 2.45rem);
+  --sl-text-h2: clamp(1.45rem, 2.4vw, 1.8rem);
+  --sl-text-h3: 1.26rem;
+}
+
+.hero {
+  padding-block: clamp(1.5rem, 4vw, 3.5rem);
+}
+
+.hero img {
+  max-width: 13rem;
+  justify-self: center;
+}
+
+.sl-markdown-content {
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.sl-markdown-content :is(p, li) {
+  max-width: 74ch;
+  text-wrap: pretty;
+}
+
+.sl-markdown-content :is(h2, h3, h4), main h1 {
+  line-height: 1.24;
+  text-wrap: balance;
+  scroll-margin-top: calc(var(--sl-nav-height) + 1.5rem);
+}
+
+.sl-markdown-content h2 {
+  padding-block-start: 1rem;
+  border-top: 1px solid var(--sl-color-hairline);
+}
+
+.sl-markdown-content li + li {
+  margin-block-start: 0.55rem;
+}
+
+.sl-markdown-content a {
+  text-underline-offset: 0.18em;
+}
+
+.sl-markdown-content a:hover {
+  text-decoration-thickness: 2px;
+}
+
+.sl-markdown-content :is(a, [tabindex]):focus-visible {
+  outline: 2px solid var(--sl-color-accent-high);
+  outline-offset: 3px;
+}
+
+.sl-markdown-content :is(.table-region, .fang-figure) {
+  max-width: 100%;
+  margin-block: 1.35rem;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 0.6rem;
+}
+
+.table-region,
+.figure-scroll {
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+}
+
+.sl-markdown-content .table-region table {
+  display: table;
+  width: 100%;
+  margin: 0;
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content .table-region :is(th, td) {
+  padding: 0.58rem 0.65rem;
+  vertical-align: top;
+  border: 0;
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+.table-region th {
+  color: var(--sl-color-white);
+  background: var(--sl-color-gray-6);
+  line-height: 1.35;
+}
+
+.table-region td {
+  background: var(--sl-color-bg);
+}
+
+.table-region tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--sl-color-gray-6) 40%, var(--sl-color-bg));
+}
+
+.table-region tbody tr:hover td {
+  background: color-mix(in srgb, var(--sl-color-accent-low) 42%, var(--sl-color-bg));
+}
+
+.sl-markdown-content .table-region tr:last-child td {
+  border-bottom: 0;
+}
+
+.table-region.compact :is(th, td):first-child {
+  width: 30%;
+}
+
+.table-region.wide :is(th, td) {
+  min-width: 6ch;
+  overflow-wrap: normal;
+}
+
+.table-region.wide td[align='right'] {
+  white-space: nowrap;
+}
+
+.table-region.wide :is(th, td):first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  min-width: 9ch;
+  max-width: min(13rem, 34vw);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  box-shadow: 1px 0 var(--sl-color-hairline);
+}
+
+.sl-markdown-content .fang-figure {
+  margin-inline: 0;
+  background: var(--sl-color-bg);
+}
+
+.fang-figure .figure-scroll {
+  border-radius: 0.6rem 0.6rem 0 0;
+}
+
+.fang-figure .figure-scroll img {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  min-width: var(--figure-min);
+  height: auto;
+  color-scheme: dark;
+}
+
+
+:root[data-theme='light'] .fang-figure img {
+  color-scheme: light;
+}
+
+.sl-markdown-content .fang-figure figcaption {
+  margin: 0;
+  border-top: 1px solid var(--sl-color-hairline);
+  padding: 0.55rem 1rem;
+  font-size: 0.875rem;
+  background: var(--sl-color-gray-6);
+  border-radius: 0 0 0.6rem 0.6rem;
+}
+
+@media (max-width: 40rem) {
+  .hero img {
+    max-width: 6rem;
+  }
+
+  .sl-markdown-content .table-region :is(th, td) {
+    padding: 0.5rem;
+  }
 }
