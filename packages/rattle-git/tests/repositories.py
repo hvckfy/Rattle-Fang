@@ -75,6 +75,7 @@ def check_repo(base, algorithm, fixture, inventory):
     first, tip, tag, old = populate(repo)
     git(repo, "replace", tip, first)
     run("snapshot", first, tip, tag)
+    run("compare", first, tip, tag)
     line = subprocess.check_output([inventory, repo, "main"], timeout=20, text=True)
     assert line == f"{tip} entries=6 recent=2 more=false\n"
     git(repo, "update-ref", "refs/heads/main", first, tip)
@@ -82,9 +83,14 @@ def check_repo(base, algorithm, fixture, inventory):
 
     prefix = f"100644 blob {old}\t".encode()
     tree = git(repo, "mktree", "-z", data=prefix + b"\xff\0")
-    run("encoding", git(repo, "commit-tree", tree, "-m", "Invalid name"))
+    run("encoding", git(repo, "commit-tree", tree, "-m", "Invalid name"), first)
     tree = git(repo, "mktree", "-z")
     run("truncated", git(repo, "commit-tree", tree, data=b"x" * (1 << 20)))
+    parents = []
+    for number in range(103):
+        commit = git(repo, "commit-tree", tree, "-m", f"Commit {number}", *parents)
+        parents = ["-p", commit]
+    run("history", commit)
     updates = "".join(f"create refs/heads/x{i} {first}\n" for i in range(1022))
     git(repo, "update-ref", "--stdin", data=updates.encode())
     for count, mode in ((4096, "exact"), (4097, "over")):
@@ -93,6 +99,66 @@ def check_repo(base, algorithm, fixture, inventory):
         listing = b"".join(prefix + f"{i}\0".encode() for i in range(count))
         tree = git(repo, "mktree", "-z", data=listing)
         run(mode, git(repo, "commit-tree", tree, "-m", "Wide"))
+    listing = b"".join(prefix + f"{i:0200d}\0".encode() for i in range(5000))
+    tree = git(repo, "mktree", "-z", data=listing)
+    run("wide", git(repo, "commit-tree", tree, "-m", "Byte overflow"))
+
+
+def check_writes(base, algorithm, fixture):
+    repo = base / f"writer {algorithm}.git"
+    tip = subprocess.check_output(
+        [fixture, "writes", repo, algorithm], env=ENV, text=True, timeout=90,
+    ).strip()
+    assert git(repo, "rev-parse", "--show-object-format") == algorithm
+    assert git(repo, "symbolic-ref", "HEAD") == "refs/heads/main"
+    assert git(repo, "rev-parse", "HEAD") == tip
+    assert git(repo, "show", "HEAD:shared") == "left"
+    assert git(repo, "show", "other:shared") == "right"
+    assert git(repo, "show", "-s", "--format=%an,%ae,%at,%cn,%ce,%ct", tip) == (
+        "Author,author@example.invalid,1700000000,Reviewer,reviewer@example.invalid,1700000001")
+    parents = git(repo, "show", "-s", "--format=%P", "refs/tags/release").split()
+    assert len(parents) == 2
+    assert git(repo, "show", parents[0] + ":left") == "a"
+    assert git(repo, "show", parents[1] + ":right") == "b"
+    assert subprocess.check_output(
+        ["git", "-C", repo, "show", "release:nested/binary"], env=ENV, timeout=10,
+    ) == b"\xff\0\n"
+
+    git(repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+    subprocess.run([fixture, "alias", repo, tip], env=ENV, check=True, timeout=20)
+    assert git(repo, "symbolic-ref", "refs/heads/alias") == "refs/heads/main"
+
+    # Ref lock contention with unchanged tips must be a Git failure. The
+    # adapter must not clean up a file owned by another writer.
+    lock = repo / "refs/heads/main.lock"
+    lock.write_bytes(b"held")
+    subprocess.run([fixture, "locked", repo, tip, "blocked"], env=ENV, check=True, timeout=30)
+    assert git(repo, "rev-parse", "HEAD") == tip
+    assert lock.read_bytes() == b"held"
+    lock.unlink()
+
+    # Both processes have the same reviewed ID. Exactly one may publish.
+    git(repo, "config", "core.filesRefLockTimeout", "4000")
+    writers = []
+    try:
+        for value in ("first", "second"):
+            writers.append(subprocess.Popen(
+                [fixture, "race", repo, tip, value], env=ENV, stdout=subprocess.PIPE, text=True))
+        outputs = [child.communicate(timeout=30)[0].strip() for child in writers]
+        assert all(child.returncode == 0 for child in writers)
+    finally:
+        for child in writers:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    assert outputs.count("stale") == 1
+    winner = 1 - outputs.index("stale")
+    assert outputs[winner] == git(repo, "rev-parse", "HEAD")
+    assert git(repo, "rev-parse", "HEAD^") == tip
+    assert git(repo, "show", "HEAD:race") == ("first", "second")[winner]
+    assert not (repo / "index").exists()
+    assert not list(repo.rglob("*.lock"))
+    git(repo, "fsck", "--strict", "--no-dangling")
 
 
 def blocked_open(base, fixture):
@@ -124,6 +190,7 @@ if __name__ == "__main__":
         base = Path(folder).resolve()
         for algorithm in ("sha1", "sha256"):
             check_repo(base, algorithm, fixture, inventory)
+            check_writes(base, algorithm, fixture)
         git(base, "init", "--template=", "work")
         work = base / "work" / ".git"
         alias = base / "alias"

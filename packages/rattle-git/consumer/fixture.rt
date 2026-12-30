@@ -1,6 +1,9 @@
 #![dialect(Rust)]
 
-use rattle_git::{Error, MAX_BLOB_BYTES, MAX_COMMITS, MAX_ENTRIES, MAX_REFS, Repository};
+mod writes;
+
+use rattle_git::{Delta, Error, MAX_BLOB_BYTES, MAX_COMMITS, MAX_ENTRIES, MAX_LIST_BYTES,
+    MAX_REFS, Patch, Repository};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -55,10 +58,77 @@ fn snapshot(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
     assert_eq!(repo.log(tip, 0), Err(Error::InvalidInput));
 }
 
+fn compare(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
+    assert_eq!(repo.verify_commit(first).unwrap().as_str(), first);
+    assert_eq!(repo.verify_commit(tag), Err(Error::InvalidInput));
+    assert_eq!(repo.verify_commit("main"), Err(Error::InvalidInput));
+    assert_eq!(repo.verify_commit(&"0".repeat(tip.len())), Err(Error::InvalidInput));
+    assert_eq!(repo.is_ancestor(first, first), Ok(true));
+    assert_eq!(repo.is_ancestor(first, tip), Ok(true));
+    assert_eq!(repo.is_ancestor(tip, first), Ok(false));
+    assert_eq!(repo.diff(first, tip, MAX_LIST_BYTES + 1), Err(Error::Limit));
+    assert_eq!(repo.diff(first, "main", 1), Err(Error::InvalidInput));
+    let same = repo.diff(first, first, 0).unwrap();
+    assert!(same.changes.is_empty());
+    assert_eq!(same.patch, Patch::Complete(Vec::new()));
+    let full = repo.diff(first, tip, MAX_LIST_BYTES).unwrap();
+    assert_eq!(full.changes.len(), 6);
+    assert_eq!(full.changes[1].path.as_str(), "folder/-a\tb\nф");
+    assert_eq!(full.changes[1].delta, Delta::Lines { added: 1, removed: 0 });
+    assert_eq!(full.changes[5].path.as_str(), "payload");
+    assert_eq!(full.changes[5].delta, Delta::Binary);
+    let Patch::Complete(bytes) = full.patch else { panic!("unexpected truncation"); };
+    assert!(bytes.starts_with(b"diff --git "));
+    assert_eq!(repo.diff(first, tip, bytes.len()).unwrap().patch, Patch::Complete(bytes.clone()));
+    let small = repo.diff(first, tip, bytes.len() - 1).unwrap();
+    assert_eq!(small.patch, Patch::Truncated);
+    assert_eq!(small.changes, full.changes);
+    let mut tags = repo.tag_pages().unwrap();
+    assert_eq!(tags.next_page(1).unwrap()[0].oid.as_str(), tag);
+    assert!(tags.next_page(1).unwrap().is_empty());
+}
+
+fn pages(repo: &Repository<'_>, id: &str) {
+    let mut refs = repo.branch_pages().unwrap();
+    assert_eq!(refs.remaining(), MAX_REFS + 1);
+    assert_eq!(refs.next_page(0), Err(Error::InvalidInput));
+    assert_eq!(refs.next_page(MAX_REFS + 1), Err(Error::Limit));
+    let first = refs.next_page(MAX_REFS).unwrap();
+    assert_eq!(first.len(), MAX_REFS);
+    assert_eq!(first[0].name.as_str(), "backup/source");
+    assert_eq!(refs.remaining(), 1);
+    assert_eq!(refs.next_page(3).unwrap()[0].name.as_str(), "x999");
+    assert!(refs.next_page(1).unwrap().is_empty());
+
+    let mut entries = repo.tree_pages(id, "").unwrap();
+    assert_eq!(entries.remaining(), MAX_ENTRIES + 1);
+    assert_eq!(entries.next_page(MAX_ENTRIES + 1), Err(Error::Limit));
+    let first = entries.next_page(MAX_ENTRIES).unwrap();
+    assert_eq!(first[0].name.as_str(), "0");
+    assert_eq!(entries.next_page(10).unwrap()[0].name.as_str(), "999");
+    assert_eq!(entries.remaining(), 0);
+}
+
+fn history(repo: &Repository<'_>, tip: &str) {
+    let mut log = repo.log_pages(tip).unwrap();
+    assert_eq!(log.remaining(), MAX_COMMITS + 3);
+    assert_eq!(log.next_page(MAX_COMMITS + 1), Err(Error::Limit));
+    for number in 0..103 {
+        let next = log.next_page(1).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].subject, format!("Commit {}", 102 - number));
+    }
+    assert!(log.next_page(1).unwrap().is_empty());
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     let path = std::env::args().nth(2).unwrap();
     let id = std::env::args().nth(3).unwrap_or_default();
+    if mode.as_str() == "writes" {
+        writes::initialize(&path, &id);
+        return;
+    }
     if mode.as_str() == "symlink" {
         assert!(matches!(Repository::open(&path), Err(Error::InvalidInput)));
         return;
@@ -87,6 +157,7 @@ fn main() {
     }
     let repo = Repository::open_with_stop(&path, Some(&stop)).unwrap();
     match mode.as_str() {
+        "locked" | "race" | "alias" => writes::publication(&repo, mode.as_str(), &id),
         "empty" => {
             assert!(repo.branches().unwrap().is_empty());
             assert!(repo.tags().unwrap().is_empty());
@@ -95,6 +166,8 @@ fn main() {
             assert_eq!(repo.branches(), Err(Error::Cancelled));
         }
         "snapshot" => snapshot(&repo, &id, &std::env::args().nth(4).unwrap(), &std::env::args().nth(5).unwrap()),
+        "compare" => compare(&repo, &id, &std::env::args().nth(4).unwrap(), &std::env::args().nth(5).unwrap()),
+        "history" => history(&repo, &id),
         "moved" => {
             assert_eq!(repo.resolve("main").unwrap(), std::env::args().nth(4).unwrap());
             assert_eq!(repo.blob(&id, "payload").unwrap().as_slice(), b"\0\xff\n");
@@ -106,9 +179,14 @@ fn main() {
         "over" => {
             assert_eq!(repo.tree(&id, ""), Err(Error::Limit));
             assert_eq!(repo.branches(), Err(Error::Limit));
+            pages(&repo, &id);
         }
+        "wide" => assert!(matches!(repo.tree_pages(&id, ""), Err(Error::Truncated))),
         "truncated" => assert_eq!(repo.log(&id, 1), Err(Error::Truncated)),
-        "encoding" => assert_eq!(repo.tree(&id, ""), Err(Error::InvalidData)),
+        "encoding" => {
+            assert_eq!(repo.tree(&id, ""), Err(Error::InvalidData));
+            assert_eq!(repo.diff(&std::env::args().nth(4).unwrap(), &id, 100), Err(Error::InvalidData));
+        }
         _ => panic!("unknown mode"),
     }
 }

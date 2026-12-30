@@ -1,0 +1,77 @@
+//! Compare complete immutable commit IDs. Visibility remains a caller policy.
+
+use crate::{Error, MAX_LIST_BYTES, Repository, decode, process, validate};
+use rattle_process::ExitStatus;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delta {
+    Binary,
+    Lines { added: u64, removed: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub delta: Delta,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Patch {
+    Complete(Vec<u8>),
+    Truncated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diff {
+    pub changes: Vec<Change>,
+    pub patch: Patch,
+}
+
+impl Repository<'_> {
+    /// Require the commit itself. Refuse an annotated tag ID even if it peels.
+    pub fn verify_commit(&self, oid: &str) -> Result<String, Error> {
+        if !validate::oid(oid, self.width) { return Err(Error::InvalidInput); }
+        let spec = format!("{}^{{commit}}", oid);
+        let data = self.git(&["rev-parse", "--verify", spec.as_str()], self.width + 1)?;
+        let id = decode::oid(decode::line(&data)?, self.width)?;
+        if !id.as_bytes().eq_ignore_ascii_case(oid.as_bytes()) { return Err(Error::InvalidInput); }
+        Ok(id)
+    }
+
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Error> {
+        let left = self.verify_commit(ancestor)?;
+        let right = self.verify_commit(descendant)?;
+        self.ancestor_pair(&left, &right)
+    }
+
+    pub(crate) fn ancestor_pair(&self, left: &str, right: &str) -> Result<bool, Error> {
+        let args = ["merge-base", "--is-ancestor", left, right];
+        match process::outcome(self.path, self.stop, &args, 0)?.0 {
+            ExitStatus::Exited(0) => Ok(true),
+            ExitStatus::Exited(1) => Ok(false),
+            _ => Err(Error::Git),
+        }
+    }
+
+    /// A complete path summary accompanies even an oversized patch. Never
+    /// return a patch prefix that could be mistaken for an applicable change.
+    pub fn diff(&self, base: &str, head: &str, patch_bytes: usize) -> Result<Diff, Error> {
+        if patch_bytes > MAX_LIST_BYTES { return Err(Error::Limit); }
+        let left = self.verify_commit(base)?;
+        let right = self.verify_commit(head)?;
+        let raw = self.git(&[
+            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+            "--ignore-submodules=none", "--numstat", "-z", &left, &right, "--",
+        ], MAX_LIST_BYTES)?;
+        let changes = decode::changes(&raw)?;
+        let patch = match self.git(&[
+            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+            "--ignore-submodules=none", "--patch", &left, &right, "--",
+        ], patch_bytes) {
+            Ok(data) => Patch::Complete(data),
+            Err(Error::Truncated) => Patch::Truncated,
+            Err(error) => return Err(error),
+        };
+        Ok(Diff { changes, patch })
+    }
+}
