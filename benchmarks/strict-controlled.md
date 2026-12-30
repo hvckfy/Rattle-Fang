@@ -1,6 +1,6 @@
 # Proof-strict controlled HTTP/1 comparisons (experimental)
 
-This opt-in lane uses the ordinary controlled HTTP/1 server source, native Linux client, workload and measurement drivers. It requires the exact reviewed [client tree](client/main.c), including build and test inputs, in the harness and both server checkouts. Source admission verifies file bytes, modes and directory membership before building. Refresh `CLIENT_TREE` in [strict_build_inputs.py](strict_build_inputs.py) only after reviewing the complete client diff against the previous pin. Client changes require fresh build evidence and calibration. Historical Go measurements cannot calibrate a native comparison.
+This opt-in lane uses the ordinary controlled HTTP/1 server source, [Linux C client](client/main.c), workload and measurement drivers. The harness and both server checkouts must contain the same reviewed client sources, headers, [build script](client/build.sh) and tests. Source admission verifies file bytes, modes and directory membership before building. Refresh `CLIENT_TREE` in [strict_build_inputs.py](strict_build_inputs.py) only after reviewing the complete client diff against the previous pin. Client changes require fresh build evidence and A/A calibration with the exact client binary used for the comparison.
 
 The workflow creates a new scratch Bazel workspace for each detached revision, keeping the exact fang_server crate name and O3 configuration, with an explicit proved verdict and fallback = False. The two tracked source checkouts and ordinary build targets are never edited.
 

@@ -1,6 +1,8 @@
 # Manual batch diagnostics
 
-Select `matrix=diagnostic` when dispatching the [benchmark workflow](../.github/workflows/benchmarks.yml) on an authorized ref. This diagnostic uses the comparison benchmark's pinned client and the Fang/Gin arms, including the proof-enabled `//:fang_server` build in `benchmarks`. It is not the current four-framework routine matrix. The historical records below apply only to their linked exact revisions. Automatic runs use `routine`. The diagnostic job produces `fang-batch-diagnostics-<attempt>` with `diagnostic-results.json` and one directory per server process. Do not mix these samples with comparison tables.
+Select `matrix=diagnostic` when dispatching the [benchmark workflow](../.github/workflows/benchmarks.yml) on an authorized ref. It compares Fang and Gin, including the proof-enabled `//:fang_server` build in `benchmarks`. Automatic runs use the four-framework `routine` matrix. The diagnostic job produces `fang-batch-diagnostics-<attempt>` with `diagnostic-results.json` and one directory per server process. Keep these samples separate from comparison tables.
+
+The `diagnostic`, `listener` and `backlog` matrices [build and test](client/build.sh) the same [Linux C client](client/main.c) as `routine`. Each event loop runs on one CPU in the allowed mask and handles multiple logical workers when clients outnumber CPUs. The historical results below apply only to the client and server revisions in their linked runs. The separate JSON startup and connection phase workflows reproduce the original binaries.
 
 ## Matrix
 
@@ -18,10 +20,10 @@ This bounds the matrix at 72 server processes. It includes a 64-client control w
 
 For each measurement, compare batch elapsed, individual successful request latencies, maximum latency and counts at or above 100 ms and 1 s. The raw `workers` array and each worker's `requests` array use zero-based indices for ordinals. Timeline values are nanosecond offsets from just before barrier release on the client's monotonic clock:
 
-- `ready_ns` (normally negative) to `released_ns`: time at the ready barrier including wake-up scheduling. `started_ns` follows any intentional stagger. Worker setup before the barrier is not measured batch time.
-- `start_ns` to `validated_ns`: the existing per-request latency. When a worker opens another socket, its `start_ns` is captured after the preceding connection's close, so this latency excludes that close. `dial_start_ns` to `dial_end_ns` isolates the actual new TCP dial within that latency and is absent on a reused connection.
-- `exchange_start_ns` to `first_response_byte_ns`: request writing and waiting for the first response byte. `first_response_byte_ns` to `validated_ns` includes reading and validating response headers/body. These are client-observed intervals, not server execution time.
-- `close_start_ns` to `close_end_ns`: client socket close on the last successful request on a connection, outside request latency. `completed_ns` marks the worker's return. Compare the last request, last worker and batch `elapsed_ns` to locate time not represented in percentiles. Gaps include scheduler and instrumentation time. Timelines describe successful requests; failed samples are not comparisons.
+- The interval from `ready_ns` (normally negative) to `released_ns` includes the remaining setup on the event loop, the barrier and scheduling delays. `started_ns` follows any intentional stagger. Batch time starts just before barrier release.
+- Latency runs from `start_ns` to `validated_ns`, excluding any preceding socket close. On a new connection, `dial_start_ns` and `dial_end_ns` span socket setup through detection of connection completion. Reused sockets omit these fields.
+- `exchange_start_ns` marks the first send attempt. The client records `first_response_byte_ns` after the first successful read, which may contain the entire response. The remaining interval through `validated_ns` covers any further reads and response validation. All three timestamps come from the client.
+- `close_start_ns` and `close_end_ns` bracket socket close outside request latency. `completed_ns` marks completion of one logical worker. Compare the last request, last worker and batch `elapsed_ns` to locate time missing from percentiles, including scheduling and instrumentation. Use successful samples only.
 
 Inspect whether long intervals cluster at release, within requests, or after validation, and whether elapsed scales with request volume. Finite batches are not a steady-state load test. `trace_overhead_pairs` compares elapsed with and without worker tracing at matched settings; it excludes JSON encoding and is sensitive to run-to-run variance. The pair is not an overhead correction factor.
 
@@ -141,7 +143,7 @@ This replication again observed at least one 100 ms tail in every 128-backlog ce
 
 [Issue #473](https://github.com/hvckfy/Rattle-Fang/issues/473) investigates an increase seen twice in the [full latency matrix](../docs/benchmarks.md#latency-matrix). With 1,024 clients the median paired P99 rose 17.72% on [AMD](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148132/artifacts/17727765088) and 22.94% on [Intel](https://github.com/hvckfy/Rattle-Fang/actions/runs/51491939632/artifacts/17731026033). Five of six pairs rose on each runner. AMD used candidate `5603a36` and Intel used `6b3578d`. Only Markdown changed between them, and their candidate executable digests agree. First requests account for 1,024 of the 65,536 observations, enough to change P99. Both full results stand. The controls below test when the difference appears. They do not establish its cause or measure HTTP/2.
 
-The separate [hosted workflow](../.github/workflows/json-startup.yml) runs for changes to this diagnostic and supports manual dispatch on an authorized ref. It checks out the harness at the selected SHA and builds the two original proof-enabled O3 servers plus the original Go 1.26.12 client. The [driver](startup.py) checks all three SHA-256 digests against the original artifacts before measuring. Later integration commits cannot silently replace these images.
+The separate [hosted workflow](../.github/workflows/json-startup.yml) runs for changes to this diagnostic and supports manual dispatch on an authorized ref. It checks out the harness at the selected SHA, builds the two original proof-enabled O3 servers and rebuilds the historical client from the base revision. The [driver](startup.py) checks all three SHA-256 digests against the original artifacts before measuring.
 
 | Image | Source commit | SHA-256 |
 | --- | --- | --- |
@@ -151,7 +153,7 @@ The separate [hosted workflow](../.github/workflows/json-startup.yml) runs for c
 
 ### Paired controls
 
-Use the original static JSON route, 64 server workers, 1,024 additional connection slots (`queue_capacity`, 1,088 total) and at most 16 requests per connection. Each process gets separate readiness, untraced warm-up and measurement phases. Use a private loopback namespace. Verify the actual listener Send-Q after warm-up against the calibrated minimum of the requested 4,096 and the namespace cap. Missing identity or a mismatch fails the sample. Both processes share four logical CPUs in one placement. In the other they get two each, with separate affinity masks and topology recorded. The client uses four logical processors in the shared placement and two in the split placement (GOMAXPROCS).
+Use the original static JSON route, 64 server workers, 1,024 additional connection slots (`queue_capacity`, 1,088 total) and at most 16 requests per connection. Each process gets separate readiness, untraced warm-up and measurement phases. Use a private loopback namespace. Verify the actual listener Send-Q after warm-up against the calibrated minimum of the requested 4,096 and the namespace cap. Missing identity or a mismatch fails the sample. Both processes share four logical CPUs in one placement. In the other they get two each, with separate affinity masks and topology recorded. The historical client sets its parallelism to the size of its CPU mask.
 
 At 16, 64 and 1,024 clients in both placements, run six adjacent pairs per condition. The base goes first in odd repetitions, the other process first in even repetitions. Rotate cell order each pass. Each sample uses a fresh server and 65,536 measured requests.
 
@@ -160,17 +162,17 @@ At 16, 64 and 1,024 clients in both placements, run six adjacent pairs per condi
 | sync | Untraced, synchronized closed loop with the original connection lengths. |
 | stagger | Spread worker starts across 50 ms. Keep connection lengths and include the spread in elapsed time. |
 | sync-trace and stagger-trace | Repeat the corresponding closed loop with client worker and request timestamps. Compare only within the same instrumentation. |
-| fixed | Preopen one socket per worker. The existing client dephases reconnects and schedules JSON at 65% of the lower arm median synchronized throughput for this client count and placement, rounded down. All six complete untraced sync pairs are required. |
+| fixed | Preopen one socket per worker. The pinned client staggers reconnects and schedules JSON at 65% of the lower arm median synchronized throughput for this client count and placement, rounded down. All six complete untraced sync pairs are required. |
 | listener | At 1,024 only, sample the identified accept queue during synchronized untraced load. Observer CPU is included in client process accounting. |
 | same-image | At 1,024 only, compare two fresh synchronized untraced processes of the base binary to gauge variation. |
 
-The 204 pairs comprise 408 processes. The fixed condition changes connection timing, request pacing and the Go client's GC target together. A preopened dial is outside request time. The first connection carries `16 − floor(worker × 16 / clients)` requests. For 1,024 clients this produces 5,056 connections, 4,032 of them opened during measurement, versus 4,096 timed dials in the synchronized case. The fixed load still retains late and blocked requests. Check achieved rate, client CPU share, dispatch delay and the client's saturation flags even when all responses pass.
+The 204 pairs comprise 408 processes. In this historical comparison the fixed condition changed connection timing, request pacing and the client's garbage collection target together. A preopened dial is outside request time. The first connection carries `16 − floor(worker × 16 / clients)` requests. For 1,024 clients this produces 5,056 connections, 4,032 of them opened during measurement, versus 4,096 timed dials in the synchronized case. The fixed load still retains late and blocked requests. Check achieved rate, client CPU share, dispatch delay and the client's saturation flags even when all responses pass.
 
 ### Evidence and limits
 
 The artifact `fang-json-startup-<attempt>` contains raw readiness, warm-up, measurement and process logs, `images.json` with hardware and binary identities, ELF headers, symbols, disassembly and a layout diff. The ordinary build does not request a separate linker map. `startup.json` includes the order, measurements and paired percentage changes. `progress.jsonl` retains completed pairs during the run. Failed samples remain visible and invalidate the run. The summary shows a median of paired changes only for complete six-pair metrics. Timing has no pass threshold.
 
-The fixed-rate results below come from the client before it had a [timer against late sends](../docs/benchmarks.md#effect-of-the-client-timer). Do not compare them with fixed-rate results of the current client. This diagnostic pins that earlier client, so it records the timer fields as null and rejects a client that reports a timer. The other conditions do not use the timer.
+The fixed-rate results below predate the client's periodic timer. Keep them separate from [current fixed-rate measurements](../docs/benchmarks.md#fixed-rate-matrix). This diagnostic records timer fields as null and rejects a client that reports a timer.
 
 The [phase analysis](startup_phases.py) partitions successful requests by worker and actual batch boundaries. The first request belongs to initial. A later request opening a connection belongs to reconnect. The remaining requests are last before close or interior reuse. A single-request connection counts at its opening only. In the synchronized 1,024-client case the counts are respectively 1,024, 3,072, 4,096 and 57,344. P50, P95 and P99 use nearest ranks. Tail counts select the slowest 656 requests across the entire sample, with the earlier flattened worker/request index first on ties. The [fixed-rate matrix](../docs/benchmarks.md#fixed-rate-matrix) uses the same rule. They do not remove observations from the reported distribution. The fixed-rate time shares in the results below come from the earlier rule, with 655 requests and ties in reverse index order.
 
@@ -182,7 +184,7 @@ The [first diagnostic](https://github.com/hvckfy/Rattle-Fang/actions/runs/515006
 
 Keep the three machines separate. For synchronized JSON keep-alive at 1,024 clients on four shared logical CPUs, P99 rose on the EPYC 9V74 (+17.72%) and Xeon 6975P-C (+22.94%) in the full comparisons. It fell on the EPYC 7763 (−8.10%) in this diagnostic. Each percentage is the median of six paired percentage changes. The original runs rotated four arms. This diagnostic uses two arms and alternates which one runs first.
 
-On the 7763, the shared placement used CPUs 0–3 for both processes. The split gave both siblings of one core to the server and both siblings of the other to the client. Client GOMAXPROCS changed from four to two. The server used 64 workers and a queue capacity of 1,024.
+On the 7763, the shared placement used CPUs 0–3 for both processes. The split gave both siblings of one core to the server and both siblings of the other to the client. Client parallelism dropped from four to two. The server used 64 workers and a queue capacity of 1,024.
 
 | Synchronized placement | Req/s | P50 | P95 | P99 | Server CPU/request | Peak RSS | Higher P99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -275,7 +277,7 @@ The repeat narrows the question to a reproducible split synchronized observation
 The [connection phase diagnostic](../.github/workflows/json-open-phase.yml)
 checks whether changing **when sockets open** changes the JSON keep-alive
 latency comparison in [#462](https://github.com/hvckfy/Rattle-Fang/pull/462).
-It builds the original proof-enabled servers and Go client, checks all three
+It rebuilds the two proof-enabled servers and the historical client, checks all three
 [executable digests](open_phase/compare.py) and records the digest and build
 information of the separate [diagnostic client](open_phase/main.go).
 The listener, response checks, 64 server workers and effective backlog check
@@ -288,7 +290,7 @@ client or change to the ordinary matrix is required.
 Each measured process has 1,024 sequential workers, 64 HTTP requests per
 worker, four successful TCP opens per worker on a complete run and one
 outstanding exchange per worker. This closed loop has no target rate, pacing,
-retry or deliberate delay. The new client varies two factors independently.
+retry or deliberate delay. The diagnostic client varies two factors independently.
 
 | Factor | Control | Variant |
 | --- | --- | --- |
@@ -308,8 +310,8 @@ a particular wall-clock spacing.
 The [harness](open_phase/compare.py) uses shared four-vCPU placement and
 a split of 2+2 logical vCPUs. The metadata records affinity and guest-visible
 sibling sets. Neither placement establishes physical host isolation.
-For each placement the original client and four new settings each run
-six A/B pairs and six A/A pairs on the base image. The four new settings
+For each placement the original client and four diagnostic settings each run
+six A/B pairs and six A/A pairs on the base image. The four diagnostic settings
 also run six traced A/B pairs each. Each pair uses adjacent fresh processes.
 The first arm alternates. Each of three rotations of the settings also
 runs in reverse. Any two settings appear in each relative order on three
@@ -319,7 +321,7 @@ Together the 28 cells comprise 168 pairs and 336 processes. The run is
 opt-in: the label `benchmark-json-phase` on a pull request or a manual
 dispatch of the [workflow](../.github/workflows/json-open-phase.yml)
 starts it. Compare the
-new inline, aligned control with the original before interpreting either
+inline, aligned control with the original before interpreting either
 factor. A/A variation and the effect of tracing remain visible separately.
 
 ### Reading the results
@@ -337,7 +339,7 @@ TCP counters cover the network namespace. Scheduling gaps include client
 work and descheduling. Traces use a common monotonic origin at HTTP
 release, with negative offsets for preopened sockets. For a complete
 ordinary sample, the counts on each side of release follow from the
-schedule and total connection count. The new client also counts dial
+schedule and total connection count. The diagnostic client also counts dial
 attempts. Check the separate traces for actual dial times before drawing
 conclusions about reconnect spacing.
 
