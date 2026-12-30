@@ -2099,6 +2099,9 @@ FANG_SOURCE_PATHS = [
     "src/context/tests.rt",
     "src/cors.rt",
     "src/cors/allow_origin.rt",
+    "src/cors/field_list.rt",
+    "src/cors/lists.rt",
+    "src/cors/origins.rt",
     "src/hpack.rt",
     "src/hpack_context.rt",
     "src/hpack_integer.rt",
@@ -2134,6 +2137,7 @@ FANG_SOURCE_PATHS = [
     "src/protocol/head_lines.rt",
     "src/protocol/multipart.rt",
     "src/protocol/unsigned.rt",
+    "src/protocol/whitespace.rt",
     "src/readiness.rt",
     "src/referrer_policy.rt",
     "src/request_log.rt",
@@ -3037,11 +3041,13 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("ContextSlots.antt", "Framing.antt", "HeadLines.antt", "Html.antt", "InputErrors.antt", "Lib.antt",
-                            "Mime.antt", "RecordErrors.antt", "TextInput.antt"))
+                           ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
+                            "InputErrors.antt", "Lib.antt", "Mime.antt", "RecordErrors.antt", "TextInput.antt",
+                            "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("ContextSlots.antt", "Framing.antt", "HeadLines.antt", "Html.antt", "InputErrors.antt",
-                             "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt"))
+                            ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
+                             "InputErrors.antt", "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt",
+                             "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",

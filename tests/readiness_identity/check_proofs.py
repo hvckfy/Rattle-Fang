@@ -113,7 +113,9 @@ NATIVE_NAMES = (
     "fang::cors::builder_rejects_invalid_and_conflicting_policies",
     "fang::cors::largest_accepted_preflight_fits_response_metadata",
     "fang::cors::list_values_are_bounded_including_separators",
+    "fang::cors::origin_answer_needs_the_only_listed_origin",
     "fang::cors::origin_syntax_follows_browser_serialization",
+    "fang::cors::requested_names_split_at_commas_and_skip_empty_members",
     "fang::deadline_includes_elapsed_time",
     "fang::held_open_peer_cannot_extend_terminal_drain",
     "fang::held_open_pipeline_stops_discard_at_exact_byte_ceiling",
@@ -974,13 +976,12 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Framing.antt", "specs/HeadLines.antt",
-                       "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
-                       "specs/RecordErrors.antt", "specs/TextInput.antt")
-LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Html.antt",
-                     "proofs/InputErrors.antt", "proofs/Invariants.antt",
-                     "proofs/Mime.antt", "proofs/TextInput.antt")
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt",
+                       "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
+                       "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/Whitespace.antt")
+LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
+                     "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
+                     "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt", "proofs/Whitespace.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",

@@ -1064,6 +1064,10 @@ The [dedicated request-log diagnostic](../.github/workflows/request-log-diagnost
 
 The retained raw samples record throughput, nearest-rank P95/P99, server CPU time per successful request, and peak RSS. The comparison pairs each arm with the same repetition; it does not claim that enabling observation is free or that a synchronous storage sink has bounded latency. The ordinary base/head regression matrix independently checks the default disabled path. No queued writer comparison is included; #138 tracks it.
 
+The same workflow runs a second matrix with the same executable, client and cells, in which the other arm has a [CORS policy](../src/cors.rt) that allows any origin and no log sink. Before each sample, one request checks that the response has `Access-Control-Allow-Origin: *` in that arm only. The client sends no `Origin`, so this measures the lookup of that field and the added response field. It does not measure a listed origin, credentials or a preflight.
+
+Both matrices of this workflow run in a separate network namespace. The new-TCP cells open several hundred thousand connections within a minute, and the connection tracking of a runner can drop new ones once its table is full.
+
 Historical paired evidence on one shared four-vCPU runner, not a prediction for every machine or sink:
 
 - [Opt-in counting sink vs. disabled, same `fdbd534a` binary](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343552814): 96/96 samples, 1,572,864 measured requests, no request errors, unattempted requests or missing clocks. Across cells, paired median changes were −2.005% to +2.239% RPS, −3.947% to +4.418% P95, −8.594% to +17.443% P99, 0% to +5.296% CPU per request, and −0.466% to +0.522% peak RSS. Plaintext keep-alive at 64 clients had **+17.443% P99 and −2.005% RPS**; all four pairs moved in those directions. JSON new TCP at 64 clients had −8.594% P99 but +5.296% CPU per request. Artifact `17667107213`, archive SHA-256 `85bbb78c7a0c829eede39c0e0b9e7d551820cfcd7467d15dc27eeb6da3e066dc`.

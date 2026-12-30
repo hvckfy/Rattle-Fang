@@ -1,4 +1,5 @@
 pub mod ContextSlots
+pub mod Cors
 pub mod Framing
 pub mod HeadLines
 pub mod Html
@@ -6,6 +7,7 @@ pub mod InputErrors
 pub mod Mime
 pub mod RecordErrors
 pub mod TextInput
+pub mod Whitespace
 
 pub from RattleIntegers.Integer use leb_ℤ, positive_part
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
@@ -19,6 +21,7 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
 pub use Rattle.fang.specs.ContextSlots as context_slots
+pub use Rattle.fang.specs.Cors as cors
 pub use Rattle.fang.specs.Framing as framing
 pub use Rattle.fang.specs.HeadLines as head_lines
 pub use Rattle.fang.specs.Html as html
@@ -26,6 +29,7 @@ pub use Rattle.fang.specs.InputErrors as input_errors
 pub use Rattle.fang.specs.Mime as mime
 pub use Rattle.fang.specs.RecordErrors as record_errors
 pub use Rattle.fang.specs.TextInput as text_input
+pub use Rattle.fang.specs.Whitespace as whitespace
 
 abbrev pub all_digits : List ℕ → Bool
 all_digits [] = true
