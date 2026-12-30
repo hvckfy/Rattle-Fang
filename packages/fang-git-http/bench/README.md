@@ -6,6 +6,11 @@ a fresh process on `127.0.0.1:0`. Use a clean GitHub-hosted Ubuntu 24.04 x86-64
 runner, Python 3.12, Git, Bazelisk with Bazel 9.3.1, the system OpenSSL CLI
 and development headers from the suite's
 [pinned installer](../../fang-tls-openssl/ci/install-openssl.sh).
+On a Linux host without those development headers, pass `--provider isolated`
+to link the pinned source provider into the shared executable. The default
+is `system`. Keep runs with different providers separate. The configuration
+records the selected backend and the host OpenSSL CLI version separately.
+All measured transfers use plain HTTP over loopback.
 Use the same setup-rattle sources and standard
 library proof cache as the optional package suite. Set `RATTLE_WORKSPACE`
 to the pinned checkout's `rattle` module directory and `RATTLE_COMMIT` to

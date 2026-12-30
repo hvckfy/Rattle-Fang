@@ -23,7 +23,7 @@ def revision(repo):
                                    timeout=10, text=True).strip()
 
 
-def build(work, forge, process):
+def build(work, forge, process, provider="system"):
     rattle = Path(os.environ["RATTLE_WORKSPACE"]).resolve()
     # setup-rattle may unpack verified sources without a .git directory.
     pin = os.environ.get("RATTLE_COMMIT") or revision(rattle)
@@ -74,7 +74,7 @@ rattle_library(
     subprocess.run([
         "bazel", "--batch", "build", f"--override_module=rattle={rattle}",
         "--disk_cache=" + str(Path.home() / ".cache/rattle-proofs"),
-        "--sandbox_default_allow_network=false", "--@fang_openssl_backend//:mode=system",
+        "--sandbox_default_allow_network=false", f"--@fang_openssl_backend//:mode={provider}",
         "//:transport",
     ], cwd=work, stdout=sys.stderr, timeout=1800, check=True)
     binary = work / "bazel-bin/transport"

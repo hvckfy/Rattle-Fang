@@ -112,7 +112,7 @@ def summarize(case, pairs):
 
 def run(args):
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as data:
-        binary = build(Path(work), args.forge, args.process.resolve())
+        binary = build(Path(work), args.forge, args.process.resolve(), args.provider)
         root = Path(data).resolve()
         repo, tip, expected = fixture(root / "repos")
         config = root / "gitconfig"
@@ -145,6 +145,7 @@ def main():
     parser.add_argument("forge", type=Path, help="checkout containing the pinned Forge commit")
     parser.add_argument("--process", type=Path, default=PACKAGES / "rattle-process")
     parser.add_argument("--pairs", type=int, choices=(2, 4, 6, 8), default=4)
+    parser.add_argument("--provider", choices=("system", "isolated"), default="system")
     args = parser.parse_args()
     if not __debug__ or platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("use x86-64 Linux with Python assertions enabled")
@@ -152,7 +153,7 @@ def main():
     os.environ["no_proxy"] = "127.0.0.1"
     os.environ["USE_BAZEL_VERSION"] = (FANG / ".bazelversion").read_text().strip()
     emit("configuration", fang=revision(FANG), forge=FORGE, process=PROCESS, rattle=RATTLE,
-         pairs=args.pairs, runner=platform.platform(), image=os.environ.get("ImageVersion"),
+         pairs=args.pairs, provider=args.provider, runner=platform.platform(), image=os.environ.get("ImageVersion"),
          workflow_run=os.environ.get("GITHUB_RUN_ID"), attempt=os.environ.get("GITHUB_RUN_ATTEMPT"),
          cpu_count=os.cpu_count(), clock_ticks=os.sysconf("SC_CLK_TCK"), python=platform.python_version(),
          git=subprocess.check_output(["git", "--version"], env=ENV, text=True, timeout=5).strip(),
