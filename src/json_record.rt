@@ -360,6 +360,25 @@ pub struct JsonBuffer {
 }
 
 impl JsonBuffer {
+    /// Encode a root array from a known number of rows. The callback
+    /// appends each row by index and returns the open root array. An
+    /// empty page needs only the two bytes guaranteed by JsonLimits.
+    pub fn write_array<F: FnMut(JsonBuffer, usize) -> Result<JsonBuffer, JsonError>>(
+        limits: JsonLimits, capacity: usize, rows: usize, mut append: F,
+    ) -> Result<Vec<u8>, JsonError> {
+        if rows == 0 { return Ok(b"[]".to_vec()); }
+        let mut page = Self::with_capacity(limits, capacity).array(None)?;
+        for index in 0..rows {
+            let before = page.out.len();
+            page = append(page, index)?;
+            if page.depth != 1 || page.closes[0] != b']' || page.out.len() <= before ||
+                page.limits.max_bytes() != limits.max_bytes() {
+                return Err(JsonError::Invalid);
+            }
+        }
+        page.end()?.finish()
+    }
+
     pub fn with_capacity(limits: JsonLimits, capacity: usize) -> Self {
         let out = Vec::with_capacity(capacity.min(limits.max_bytes()));
         Self { out, limits, closes: [0; DEPTH_LIMIT], depth: 0 }
@@ -447,6 +466,23 @@ impl JsonBuffer {
         if self.depth != 0 || self.out.is_empty() { return Err(JsonError::Invalid); }
         Ok(self.out)
     }
+}
+
+#[test]
+fn array_rows_preserve_the_root_and_bound() {
+    let tiny = JsonLimits::new(2).unwrap();
+    let bytes = JsonBuffer::write_array(tiny, 4096, 0, |_, _| Err(JsonError::Invalid)).unwrap();
+    assert_eq!(bytes.as_slice(), b"[]");
+    let limit = JsonLimits::new(5).unwrap();
+    let bytes = JsonBuffer::write_array(limit, 0, 2, |page, i| page.integer(None, i as i64)).unwrap();
+    assert_eq!(bytes.as_slice(), b"[0,1]");
+    assert!(matches!(JsonBuffer::write_array(limit, 0, 3, |page, _| page.integer(None, 0)),
+        Err(JsonError::TooLarge)));
+    assert!(matches!(JsonBuffer::write_array(limit, 0, 1, |page, _| Ok(page)), Err(JsonError::Invalid)));
+    assert!(matches!(JsonBuffer::write_array(limit, 0, 1, |page, _| page.object(None)), Err(JsonError::Invalid)));
+    assert!(matches!(JsonBuffer::write_array(limit, 0, 1, |_, _| {
+        JsonBuffer::with_capacity(JsonLimits::standard(), 0).array(None)?.integer(None, 12345)
+    }), Err(JsonError::Invalid)));
 }
 
 #[test]
