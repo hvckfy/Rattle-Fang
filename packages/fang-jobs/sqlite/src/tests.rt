@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use super::{cancel, claim, complete, enqueue, forget, install, recover, renew, retry, status, Error};
+use super::{cancel, claim, claim_by_id, complete, enqueue, forget, install, recover, renew, retry, status, Error};
 use fang_jobs::{Config, Outcome, State, Status, MAX_JOBS, MAX_PAYLOAD_BYTES};
 use fang_sqlite::Connection;
 
@@ -135,5 +135,45 @@ fn metadata_failure_rolls_back_the_claim() {
     }
     let mut tx = db.transaction().unwrap();
     assert_eq!(status(&mut tx, id), Ok(Some(Status { state: State::Queued, attempts: 0 })));
+    tx.commit().unwrap();
+}
+
+#[test]
+fn guarded_claim_never_consumes_a_stale_selection() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    install(&mut tx, policy()).unwrap();
+    let id = enqueue(&mut tx, b"linux").unwrap();
+    assert!(matches!(claim_by_id(&mut tx, 0, id, 0), Err(Error::Invalid)));
+    assert!(matches!(claim_by_id(&mut tx, 7, 0, 0), Err(Error::Invalid)));
+    assert!(matches!(claim_by_id(&mut tx, 7, id, -1), Err(Error::Invalid)));
+    assert!(claim_by_id(&mut tx, 7, id + 1, 0).unwrap().is_none());
+    let first = claim_by_id(&mut tx, 7, id, 0).unwrap().unwrap().attempt;
+    assert!(claim_by_id(&mut tx, 8, id, 0).unwrap().is_none());
+    assert!(claim_by_id(&mut tx, 8, id, 1).unwrap().is_none());
+    complete(&mut tx, first, Outcome::Failed).unwrap();
+    retry(&mut tx, id, 1).unwrap();
+    assert!(claim_by_id(&mut tx, 8, id, 0).unwrap().is_none());
+    assert_eq!(status(&mut tx, id), Ok(Some(Status { state: State::Queued, attempts: 1 })));
+    let next = claim_by_id(&mut tx, 8, id, 1).unwrap().unwrap().attempt;
+    assert_eq!(next.number, 2);
+    assert_eq!(renew(&mut tx, first), Err(Error::Conflict));
+    tx.execute("UPDATE fang_jobs SET deadline=unixepoch()", &[]).unwrap();
+    assert_eq!(complete(&mut tx, next, Outcome::Succeeded), Err(Error::Conflict));
+    assert_eq!(recover(&mut tx), Ok(1));
+    assert!(claim_by_id(&mut tx, 7, id, 2).unwrap().is_none());
+    tx.commit().unwrap();
+}
+
+#[test]
+fn cancellation_after_selection_preserves_the_observed_count() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    install(&mut tx, policy()).unwrap();
+    let id = enqueue(&mut tx, b"cancel").unwrap();
+    let selected = status(&mut tx, id).unwrap().unwrap();
+    cancel(&mut tx, id).unwrap();
+    assert!(claim_by_id(&mut tx, 7, id, selected.attempts).unwrap().is_none());
+    assert_eq!(status(&mut tx, id), Ok(Some(Status { state: State::Cancelled, attempts: 0 })));
     tx.commit().unwrap();
 }
