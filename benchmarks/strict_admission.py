@@ -84,6 +84,7 @@ def validate_job_steps(payload, measurement):
     require(len(jobs) == 1 and jobs[0]["status"] == "completed" and jobs[0]["conclusion"] == "success",
             "wrong exact completed strict CI job")
     required = {"Verify the exact harness and unchanged workload inputs",
+                "Test and build the native HTTP/1 generator",
                 "Build and verify both exact proof-strict images",
                 "Retain both actual images and exact strict proof companion before any measurement"}
     if measurement:
@@ -298,8 +299,8 @@ def host_record(path, pair, metadata=None):
             r"[0-9a-f]{64}  benchmarks/" + re.escape(family), line)]
         require(len(matches) == 1, "wrong observed strict harness digest")
         harness[family] = matches[0]
-    go = [line for line in lines if re.fullmatch(r"go version go\S+ linux/amd64", line)]
-    require(len(go) == 1 and lines.count("bazel 9.3.1") == 1, "wrong observed strict toolchain")
+    client = [line for line in lines if re.fullmatch(r"fang-http-client 1 linux epoll \S.*", line)]
+    require(len(client) == 1 and lines.count("bazel 9.3.1") == 1, "wrong observed strict toolchain")
     if metadata is not None:
         require(metadata["harness_commit"] == pair["harness"] and
                 metadata["runner_image"] == image_match[1]
@@ -309,14 +310,15 @@ def host_record(path, pair, metadata=None):
                 and metadata["topology"] == observed["topology"]
                 and metadata["root_cgroup_cpu_max"] == quotas[0]["cpu_max"]
                 and metadata["open_file_limit"] == observed["open_file_limit"]
-                and metadata["go_version"] == go[0] and metadata["bazel_version"] == "bazel 9.3.1"
+                and metadata["client_version"] == client[0] and metadata["bazel_version"] == "bazel 9.3.1"
+                and type(metadata["client_cpu_count"]) is int and metadata["client_cpu_count"] == len(cpus)
                 and metadata["python_version"] == observed["python_version"]
                 and all(harness[k] == v for k, v in metadata["harness"].items()),
                 "strict recorded actual host metadata differs")
     return {"cpu_model": observed["cpu_model"], "image": image_match[1],
             "kernel": observed["uname"]["release"], "cpus": observed["cpu_affinity"],
             "topology": observed["topology"], "quota_chain": [e["cpu_max"] for e in quotas],
-            "open_files": observed["open_file_limit"], "go": go[0],
+            "open_files": observed["open_file_limit"], "client_version": client[0],
             "bazel": "bazel 9.3.1", "python": observed["python_version"], "harness": harness}
 
 
@@ -327,7 +329,7 @@ def near(a, b):
 
 def ka_raw(report, output):
     """Retain the original KA driver/recompute and independently bind
-    actual raw Go phase counts/tail/elapsed to each complete scheduled row.
+    actual raw client phase counts/tail/elapsed to each complete scheduled row.
     CPU/RSS are observations; no new legacy schema or timing claims.
     """
     controlled.recompute(report)
@@ -385,6 +387,9 @@ def measurement(output, pair, expected_kind):
             all(meta["binaries"][arm + "-" + str(i)] == pair["binaries"][arm]
                 for arm in ("base", "head") for i in (1, 2)), "wrong strict measured pair identity/kind")
     host = host_record(output / "host-identity.log", pair, meta)
+    require(meta["client_build_info"] == "client-build-info.log"
+            and regular(output / "client-build-info.log") == (host["client_version"] + "\n").encode(),
+            "strict client identity differs from measured image")
     approval = read_json(output / "measurement-approval.json")
     require(approval["kind"] == expected_kind and approval["profile"] == pair["profile"]
             and approval["binaries"] == pair["binaries"], "wrong recorded strict measurement approval")

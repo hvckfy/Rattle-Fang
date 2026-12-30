@@ -66,6 +66,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Changed
 
+- The [HTTP/1 benchmarks](docs/benchmarks.md#fixed-rate-matrix) use one Linux C generator with epoll and built-in JSON POST support. Fixed-rate results separate kernel arrival from client processing and avoid forced closes on partial final connections. Compare measurements only within the same generator and schedule.
+
 - The [PostgreSQL driver](packages/fang-postgres/README.md) reads the clock only where a read can wait and after every 16 rows. Before, each result row cost four clock system calls. A transport that keeps received bytes can offer them through the new provided method `Transport::read_buffered`; the secure transport does. An operation still checks its deadline before it reports success. Up to 16 `query_each` callbacks can run after the deadline. See [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
 - The [TLS client](packages/fang-tls-openssl/README.md) lets OpenSSL read ahead, so a record needs one system call instead of two. This also applies to the MySQL, Redis, NATS and RabbitMQ clients. See [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
 
