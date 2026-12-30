@@ -62,27 +62,54 @@ def populate(repo):
     return first, tip, tag, old
 
 
-def check_diff_at(repo, fixture, first, tip):
+def direct_diff(repo, base, head, *options):
+    return subprocess.check_output(
+        ["git", "-C", repo, "diff", "--no-ext-diff", "--no-textconv",
+         "--no-color", "--no-renames", "--ignore-submodules=none",
+         *options, base, head, "--"],
+        env=dict(ENV, GIT_NO_REPLACE_OBJECTS="1"), timeout=20,
+    )
+
+
+def compare_bytes(repo, fixture, base, head, patch, limit, summary=None):
     # Keep the replacement ref installed. The consumer must ignore it and
     # inherited Git environment variables, including a bogus object store.
-    def diff(option, base, head):
-        return subprocess.check_output(
-            ["git", "-C", repo, "diff", "--no-ext-diff", "--no-textconv",
-             "--no-color", "--no-renames", "--ignore-submodules=none",
-             *option, base, head, "--"],
-            env=dict(ENV, GIT_NO_REPLACE_OBJECTS="1"), timeout=20,
-        )
+    mode = "patch-at" if summary is None else "diff-at"
+    output = subprocess.check_output(
+        [fixture, mode, repo, base.upper(), head, str(limit)], timeout=20,
+        env=dict(ENV, GIT_DIR="/unrelated", GIT_OBJECT_DIRECTORY="/unrelated"),
+    )
+    prefix = b"" if summary is None else summary + b"\0"
+    tail = b"C" + patch if len(patch) <= limit else b"T"
+    assert output == prefix + tail, (mode, base, head, limit)
 
+
+def check_diff_at(repo, fixture, first, tip):
     for base, head in ((first, tip), (tip, first), (first, first)):
-        summary = diff(("--numstat", "-z"), base, head)
-        patch = diff(("--patch",), base, head)
+        summary = direct_diff(repo, base, head, "--numstat", "-z")
+        patch = direct_diff(repo, base, head, "--patch")
         for limit in sorted({0, max(0, len(patch) - 1), len(patch)}):
-            output = subprocess.check_output(
-                [fixture, "diff-at", repo, base.upper(), head, str(limit)], timeout=20,
-                env=dict(ENV, GIT_DIR="/unrelated", GIT_OBJECT_DIRECTORY="/unrelated"),
-            )
-            tail = b"C" + patch if len(patch) <= limit else b"T"
-            assert output == summary + b"\0" + tail, (base, head, limit)
+            compare_bytes(repo, fixture, base, head, patch, limit, summary)
+            compare_bytes(repo, fixture, base, head, patch, limit)
+
+
+def check_patch_limit(repo, fixture, first):
+    def patch_for(padding):
+        # A single line of non-UTF-8 text. Determine Git's own header cost
+        # with a short line before constructing the two boundary payloads.
+        data = b"\xff" + b"x" * padding + b"\n"
+        blob = git(repo, "hash-object", "-w", "--stdin", data=data)
+        tree = git(repo, "mktree", "-z", data=f"100644 blob {blob}\tpayload\0".encode())
+        head = git(repo, "commit-tree", tree, "-m", "Patch budget")
+        return head, direct_diff(repo, first, head, "--patch")
+
+    limit = 1 << 20
+    _, sample = patch_for(0)
+    assert b"+\xff\n" in sample
+    for size in (limit, limit + 1):
+        head, patch = patch_for(size - len(sample))
+        assert len(patch) == size
+        compare_bytes(repo, fixture, first, head, patch, limit)
 
 
 def check_repo(base, algorithm, fixture, inventory):
@@ -100,6 +127,7 @@ def check_repo(base, algorithm, fixture, inventory):
     run("snapshot", first, tip, tag)
     run("compare", first, tip, tag)
     check_diff_at(repo, fixture, first, tip)
+    check_patch_limit(repo, fixture, first)
     large = git(repo, "hash-object", "-w", "--stdin", data=b"x" * (1 << 20))
     tree = git(repo, "mktree", "-z", data=f"100644 blob {large}\tpayload\0".encode())
     run("large-patch", git(repo, "commit-tree", tree, "-m", "Large patch"), first)
@@ -110,7 +138,10 @@ def check_repo(base, algorithm, fixture, inventory):
 
     prefix = f"100644 blob {old}\t".encode()
     tree = git(repo, "mktree", "-z", data=prefix + b"\xff\0")
-    run("encoding", git(repo, "commit-tree", tree, "-m", "Invalid name"), first)
+    invalid_name = git(repo, "commit-tree", tree, "-m", "Invalid name")
+    run("encoding", invalid_name, first)
+    patch = direct_diff(repo, first, invalid_name, "--patch")
+    compare_bytes(repo, fixture, first, invalid_name, patch, len(patch))
     tree = git(repo, "mktree", "-z")
     empty = git(repo, "commit-tree", tree, "-m", "Empty")
     oversized = git(repo, "commit-tree", tree, data=b"x" * (1 << 20))
@@ -133,6 +164,10 @@ def check_repo(base, algorithm, fixture, inventory):
     listing = b"".join(prefix + f"{i:0252d}\0".encode() for i in range(4096))
     tree = git(repo, "mktree", "-z", data=listing)
     run("wide", git(repo, "commit-tree", tree, "-m", "Byte overflow"), empty)
+    # Both commits resolve, but creating the patch must report a Git error.
+    missing = git(repo, "hash-object", "--stdin", data=b"never stored")
+    tree = git(repo, "mktree", "--missing", "-z", data=f"100644 blob {missing}\tpayload\0".encode())
+    run("missing-blob", git(repo, "commit-tree", tree, "-m", "Missing blob"), first)
 
 
 def check_writes(base, algorithm, fixture):
@@ -216,7 +251,7 @@ def blocked_open(base, fixture):
     git(base, "init", "--bare", "--template=", repo)
     (repo / "config").rename(repo / "saved")
     os.mkfifo(repo / "config")
-    for mode in ("cancel", "cancel-diff", "timeout"):
+    for mode in ("cancel", "cancel-diff", "cancel-patch", "timeout"):
         flag = base / mode
         with subprocess.Popen([fixture, mode, repo, flag]) as process:
             children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
@@ -226,7 +261,7 @@ def blocked_open(base, fixture):
                     process.kill()
                     raise AssertionError("Git did not start")
                 time.sleep(0.005)
-            if mode in ("cancel", "cancel-diff"):
+            if mode in ("cancel", "cancel-diff", "cancel-patch"):
                 flag.touch()
             assert process.wait(timeout=15) == 0
             assert not Path("/proc", child).exists()

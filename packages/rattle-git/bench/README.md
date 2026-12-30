@@ -8,9 +8,19 @@ commits fetched. `FORGE` must point to a local RattleForge checkout
 containing `4619a1422b8c93291a7da035fead59bb277fcddf`. Set `BASE_REVISION`
 to the pinned value in [compare.py](compare.py).
 
-The Forge comparison uses `Repository::diff_at` for one-shot diffs in
-both its byte check and timed calls. The package revision comparison
-keeps the original consumer and uses `open` plus `diff` on both revisions.
+The extended cold Forge comparison (`--raw` without `--base-revision`)
+includes two separate cases against `forge_git::diff`. The `diff` case
+calls `Repository::diff_at` and also computes a structured change summary.
+The `patch` case calls `Repository::patch_at` for the patch alone. For both
+cases the untimed trace checks every patch byte against the same direct
+Git output before timing begins. Each case then runs its own alternating
+pairs. The harness checks every timed consumer's count or length after
+the child exits. The default 12 operations across two formats and two rounds of 100
+pairs produce 9,600 raw samples and 96 summary rows.
+
+The package revision comparison keeps the original consumer and uses
+`open` plus `diff` on both revisions. Only the extended cold Forge
+comparison includes the `patch` case.
 
 ```sh
 python3 -IB packages/rattle-git/bench/test_bench_report.py
@@ -29,7 +39,7 @@ temporary workspaces. Both executables invoke only the package adapter.
 The run rejects changes in the package build files, identical source trees
 or identical executable digests.
 
-Both images first run every extended fixture check for SHA-1 and SHA-256,
+Both images first run the pinned reader's 11 fixture checks for SHA-1 and SHA-256,
 including the untimed Git execution counts. The timed subset covers
 `log-pages`, `diff`, `edit`, `ff`, `merge` and the `tree` control. Each pair
 uses the same fixture, with a fresh copy for each write. Starting order

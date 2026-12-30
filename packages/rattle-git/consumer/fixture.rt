@@ -85,28 +85,32 @@ fn compare(repo: &Repository<'_>, path: &str, first: &str, tip: &str, tag: &str)
     assert_eq!(repo.is_ancestor(tip, first), Ok(false));
     assert_eq!(repo.diff(first, tip, MAX_LIST_BYTES + 1), Err(Error::Limit));
     assert_eq!(repo.diff(first, "main", 1), Err(Error::InvalidInput));
-    let at = |left: &str, right: &str, limit: usize| Repository::diff_at(path, None, left, right, limit);
-    assert_eq!(at("--all", tip, 0), Err(Error::InvalidInput));
-    assert_eq!(at(first, &"0".repeat(tip.len()), 0), Err(Error::InvalidInput));
-    assert_eq!(at(tag, tip, 0), Err(Error::InvalidInput));
-    assert_eq!(at(first, tag, 0), Err(Error::InvalidInput));
-    assert_eq!(at(tag, &missing, 0), Err(Error::InvalidInput));
-    assert_eq!(at(&missing, "main", 0), Err(Error::Git));
-    assert_eq!(at(first, &missing, 0), Err(Error::Git));
+    let reject = |left: &str, right: &str, limit: usize, error: Error| {
+        assert_eq!(Repository::diff_at(path, None, left, right, limit), Err(error));
+        assert_eq!(Repository::patch_at(path, None, left, right, limit), Err(error));
+    };
+    reject("--all", tip, 0, Error::InvalidInput);
+    reject(first, &"0".repeat(tip.len()), 0, Error::InvalidInput);
+    reject(tag, tip, 0, Error::InvalidInput);
+    reject(first, tag, 0, Error::InvalidInput);
+    reject(tag, &missing, 0, Error::InvalidInput);
+    reject(&missing, "main", 0, Error::Git);
+    reject(first, &missing, 0, Error::Git);
     let blob = repo.tree(first, "").unwrap()[0].oid.clone();
-    assert_eq!(at(&blob, tip, 0), Err(Error::Git));
-    assert_eq!(at(first, &blob, 0), Err(Error::Git));
-    assert_eq!(at(first, tip, MAX_LIST_BYTES + 1), Err(Error::Limit));
-    assert_eq!(at(first, "main", MAX_LIST_BYTES + 1), Err(Error::Limit));
+    reject(&blob, tip, 0, Error::Git);
+    reject(first, &blob, 0, Error::Git);
+    reject(first, tip, MAX_LIST_BYTES + 1, Error::Limit);
+    reject(first, "main", MAX_LIST_BYTES + 1, Error::Limit);
     // A real 40-digit prefix in SHA-256 storage can resolve successfully.
     let wrong = if tip.len() == 64 { tip[..40].to_string() } else { "b".repeat(64) };
-    assert_eq!(at(&wrong, &wrong, 0), Err(Error::InvalidInput));
-    assert_eq!(at(first, &wrong, 0), Err(Error::InvalidInput));
+    reject(&wrong, &wrong, 0, Error::InvalidInput);
+    reject(first, &wrong, 0, Error::InvalidInput);
     let same = repo.diff(first, first, 0).unwrap();
     assert!(same.changes.is_empty());
     assert_eq!(same.patch, Patch::Complete(Vec::new()));
     let full = repo.diff(first, tip, MAX_LIST_BYTES).unwrap();
-    assert_eq!(at(first, tip, MAX_LIST_BYTES).unwrap(), full);
+    assert_eq!(Repository::diff_at(path, None, first, tip, MAX_LIST_BYTES).unwrap(), full);
+    assert_eq!(Repository::patch_at(path, None, first, tip, MAX_LIST_BYTES).unwrap(), full.patch);
     assert_eq!(full.changes.len(), 6);
     assert_eq!(full.changes[1].path.as_str(), "folder/-a\tb\nф");
     assert_eq!(full.changes[1].delta, Delta::Lines { added: 1, removed: 0 });
@@ -141,14 +145,19 @@ fn emit_diff(path: &str, base: &str, head: &str, limit: usize) {
         output.push(0);
     }
     output.push(0);
-    match result.patch {
-        Patch::Complete(data) => {
-            output.push(b'C');
-            output.extend_from_slice(&data);
-        }
-        Patch::Truncated => output.push(b'T'),
-    }
     std::io::stdout().write_all(&output).unwrap();
+    emit_patch(result.patch);
+}
+
+fn emit_patch(patch: Patch) {
+    let mut stdout = std::io::stdout();
+    match patch {
+        Patch::Complete(data) => {
+            stdout.write_all(b"C").unwrap();
+            stdout.write_all(&data).unwrap();
+        }
+        Patch::Truncated => stdout.write_all(b"T").unwrap(),
+    }
 }
 
 fn pages(repo: &Repository<'_>, id: &str) {
@@ -188,10 +197,14 @@ fn main() {
     let mode = std::env::args().nth(1).unwrap();
     let path = std::env::args().nth(2).unwrap();
     let id = std::env::args().nth(3).unwrap_or_default();
-    if mode.as_str() == "diff-at" {
+    if matches!(mode.as_str(), "diff-at" | "patch-at") {
         let head = std::env::args().nth(4).unwrap();
         let limit = std::env::args().nth(5).unwrap().parse::<usize>().unwrap();
-        emit_diff(&path, &id, &head, limit);
+        if mode.as_str() == "patch-at" {
+            emit_patch(Repository::patch_at(&path, None, &id, &head, limit).unwrap());
+        } else {
+            emit_diff(&path, &id, &head, limit);
+        }
         return;
     }
     if mode.as_str() == "writes" {
@@ -202,12 +215,15 @@ fn main() {
     if mode.as_str() == "symlink" {
         assert!(matches!(Repository::open(&path), Err(Error::InvalidInput)));
         assert_eq!(Repository::diff_at(&path, None, &probe, &probe, 0), Err(Error::InvalidInput));
+        assert_eq!(Repository::patch_at(&path, None, &probe, &probe, 0), Err(Error::InvalidInput));
         return;
     }
     if mode.as_str() == "worktree" {
         assert!(matches!(Repository::open(&path), Err(Error::NotBare)));
         assert_eq!(Repository::diff_at(&path, None, &probe, &probe, 0), Err(Error::NotBare));
         assert_eq!(Repository::diff_at(&path, None, "", "", MAX_LIST_BYTES + 1), Err(Error::NotBare));
+        assert_eq!(Repository::patch_at(&path, None, &probe, &probe, 0), Err(Error::NotBare));
+        assert_eq!(Repository::patch_at(&path, None, "", "", MAX_LIST_BYTES + 1), Err(Error::NotBare));
         return;
     }
     if mode.as_str() == "timeout" {
@@ -215,7 +231,7 @@ fn main() {
         return;
     }
     let stop = AtomicBool::new(false);
-    if matches!(mode.as_str(), "cancel" | "cancel-diff") {
+    if matches!(mode.as_str(), "cancel" | "cancel-diff" | "cancel-patch") {
         thread::scope(|scope| {
             let waiter = scope.spawn(|| {
                 while std::fs::symlink_metadata(&id).is_err() {
@@ -225,6 +241,8 @@ fn main() {
             });
             if mode.as_str() == "cancel-diff" {
                 assert_eq!(Repository::diff_at(&path, Some(&stop), &probe, &probe, 0), Err(Error::Cancelled));
+            } else if mode.as_str() == "cancel-patch" {
+                assert_eq!(Repository::patch_at(&path, Some(&stop), &probe, &probe, 0), Err(Error::Cancelled));
             } else {
                 assert!(matches!(Repository::open_with_stop(&path, Some(&stop)), Err(Error::Cancelled)));
             }
@@ -242,6 +260,7 @@ fn main() {
             stop.store(true, Ordering::Release);
             assert_eq!(repo.branches(), Err(Error::Cancelled));
             assert_eq!(Repository::diff_at(&path, Some(&stop), &probe, &probe, 0), Err(Error::Cancelled));
+            assert_eq!(Repository::patch_at(&path, Some(&stop), &probe, &probe, 0), Err(Error::Cancelled));
         }
         "snapshot" => snapshot(&repo, &id, &std::env::args().nth(4).unwrap(), &std::env::args().nth(5).unwrap()),
         "compare" => compare(&repo, &path, &id, &std::env::args().nth(4).unwrap(), &std::env::args().nth(5).unwrap()),
@@ -263,6 +282,7 @@ fn main() {
             assert_eq!(repo.branches(), Err(Error::Limit));
             let base = std::env::args().nth(4).unwrap();
             assert_eq!(Repository::diff_at(&path, None, &base, &id, 0), Err(Error::Limit));
+            assert_eq!(Repository::patch_at(&path, None, &base, &id, 0), Ok(Patch::Truncated));
             pages(&repo, &id);
         }
         "wide" => {
@@ -280,10 +300,15 @@ fn main() {
             let first = std::env::args().nth(4).unwrap();
             let large = repo.diff(&first, &id, 16).unwrap();
             assert_eq!(Repository::diff_at(&path, None, &first, &id, 16).unwrap(), large);
+            assert_eq!(Repository::patch_at(&path, None, &first, &id, MAX_LIST_BYTES), Ok(Patch::Truncated));
             assert_eq!(large.patch, Patch::Truncated);
             assert_eq!(large.changes.len(), 1);
             assert_eq!(large.changes[0].path.as_str(), "payload");
             assert_eq!(large.changes[0].delta, Delta::Lines { added: 1, removed: 1 });
+        }
+        "missing-blob" => {
+            let first = std::env::args().nth(4).unwrap();
+            assert_eq!(Repository::patch_at(&path, None, &first, &id, MAX_LIST_BYTES), Err(Error::Git));
         }
         "encoding" => {
             assert_eq!(repo.tree(&id, ""), Err(Error::InvalidData));

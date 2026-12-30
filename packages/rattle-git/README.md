@@ -103,8 +103,9 @@ diff programs, text conversion and color are disabled.
 
 The independent patch budget is 0 through 1 MiB. `Patch::Complete`
 contains raw unified diff bytes, potentially non-UTF-8, with Git's notices
-for binary differences. It omits binary payloads. `Patch::Truncated`
-retains the complete summary and discards all patch bytes. An unchanged
+for binary differences. It omits binary payloads. When the patch exceeds
+its budget, `diff` retains the complete summary and returns
+`Patch::Truncated` without any patch bytes. An unchanged
 pair produces an empty complete patch even with budget zero.
 An ancestry query and an ordinary full diff each use two Git processes
 after opening. One command resolves both commit expressions, preserving
@@ -123,6 +124,17 @@ path compared with opening a repository for one diff. Nothing is cached.
 The directory must remain stable throughout the call. A malformed pair,
 unresolved commit or excessive budget can require separate checks to
 preserve the error order of `open_with_stop` followed by `diff`.
+
+When callers need only unified diff bytes, use
+`Repository::patch_at(path, None, &base, &head, 64 * 1024)?`. It shares
+the opening, cancellation and commit checks with `diff_at`. The second
+command requests only the patch and caps capture at the supplied budget
+(0 through 1 MiB). Exactly fitting bytes yield `Patch::Complete`.
+Overflow yields `Patch::Truncated` with no prefix or follow-up command.
+This result indicates a capture limit and does not guarantee Git finished
+generating the patch. Commit lookup and process errors propagate separately.
+No path list is requested, so summary row limits and UTF-8 path checks
+apply only to `diff` and `diff_at`. Treat patch bytes as opaque.
 
 `archive_zip(commit)` verifies the immutable commit and returns up to
 8 MiB of ZIP bytes under `source-<first eight hex digits>/`. Git applies
@@ -290,7 +302,9 @@ graph, then builds an isolated consumer per process revision. The
 annotated tags, binary data, missing objects, 103 commits, 1,025 branches,
 4,097 tree entries, patch boundaries, invalid encodings, listing overflow,
 timeouts and live cancellation. Separate Git numstat and patch queries
-check `diff_at` byte for byte in both directions and on equal IDs.
+check `diff_at` and `patch_at` byte for byte in both directions and on
+equal IDs. Patch-only cases include non-UTF-8 text, an exact 1 MiB patch,
+one byte over that limit and a missing blob behind a valid commit.
 The same fixture creates new bare repositories,
 checks object integrity independently, races two writers, holds a competing
 lock, rejects stale deletes, preserves binary edits and exercises both merge

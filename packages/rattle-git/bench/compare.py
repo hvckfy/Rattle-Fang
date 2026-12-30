@@ -193,11 +193,20 @@ def invoke(binary, repo, side, operation, base, tip, expected, trace):
         return metrics, tree
 
 
+def cold_cases(outputs, include_patch):
+    for operation, expected in outputs.items():
+        yield operation, expected
+        # Both comparisons must produce the exact same independent Git patch.
+        # The pinned revision reader predates the patch-only API.
+        if include_patch and operation == "diff":
+            yield "patch", expected
+
+
 def preflight(arms, repo, algorithm, args):
     extended = args.raw is not None
     first, tip, diverged, outputs = fixture(repo, algorithm, extended)
     jobs = []
-    for operation, expected in outputs.items():
+    for operation, expected in cold_cases(outputs, extended and not args.base_revision):
         base = diverged if operation == "merge" else first
         counts = {}
         trees = {}
@@ -207,12 +216,10 @@ def preflight(arms, repo, algorithm, args):
             raise RuntimeError(f"mismatched {operation} trees")
         # Keep the entire extended fixture oracle even when timing only the
         # changed operations and the tree control.
-        timed = None
-        if args.base_revision:
-            if operation not in REVISION_OPERATIONS:
-                continue
-            timed = (f"{len(expected)}\n".encode("ascii") if operation == "diff"
-                     else expected.partition(b"\n")[0] + b"\n")
+        if args.base_revision and operation not in REVISION_OPERATIONS:
+            continue
+        timed = (f"{len(expected)}\n".encode("ascii") if operation in ("diff", "patch", "zip")
+                 else expected.partition(b"\n")[0] + b"\n")
         jobs.append((repo, algorithm, operation, base, tip, counts, next(iter(trees.values())), timed))
     if args.base_revision and tuple(job[2] for job in jobs) != REVISION_OPERATIONS:
         raise RuntimeError("incomplete package comparison matrix")

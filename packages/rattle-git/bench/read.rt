@@ -41,7 +41,7 @@ fn verify_fixture(source: &str, method: &str, path: &str, tip: &str, base: &str)
                 }
             },
             "zip" => std::io::stdout().write_all(&forge_git::archive(path, tip, "zip").unwrap()).unwrap(),
-            "diff" => std::io::stdout().write_all(forge_git::diff(path, base, tip).unwrap().as_bytes()).unwrap(),
+            "diff" | "patch" => std::io::stdout().write_all(forge_git::diff(path, base, tip).unwrap().as_bytes()).unwrap(),
             "blob" => {
                 let blob = forge_git::blob(path, tip, "limit").unwrap();
                 verify_zero_blob(blob.as_slice());
@@ -50,8 +50,8 @@ fn verify_fixture(source: &str, method: &str, path: &str, tip: &str, base: &str)
         }
     } else {
         assert!(source == "package");
-        if method == "diff" {
-            std::io::stdout().write_all(&one_diff(path, base, tip)).unwrap();
+        if matches!(method, "diff" | "patch") {
+            std::io::stdout().write_all(&comparison_patch(path, method, base, tip)).unwrap();
             return;
         }
         let repo = Repository::open(path).unwrap();
@@ -119,7 +119,7 @@ fn forge(path: &str, method: &str, tip: &str, base: &str) -> usize {
         "refs" => forge_git::branches(path).unwrap().len(),
         "blob" => forge_git::blob(path, tip, "limit").unwrap().len(),
         "zip" => forge_git::archive(path, tip, "zip").unwrap().len(),
-        "diff" => forge_git::diff(path, base, tip).unwrap().len(),
+        "diff" | "patch" => forge_git::diff(path, base, tip).unwrap().len(),
         "edit" => {
             let edit = forge_git::prepare_edit(path, "bench", base, "payload", "updated\n",
                 "Edit payload", "example").unwrap();
@@ -138,15 +138,20 @@ fn forge(path: &str, method: &str, tip: &str, base: &str) -> usize {
     }
 }
 
-fn one_diff(path: &str, base: &str, tip: &str) -> Vec<u8> {
-    match Repository::diff_at(path, None, base, tip, MAX_LIST_BYTES).unwrap().patch {
+fn comparison_patch(path: &str, method: &str, base: &str, tip: &str) -> Vec<u8> {
+    let patch = match method {
+        "diff" => Repository::diff_at(path, None, base, tip, MAX_LIST_BYTES).unwrap().patch,
+        "patch" => Repository::patch_at(path, None, base, tip, MAX_LIST_BYTES).unwrap(),
+        _ => panic!("unknown comparison"),
+    };
+    match patch {
         Patch::Complete(data) => data,
         Patch::Truncated => panic!("unexpected truncated patch"),
     }
 }
 
 fn package(path: &str, method: &str, tip: &str, base: &str) -> usize {
-    if method == "diff" { return one_diff(path, base, tip).len(); }
+    if matches!(method, "diff" | "patch") { return comparison_patch(path, method, base, tip).len(); }
     let repo = Repository::open(path).unwrap();
     let signer = Signature { name: "example", email: "example@users.rattleforge.invalid", unix_seconds: 1700000000 };
     match method {

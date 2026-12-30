@@ -125,11 +125,38 @@ impl<'a> Repository<'a> {
     /// path, storage format, commit identity and output limits as open + diff.
     pub fn diff_at(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: &str, patch_bytes: usize)
         -> Result<Diff, Error> {
+        let (repo, left, right) = Self::open_diff_pair(path, stop, base, head, patch_bytes)?;
+        repo.diff_verified(&left, &right, patch_bytes)
+    }
+
+    /// Return only Git's patch bytes, without requesting or decoding numstat.
+    /// Discard the entire patch if it exceeds the caller's byte budget.
+    pub fn patch_at(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: &str, patch_bytes: usize)
+        -> Result<Patch, Error> {
+        let (repo, left, right) = Self::open_diff_pair(path, stop, base, head, patch_bytes)?;
+        match repo.git(&[
+            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+            "--ignore-submodules=none", "--patch", &left, &right, "--",
+        ], patch_bytes) {
+            Ok(data) => Ok(Patch::Complete(data)),
+            Err(Error::Truncated) => {
+                process::check_stop(stop)?;
+                Ok(Patch::Truncated)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_diff_pair(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: &str, patch_bytes: usize)
+        -> Result<(Self, String, String), Error> {
         // Never send unchecked revision syntax to Git. Ineligible pairs still
         // observe open errors first and then the original left-to-right checks.
         if patch_bytes > MAX_LIST_BYTES || !matches!(base.len(), 40 | 64)
             || !validate::oid(base, base.len()) || !validate::oid(head, base.len()) {
-            return Self::open_with_stop(path, stop)?.diff(base, head, patch_bytes);
+            let repo = Self::open_with_stop(path, stop)?;
+            if patch_bytes > MAX_LIST_BYTES { return Err(Error::Limit); }
+            let (left, right) = repo.verify_pair(base, head)?;
+            return Ok((repo, left, right));
         }
         validate::directory(path)?;
         let first = format!("{}^{{commit}}", base);
@@ -160,7 +187,7 @@ impl<'a> Repository<'a> {
         if width != base.len() { return Err(Error::InvalidInput); }
         let repo = Self { path, stop, width };
         let (left, right) = repo.checked_pair(base, head, pair_records(ids, width))?;
-        repo.diff_verified(&left, &right, patch_bytes)
+        Ok((repo, left, right))
     }
 
     fn diff_verified(&self, left: &str, right: &str, patch_bytes: usize) -> Result<Diff, Error> {

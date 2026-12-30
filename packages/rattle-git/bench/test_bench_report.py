@@ -101,6 +101,28 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "source trees are identical"):
                 compare.comparison(Path("root"), args, "head")
 
+    def test_cold_forge_patch_and_diff_share_the_full_git_oracle(self):
+        args = compare.options(["forge", "--raw", "pairs.csv", "--rounds", "1", "--samples", "2"])
+        arms = {"forge": ("read", "forge"), "package": ("read", "package")}
+        expected = b"diff --git a/file b/file\n@@ -1 +1 @@\n-a\n+b\n"
+        outputs = {"zip": b"zip", "diff": expected, "edit": b"1\n"}
+        with (patch.object(compare, "fixture", return_value=("first", "tip", "side", outputs)),
+              patch.object(compare, "invoke", return_value=(2, None)) as traced):
+            jobs = compare.preflight(arms, "repo", "sha1", args)
+        self.assertEqual([job[2] for job in jobs], ["zip", "diff", "patch", "edit"])
+        length = f"{len(expected)}\n".encode("ascii")
+        self.assertEqual([job[-1] for job in jobs], [b"3\n", length, length, b"1\n"])
+        self.assertEqual([call.args[2:] for call in traced.call_args_list if call.args[3] in ("diff", "patch")],
+                         [(arm, op, "first", "tip", expected, True)
+                          for op in ("diff", "patch") for arm in arms])
+        with (patch.object(compare, "invoke", return_value=((1, 2, 3), None)) as timed,
+              redirect_stdout(io.StringIO())):
+            cells = list(compare.compare(arms, args, csv.writer(io.StringIO()), jobs[2]))
+        self.assertEqual(cells[0]["operation"], "patch")
+        self.assertEqual([call.args[2:] for call in timed.call_args_list],
+                         [(arm, "patch", "first", "tip", length, False)
+                          for arm in ("forge", "package", "package", "forge")])
+
     def test_revisions_trace_every_operation_and_alternate_package_images(self):
         args = compare.options(["forge", "--base-revision", compare.BASE_REVISION,
                                 "--raw", "pairs.csv", "--samples", "2"])
@@ -152,9 +174,10 @@ class ComparisonTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, stdout=b"wrong\n", stderr=b'execve("/usr/bin/git") = 0')
         with (patch.object(compare.tempfile, "TemporaryDirectory", return_value=nullcontext("scratch")),
               patch.object(compare.subprocess, "run", return_value=result) as run):
-            with self.assertRaisesRegex(RuntimeError, "synthetic result differs"):
-                compare.invoke("read", Path("repo"), "forge", "log", "first", "tip", b"right\n", True)
-            self.assertEqual(run.call_args.args[0][-1], "verify-fixture")
+            for side, method in (("forge", "log"), ("forge", "patch"), ("package", "patch")):
+                with self.assertRaisesRegex(RuntimeError, "synthetic result differs"):
+                    compare.invoke("read", Path("repo"), side, method, "first", "tip", b"right\n", True)
+                self.assertEqual(run.call_args.args[0][-1], "verify-fixture")
 
 
 if __name__ == "__main__":
