@@ -70,3 +70,18 @@ fn abandoned_and_stale_handles() {
     fresh.update(b"abc").unwrap();
     assert_eq!(fresh.finish().unwrap(), sha256(b"abc").unwrap());
 }
+
+#[test]
+fn repeated_large_input_with_one_reused_buffer() {
+    let chunk = vec![0x31u8; MAX_CHUNK];
+    let limit = 16 * MAX_CHUNK as u64;
+    let mut full = Sha256::new(limit).unwrap();
+    let mut split = Sha256::new(limit).unwrap();
+    for _ in 0..16 {
+        full.update(&chunk).unwrap();
+        split.update(&chunk[..65]).unwrap();
+        split.update(&chunk[65..]).unwrap();
+    }
+    assert_eq!(split.bytes(), limit);
+    assert_eq!(full.finish().unwrap(), split.finish().unwrap());
+}
