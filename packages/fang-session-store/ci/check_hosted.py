@@ -369,7 +369,7 @@ def tracked():
         rows.append({"path":name,"mode":mode,"sha":digest})
     require(len(rows)==len({x["path"] for x in rows}),"duplicate committed path")
     manifest=json.loads((HERE/"dependency-roster.json").read_text())
-    require(manifest["schema"]==1 and len(manifest["rows"])==62,"wrong reviewed dependency roster")
+    require(manifest["schema"]==1 and len(manifest["rows"])==63,"wrong reviewed dependency roster")
     actual=[r for r in rows if r["path"].split("/")[1]!=PACKAGES[0] and selected_pin(r["path"])]
     require(sorted(actual,key=lambda x:x["path"])==sorted(manifest["rows"],key=lambda x:x["path"]),
         "reviewed dependency source closure changed; repin required")
