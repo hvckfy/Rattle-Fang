@@ -524,6 +524,14 @@ def rated_connections(clients, per_client, batch):
     return sum(client_connections(clients, per_client, batch, True))
 
 
+def requests_between_connects(dial_ns, clients):
+    """Return the smallest number of requests that are due between two connects, or None if there are no two."""
+    per_client = len(dial_ns) // clients
+    places = sorted(request * clients + worker for worker in range(clients) for request in range(per_client)
+                    if dial_ns[worker * per_client + request] > 0)
+    return min((later - earlier - 1 for earlier, later in zip(places, places[1:])), default=None)
+
+
 HEARTBEAT_NS = 100_000  # The interval in the client.
 HEARTBEAT_FIELDS = ("heartbeat_ns", "heartbeat_expirations", "heartbeat_error")
 RATED_PARTS = ("blocked_ns", "late_ns", "dial_ns")
@@ -716,6 +724,7 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
     if rated and correct:
         try:
             load = rate_metrics(raw, diagnostic["rate"], len(cpus), diagnostic.get("client_heartbeat", True))
+            load["min_requests_between_connects"] = requests_between_connects(raw["dial_ns"], clients)
         except ValueError as error:  # The requests are valid, so keep their counts.
             load, correct = unavailable(str(error)), False
     result = {

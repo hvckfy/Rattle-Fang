@@ -115,6 +115,7 @@ class PairTests(unittest.TestCase):
                 self.assertEqual((row["metrics"]["p99_ms"], row["metrics"]["server_cpu_us_per_request"]), (0.01, None))
         load = row["measurement"]["load"]
         self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"], load["connects"]), (None, None, 4095))
+        self.assertEqual(load["min_requests_between_connects"], 14)
         self.assertTrue(load["rate_met"])
         # Each client is accepted only where it belongs.
         row = analyzed("fixed", dict(fixed, **timer), client_heartbeat=True)

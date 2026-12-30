@@ -12,7 +12,7 @@ from unittest.mock import Mock, call, patch
 
 from run import (SERVER_TIMEOUT, SLOWEST_PERCENT_RULE, adaptive_cases, adaptive_summary, check_client_result, cpu_percent, latency_metrics, slowest_percent, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, check_descriptor_budget, connection_tracking, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, first_batch, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
-                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
+                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase, requests_between_connects,
                  MAX_READY_BYTES, await_port, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
                  verify_backlog, waiting_cases, waiting_async_cases)
@@ -1008,6 +1008,14 @@ class RateTests(unittest.TestCase):
             with self.subTest(clients=clients, batch=batch):
                 self.assertEqual([first_batch(worker, clients, batch, True) for worker in range(clients)], first)
         self.assertEqual([first_batch(worker, 3, 4, False) for worker in range(3)], [4, 4, 4])
+
+    def test_requests_between_connects_follow_the_due_times(self):
+        # Three clients send four requests each. Each connect is a client and its request.
+        for connects, between in (((), None), (((1, 3),), None), (((0, 2), (1, 2)), 0), (((0, 2), (2, 1)), 0),
+                                  (((0, 1), (1, 2), (2, 3)), 3), (((0, 1), (1, 2), (2, 2)), 0)):
+            dial_ns = [500 * ((client, request) in connects) for client in range(3) for request in range(4)]
+            with self.subTest(connects=connects):
+                self.assertEqual(requests_between_connects(dial_ns, 3), between)
 
     def test_connection_count_follows_the_spread_reconnects(self):
         self.assertEqual(rated_connections(2, 6, 4), 4)
