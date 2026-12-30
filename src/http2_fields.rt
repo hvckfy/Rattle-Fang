@@ -567,6 +567,27 @@ fn buffered_response_maps_status_headers_body_and_head() {
 }
 
 #[test]
+fn cookie_options_preserve_separate_sensitive_http2_fields() {
+    let mut draft = Response::no_content();
+    draft.set_cookie_with(b"a", b"v", crate::CookieOptions {
+        path: b"/account", domain: Some(b"example.test"), max_age: Some(3600),
+        same_site: crate::SameSite::Strict, ..crate::CookieOptions::default()
+    }).unwrap();
+    draft.delete_cookie(b"__Host-id", crate::CookieOptions::default()).unwrap();
+    let output = response(draft, b"GET", BODY_LIMIT, None).unwrap();
+    let fields = decoded_response(&output.field_block);
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0].name, b":status");
+    assert_eq!(fields[0].value, b"204");
+    assert_eq!(fields[1].name, b"set-cookie");
+    assert_eq!(fields[1].value, b"a=v; Path=/account; Domain=example.test; Max-Age=3600; Secure; HttpOnly; SameSite=Strict");
+    assert!(fields[1].sensitive);
+    assert_eq!(fields[2].name, b"set-cookie");
+    assert_eq!(fields[2].value, b"__Host-id=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
+    assert!(fields[2].sensitive);
+}
+
+#[test]
 fn response_normally_forbidden_fields_are_filtered_defensively() {
     let raw = vec![(b"Connection".to_vec(), b"x-remove, keep-alive".to_vec()),
         (b"X-Remove".to_vec(), b"bad".to_vec()), (b"Keep-Alive".to_vec(), b"timeout=1".to_vec()),
