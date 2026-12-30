@@ -1,5 +1,8 @@
 # Cold Git adapters
 
+For the updated package and the same-host before/after comparison,
+see the [Debian measurements](git-debian.md).
+
 [Hosted observations](https://github.com/hvckfy/Rattle-Fang/actions/runs/52791191127/job/163404586231)
 on the [recorded Fang checkout](runs.csv),
 RattleForge `4619a1422b8c93291a7da035fead59bb277fcddf`,
