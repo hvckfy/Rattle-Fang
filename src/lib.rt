@@ -54,8 +54,11 @@ pub use crate::json::{quote_json_string, quote_json_string_with_limits, JsonErro
 pub use crate::json_record::{JsonArray, JsonBuffer, JsonObject, JsonQuoted, JsonRecordError, JsonWriter};
 pub use crate::json_tree::{JsonIndexError, JsonTree, JsonValue};
 pub use crate::pool::completion::CompletionSender;
-pub use crate::pool::ready::{run_ready_http1, BinaryProgress, BinaryReply, BinarySignal, BinaryStream,
+pub use crate::protocol::{BinaryHeaders, CompletionChallenge};
+pub use crate::pool::ready::{run_ready_http1, BinaryAdmission, BinaryProgress, BinaryReply, BinarySignal, BinaryStream,
     ReadyHttpConfig, ReadyHttpTransport, ReadyStep};
+pub use crate::protocol::ByteRange;
+pub use crate::protocol::{MultipartEvent, MultipartStream, MultipartStreamError};
 pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,
     Request, Response, Status, StatusCode};
 pub use crate::readiness::Shutdown;

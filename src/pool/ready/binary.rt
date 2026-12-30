@@ -3,13 +3,13 @@ use super::{Connection, Output, Owner, Phase, ReadyHttpTransport, ReadyStep, Wai
 use crate::protocol::{self, Chunks, Progress, Request, Version};
 use crate::readiness::{self, Wake};
 use crate::stream::Budget;
-use crate::{ApplicationError, BodyLimits, Response, Status, StreamOptions};
+use crate::{ApplicationError, BinaryHeaders, BodyLimits, Response, Status, StreamOptions};
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn socket_step(result: io::Result<usize>, wait: ReadyStep) -> io::Result<ReadyStep> {
     match result {
@@ -40,18 +40,33 @@ pub enum BinaryProgress { Bytes(usize), Pending }
 
 /// Choose a response after the full upload has been accepted. Pending
 /// parks before committing a status. Buffered follows ordinary reuse rules.
-/// Stream is a terminal application/octet-stream response.
+/// Stream is terminal and defaults to application/octet-stream.
 pub enum BinaryReply {
     Pending,
     Buffered(Response),
     Stream(Status, StreamOptions),
 }
 
+/// Head-only decision. A refusal sends a final buffered response and closes
+/// without processing any bytes that may follow the request head.
+pub enum BinaryAdmission { Accept, Pending, Refuse(Response) }
+
 /// One request's state, owned by the readiness driver. Every callback must
 /// return promptly. Returning Pending requires an independent wake source.
 /// Input must be accepted in order. Never retain a borrowed buffer. The
 /// driver drops the state on success, error, disconnect, stop or expiry.
 pub trait BinaryStream {
+    /// An independent positive deadline of at most 24 hours for each of
+    /// admission and reply. None retains the original upload time budget.
+    fn work_timeout(&self) -> Option<Duration> { None }
+
+    /// Called before consume, even for an empty body. Pending waits only
+    /// for the signal or cancellation. No additional socket read is made.
+    fn admit(&mut self) -> Result<BinaryAdmission, ApplicationError> { Ok(BinaryAdmission::Accept) }
+
+    /// Populate the stream head once after selecting Stream in reply.
+    fn headers(&mut self, _: &mut BinaryHeaders) -> Result<(), ApplicationError> { Ok(()) }
+
     fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError>;
     fn reply(&mut self) -> Result<BinaryReply, ApplicationError>;
     fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError>;
@@ -139,7 +154,16 @@ impl Drop for Lease {
     }
 }
 
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+#[derive(Clone, Copy)]
+enum Stage { Admitting, Interim(usize), Receiving, Reply }
+
 pub(super) struct Upload {
+    stage: Stage,
+    expect: bool,
+    upload_time: Duration,
+    work: Option<Duration>,
     pub(super) lease: Lease,
     app: Box<dyn BinaryStream>,
     request: Request,
@@ -215,6 +239,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
         if !matches!(version, Version::V11) { return self.dispatch(owner, Progress::Unsupported(is_head)); }
         let Phase::Head(head) = &self.phase else { return Err(io::ErrorKind::Other.into()) };
         if head.length() > limits.bytes { return self.dispatch(owner, Progress::TooLarge(is_head)); }
+        let expect = matches!(head.expectation, protocol::Expectation::Continue);
         let (chunks, left) = if head.chunked() { (Some(Chunks::new(limits.bytes)), limits.bytes) }
             else { (None, head.length()) };
         let now = Instant::try_now()?;
@@ -234,15 +259,82 @@ impl<T: ReadyHttpTransport> Connection<T> {
             }
             Err(error) => return self.binary_error(owner, version, is_head, error),
         };
-        self.total = super::deadline(now, limits.time)?;
-        self.idle = Some(super::deadline(now, owner.config.idle_timeout)?);
-        self.phase = Phase::Upload(Box::new(Upload { lease, app, request, version, chunks, left, pending: 0 }));
+        let work = app.work_timeout();
+        if let Some(time) = work {
+            let budget = BodyLimits { bytes: limits.bytes, time };
+            if !budget.are_valid() { return self.binary_error(owner, version, is_head, ApplicationError::Internal); }
+        }
+        self.total = super::deadline(now, work.unwrap_or(limits.time))?;
+        self.idle = if work.is_some() { None } else { Some(super::deadline(now, owner.config.idle_timeout)?) };
+        self.phase = Phase::Upload(Box::new(Upload { lease, app, request, version, chunks, left, pending: 0,
+            stage: Stage::Admitting, expect, upload_time: limits.time, work }));
         Ok(Wait::Again)
+    }
+
+    fn admit_upload(&mut self, owner: &Owner) -> io::Result<Wait> {
+        let Phase::Upload(state) = &mut self.phase else { return Err(io::ErrorKind::Other.into()) };
+        let decision = state.app.admit();
+        let now = Instant::try_now()?;
+        if owner.stopped() || state.lease.cancelled() || now >= self.total
+            || self.idle.map_or(false, |end| now >= end) { return Ok(Wait::Done); }
+        match decision {
+            Ok(BinaryAdmission::Pending) => Ok(Wait::Source),
+            Ok(BinaryAdmission::Accept) => {
+                if state.work.is_some() {
+                    self.total = super::deadline(now, state.upload_time)?;
+                    self.idle = Some(super::deadline(now, owner.config.idle_timeout)?);
+                }
+                if state.expect {
+                    self.idle = Some(super::deadline(now, owner.config.write_timeout)?);
+                    state.stage = Stage::Interim(0);
+                } else {
+                    state.stage = Stage::Receiving;
+                }
+                Ok(Wait::Again)
+            }
+            Ok(BinaryAdmission::Refuse(response)) => {
+                let Phase::Upload(upload) = std::mem::replace(&mut self.phase, Phase::Shutdown)
+                    else { return Err(io::ErrorKind::Other.into()) };
+                let Upload { lease, request, version, .. } = *upload;
+                match owner.router.binary_buffered(&request, version, response, false, owner.config.response_body_limit) {
+                    Ok(bytes) => self.send(owner, Output::Upload(bytes, lease), false),
+                    Err(error) => self.binary_error(owner, version, request.method() == b"HEAD", error),
+                }
+            }
+            Err(error) => {
+                let version = state.version;
+                let is_head = state.request.method() == b"HEAD";
+                self.binary_error(owner, version, is_head, error)
+            }
+        }
     }
 
     pub(super) fn upload(&mut self, owner: &Owner) -> io::Result<Wait> {
         let Phase::Upload(state) = &mut self.phase else { return Err(io::ErrorKind::Other.into()) };
         state.lease.resume()?;
+        match state.stage {
+            Stage::Admitting => return self.admit_upload(owner),
+            Stage::Interim(offset) => {
+                // A TLS retry must see the same suffix and address. The request
+                // prefix remains pinned in input until the last byte is sent.
+                let n = match self.io.try_write(&CONTINUE[offset..])? {
+                    ReadyStep::Read => return Ok(Wait::Read),
+                    ReadyStep::Write => return Ok(Wait::Write),
+                    ReadyStep::Complete(n) => n,
+                };
+                let now = Instant::try_now()?;
+                if n == 0 || n > CONTINUE.len() - offset || now >= self.total
+                    || self.idle.map_or(false, |end| now >= end) { return Ok(Wait::Done); }
+                if offset + n == CONTINUE.len() {
+                    state.stage = Stage::Receiving;
+                    self.idle = Some(super::deadline(now, owner.config.idle_timeout)?);
+                } else {
+                    state.stage = Stage::Interim(offset + n);
+                }
+                return Ok(Wait::Again);
+            }
+            Stage::Receiving | Stage::Reply => (),
+        }
         // Never ask the socket for a second span while the application
         // still owes acceptance of any prefix of this one.
         if self.next == self.end && (state.left != 0 || state.chunks.is_some()) {
@@ -310,12 +402,21 @@ impl<T: ReadyHttpTransport> Connection<T> {
                 }
             }
         }
+        if matches!(state.stage, Stage::Receiving) {
+            let now = Instant::try_now()?;
+            if now >= self.total || self.idle.map_or(false, |end| now >= end) { return Ok(Wait::Done); }
+            state.stage = Stage::Reply;
+            if let Some(time) = state.work {
+                self.total = super::deadline(now, time)?;
+                self.idle = None;
+            }
+        }
         let result = state.app.reply();
         if self.expired(Instant::try_now()?) || owner.stopped() { return Ok(Wait::Done); }
         if matches!(result, Ok(BinaryReply::Pending)) { return Ok(Wait::Source); }
         let Phase::Upload(upload) = std::mem::replace(&mut self.phase, Phase::Shutdown)
             else { return Err(io::ErrorKind::Other.into()) };
-        let Upload { lease, app, request, version, .. } = *upload;
+        let Upload { lease, mut app, request, version, .. } = *upload;
         let is_head = request.method() == b"HEAD";
         match result {
             Ok(BinaryReply::Buffered(response)) => {
@@ -327,7 +428,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
             }
             Ok(BinaryReply::Stream(status, options)) => {
                 if !options.valid() { return self.binary_error(owner, version, is_head, ApplicationError::Internal); }
-                let bytes = match owner.router.binary_head(&request, version, status, options.content_length) {
+                let bytes = match owner.router.binary_head(&request, version, status, options.content_length, &mut *app) {
                     Ok(bytes) => bytes,
                     Err(error) => return self.binary_error(owner, version, is_head, error),
                 };

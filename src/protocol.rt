@@ -1,12 +1,19 @@
+mod binary_headers;
+pub use self::binary_headers::BinaryHeaders;
 mod chunk_data;
 mod framing;
 mod head_lines;
+#[cfg(test)]
+mod header_tests;
 mod multipart;
+mod ranges;
 mod unsigned;
 mod validators;
 mod whitespace;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
+pub use self::multipart::{MultipartEvent, MultipartStream, MultipartStreamError};
+pub use self::ranges::ByteRange;
 
 use self::framing::{Coding, Field, Fields, Name, Verdict};
 use self::head_lines::{Lines, Step};
@@ -298,14 +305,48 @@ impl Request {
         decode_pairs(self.body()).ok_or(INVALID_FORM)
     }
 
+    fn multipart_boundary(&self) -> Result<Vec<u8>, MultipartError> {
+        let Ok(Some(value)) = self.unique_header(b"Content-Type") else { return Err(MultipartError::MediaType); };
+        multipart::boundary(value).ok_or(MultipartError::MediaType)
+    }
+
     /// Copy the ordered parts of a `multipart/form-data` body into memory within `limits`.
     /// Any failure discards every part. Filenames are display text, not paths.
     pub fn multipart(&self, limits: &MultipartLimits) -> Result<Vec<MultipartPart>, MultipartError> {
-        let types = self.header_values(b"Content-Type");
-        if types.len() != 1 { return Err(MultipartError::MediaType); }
-        let boundary = multipart::boundary(types[0]).ok_or(MultipartError::MediaType)?;
+        let boundary = self.multipart_boundary()?;
         multipart::assemble(&boundary, self.body(), limits)
     }
+
+    /// Parse the same media type and copy the limits. Supply body chunks to
+    /// `push` and call `finish` only after a successful end of input.
+    pub fn multipart_stream(&self, limits: &MultipartLimits) -> Result<MultipartStream, MultipartError> {
+        Ok(MultipartStream::new(&self.multipart_boundary()?, limits))
+    }
+
+    /// Borrow the first matching value in wire order, including an empty value.
+    /// Names ignore ASCII case. Use `unique_header` for singleton fields.
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        for (field, value) in &self.headers {
+            if field.eq_ignore_ascii_case(name) { return Some(value.as_slice()); }
+        }
+        None
+    }
+
+    /// Borrow one value without splitting comma lists. Absence is Ok(None).
+    /// A second occurrence is an error even when both values are identical.
+    pub fn unique_header(&self, name: &[u8]) -> Result<Option<&[u8]>, RequestError> {
+        let mut found = None;
+        for (field, value) in &self.headers {
+            if field.eq_ignore_ascii_case(name) {
+                if found.is_some() { return Err("repeated header"); }
+                found = Some(value.as_slice());
+            }
+        }
+        Ok(found)
+    }
+
+    /// True for any matching field, including empty and repeated fields.
+    pub fn has_header(&self, name: &[u8]) -> bool { self.header(name).is_some() }
 
     /// Borrow each matching field in wire order, without splitting comma lists.
     pub fn header_values<'a>(&'a self, name: &[u8]) -> Vec<&'a [u8]> {
@@ -337,6 +378,17 @@ impl Request {
             }
         }
         Ok(condition.decision() == validators::MatchDecision::Matched)
+    }
+
+    /// Select a single GET byte range after applying earlier preconditions,
+    /// including If-None-Match. Supply the complete length and the quoted
+    /// strong ASCII entity tag of the same immutable representation.
+    /// If-Range accepts only that strong tag (up to 256 bytes). HEAD and
+    /// malformed, duplicate or unsupported conditions select the full bytes.
+    /// This opt-in query does not read data or modify response metadata.
+    pub fn byte_range(&self, length: u64, strong_etag: &[u8]) -> ByteRange {
+        if self.method() != b"GET" { return ByteRange::Full; }
+        ranges::select(&self.headers, length, strong_etag)
     }
 
     /// Borrow at most 64 ordered name and value pairs from all `Cookie` fields.
@@ -617,15 +669,24 @@ impl PolicyFieldSink for ResponsePolicy<'_> {
     fn policy_vary(&mut self, name: &[u8]) -> Result<(), RequestError> { self.response.vary(name) }
 }
 
+/// Fixed by the winning completion route, never supplied by a producer.
+#[derive(Clone, Copy)]
+pub enum CompletionChallenge { Bearer, Token }
+
+const COOKIE_ATTRIBUTES: &[u8] = b"; Path=/; Secure; HttpOnly; SameSite=Lax";
+
 // No status, body, request, callbacks or destination. Captured only after
 // the issuer has reserved the logical initialized metadata/wire allowance.
 pub(super) struct CompletionFields {
+    pub(super) challenge: CompletionChallenge,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     bytes: usize,
 }
 
 impl CompletionFields {
-    pub(super) fn new() -> Self { Self { headers: Vec::new(), bytes: 0 } }
+    pub(super) fn new() -> Self {
+        Self { challenge: CompletionChallenge::Bearer, headers: Vec::new(), bytes: 0 }
+    }
 
     fn fits(&self, fields: usize, bytes: usize, name: &[u8], value: &[u8]) -> bool {
         let Some(cost) = name.len().checked_add(value.len()).and_then(|n| n.checked_add(4)) else { return false; };
@@ -678,18 +739,38 @@ impl Response {
 
     // Only the producer's actual final typed status creates a response.
     // Other can alias named statuses, so this first profile accepts named
-    // statuses only. 401 always gets the one fixed Bearer challenge.
+    // statuses only. A 401 gets exactly the selected route's challenge.
     pub(super) fn completion_start(status: Status, policy: &CompletionFields) -> Option<Self> {
         if matches!(&status, Status::Other(_)) { return None; }
         let challenge = matches!(&status, Status::Unauthorized);
         let mut response = Self::new(status, Vec::new())?;
         if challenge {
             let name = b"WWW-Authenticate";
-            let value = b"Bearer";
+            let value: &[u8] = match policy.challenge {
+                CompletionChallenge::Bearer => b"Bearer",
+                CompletionChallenge::Token => b"Token",
+            };
             if !policy.fits(0, 0, name, value) { return None; }
             response.add_header(name, value).ok()?;
         }
         Some(response)
+    }
+
+    pub(super) fn completion_redirect(policy: &CompletionFields, location: &[u8]) -> Option<Self> {
+        if !policy.fits(0, 0, b"Location", location) { return None; }
+        Self::redirect_with(Redirect::SeeOther, location)
+    }
+
+    pub(super) fn completion_cookie(&mut self, policy: &CompletionFields, name: &[u8], value: &[u8])
+        -> Result<(), RequestError> {
+        // Count the exact initialized Set-Cookie line, including separators,
+        // before passing any bytes to the ordinary validated cookie writer.
+        let cost = b"Set-Cookie: =\r\n".len() + COOKIE_ATTRIBUTES.len();
+        let Some(cost) = cost.checked_add(name.len()).and_then(|n| n.checked_add(value.len()))
+            else { return Err(INVALID_METADATA) };
+        if !crate::pool::completion_metadata_fits(self.headers.len(), self.header_bytes,
+            policy.headers.len(), policy.bytes, cost) { return Err(INVALID_METADATA); }
+        self.set_cookie(name, value)
     }
 
     pub(super) fn completion_body_len(&self) -> usize { self.body.len() }
@@ -798,12 +879,13 @@ impl Response {
         Ok(response)
     }
 
-    /// Create a terminal 200 response. On HTTP/1.1 the worker calls the producer
-    /// after writing the final head. HEAD never calls it; other HTTP/1.0 requests
-    /// receive a fixed 500 instead. Returning an error closes the connection
-    /// without a final chunk or another status. Panicking aborts the process.
+    /// Create a terminal 200 response. After writing the HTTP/1.1 head the
+    /// worker consumes the producer once. HEAD, a discarded draft or a failed
+    /// head write drops it without calling it. HTTP/1.0 GET receives a fixed
+    /// 500. Returning an error closes the connection without a final chunk
+    /// or another status. Panicking aborts the process.
     pub fn stream<F>(producer: F) -> Self
-    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+    where F: FnOnce(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
         let mut response = Self::empty_headers(b"200 OK", Vec::new());
         response.producer = Some(crate::stream::task(crate::StreamOptions::default(), producer));
         response
@@ -813,7 +895,7 @@ impl Response {
     /// This uses the same terminal HTTP/1.1 exchange as stream(). HEAD suppresses
     /// production and may advertise a declared length. No range selection is implied.
     pub fn stream_with<F>(status: Status, options: crate::StreamOptions, producer: F) -> Result<Self, RequestError>
-    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+    where F: FnOnce(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
         if status.forbids_content() || !options.valid() { return Err("invalid stream metadata"); }
         let mut response = Self::new(status, Vec::new()).ok_or("invalid stream status")?;
         response.producer = Some(crate::stream::task(options, producer));
@@ -822,7 +904,7 @@ impl Response {
 
     /// Create a stream with the SSE media type. Use `send_data` for UTF-8 events.
     pub fn sse<F>(producer: F) -> Self
-    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+    where F: FnOnce(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
         let mut response = Self::stream(producer);
         response.insert(b"Content-Type", b"text/event-stream".to_vec());
         response
@@ -1127,7 +1209,7 @@ impl Response {
 
     /// Add an unquoted cookie with fixed path and security attributes.
     pub fn set_cookie(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
-        let suffix = b"; Path=/; Secure; HttpOnly; SameSite=Lax";
+        let suffix = COOKIE_ATTRIBUTES;
         if !self.fits(b"Set-Cookie", &[name, b"=", value, suffix]) || !method_token(name)
             || !value.iter().all(|b| *b >= 33 && *b <= 126 && !b"\",;\\".contains(b)) {
             return Err(INVALID_METADATA);
@@ -1440,7 +1522,8 @@ pub(super) fn valid_host(value: &[u8]) -> bool {
 }
 
 impl Fields {
-    fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>, routed: bool, version: Version, allow_upgrade: bool) -> bool {
+    fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>, routed: bool, version: Version,
+        allow_upgrade: bool, expectation: &mut Expectation) -> bool {
         let Some(colon) = line.iter().position(|b| *b == b':') else { return false };
         let name = &line[..colon];
         let value = &line[colon + 1..];
@@ -1454,6 +1537,19 @@ impl Fields {
             Name::TransferEncoding => Field::TransferEncoding(transfer_coding(value)),
             Name::Upgrade => framing::upgrade(trim_ows(value)),
             Name::Trailer => Field::Trailer,
+            // The readiness listener owns this separate precondition. Do not
+            // present a supported Expect as an unrelated field to framing.
+            Name::Expect if !matches!(*expectation, Expectation::Disabled) => {
+                let value = trim_ows(value);
+                if matches!(*expectation, Expectation::Absent) && matches!(version, Version::V11)
+                    && value.eq_ignore_ascii_case(b"100-continue") {
+                    *expectation = Expectation::Continue;
+                    headers.push((name.to_vec(), value.to_vec()));
+                } else {
+                    *expectation = Expectation::Refuse;
+                }
+                return true;
+            }
             Name::Expect => Field::Expect,
             Name::Other => Field::Other,
         };
@@ -1473,7 +1569,11 @@ pub(super) enum Progress {
     Busy(bool),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Expectation { Disabled, Absent, Continue, Refuse }
+
 pub(super) struct Head {
+    pub(super) expectation: Expectation,
     lines: Lines,
     line: Vec<u8>,
     request: Option<(Version, Request)>,
@@ -1501,7 +1601,8 @@ impl Head {
     }
 
     pub(super) fn new(routed: bool) -> Self {
-        Self { lines: Lines::new(), line: Vec::new(), request: None, routed, fields: Fields::new(), allow_upgrade: false }
+        Self { lines: Lines::new(), line: Vec::new(), request: None, routed, fields: Fields::new(),
+            allow_upgrade: false, expectation: Expectation::Disabled }
     }
 
     pub(super) fn enable_upgrade(&mut self) { self.allow_upgrade = true; }
@@ -1532,7 +1633,8 @@ impl Head {
             }
             Step::Field => {
                 let Some((version, request)) = self.request.as_mut() else { return self.reject() };
-                if !self.fields.accept(&self.line, &mut request.headers, self.routed, *version, self.allow_upgrade) {
+                if !self.fields.accept(&self.line, &mut request.headers, self.routed, *version,
+                    self.allow_upgrade, &mut self.expectation) {
                     return self.reject();
                 }
                 Progress::More
@@ -2471,7 +2573,9 @@ fn field_value_bytes() {
     for byte in 0u8..=255 {
         let mut fields = Fields::new();
         let line = [b'X', b':', b'a', byte, b'z'];
-        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false), byte == 9 || (byte >= 32 && byte < 127));
+        let mut expectation = Expectation::Disabled;
+        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false, &mut expectation),
+            byte == 9 || (byte >= 32 && byte < 127));
     }
     assert!(matches!(parse(b"GET / HTTP/1.1\r\nHost: \texample.test\t \r\nContent-Length: \t00 \t\r\n\r\n"),
         Progress::Complete(Version::V11, _)));

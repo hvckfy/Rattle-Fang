@@ -1,7 +1,7 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, CompletionFields, PolicyFieldSink, Request, Response, Status};
 use crate::pool::{CompletionAdmission, completion};
-use crate::{BinarySignal, BinaryStream, CompletionConfig, CompletionSender};
+use crate::{BinarySignal, BinaryStream, CompletionChallenge, CompletionConfig, CompletionSender};
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,7 +75,7 @@ enum Handler {
     Legacy(LegacyHandler),
     Context(OwnedHandler, Vec<ContextMiddleware>),
     Reading(ReadingHandler, BodyLimits),
-    Completion(CompletionHandler, usize),
+    Completion(CompletionHandler, usize, CompletionChallenge),
     Binary(BinaryHandler, BodyLimits),
 }
 
@@ -155,7 +155,7 @@ fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues
             f(request, values).map_err(ErrorClass::Typed)
         },
         Handler::Reading(f, _) => f(request, values, body).map_err(ErrorClass::Typed),
-        Handler::Completion(_, _) | Handler::Binary(_, _) => Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)),
+        Handler::Completion(_, _, _) | Handler::Binary(_, _) => Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)),
     }
 }
 
@@ -332,7 +332,7 @@ impl Entry {
     // earlier response still gets the ordinary reverse posts and policy;
     // a completion never runs or replays posts on a pretend response.
     fn run_completion(&self, router: &Router, request: &Request, body: &mut BodyReader,
-        admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize)
+        admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize, challenge: CompletionChallenge)
         -> Result<CompletionRun, ErrorClass> {
         let mut values = RequestValues::new();
         let mut posts = Vec::new();
@@ -351,8 +351,10 @@ impl Entry {
             return Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable));
         }
         let admission = admission.ok_or(ErrorClass::Typed(ApplicationError::ServiceUnavailable))?;
-        let (sender, owner) = admission.grant(cap, |fields| router.completion_fields(request, fields))
-            .map_err(ErrorClass::Typed)?;
+        let (sender, owner) = admission.grant(cap, |fields| {
+            fields.challenge = challenge;
+            router.completion_fields(request, fields)
+        }).map_err(ErrorClass::Typed)?;
         // The application sees borrowed request data only during the call.
         // Its own bounded coordinator may retain explicitly copied inputs;
         // the framework passes no owned request, raw FD or authorization.
@@ -524,8 +526,15 @@ impl RouterBuilder {
     pub fn add_pattern_with_completion<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
         handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
     where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
+        self.add_pattern_with_completion_challenge(method, pattern, body_cap, CompletionChallenge::Bearer, handler, layers)
+    }
+
+    /// Like add_pattern_with_completion, with an explicit protected 401 challenge.
+    pub fn add_pattern_with_completion_challenge<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
+        challenge: CompletionChallenge, handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
         if body_cap > crate::MAX_BODY_LIMIT { return Err("invalid completion body cap"); }
-        self.add(method, &[], pattern, Handler::Completion(Box::new(handler), body_cap), &[], &[], layers, false)
+        self.add(method, &[], pattern, Handler::Completion(Box::new(handler), body_cap, challenge), &[], &[], layers, false)
     }
 
     /// Register a handler that reads the request body in parts below a group.
@@ -656,7 +665,7 @@ impl Router {
     /// Whether an idle listener can admit every completion route.
     pub(super) fn completions_fit(&self, config: &CompletionConfig, response_body_limit: usize) -> bool {
         self.entries.iter().all(|entry| match &entry.handler {
-            Handler::Completion(_, cap) => config.can_admit(*cap, response_body_limit),
+            Handler::Completion(_, cap, _) => config.can_admit(*cap, response_body_limit),
             _ => true,
         })
     }
@@ -775,8 +784,10 @@ impl Router {
     }
 
     pub(super) fn binary_head(&self, request: &Request, version: protocol::Version, status: Status,
-        length: Option<usize>) -> Result<Vec<u8>, ApplicationError> {
-        let mut draft = Response::binary(status, b"application/octet-stream", Vec::new())?;
+        length: Option<usize>, stream: &mut dyn BinaryStream) -> Result<Vec<u8>, ApplicationError> {
+        let mut headers = protocol::BinaryHeaders::new(status)?;
+        stream.headers(&mut headers)?;
+        let mut draft = headers.finish(length)?;
         self.add_optional_fields(request, &mut draft)?;
         Ok(protocol::stream_head(version, &draft, request.method() == b"HEAD", length))
     }
@@ -862,8 +873,8 @@ impl Router {
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
             let draft = match &entry.handler {
-                Handler::Completion(handler, cap) => {
-                    match entry.run_completion(self, request, body, admission, handler, *cap) {
+                Handler::Completion(handler, cap, challenge) => {
+                    match entry.run_completion(self, request, body, admission, handler, *cap, *challenge) {
                         Ok(CompletionRun::Admitted(owner)) => return Ok(DispatchOutcome::Completion(owner)),
                         Ok(CompletionRun::Response(draft)) => Ok(draft),
                         Err(class) => Err(class),

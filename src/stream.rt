@@ -35,23 +35,26 @@ impl StreamOptions {
 // still carry just the original optional trait object pointer.
 pub(super) trait Produce {
     fn options(&self) -> &StreamOptions;
-    fn run(&self, writer: &mut StreamWriter) -> Result<(), RequestError>;
+    fn run(&mut self, writer: &mut StreamWriter) -> Result<(), RequestError>;
 }
 
 struct Task<F> {
     options: StreamOptions,
-    producer: F,
+    producer: Option<F>,
 }
 
 impl<F> Produce for Task<F>
-where F: Fn(&mut StreamWriter) -> Result<(), RequestError> {
+where F: FnOnce(&mut StreamWriter) -> Result<(), RequestError> {
     fn options(&self) -> &StreamOptions { &self.options }
-    fn run(&self, writer: &mut StreamWriter) -> Result<(), RequestError> { (self.producer)(writer) }
+    fn run(&mut self, writer: &mut StreamWriter) -> Result<(), RequestError> {
+        let produce = self.producer.take().ok_or(CLOSED)?;
+        produce(writer)
+    }
 }
 
 pub(super) fn task<F>(options: StreamOptions, producer: F) -> crate::protocol::Producer
-where F: Fn(&mut StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
-    Box::new(Task { options, producer })
+where F: FnOnce(&mut StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+    Box::new(Task { options, producer: Some(producer) })
 }
 
 pub(super) struct Budget {
@@ -97,7 +100,7 @@ pub struct StreamWriter<'a> {
     failed: bool,
 }
 
-pub(super) fn send(socket: StreamTransport<'_>, head: &[u8], is_head: bool, producer: crate::protocol::Producer,
+pub(super) fn send(socket: StreamTransport<'_>, head: &[u8], is_head: bool, mut producer: crate::protocol::Producer,
     config: &ServerConfig) -> Option<()> {
     let options = producer.options();
     let clock = Budget::new(Instant::try_now().ok()?, options, config.write_timeout);
