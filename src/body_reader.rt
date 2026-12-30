@@ -294,6 +294,24 @@ fn a_reader_returns_the_body_and_leaves_the_next_message() {
             assert_eq!(rest, 3);
         }
     }
+
+    // Reuse the same decoder across several input fills and small handler reads.
+    let mut expected = [0; 1280];
+    for i in 0..expected.len() { expected[i] = b'a' + (i % 26) as u8; }
+    let mut repeated = Vec::new();
+    repeated.extend_from_slice(b"400\r\n");
+    repeated.extend_from_slice(&expected[..1024]);
+    repeated.extend_from_slice(b"\r\n100\r\n");
+    repeated.extend_from_slice(&expected[1024..]);
+    repeated.extend_from_slice(b"\r\n0\r\n\r\nGET");
+    for split in [0, 5, 6, 1024] {
+        for size in [1, 17, 257, 1024, 2048] {
+            let (body, failure, rest) = read_split(chunked, &repeated, split, size, expected.len());
+            assert_eq!(body.as_slice(), &expected[..]);
+            assert!(failure.is_none());
+            assert_eq!(rest, 3);
+        }
+    }
 }
 
 // The transport is a private in-memory fixture, with a scripted budget

@@ -249,7 +249,7 @@
     {
       "path": "packages/fang-session-store-postgres/ci/check_authority_graph.py",
       "mode": "100644",
-      "sha": "4a3c64176c8bebe9cd32ac5d2f6001ecac38e272"
+      "sha": "c2fb5c9826c326fbecba1f5731b86263eafd3a10"
     },
     {
       "path": "packages/fang-session-store-postgres/ci/check_hosted.py",

@@ -91,7 +91,7 @@ store.CONSUMER_DEPS=("core",ROOT,"fang_api_auth","fang_session_store","fang_tls_
 # A1 secure driver plus the now-external #541 typed store itself.
 store.DEPENDENCIES={
     **store.DEPENDENCIES,
-    "fang_postgres_secure":(("core","fang_postgres","fang_tls_openssl","std"),("lib","scram"),(),(),False),
+    "fang_postgres_secure":(("core","fang_postgres","fang_tls_openssl","std"),("lib","readiness","scram"),(),(),False),
     "fang_session_store":(("core","fang_session","fang_api_auth","fang_postgres","fang_tls_openssl","std"),
                           ("lib","policy","postgres","tests"),(),("Lib",),False),
 }
