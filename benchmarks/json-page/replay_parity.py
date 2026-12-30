@@ -20,6 +20,7 @@ CELLS = tuple(itertools.product(("page-plain", "page-escaped"), (0, 1, 100)))
 PAIRS = 6
 SAMPLES = 108
 OPERATIONS = 512
+BATCHES = {0: 256, 1: 16, 100: 1}
 
 
 def require(condition, label):
@@ -86,7 +87,7 @@ def replay(raw, binary_sha256=None, samples_sha256=None):
                 row["operations"] == OPERATIONS, "sample")
         require(tuple(row[k] for k in ("kind", "rows", "pair", "position", "arm")) == key, "sample order")
         kind, size, pair, _, arm = key
-        require(row["documents_per_operation"] == (256 if size == 0 else 1), "batch size")
+        require(row["documents_per_operation"] == BATCHES[size], "batch size")
         samples[kind, size, pair, arm] = verify_sample(row, affinity)
     return samples
 
@@ -103,7 +104,7 @@ def write_csv(samples, output):
             rows = [samples[kind, size, pair, arm] for pair in range(PAIRS)]
             keys = ("cpu_ns_per_op", "ops_per_s", "p99_ns", "peak_rss_kib")
             medians = [median(row[key] for row in rows) for key in keys]
-            batch = 256 if size == 0 else 1
+            batch = BATCHES[size]
             medians[0] /= batch
             medians[1] *= batch
             ratios = [[row[key]/base[key] for row, base in zip(rows, fixed, strict=True)] for key in keys[:3]]

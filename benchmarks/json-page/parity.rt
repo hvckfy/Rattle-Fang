@@ -9,6 +9,7 @@ const MAX_DATA_BYTES: usize = 32768;
 const MAX_KEY_BYTES: usize = 8192;
 const MAX_PAGE_ROWS: usize = 128;
 const EMPTY_BATCH: usize = 256;
+const SINGLE_BATCH: usize = 16;
 
 struct RowMetadata {
     id: [u8; 36],
@@ -229,7 +230,7 @@ fn main() -> io::Result<()> {
     if kind == b"verify" {
         assert!(args.next_bytes().is_none());
         verify_fresh_pages();
-        println!("VERIFIED {}", EMPTY_BATCH);
+        println!("VERIFIED {} {}", EMPTY_BATCH, SINGLE_BATCH);
         return Ok(());
     }
     let emit = kind == b"emit";
@@ -252,15 +253,16 @@ fn main() -> io::Result<()> {
         println!("{} {}", bytes.len(), bytes.capacity());
         return Ok(());
     }
-    // On virtualized clocks a single [] can finish within one tick.
-    // Keep a separate batch latency for this control only.
-    if rows == 0 {
+    // Both empty and one-row pages can finish inside one VM clock tick.
+    // Publish batch latency for these sizes and document latency for 100.
+    if rows < 2 {
+        let batch = if rows == 0 { EMPTY_BATCH } else { SINGLE_BATCH };
         measure(512, || {
-            for _ in 0..EMPTY_BATCH {
+            for _ in 0..batch {
                 let bytes = encode(&input, limits).unwrap();
                 assert_eq!(bytes, expected);
             }
-            EMPTY_BATCH * expected.len()
+            batch * expected.len()
         });
         return Ok(());
     }

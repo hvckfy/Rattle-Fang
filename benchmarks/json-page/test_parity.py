@@ -15,13 +15,13 @@ parity = replay.parity
 
 
 class Tests(unittest.TestCase):
-    def test_empty_batch_normalizes_cpu_and_rate_only(self):
+    def test_short_batches_normalize_cpu_and_rate_only(self):
         metrics = dict(cpu_ns_per_op=1600, ops_per_s=400, p99_ns=2100, peak_rss_kib=512)
         samples = {(kind, rows, pair, arm): metrics for kind, rows, pair, _, arm in parity.schedule()}
         output = io.StringIO()
         replay.write_csv(samples, output)
         for row in csv.DictReader(io.StringIO(output.getvalue())):
-            batch = 256 if row["rows"] == "0" else 1
+            batch = {"0": 256, "1": 16, "100": 1}[row["rows"]]
             self.assertEqual(int(row["documents_per_operation"]), batch)
             self.assertEqual(float(row["median_cpu_ns_per_doc"]), 1600 / batch)
             self.assertEqual(float(row["median_docs_per_s"]), 400 * batch)
