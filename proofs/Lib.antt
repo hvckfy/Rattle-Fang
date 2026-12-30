@@ -50,6 +50,9 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_ta
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_credit-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-slot_identity-next_generation-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-slot_identity-pack-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-slot_identity-same_generation-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic

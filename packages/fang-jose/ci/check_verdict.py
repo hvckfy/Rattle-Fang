@@ -2113,6 +2113,7 @@ FANG_SOURCE_PATHS = [
     "src/http2_frame.rt",
     "src/http2_server.rt",
     "src/http2_server/closing.rt",
+    "src/http2_server/slot_identity.rt",
     "src/http2_session.rt",
     "src/http2_state.rt",
     "src/input_error.rt",

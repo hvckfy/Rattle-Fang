@@ -160,6 +160,8 @@ NATIVE_NAMES = (
     "fang::http2_server::a_new_connection_takes_a_free_slot_or_the_oldest_closing_one",
     "fang::http2_server::cancelled_waiting_work_reclaims_saturated_slots_but_not_dequeued_work",
     "fang::http2_server::http2_listener_configuration_and_generation_tokens_are_bounded",
+    "fang::http2_server::http2_peer_identity_bounds_and_stale_generation",
+    "fang::http2_server::http2_raw_one_shot_reports_preserve_http1_marker_bits",
     "fang::http2_session::absolute_stream_deadline_does_not_extend_on_data_progress",
     "fang::http2_session::cancelled_callback_retains_global_budget_until_completion_drops",
     "fang::http2_session::context_observes_cancellation_and_deadline_without_owning_socket",
