@@ -26,6 +26,81 @@ Success returns one count per input in order, either 1 or 0 for a skipped insert
 
 Use `execute_many_in_transaction(sql, rows, timeout)` after `begin()` on a session or lease. The same limits and ordered counts apply. One Sync ends the batch while the transaction remains open. Commit explicitly after validating every result. An ordinary SQL error must synchronize in the failed state and requires an explicit rollback. Incomplete counts or an unexpected final state close the transport. The convenience `commit()` requires the exact COMMIT tag and idle state and retires the transport on a failed acknowledgement.
 
+## Settle one lease
+
+The experimental [transaction helper](src/transaction.rt) takes an idle
+lease by value and calls the application at most once. The callback borrows
+only `select`, counted `execute` and batched `execute_many`. Keep authorization,
+trusted single-statement SQL, application refusals and conflict handling in
+the application. An ordinary write uses the strict reset policy.
+
+```rust
+use fang_postgres::{Decision, DmlPolicy, Parameter, TransactionMode, TransactionOutcome};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+const INSERT: &str = "INSERT INTO public.items VALUES ($1) ON CONFLICT DO NOTHING";
+const COUNT: &str = "SELECT count(*) FROM public.items";
+let wait = Duration::from_secs(2);
+let stop = AtomicBool::new(false);
+let lease = pool.checkout(wait)?;
+let report = lease.transaction(TransactionMode::ReadCommittedWrite, wait, &stop, |tx| {
+    let rows = tx.execute(INSERT, &[Parameter::I32(42)], DmlPolicy::InsertOne)?;
+    if rows == 0 { return Ok(Decision::Refuse("duplicate")); }
+    Ok(Decision::Commit(rows))
+});
+```
+
+For cached reads, configure a dedicated pool of fresh sessions for a single
+principal. Audit every template, trigger and function for session side
+effects before registration. The scoped mode requires exact matching and the
+existing typed write profile. It rejects unregistered templates and DELETE.
+
+```rust
+let scoped = dedicated_pool.with_controlled_reads(&[COUNT], 1)?
+    .with_scoped_inserts(&[INSERT])?;
+let lease = scoped.checkout(wait)?;
+let report = lease.transaction(TransactionMode::ScopedReadCommittedWrite, wait, &stop, |tx| {
+    let row = &[Parameter::I32(43)];
+    let counts = tx.execute_many(INSERT, &[row])?;
+    if counts[0] == 0 { return Ok(Decision::Refuse("duplicate")); }
+    Ok(Decision::Commit(tx.select(COUNT, &[])?.rows))
+});
+```
+
+* `ReadCommittedWrite`, `ReadCommittedReadOnly`, `RepeatableReadOnly` and
+  `SerializableWrite` select strict mode even on a scoped pool. Only
+  `ScopedReadCommittedWrite` can keep audited statements after a transaction.
+  Supply uppercase SELECT, INSERT or DELETE templates with a space after the
+  keyword and no semicolons. SQL prefix checks cannot enforce authorization.
+* Work from BEGIN through COMMIT uses one positive timeout of at most 60
+  seconds. Each exchange also observes the pool operation limit. At most
+  1,024 executions are admitted, counting each row of a batch. Cancellation
+  is cooperative between exchanges and before commit. Neither a blocked
+  callback nor a command already in flight is interrupted. Rollback and
+  reset each get a fresh pool operation timeout.
+* Inspect `report.outcome` first. Only `Committed(value)` acknowledges a
+  commit. `Refused(reason)`, `Cancelled` and `Failed(error)` cause rollback
+  when the session is synchronized and active or failed. The first statement
+  failure prevents commit even if the callback catches it. A failed declared
+  commit yields `CommitUnknown(error)` and retires the transport. Reconcile
+  the operation independently. Never replay it automatically.
+* `report.release` separately reports cleanup or reset failure. A failed
+  reset after commit does not undo that commit. `report.stats` holds final
+  cumulative physical-session counters when available, including attempted
+  resets. Never release a consumed lease again. An initial active lease is
+  rejected and discarded without running the callback or opening a nested
+  transaction. Existing lower-level methods remain available.
+
+The [backend](tests/backend.rt) and [peer](tests/peer.rt) fixtures include
+refusal with same-PID reuse and missing final synchronization. The
+[comparison](tests/transaction_bench.py) takes the built
+`//:transaction_bench` executable on an isolated Linux runner with over 100
+available backend slots. It holds waves of 1 or 100 leases and executes
+them serially. Each mode warms one wave and records 1,000 transactions.
+P99 spans BEGIN through release. Client CPU includes setup, checkout, warmup
+and output, excluding the server. No hosted results or measurements yet.
+
 ## Session synchronization
 
 Startup accepts AuthenticationOk only when its body is exactly four zero bytes and the authenticator reports completion. ParameterStatus and the optional eight-byte BackendKeyData require authentication. A second key fails. The session starts only at an idle ReadyForQuery. The caller still owns security policy and mechanism-specific stage checks.
