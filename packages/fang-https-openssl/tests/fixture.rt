@@ -149,9 +149,10 @@ fn main() -> io::Result<()> {
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
     if count == 0 || count > 100 || args.next_bytes().is_some() ||
         !matches!(mode.as_str(), "single" | "persistent" | "streams" | "cancel" | "accept-cancel" |
-            "body-deadlines" | "producer-results" | "fixed" | "shutdown" | "handshake-cancel") ||
+            "body-deadlines" | "producer-results" | "fixed" | "ready" | "shutdown" | "handshake-cancel") ||
         (mode.as_str() == "handshake-cancel" && count != 4) ||
         (mode.as_str() == "fixed" && count != 7) ||
+        (mode.as_str() == "ready" && count != 11) ||
         (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -181,12 +182,13 @@ fn main() -> io::Result<()> {
     trailing_key.extend_from_slice(b"trailing");
     let persistent = mode.as_str() != "single";
     let config = ServerConfig { request_body_limit: 64,
+        handler_timeout: if mode.as_str() == "ready" { Some(Duration::from_secs(2)) } else { None },
         write_timeout: if mode.as_str() == "streams" { Duration::from_secs(20) } else { Duration::from_secs(5) },
         idle_timeout: if persistent { Duration::from_millis(1200) } else { Duration::from_secs(5) },
         ..ServerConfig::default() };
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 1, &chain1, &key1).is_err());
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 101, &chain1, &key1).is_err());
-    let capacity = if mode.as_str() == "handshake-cancel" { 1 } else { 2 };
+    let capacity = if mode.as_str() == "handshake-cancel" { 1 } else if mode.as_str() == "ready" { 4 } else { 2 };
     let server = Arc::new(if persistent {
         HttpsServer::bind_with_keep_alive(address, config, capacity, timeout, 3, &chain1, &key1)?
     } else {
@@ -207,6 +209,7 @@ fn main() -> io::Result<()> {
     assert!(server.reload(&trailing_chain, &key1).is_err());
     assert!(server.reload(&chain1, &trailing_key).is_err());
 
+    if mode.as_str() == "ready" { return ready_completion(&server); }
     let mut app = App::new();
     app.get(b"/health", |request: &Request, _: &mut RequestValues| {
         if request.peer_addr().is_none() {
@@ -428,4 +431,81 @@ fn main() -> io::Result<()> {
     })?;
     if mode.as_str() == "streams" { await_descriptor_check(b"STREAMS_FDS_READY\n")?; }
     Ok(())
+}
+
+// The application coordinator owns at most one sender. A private control
+// pipe lets the independent peer release it only after observing other work.
+fn ready_completion(server: &HttpsServer) -> io::Result<()> {
+    use fang::{CompletionConfig, CompletionSender, RouterBuilder};
+    use std::sync::Mutex;
+    let pending: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_nosniff();
+    builder.add_pattern_with_context(b"GET", b"/ok", |_, _| Response::text("short"), &[]).unwrap();
+    let mailbox = pending.clone();
+    builder.add_pattern_with_completion(b"GET", b"/job", 4, move |request, _, mut sender| {
+        assert!(request.peer_addr().is_some());
+        match request.raw_query().unwrap_or(b"") {
+            b"hold" => {
+                let mut slot = mailbox.lock().unwrap();
+                assert!(slot.is_none());
+                *slot = Some(sender);
+            }
+            b"drop" => drop(sender),
+            b"error" => {
+                assert!(sender.set_status(Status::ServiceUnavailable));
+                sender.retry_after(7).unwrap();
+                assert!(sender.append(b"busy"));
+                assert!(sender.publish().unwrap());
+            }
+            _ => panic!("admission allowed a second sender"),
+        }
+        Ok(())
+    }, &[]).unwrap();
+    builder.add_pattern_with_completion(b"HEAD", b"/job", 4, |_, _, mut sender| {
+        assert!(sender.set_status(Status::Created));
+        assert!(sender.append(b"body"));
+        sender.add_header(b"X-Job", b"head").unwrap();
+        assert!(sender.publish().unwrap());
+        Ok(())
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    let invalid = CompletionConfig { extra_count: 1, initialized_bytes: 16519 };
+    assert!(server.run_ready(&router, &stop, Some(invalid)).is_err());
+    let limits = CompletionConfig { extra_count: 1, initialized_bytes: 16520 };
+    println!("READY {}", server.local_addr()?.port());
+    thread::scope(|scope| -> io::Result<()> {
+        let handle = scope.spawn(|| server.run_ready(&router, &stop, Some(limits)));
+        for index in 0..4 {
+            let start = Instant::now();
+            let mut sender = loop {
+                if let Some(sender) = pending.lock().unwrap().take() { break sender; }
+                assert!(start.elapsed() < Duration::from_secs(12));
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert!(sender.set_status(Status::Created));
+            assert!(!sender.append(b"extra"));
+            assert!(sender.append(b"done"));
+            sender.add_header(b"X-Job", b"final").unwrap();
+            sender.content_type(b"application/octet-stream").unwrap();
+            await_descriptor_check(b"HELD\n")?;
+            if index == 0 {
+                assert!(sender.publish()?);
+                continue;
+            }
+            if index == 3 { stop.store(true, Ordering::Release); }
+            let start = Instant::now();
+            while !sender.is_cancelled() {
+                assert!(start.elapsed() < Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!sender.publish()?);
+            io::stdout().write_all(b"CANCELLED\n")?;
+            io::stdout().flush()?;
+        }
+        handle.join().unwrap()?;
+        println!("ready completion passed");
+        Ok(())
+    })
 }

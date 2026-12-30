@@ -166,8 +166,12 @@ candidate adds an explicitly configured fixed-concurrent HTTP/1 listener, not
 another kind of synchronous deferred callback. Fresh hosted verification of
 this exact source, proofs, native wire/ownership cases and matched performance
 is required before release. It does not activate on ordinary fixed, adaptive,
-serial, HTTP/2 or HTTPS serving. The old timer/readable continuation
-API is unchanged.
+serial, HTTP/2 or synchronous HTTPS serving. The optional
+[HTTPS readiness owner](../packages/fang-https-openssl/README.md#readiness-and-completion)
+uses the same issuer, receiver, route policy and final serializer. Its completion
+count cannot exceed the listener connection capacity. An application can
+reserve room for short requests by choosing a smaller count. The old
+timer/readable continuation API is unchanged.
 
 Register a buffered-request route with
 `RouterBuilder::add_pattern_with_completion(method, pattern, body_cap, handler, layers)`.

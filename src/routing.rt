@@ -493,7 +493,7 @@ impl RouterBuilder {
 
     /// Register a buffered request route whose handler submits one move-only
     /// completion to an external bounded coordinator and returns immediately.
-    /// Only Server::run_concurrent_with_completion issues the producer.
+    /// Only run_concurrent_with_completion and run_ready_http1 with a configured issuer grant a producer.
     /// Actual matched pre middleware executes first; an early response is
     /// ordinary. Entered contextual post middleware is unsupported on an
     /// admitted completion and rejects before the producer is issued.
