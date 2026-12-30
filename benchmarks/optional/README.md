@@ -26,6 +26,7 @@ run IDs identify hosted runs. Keep results from different machines separate.
 | [git-http](../../packages/fang-git-http/bench/README.md) | ZIP, throttled ZIP and Git RPC | Loopback with direct and CGI paths, no production data |
 | [files](../../packages/fang-files/linux/README.md) | Memory and disk-backed staging and reads | Same native shim, warmed page cache, 100 MiB and 5 GiB |
 | [resilience](../../packages/fang-resilience/README.md) | Policy wrapper and direct call | Healthy case with an atomic increment, one thread |
+| [discovery](discovery.md) | Ready numerical endpoints | The integration profile prints four rounds at each size. Rerun the standalone target without concurrent builds for timing. |
 | [transport](../../packages/fang-https-openssl/bench/README.md) | HTTP and HTTPS readiness, streams and deferred work | Same runner for base and candidate, separate fixtures |
 
 See the [ordinary request path budget](ordinary.md) for the effect of compiling
