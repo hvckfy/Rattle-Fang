@@ -18,7 +18,7 @@ Failed and interrupted runs can contain partial observations.
 | [allocations](../json-page/ALLOCATIONS.md) | Calibrated Rattle heap observations | Five JSON page modes with borrowed and copied controls |
 | [quoted](../json-page/QUOTED.md) | Repeated and one-off canonical strings | Separate initial preparation from reuse |
 | [json](json.md) | Nested writer, bounded buffer and fixed-layout writer | Output-only, independent canonical byte oracle |
-| [git](../../packages/rattle-git/bench/compare.py) | Git reads, edits and merges | Matched repositories, two object formats, cold consumer processes |
+| [git](git.md) | Git reads, edits and merges | Matched repositories, two object formats, cold consumer processes |
 | [git-http](../../packages/fang-git-http/bench/README.md) | ZIP, throttled ZIP and Git RPC | Loopback with direct and CGI paths, no production data |
 | [files](../../packages/fang-files/linux/README.md) | Memory and disk-backed staging and reads | Same native shim, warmed page cache, 100 MiB and 5 GiB |
 | [resilience](../../packages/fang-resilience/README.md) | Policy wrapper and direct call | Healthy case with an atomic increment, one thread |

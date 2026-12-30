@@ -298,4 +298,4 @@ nearest-rank p99 use elapsed milliseconds. Linux peak RSS reports the
 largest process high-water mark, without a simultaneous process-tree sum.
 Keep the stderr metadata, raw pairs and summary CSV together. Standalone
 results exclude Smart HTTP, network transfers and application services.
-No performance result is claimed.
+See the [cold process measurements](../../benchmarks/optional/git.md) for the initial fixture.
