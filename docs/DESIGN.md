@@ -523,6 +523,8 @@ Start with `JsonBuffer::with_capacity(limits, bytes)`. Open the root with `objec
 
 The writer reserves space for every pending delimiter and checks UTF-8, the complete encoded byte limit and the 32-level depth limit. The initial reservation is a hint. Vector capacity may exceed encoded length. To reuse storage you still own, pass `JsonBuffer::reuse(limits, bytes, retain)`. This clears the length and drops storage whose capacity exceeds either the retention cap or the document limit. Clearing a vector does not erase its memory.
 
+When the row count is known, `JsonBuffer::write_array(limits, capacity, rows, append)` returns a complete root array. For zero rows it returns the two bytes `[]` without reserving the capacity hint or invoking the callback. Otherwise the callback receives the writer and each zero-based row index in order. It must append content and return the open root array with the same limit. An unfinished child, closing the root, changing the limit or returning an unchanged writer fails with `JsonError::Invalid`. The row count controls callback invocations. The application is responsible for writing one item per invocation. Use the incremental API when the final count is unknown.
+
 Choose the string operation based on when validation happens.
 
 - Use `string` when writing raw bytes directly. Fang checks plain ASCII in groups of eight bytes and validates UTF-8 before escaping other input.

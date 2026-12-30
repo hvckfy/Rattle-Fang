@@ -2708,6 +2708,23 @@
       "path": "fang::JsonBuffer::with_capacity",
       "scope": "experimental_pre_1_core"
     },
+    "fang::JsonBuffer::write_array|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "impl JsonBuffer ; pub fn write_array < F : FnMut ( JsonBuffer , usize ) -> Result < JsonBuffer , JsonError > > ( limits : JsonLimits , capacity : usize , rows : usize , mut append : F , ) -> Result < Vec < u8 > , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::write_array",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::JsonBuffer|struct": {
       "attributes": [],
       "bindings": {},

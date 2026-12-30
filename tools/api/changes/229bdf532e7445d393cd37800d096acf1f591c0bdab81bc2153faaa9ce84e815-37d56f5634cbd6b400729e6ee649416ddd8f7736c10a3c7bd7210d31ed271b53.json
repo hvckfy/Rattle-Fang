@@ -1,8 +1,0 @@
-{
-  "schema_version": 1,
-  "base_manifest_sha256": "229bdf532e7445d393cd37800d096acf1f591c0bdab81bc2153faaa9ce84e815",
-  "candidate_manifest_sha256": "37d56f5634cbd6b400729e6ee649416ddd8f7736c10a3c7bd7210d31ed271b53",
-  "classification": "additive",
-  "issue": 672,
-  "reason": "JsonStringRef validates borrowed UTF-8 once and exposes its plain ASCII classification. JsonBuffer::string_ref writes that borrow within the destination budget. Existing writer calls keep their signatures."
-}
