@@ -525,6 +525,64 @@ def cpu_model():
     return None
 
 
+def read_ready_port(process, timeout=10):
+    """Consume only the first line so communicate() still sees every report."""
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        if process.poll() is not None:
+            raise RuntimeError("fixture exited before readiness")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError("fixture readiness timed out")
+        return left
+
+    record = bytearray()
+    fd = process.stdout.fileno()
+    blocking = os.get_blocking(fd)
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        os.set_blocking(fd, False)
+        try:
+            while len(record) < len(b"READY 65535\r\n"):
+                if not selector.select(remaining()):
+                    raise RuntimeError("fixture readiness timed out")
+                try:
+                    byte = os.read(fd, 1)
+                except BlockingIOError:
+                    continue
+                if not byte:
+                    raise RuntimeError("incomplete fixture readiness at EOF")
+                record.extend(byte)
+                if byte == b"\n":
+                    break
+            else:
+                raise RuntimeError("fixture readiness record too long")
+        finally:
+            os.set_blocking(fd, blocking)
+    digits = record[len(b"READY "):-1].removesuffix(b"\r")
+    if not record.startswith(b"READY ") or not 1 <= len(digits) <= 5 or not digits.isdigit():
+        raise RuntimeError("invalid fixture readiness record")
+    port = int(digits)
+    if not 1 <= port <= 65535:
+        raise RuntimeError("invalid fixture port")
+    remaining()
+    return port
+
+
+def close_fixture(process):
+    if process is None:
+        return
+    try:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+    finally:
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+
+
 def one(binary, workload, instrumented, mode, directory, placement_name, placement, core=False):
     with affinity(placement["client"]):
         return run_one(binary, workload, instrumented, mode, directory, placement_name, placement, core)
@@ -541,14 +599,7 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
             with affinity(placement["server"]):
                 server = subprocess.Popen([str(binary)] + (["--instrument"] if instrumented else []),
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
-            with selectors.DefaultSelector() as selector:
-                selector.register(server.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=10):
-                    raise RuntimeError("server failed to announce readiness")
-                ready = server.stdout.readline().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid readiness line")
-            port = int(ready[1])
+            port = read_ready_port(server)
             initial_affinity = verify_server_affinity(server.pid, placement["server"])
             start_ticks = prof.stat_fields(prof.bounded_text(Path("/proc") / str(server.pid) / "stat", 65536))["start_ticks"]
             schedstats_initial = prof.schedstats_state(Path("/proc"))
@@ -587,9 +638,7 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
             if observer is not None and observer.poll() is None:
                 observer.kill()
                 observer.wait()
-            if server is not None and server.poll() is None:
-                server.kill()
-                server.wait()
+            close_fixture(server)
     stages = parse_stages(stdout, "STAGE", ("wait_handler", "cpu_handler", "response_buffer_handler", "deferred_initial_handler"))
     core_stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
     timeline = parse_timeline(stdout)
@@ -720,14 +769,7 @@ def run_deferred_lifecycle(binary, directory, placement_name, placement):
             with affinity(placement["server"]):
                 server = subprocess.Popen([str(binary), "--trace-all"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=err, text=True)
-            with selectors.DefaultSelector() as selector:
-                selector.register(server.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=10):
-                    raise RuntimeError("deferred fixture failed to announce readiness")
-                ready = server.stdout.readline().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid deferred fixture readiness")
-            port = int(ready[1])
+            port = read_ready_port(server)
             initial_affinity = verify_server_affinity(server.pid, placement["server"])
             for _ in range(PIPELINED_DEFERRED):
                 with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
@@ -772,9 +814,7 @@ def run_deferred_lifecycle(binary, directory, placement_name, placement):
         finally:
             for conn in pending:
                 conn.close()
-            if server is not None and server.poll() is None:
-                server.kill()
-                server.wait()
+            close_fixture(server)
     timeline = parse_timeline(stdout)
     stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
     assert timeline is not None and set(stages) == set(CORE_NAMES)
