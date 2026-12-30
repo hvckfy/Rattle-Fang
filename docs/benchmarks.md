@@ -822,7 +822,9 @@ Three unpaced samples per server determine capacity for each case. The slowest s
 
 **Placements.** Do not compare results between placements. Their rates differ, because each placement has its own capacity. The CPUs are logical: on a runner with two threads per core, the server CPU of `single` shares its physical core with a client CPU, while `split` separates the cores. More spare CPU time for the client also does not prove that the server causes the remaining tail.
 
-**The schedule.** With `-rate`, the [client](../benchmarks/client/main.go) gives each request a fixed start time and counts latency from that time. A late response therefore also delays the next request of that client, and the result includes this delay. The clients do not reconnect at the same moment, and each opens its first connection before the schedule starts. The client records four parts of the latency: the wait for its previous response, its own late send, the connect, and the exchange.
+**The schedule.** With `-rate`, the [client](../benchmarks/client/main.go) gives each request a fixed start time and counts latency from that time. A late response therefore also delays the next request of that client, and the result includes this delay. Each client opens its first connection before the schedule starts. The first connections carry different numbers of requests, so the reconnects spread evenly: at least 62 other requests are due between two of them. The client records four parts of the latency: the wait for its previous response, its own late send, the connect, and the exchange.
+
+**Results of the earlier schedule are provisional.** Before [#747](https://github.com/hvckfy/Rattle-Fang/issues/747), some neighbors reconnected one directly after the other: groups of 4 with 256 clients and of 16 with 1,024. A new connection delays the next sends of the client and the first requests of its neighbors. Do not pool or compare these results with newer ones. `min_requests_between_connects` in each result is the smallest number of requests that are due between two connects. A result without this field uses an earlier schedule. With 16 and 64 clients, the schedule did not change. See [the effect](#effect-of-the-even-reconnects).
 
 **Sends on time.** An idle Go process sleeps for whole milliseconds, so it would send a request that is due earlier up to 1 ms late. While a schedule runs, the client therefore holds a timer that ends this sleep every 100 µs. Readiness checks, warm-up and unpaced samples have no timer. Each fixed-rate result records the interval and the expirations read (`heartbeat_ns`, `heartbeat_expirations`). The sample fails if a read of the timer fails or if the expirations cover less than half of the schedule; `heartbeat_error` names the failure and is not a request error. [Its effect](#effect-of-the-client-timer) is large when the client is mostly idle.
 
@@ -865,11 +867,11 @@ The comparisons below pair the samples of Fang and Axum in each repetition:
 - **Single, 64 and 256 clients:** at 80%, P99 of Fang is lower by 8% and 11%, in 20 of 24 pairs.
 - **Client limits:** only the `single` placement has client-limited samples: 19 of 72 for Fang and Axum at 50%, and 6 of 72 at 65%. Do not rank the servers at the 50% rate there. The numbers above leave these samples out.
 
-These are three runs on shared runners. They do not establish a general ranking.
+These are three runs on shared runners. They do not establish a general ranking. They use the [earlier schedule](#effect-of-the-even-reconnects), so the rows with 256 and 1,024 clients are provisional.
 
 #### Effect on the measured tail
 
-[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client, before it had its [timer](#effect-of-the-client-timer), with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
+[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client, before its [timer](#effect-of-the-client-timer) and its [even reconnects](#effect-of-the-even-reconnects), with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
 
 The client changed between measurements. Staggering reconnects reduced measured P99 in every row. Do not attribute this difference to a server optimization.
 
@@ -890,7 +892,7 @@ The client changed between measurements. Staggering reconnects reduced measured 
 
 #### Effect of the client timer
 
-[Run 51816179936](https://github.com/hvckfy/Rattle-Fang/actions/runs/51816179936) for [issue #534](https://github.com/hvckfy/Rattle-Fang/issues/534) compares the client with and without the 100 µs timer. It has 16 samples per cell and server from four runners (Xeon 6975P-C, Xeon 8370C, EPYC 9V45, EPYC 7763). Here the server has one CPU and the client three, at 40% of the capacity. The values are medians in ms, without and then with the timer:
+[Run 51816179936](https://github.com/hvckfy/Rattle-Fang/actions/runs/51816179936) for [issue #534](https://github.com/hvckfy/Rattle-Fang/issues/534) compares the client with and without the 100 µs timer, both with the [earlier schedule](#effect-of-the-even-reconnects). It has 16 samples per cell and server from four runners (Xeon 6975P-C, Xeon 8370C, EPYC 9V45, EPYC 7763). Here the server has one CPU and the client three, at 40% of the capacity. The values are medians in ms, without and then with the timer:
 
 | Clients | Server | P99 of the late sends | P99 |
 | ---: | --- | ---: | ---: |
@@ -907,6 +909,30 @@ The client changed between measurements. Staggering reconnects reduced measured 
 
 No request failed. Of all 1,728 samples, which include a 50 µs variant, 14 missed the offered rate.
 
+#### Effect of the even reconnects
+
+[Run 52787010196](https://github.com/yusuff84/Rattle-Fang/actions/runs/52787010196) in a fork compares the client of [`836bf97`](https://github.com/hvckfy/Rattle-Fang/commit/836bf97f6da49b5ce0d194f046859406c8d29f1d), which reconnects in groups, with the client of [`6dd6f1e`](https://github.com/hvckfy/Rattle-Fang/commit/6dd6f1eff6dc74a8a86191ff42709d1003ffddee), which spreads the reconnects. The servers are Fang [`bf8a0f8`](https://github.com/hvckfy/Rattle-Fang/commit/bf8a0f88b95f5f4b5ffe2c6b0595db3bb3870aa5), a second copy of this binary and Axum 0.8.9. Each placement has eight runners with six pairs per cell. The slower of Fang and Axum sets the rate, so the rates are higher than in the matrix. No request failed. The table shows the mean over the three rates, with 95% intervals over the runners:
+
+| Placement | Clients | P99 of Fang | P99 of Axum | Fang against Axum, earlier schedule | Even schedule | Two copies of Fang, even schedule |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 64 | -1% (-5 to +4) | +1% (-2 to +4) | -33% (-45 to -19) | -35% (-47 to -20) | +3% (0 to +7) |
+| Shared | 256 | -7% (-11 to -2) | 0% (-5 to +6) | -37% (-46 to -27) | -42% (-50 to -32) | 0% (-5 to +5) |
+| Shared | 1,024 | -5% (-12 to +3) | +4% (-1 to +8) | -47% (-53 to -41) | -54% (-58 to -49) | 0% (-5 to +5) |
+| Split | 64 | -1% (-9 to +8) | -8% (-23 to +11) | +9% (-8 to +29) | +14% (+3 to +25) | +1% (-4 to +8) |
+| Split | 256 | -8% (-12 to -3) | -6% (-14 to +2) | +23% (+5 to +43) | +20% (+10 to +31) | -2% (-9 to +6) |
+| Split | 1,024 | +3% (-7 to +14) | 0% (-11 to +12) | +4% (+1 to +8) | +10% (+2 to +19) | -3% (-7 to +2) |
+| Single | 64 | 0% (-7 to +6) | -2% (-8 to +4) | -10% (-20 to +1) | -9% (-25 to +10) | +6% (-10 to +26) |
+| Single | 256 | -13% (-22 to -2) | -6% (-22 to +13) | -22% (-30 to -14) | -29% (-35 to -22) | +5% (-10 to +24) |
+| Single | 1,024 | -12% (-27 to +5) | +11% (-9 to +37) | -61% (-75 to -40) | -69% (-80 to -53) | +3% (-14 to +22) |
+
+- **64 clients are a control.** Their schedule did not change.
+- **P99 changes little on average,** and Fang and Axum keep their order in every row. The 50% rate is closest to the rates of the matrix. There, P99 of Fang falls by 3% to 41% with 256 and 1,024 clients, clearly in four of six cells. P99 of Axum changes clearly in one: -19% with `split` and 256 clients.
+- **Late sends** fall most with `split` at this rate. Their P99 falls by 34% (Fang) and 40% (Axum) with 256 clients, and by 58% and 65% with 1,024.
+- **Cost:** with 256 and 1,024 clients, the client needs up to 3% more CPU time per request. With `split` at 80%, 111 instead of 81 of 288 samples are client-limited.
+- **A client that never sleeps** shows a larger effect. It counts only the time of the server, from the send of a request until the kernel receives the response. The even reconnects lower this P99 of Axum by 39% with one server CPU and by 38% with two. That of Fang falls by 16% with two and does not clearly change with one. The groups therefore favored Fang there.
+
+[Issue #747](https://github.com/hvckfy/Rattle-Fang/issues/747#issuecomment-8227702915) has all cells of both comparisons, the late sends and the source of the second client.
+
 #### 16 clients with two CPUs each
 
 **In the tested 35% and 50% cells, P99 of Fang is not clearly higher than that of Axum. In the tested 65% and 80% cells it is 35% and 22% higher.** In sampled traces, the slow tail is mostly the wait until the client reads the response. Why this queue is longer with Fang remains unresolved, and [issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) stays open for it.
@@ -922,7 +948,7 @@ These are hosted runs in a fork: [52427805069](https://github.com/yusuff84/Rattl
 | 65% | 0.77 / 0.59 | +35% (+20 to +44) | +26% (+22 to +34) | -6% (-7 to +4) | 15 of 16 | 0% / 0% |
 | 80% | 1.66 / 1.39 | +22% (+14 to +34) | +11% (+6 to +13) | -8% (-10 to -2) | 15 of 16 | 1% / 0% |
 
-- **Low rates:** 12,000 and 24,000 requests per second are 6% to 25% of that throughput. The client often sends late there, so do not rank the servers by these two rows. With 256 clients at 16,000 requests per second, P99 changes by -4% (-5 to -3), with the same limit.
+- **Low rates:** 12,000 and 24,000 requests per second are 6% to 25% of that throughput. The client often sends late there, so do not rank the servers by these two rows. With 256 clients at 16,000 requests per second, P99 changes by -4% (-5 to -3), with the same limit. The [earlier schedule](#effect-of-the-even-reconnects) affects only this cell.
 - **P99 and CPU:** Fang needs 5% to 13% less server CPU per request at the median. The interval excludes zero in the two fixed-rate cells and in the 80% cell, where Fang also has the higher P99.
 - **Where the requests wait:** run [52438814570](https://github.com/yusuff84/Rattle-Fang/actions/runs/52438814570) traces one of 16 reused requests in the 65% cell. In the slowest 1% of the median sample, the longest stage is always the wait until the client reads the response, with both servers. P99 of this stage is 0.36 ms with Fang and 0.32 ms with Axum. P99 of the wait until the server reads the request is 0.05 and 0.06 ms. The trace shows where the requests wait, not why. The [client limits](#fixed-rate-matrix) do not mark this.
 - **What differs in the server:** in the 65% cell, the workers of Fang sleep 0.86 times per request and the threads of Axum 0.39 times. The runs do not prove that this causes the longer queue.
