@@ -10,7 +10,7 @@ on:
       profiles:
         type: string
         description: JSON array of measurement profiles
-        default: '["json","allocations","workers","secrets","postgres","jobs","git","resilience","files","git-http","transport"]'
+        default: '["json","quoted","allocations","workers","secrets","postgres","jobs","git","resilience","files","git-http","transport"]'
 
 permissions:
   contents: read
@@ -99,6 +99,8 @@ jobs:
           (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
           if [[ $PROFILE == json ]]; then
             python3 -IB benchmarks/json-page/replay.py "$OUT" "$GITHUB_SHA"
+          elif [[ $PROFILE == quoted ]]; then
+            python3 -IB benchmarks/json-page/replay_quoted.py "$OUT" "$GITHUB_SHA"
           fi
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

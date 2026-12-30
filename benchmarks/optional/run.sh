@@ -16,6 +16,13 @@ case "$1" in
         sha256sum bazel-bin/sync_allocations > "$OUT/binary.sha256"
         timeout --kill-after=15s 30m python3 -I -B allocations.py > "$OUT/samples.jsonl"
         exit 0 ;;
+    quoted)
+        cd benchmarks/json-page
+        python3 -IB test_quoted.py
+        suite_build //:json_quoted_profile
+        sha256sum bazel-bin/json_quoted_profile > "$OUT/binary.sha256"
+        timeout --kill-after=15s 36m python3 -IB quoted.py > "$OUT/samples.jsonl"
+        exit 0 ;;
     json)
         cd benchmarks/json-page
         python3 -I -B test_run.py
