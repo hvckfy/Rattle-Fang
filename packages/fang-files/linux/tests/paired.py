@@ -22,8 +22,9 @@ def sample(binary, backend, mib, base):
         usage = root / "usage"
         command = ["timeout", "--kill-after=5s", "240s", f"./bazel-bin/{binary}",
                    "memory" if backend == "memory" else store, str(mib)]
-        if Path("/usr/bin/time").is_file():
-            command = ["/usr/bin/time", "-f", "%U %S %M", "-o", usage, *command]
+        timer = shutil.which("time")
+        if timer is not None:
+            command = [timer, "-f", "%U %S %M", "-o", usage, *command]
         result = subprocess.run(command, capture_output=True, text=True, timeout=250,
                                 env={**os.environ, "LC_ALL": "C"})
         if result.returncode:
