@@ -269,7 +269,7 @@ fn control(expected: u8) {
 }
 
 // Compatible with the non-HTTP timing branch of benchmarks/sync/measure.py.
-// No debugger markers or allocation measurement are claimed by this binary.
+// Memcheck uses a separate command and never enters this timing loop.
 fn measure<F: FnMut() -> usize>(count: usize, mut operation: F) {
     let expected = operation();
     for _ in 0..15 { assert_eq!(operation(), expected); }
@@ -294,6 +294,50 @@ fn parse_size(value: &[u8]) -> usize {
     n
 }
 
+// Fixed-width arguments and receipts keep process setup and output independent
+// of the repetition count. The Python driver checks that the intercept agrees
+// with the borrowed control before reporting any per-document differences.
+fn allocation_sample(profile: &[u8], arm: &[u8], size: &[u8], repeats: &[u8], limits: JsonLimits) {
+    assert!(matches!(profile, b"p" | b"e"));
+    assert!(matches!(size, b"000" | b"001" | b"100"));
+    assert!(profile == b"p" || size != b"000");
+    let rows = parse_size(size);
+    let count = match repeats {
+        b"001" => 1,
+        b"005" => 5,
+        b"013" => 13,
+        _ => panic!("unexpected allocation count"),
+    };
+    let mode: &[u8] = match arm {
+        b"n" => b"nested",
+        b"b" => b"buffer",
+        b"f" => b"fixed",
+        b"B" => b"buffer-grow",
+        b"F" => b"fixed-grow",
+        b"r" | b"c" => b"control",
+        _ => panic!("unexpected allocation arm"),
+    };
+    let fixture = Fixture::new(profile == b"e", rows);
+    let expected = nested(&fixture, rows, limits).unwrap();
+    let retained = expected.clone();
+    assert_eq!(retained, expected);
+    for _ in 0..count {
+        if arm == b"r" {
+            assert_eq!(retained, expected);
+        } else if arm == b"c" {
+            let copy = retained.clone();
+            assert_eq!(copy, expected);
+        } else {
+            let actual = encode(&fixture, rows, limits, mode).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+    println!("ALLOC {} {} {} {}", std::str::from_utf8(profile).unwrap(),
+        std::str::from_utf8(arm).unwrap(), std::str::from_utf8(size).unwrap(),
+        std::str::from_utf8(repeats).unwrap());
+    println!("{}", std::str::from_utf8(&retained).unwrap());
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args();
     let _ = args.next_bytes();
@@ -305,6 +349,15 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    if kind == b"alloc" {
+        let profile = args.next_bytes().unwrap();
+        let arm = args.next_bytes().unwrap();
+        let rows = args.next_bytes().unwrap();
+        let repeats = args.next_bytes().unwrap();
+        assert!(args.next_bytes().is_none());
+        allocation_sample(&profile, &arm, &rows, &repeats, limits);
+        return Ok(());
+    }
     if kind == b"emit" {
         let profile = args.next_bytes().unwrap();
         assert!(profile == b"page-plain" || profile == b"page-escaped");
