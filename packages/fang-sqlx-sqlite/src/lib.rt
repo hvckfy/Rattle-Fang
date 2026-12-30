@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+//! Fixed Atuin v18.29.0 SQLite SQLx migration adapter. No generic write
+//! plan, filesystem source, provider parameter, arbitrary SQL or path.
+mod stock;
+mod catalog;
+
+use fang_sqlite::{Connection, Transaction, Value};
+use fang_sqlx_profile::{Applied, Digest384, DigestProvider, Migration,
+    check_prefix, verify_manifest};
+
+const FINAL_PREFIX: usize = 9;
+const TEMP_OBJECTS: &str = "SELECT 1 FROM temp.sqlite_schema LIMIT 1";
+const LEDGER_OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema WHERE name COLLATE NOCASE = '_sqlx_migrations' OR tbl_name COLLATE NOCASE = '_sqlx_migrations' ORDER BY type, name LIMIT 3";
+const LEDGER_ROWS: &str = "SELECT version, description, success, checksum, execution_time FROM main._sqlx_migrations ORDER BY version LIMIT 10";
+const INSERT_ROW: &str = "INSERT INTO main._sqlx_migrations(version, description, success, checksum, execution_time) VALUES(?, ?, 1, ?, -1)";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Problem {
+    ExpectedPrefix,
+    Manifest(fang_sqlx_profile::Error),
+    Ledger(fang_sqlx_profile::Error),
+    CatalogShape,
+    TempObjects,
+    RowShape,
+    Database(fang_sqlite::Error),
+    /// A zero-based verified source span failed; no SQL or values returned.
+    Statement(usize, fang_sqlite::Error),
+    CommitUnconfirmed(fang_sqlite::Error),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ApplyFailure {
+    /// Last admitted or acknowledged prefix, not a current-state promise.
+    pub confirmed_prefix: Option<usize>,
+    pub problem: Problem,
+    /// An explicitly attempted precommit rollback returned an error.
+    /// A failed consumed COMMIT is separately CommitUnconfirmed; no retry.
+    pub rollback_error: Option<fang_sqlite::Error>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ApplyReport {
+    pub confirmed_prefix: usize,
+}
+
+struct NativeDigest;
+impl DigestProvider for NativeDigest {
+    fn sha384(&mut self, source: &[u8]) -> Option<Digest384> {
+        match fang_sha384::sha384(source) {
+            Ok(bytes) => Some(Digest384::from_bytes(bytes)),
+            Err(_) => None,
+        }
+    }
+}
+
+fn failure(confirmed_prefix: Option<usize>, problem: Problem) -> ApplyFailure {
+    ApplyFailure { confirmed_prefix, problem, rollback_error: None }
+}
+fn rollback_failure(tx: Transaction<'_>, confirmed_prefix: Option<usize>,
+    problem: Problem) -> ApplyFailure {
+    let rollback_error = match tx.rollback() {
+        Ok(()) => None,
+        Err(error) => Some(error),
+    };
+    ApplyFailure { confirmed_prefix, problem, rollback_error }
+}
+
+fn integer(value: &Value) -> Result<i64, Problem> {
+    match value { Value::Integer(n) => Ok(*n), _ => Err(Problem::RowShape) }
+}
+fn text(value: &Value) -> Result<&str, Problem> {
+    match value { Value::Text(s) => Ok(s.as_str()), _ => Err(Problem::RowShape) }
+}
+fn digest(value: &Value) -> Result<Digest384, Problem> {
+    match value {
+        Value::Blob(b) => Digest384::try_from_bytes(b.as_slice()).map_err(Problem::Ledger),
+        _ => Err(Problem::RowShape),
+    }
+}
+fn read_prefix(rows: &[Vec<Value>], manifest: &[Migration<'_>]) -> Result<usize, Problem> {
+    if rows.len() > FINAL_PREFIX { return Err(Problem::Ledger(fang_sqlx_profile::Error::LedgerLength)); }
+    let mut applied = Vec::new();
+    for row in rows {
+        if row.len() != 5 { return Err(Problem::RowShape); }
+        let flag = integer(&row[2])?;
+        if flag != 0 && flag != 1 { return Err(Problem::RowShape); }
+        applied.push(Applied {
+            version: integer(&row[0])?,
+            description: text(&row[1])?,
+            success: flag == 1,
+            digest: digest(&row[3])?,
+            execution_time: integer(&row[4])?,
+        });
+    }
+    check_prefix(manifest, &applied).map_err(Problem::Ledger)
+}
+
+fn observe(tx: &mut Transaction<'_>, manifest: &[Migration<'_>]) -> Result<usize, Problem> {
+    if !tx.query(TEMP_OBJECTS, &[]).map_err(Problem::Database)?.is_empty() {
+        return Err(Problem::TempObjects);
+    }
+    let objects = tx.query(LEDGER_OBJECTS, &[]).map_err(Problem::Database)?;
+    if !catalog::stock_ledger_objects(&objects) {
+        return Err(Problem::CatalogShape);
+    }
+    let rows = tx.query(LEDGER_ROWS, &[]).map_err(Problem::Database)?;
+    read_prefix(&rows, manifest)
+}
+
+// Only called with the private verified stock descriptor at the admitted
+// prefix. Verify full next ledger prefix inside this same transaction.
+fn apply_one(tx: &mut Transaction<'_>, manifest: &[Migration<'_>],
+    current: usize) -> Result<(), Problem> {
+    if current >= manifest.len() { return Err(Problem::ExpectedPrefix); }
+    let migration = &manifest[current];
+    for (ordinal, span) in migration.spans.iter().enumerate() {
+        if span.start >= span.end || span.end > migration.source.len() {
+            return Err(Problem::Manifest(fang_sqlx_profile::Error::SpanExtent));
+        }
+        let sql = std::str::from_utf8(&migration.source[span.start..span.end])
+            .map_err(|_| Problem::Manifest(fang_sqlx_profile::Error::SpanExtent))?;
+        tx.execute(sql, &[]).map_err(|error| Problem::Statement(ordinal, error))?;
+    }
+    let mut checksum = Vec::new();
+    for byte in migration.digest.as_bytes() { checksum.push(*byte); }
+    tx.execute(INSERT_ROW, &[
+        Value::Integer(migration.version),
+        Value::Text(String::from(migration.description)),
+        Value::Blob(checksum),
+    ]).map_err(Problem::Database)?;
+    if observe(tx, manifest)? != current + 1 { return Err(Problem::ExpectedPrefix); }
+    Ok(())
+}
+
+/// Apply only the fixed, checksum-verified nine-file Atuin v18.29.0
+/// SQLite migration profile to its latest prefix. Caller owns the freshly
+/// opened, trusted, dedicated stock database with an existing canonical
+/// ledger and maintenance exclusion. No initializer, user SQL, source or
+/// path, lock outside a transaction, or user/authority validation.
+/// Consumes/drops the connection on all outcomes. Timing remains -1 for
+/// new rows; no elapsed-time measurement, historical replay or retry.
+pub fn apply_atuin_v18_29_0(mut connection: Connection,
+    expected_prefix: usize) -> Result<ApplyReport, ApplyFailure> {
+    if expected_prefix > FINAL_PREFIX {
+        return Err(failure(None, Problem::ExpectedPrefix));
+    }
+    let entries = stock::fixed_entries();
+    let manifest = stock::descriptors(&entries);
+    if manifest.len() != FINAL_PREFIX {
+        return Err(failure(None, Problem::Manifest(fang_sqlx_profile::Error::ManifestCount)));
+    }
+    let mut provider = NativeDigest;
+    if let Err(error) = verify_manifest(&manifest, &mut provider) {
+        return Err(failure(None, Problem::Manifest(error)));
+    }
+
+    let mut current = expected_prefix;
+    let mut confirmed = None;
+    loop {
+        let mut tx = match connection.transaction() {
+            Ok(tx) => tx,
+            Err(error) => return Err(failure(confirmed, Problem::Database(error))),
+        };
+        match observe(&mut tx, &manifest) {
+            Ok(prefix) if prefix == current => confirmed = Some(prefix),
+            Ok(_) => return Err(rollback_failure(tx, confirmed, Problem::ExpectedPrefix)),
+            Err(problem) => return Err(rollback_failure(tx, confirmed, problem)),
+        }
+        if current == FINAL_PREFIX {
+            // Complete existing prefix is a verified no-op; release reservation.
+            return match tx.rollback() {
+                Ok(()) => Ok(ApplyReport { confirmed_prefix: current }),
+                Err(error) => Err(ApplyFailure {
+                    confirmed_prefix: confirmed,
+                    problem: Problem::Database(error),
+                    rollback_error: Some(error),
+                }),
+            };
+        }
+
+        if let Err(problem) = apply_one(&mut tx, &manifest, current) {
+            return Err(rollback_failure(tx, confirmed, problem));
+        }
+        if let Err(error) = tx.commit() {
+            // Guard has been consumed. Do not equate error with rollback or retry.
+            return Err(failure(confirmed, Problem::CommitUnconfirmed(error)));
+        }
+        current += 1;
+        confirmed = Some(current);
+        if current == FINAL_PREFIX {
+            return Ok(ApplyReport { confirmed_prefix: current });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

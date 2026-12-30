@@ -148,6 +148,8 @@ class TestHarness(unittest.TestCase):
                 server.wait.return_value = 0
             popen = stack.enter_context(patch.object(run.subprocess, "Popen", return_value=server))
             stack.enter_context(patch.object(run.subprocess, "run", side_effect=execute))
+            stack.enter_context(patch.object(run.resource, "getrlimit", return_value=(8192, 8192)))
+            limits = stack.enter_context(patch.object(run.resource, "prlimit", create=True, return_value=(8192, 8192)))
             listener = dict(identity=run.observed(dict(send_q=4096)),
                             sysctls={"net/core/somaxconn": run.observed(4096)})
             for name, value in dict(await_port=4321, listener_context=listener, tcp_snapshot={},
@@ -156,6 +158,8 @@ class TestHarness(unittest.TestCase):
                 stack.enter_context(patch.object(run, name, return_value=value))
             stack.enter_context(patch.object(run, "cpu_snapshot", side_effect=[(10, 1), (12, 2)]))
             row = run.sample("base", "json", 1024, "keep-alive", 1, binaries, Path(tmp), {}, options, {})
+            limits.assert_called_once_with(server.pid, run.resource.RLIMIT_NOFILE)
+            self.assertEqual(row["descriptor_budget"]["server_soft"], 8192)
             self.assertEqual(popen.call_args.args[0], ["taskset", "-c", "0,1", binaries["base"]])
             server.stdin.close.assert_called_once()
             if shutdown_timeout:

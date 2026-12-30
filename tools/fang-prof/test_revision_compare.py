@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 
@@ -88,6 +89,80 @@ class ComparisonTests(unittest.TestCase):
                 rev.isolated_input_paths(source, isolated, paths)
             with self.assertRaises(ValueError):
                 rev.isolated_input_paths(source, isolated, [])
+
+    def test_committed_gitlink_input_identity(self):
+        def git(repo, *args):
+            return rev.git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                           "-c", "commit.gpgsign=false", *args)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, isolated, nested = root / "ordinary", root / "isolated", root / "nested"
+            for repo in (source, nested):
+                repo.mkdir()
+                git(repo, "init", "--quiet", "--object-format=sha1")
+            name = "packages/submodule"
+            for directory in (source, isolated):
+                directory.mkdir(exist_ok=True)
+                (directory / "regular.txt").write_bytes(b"ordinary input")
+                (directory / "symbolic").symlink_to("regular.txt")
+            (isolated / "src").mkdir()
+            (isolated / "src/profile_meter.rt").write_bytes(b"generated meter")
+            git(source, "add", "regular.txt", "symbolic")
+            git(source, "commit", "--quiet", "-m", "Ordinary inputs")
+            ordinary_sha = git(source, "rev-parse", "HEAD")
+            paths, gitlinks = rev.tracked_inputs(source, ordinary_sha)
+            self.assertEqual(paths, ["regular.txt", "symbolic"])
+            self.assertEqual(gitlinks, {})
+            ordinary = rev.source_identity(source, isolated, ordinary_sha)
+            self.assertEqual(ordinary["ordinary_input_sha256"], rev.input_digest(source, paths))
+            self.assertEqual(ordinary["isolated_input_sha256"],
+                             rev.input_digest(isolated, paths + ["src/profile_meter.rt"]))
+
+            (nested / "child.txt").write_bytes(b"not an input to the superproject digest")
+            git(nested, "add", "child.txt")
+            git(nested, "commit", "--quiet", "-m", "First submodule revision")
+            first = git(nested, "rev-parse", "HEAD")
+            git(source, "update-index", "--add", "--cacheinfo", "160000," + first + "," + name)
+            git(source, "commit", "--quiet", "-m", "First Gitlink")
+            first_sha = git(source, "rev-parse", "HEAD")
+            link = source / name
+            link.mkdir(parents=True)
+            paths, gitlinks = rev.tracked_inputs(source, first_sha)
+            self.assertEqual(paths, [name, "regular.txt", "symbolic"])
+            self.assertEqual(gitlinks, {name: first})
+            uninitialized = rev.source_identity(source, isolated, first_sha)
+            # The isolated archive need not contain even an empty Gitlink directory.
+            self.assertFalse((isolated / name).exists())
+            shutil.copytree(nested, link, dirs_exist_ok=True)
+            self.assertEqual(rev.source_identity(source, isolated, first_sha), uninitialized)
+            # Fingerprinting uses committed metadata, even if local checkout bytes differ.
+            # The separate clean-revision admission check remains unchanged.
+            (link / "child.txt").write_bytes(b"changed submodule file")
+            self.assertEqual(rev.input_digest(source, paths, gitlinks=gitlinks),
+                             uninitialized["ordinary_input_sha256"])
+            git(link, "add", "child.txt")
+            git(link, "commit", "--quiet", "-m", "Second submodule revision")
+            second = git(link, "rev-parse", "HEAD")
+            self.assertNotEqual(second, first)
+            git(source, "update-index", "--cacheinfo", "160000," + second + "," + name)
+            git(source, "commit", "--quiet", "-m", "Second Gitlink")
+            second_sha = git(source, "rev-parse", "HEAD")
+            second_paths, second_gitlinks = rev.tracked_inputs(source, second_sha)
+            self.assertEqual(second_paths, paths)
+            self.assertEqual(second_gitlinks, {name: second})
+            changed = rev.source_identity(source, isolated, second_sha)
+            for field in ("ordinary_input_sha256", "isolated_input_sha256"):
+                self.assertNotEqual(changed[field], uninitialized[field])
+
+            (source / "regular.txt").unlink()
+            with self.assertRaisesRegex(ValueError, "expected tracked input is unavailable"):
+                rev.input_digest(source, second_paths, gitlinks=second_gitlinks)
+            with self.assertRaisesRegex(ValueError, "exact clean checked-out revision"):
+                rev.source_identity(source, isolated, second_sha)
+            (isolated / "regular.txt").unlink()
+            with self.assertRaisesRegex(ValueError, "expected tracked input is unavailable"):
+                rev.input_digest(isolated, second_paths, gitlinks=second_gitlinks)
 
     def test_rotation_and_group_validation(self):
         self.assertEqual(len(rev.validate_rows(self.rows, self.masks, self.revisions, self.meta)), 32)

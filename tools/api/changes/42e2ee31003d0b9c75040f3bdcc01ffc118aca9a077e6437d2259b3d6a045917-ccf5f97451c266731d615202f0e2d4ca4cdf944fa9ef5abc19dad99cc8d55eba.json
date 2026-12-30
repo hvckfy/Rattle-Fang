@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "42e2ee31003d0b9c75040f3bdcc01ffc118aca9a077e6437d2259b3d6a045917",
+  "candidate_manifest_sha256": "ccf5f97451c266731d615202f0e2d4ca4cdf944fa9ef5abc19dad99cc8d55eba",
+  "classification": "potentially_breaking",
+  "issue": 638,
+  "reason": "Add JsonBuffer, capacity hints and CompletionSender::set_body_owned for bounded response construction. The six changed JsonWriter and JsonArray methods bind the existing by-value receiver as mut self to write directly into the output buffer. They still consume the writer.",
+  "schema_version": 1
+}

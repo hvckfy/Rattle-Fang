@@ -1,7 +1,8 @@
 // Single source of truth for staging canonical repository Markdown into the site.
-// Imported by astro.config.mjs (navigation) and stage-docs.mjs (content generation)
-// so routes, sidebar targets, and repository URLs cannot drift apart.
+// Imported by astro.config.mjs (navigation) and the staging and checking scripts, so
+// routes, sidebar targets, and repository URLs cannot drift apart.
 
+export const SITE_ORIGIN = 'https://hvckfy.github.io';
 export const SITE_BASE = '/Rattle-Fang';
 export const REPO_URL = 'https://github.com/hvckfy/Rattle-Fang';
 export const RAW_REPO_URL = 'https://raw.githubusercontent.com/hvckfy/Rattle-Fang';
@@ -14,12 +15,19 @@ export const DOCS = [
   { source: 'README.md', id: 'index', fallbackTitle: 'Fang', splash: true },
   { source: 'docs/README.md', id: 'docs/index', fallbackTitle: 'Fang documentation' },
   { source: 'docs/GETTING_STARTED.md', id: 'getting-started', fallbackTitle: 'Getting started' },
+  { source: 'docs/ERROR_HANDLING.md', id: 'error-handling', fallbackTitle: 'Handle errors' },
+  { source: 'docs/FORM_INPUT.md', id: 'form-input', fallbackTitle: 'Read form data' },
+  { source: 'docs/ROUTE_GROUPS.md', id: 'route-groups', fallbackTitle: 'Group routes' },
+  { source: 'docs/ASYNC_HANDLERS.md', id: 'async-handlers', fallbackTitle: 'Defer a response' },
+  { source: 'docs/HTTPS_EVALUATION.md', id: 'https', fallbackTitle: 'HTTPS evaluation' },
+  { source: 'docs/HTTP2_EVALUATION.md', id: 'http2', fallbackTitle: 'HTTP/2 and gRPC evaluation' },
   { source: 'docs/DESIGN.md', id: 'design', fallbackTitle: 'Design direction' },
   { source: 'docs/STATUS.md', id: 'status', fallbackTitle: 'Status' },
   { source: 'docs/GUARANTEES.md', id: 'guarantees', fallbackTitle: 'Guarantee and evidence matrix' },
   { source: 'PLAN.md', id: 'roadmap', fallbackTitle: 'Fang project plan' },
   { source: 'CONTRIBUTING.md', id: 'contributing', fallbackTitle: 'Contributing to Fang' },
   { source: 'docs/benchmarks.md', id: 'benchmarks', fallbackTitle: 'Benchmarks', optional: true },
+  { source: 'docs/BUILT_WITH_FANG.md', id: 'built-with-fang', fallbackTitle: 'Built with Fang' },
 ];
 
 // FANG-027 is a task list item in PLAN.md, not an ATX heading, so it has no
@@ -48,23 +56,15 @@ export function sidebarLinkFor(id, anchor) {
   return anchor ? `${pathname}#${anchor}` : pathname;
 }
 
-// GitHub-style heading slug: lowercase, drop punctuation, spaces to hyphens.
-export function slugifyHeading(text) {
-  return text
-    .toLowerCase()
-    .trim()
-    .replace(/[^\p{L}\p{N}\s_-]+/gu, '')
-    .replace(/\s+/g, '-');
-}
-
 // Navigation targets the canonical source sections. Labels for Installation and
 // API reference match the canonical headings in GETTING_STARTED.md and DESIGN.md.
-// Section anchors are validated against the staged documents at build time.
+// check-dist.mjs compares the rendered sidebar with this list and checks its anchors.
 export const SIDEBAR = [
   {
     label: 'Overview',
     items: [
       { label: 'Documentation', id: 'docs/index' },
+      { label: 'Built with Fang', id: 'built-with-fang' },
       { label: 'Status', id: 'status' },
       { label: 'Guarantees and evidence', id: 'guarantees' },
       { label: 'Roadmap', id: 'roadmap' },
@@ -78,6 +78,17 @@ export const SIDEBAR = [
       { label: 'One-shot health example', id: 'getting-started', anchor: 'one-shot-health-example' },
       { label: 'Run the consumer test', id: 'getting-started', anchor: 'run-the-consumer-test' },
       { label: 'Read and write metadata', id: 'getting-started', anchor: 'read-and-write-metadata' },
+    ],
+  },
+  {
+    label: 'Guides and evaluations',
+    items: [
+      { label: 'Handle errors', id: 'error-handling' },
+      { label: 'Read form data', id: 'form-input' },
+      { label: 'Group routes', id: 'route-groups' },
+      { label: 'Defer a response', id: 'async-handlers' },
+      { label: 'HTTPS evaluation', id: 'https' },
+      { label: 'HTTP/2 and gRPC evaluation', id: 'http2' },
     ],
   },
   {
@@ -109,7 +120,16 @@ export const SIDEBAR = [
 /** Benchmarks nav entry: the canonical page when tracked, otherwise the FANG-027 roadmap section. */
 function benchmarksEntry(benchmarksStaged) {
   return benchmarksStaged
-    ? { label: 'Benchmarks', id: 'benchmarks' }
+    ? {
+        label: 'Benchmarks',
+        items: [
+          { label: 'Read the results', id: 'benchmarks' },
+          { label: 'Compare at a fixed rate', id: 'benchmarks', anchor: 'fixed-rate-matrix' },
+          { label: 'Worker capacity', id: 'benchmarks', anchor: 'explicit-worker-capacity-evidence' },
+          { label: 'Workload', id: 'benchmarks', anchor: 'workload' },
+          { label: 'Reproduce a run', id: 'benchmarks', anchor: 'reproduce-on-hosted-linux' },
+        ],
+      }
     : { label: 'Benchmarks (planned)', id: 'roadmap', anchor: ROADMAP_BENCHMARKS_ANCHOR };
 }
 
@@ -129,17 +149,9 @@ export function buildSidebar({ benchmarksStaged }) {
   return entries.map(toStarlightSidebarItem);
 }
 
-/** All id/anchor pairs the navigation relies on; staging validates each against staged headings. */
-export function navAnchorTargets(benchmarksStaged) {
-  const targets = [];
-  const visit = (item) => {
-    if (item.items) {
-      item.items.forEach(visit);
-      return;
-    }
-    if (item.id && item.anchor) targets.push({ id: item.id, anchor: item.anchor });
-  };
-  SIDEBAR.forEach(visit);
-  if (!benchmarksStaged) targets.push({ id: 'roadmap', anchor: ROADMAP_BENCHMARKS_ANCHOR });
-  return targets;
+/** The href of every sidebar link in order, as the site must render it. */
+export function sidebarHrefs({ benchmarksStaged }) {
+  const hrefs = ({ items, link }) =>
+    items ? items.flatMap(hrefs) : [link.startsWith('/') ? `${SITE_BASE}${link}` : link];
+  return buildSidebar({ benchmarksStaged }).flatMap(hrefs);
 }

@@ -30,6 +30,12 @@ REPETITIONS = 6
 STAGGER_MS = 50
 
 
+def placements(cpus):
+    """Return the two placements of the original comparison. The harness has gained others since."""
+    places = run.placements(cpus)
+    return {name: places[name] for name in ("shared", "split")}
+
+
 def pairs(places, rates=None):
     """Balance order within each cell. Rotate cells between passes."""
     cells = []
@@ -56,7 +62,8 @@ def pairs(places, rates=None):
             else:
                 options["fang_only"] = True
             if rates is not None:
-                options["rate"] = rates[placement, clients]
+                # The pinned client is older than the heartbeat of the current one.
+                options.update(rate=rates[placement, clients], client_heartbeat=False)
             arms = ("base", "control" if mode == "same-image" else "candidate")
             yield clients, rep, options, arms if rep % 2 else arms[::-1]
 
@@ -87,8 +94,6 @@ def analyze(row, output):
     row["phases"] = phases(raw, row["clients"], REQUESTS // row["clients"], BATCH,
                            trace=options["trace"], rate=options.get("rate", 0), stagger_ms=options["stagger_ms"])
     metrics = run.latency_metrics(row)
-    if row["measurement"]["server_cpu_window"]["delta_ticks"] == 0:
-        metrics["server_cpu_us_per_request"] = None
     for name, phase in row["phases"].items():
         for p in ("p50_ms", "p95_ms", "p99_ms"):
             metrics[f"{name}_{p}"] = phase[p]
@@ -192,7 +197,7 @@ def main():
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) != 4:
         raise ValueError(f"need four logical CPUs for the 2+2 comparison, got {cpus}")
-    places = run.placements(cpus)
+    places = placements(cpus)
     binaries = {arm: args.bin_dir / revision for arm, revision in REVISIONS.items()}
     binaries["client"] = args.bin_dir / "client"
     binaries["control"] = binaries["base"]
