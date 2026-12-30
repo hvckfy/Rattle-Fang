@@ -70,9 +70,9 @@ Each directory is a standalone Bazel root. Use the pinned Rattle checkout with `
 | Root | Target | Coverage |
 | --- | --- | --- |
 | This directory | `//:jobs_test` | Model and policy bounds without storage |
-| [sqlite](sqlite) | `//:queue_test` | Admission, retention, FIFO, expiry, retry exhaustion, stale attempts, metadata rollback |
-| [examples/reports](examples/reports) | `//:reports` | Fresh file path argument, competing claims and cancellation, worker loss, restart and duplicate delivery |
-| [examples/reports](examples/reports) | `//:queue_benchmark` | Fresh file path and worker count arguments |
+| [sqlite](sqlite/BUILD.bazel) | `//:queue_test` | Admission, retention, FIFO, expiry, retry exhaustion, stale attempts, metadata rollback |
+| [examples/reports](examples/reports/BUILD.bazel) | `//:reports` | Fresh file path argument, competing claims and cancellation, worker loss, restart and duplicate delivery |
+| [examples/reports](examples/reports/BUILD.bazel) | `//:queue_benchmark` | Fresh file path and worker count arguments |
 
 The [benchmark](examples/reports/benchmark.rt) preloads 1,024 jobs of 64 bytes on a fresh local file. Run separately with 1, 4 and 16 workers. Each connection uses zero busy timeout, yields on a busy transaction start and stops on prolonged contention. The timed phase includes one committed claim and one committed renewal per job. It reports claims per second over that mix, nearest-rank p99 in nanoseconds for each operation including retries, and busy starts. Recovery times file reopen, install, reconciliation and commit for 1,024 forced expirations.
 
