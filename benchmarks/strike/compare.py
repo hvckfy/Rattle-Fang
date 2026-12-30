@@ -207,9 +207,12 @@ def sample(binary, client, output, framework, budget, workload, mode, clients, r
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         row["error"] = str(error)
     finally:
-        if server is not None and server.poll() is None:
-            server.kill()
-            server.wait(timeout=5)
+        if server is not None:
+            if server.stdin is not None:
+                server.stdin.close()
+            if server.poll() is None:
+                server.kill()
+                server.wait(timeout=5)
         (output / "sample.json").write_text(json.dumps(row, indent=2) + "\n")
     return row
 

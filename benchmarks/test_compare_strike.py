@@ -53,9 +53,11 @@ class ClientSummaryTests(unittest.TestCase):
         fake_client(client, measured, compare.REQUESTS)
         server.write_text(f"#!{sys.executable}\nimport sys\nprint('READY 8080', flush=True)\nsys.stdin.read()\n")
         server.chmod(0o755)
-        with patch.object(compare, "backlog", return_value=4096):
-            return compare.sample(server, client, self.root / f"sample-{repetition}", "fang", "shared", "json", "keep-alive",
-                                  CLIENTS, repetition, self.cpus, self.cpus, os.sysconf("SC_CLK_TCK"), 4096)
+        with patch.object(compare, "backlog", return_value=4096), patch.object(compare, "ready", wraps=compare.ready) as ready:
+            row = compare.sample(server, client, self.root / f"sample-{repetition}", "fang", "shared", "json", "keep-alive",
+                                 CLIENTS, repetition, self.cpus, self.cpus, os.sysconf("SC_CLK_TCK"), 4096)
+        self.assertTrue(ready.call_args.args[0].stdin.closed)
+        return row
 
     def test_a_complete_summary_is_measured(self):
         result = self.phase(client_raw())
