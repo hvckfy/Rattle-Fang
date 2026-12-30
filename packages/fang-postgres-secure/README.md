@@ -38,6 +38,37 @@ Use only the disposable database. The typed write pair creates and drops `public
 
 Run `strace -qq -c -e trace=read,write,recvfrom,sendto,recvmsg,sendmsg,poll,ppoll,setsockopt` on a separate invocation to count kernel calls. Process-wide counts include startup and teardown. Keep traced timings out of performance comparisons.
 
+## Check database readiness before serving
+
+Call the explicit `readiness::probe` on an existing secure pool when the application needs a startup observation. The following example, also exercised in the [disposable PostgreSQL fixture](tests/backend.rt), expects a direct login named `fang_probe` in database `fang`, owned by the separate role `fang`. Choose your own database and role names; never provision a service login using a test password.
+
+```rust
+use fang_postgres_secure::Pool;
+use fang_postgres_secure::readiness::{Expectations, ProbeError, Report, TlsEvidence, probe};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+fn check_database(pool: &Pool, cancelled: &AtomicBool) -> Result<Report, ProbeError> {
+    let expected = Expectations::new("fang", "fang_probe", "fang_probe", TlsEvidence::Required)?
+        .with_dedicated_login("fang")?;
+    probe(pool, &expected, Duration::from_secs(5), cancelled)
+}
+```
+
+The expected database, session role and effective role are mandatory, exact case-sensitive names of 1–63 UTF-8 bytes without NUL. The optional `with_dedicated_login` requires equal session and effective identities, an independently named database owner, a login role that is not the database owner, no superuser, CREATEROLE, CREATEDB, replication or BYPASSRLS attributes, and no direct role memberships. It does not evaluate arbitrary object ownership, object grants, application roles or application-schema privileges.
+
+The fixed, read-only catalogue query selects the database and role identities, database owner, role predicate, positive backend PID and TLS observation for that same PID. It validates one `SELECT 1` command, exactly seven named and typed columns, one row and a synchronized idle session before and after the query. No expected value is interpolated into SQL. The PID is the server's own catalogue observation; the current driver does not expose an independent startup BackendKeyData PID for cross-checking. The connection must already have passed mandatory TLS verification and SCRAM authentication.
+
+The role needs `SELECT` on `pg_catalog.pg_database`, `pg_catalog.pg_roles`, `pg_catalog.pg_auth_members` and `pg_catalog.pg_stat_ssl`, plus execution of `pg_catalog.current_database()`, `pg_catalog.pg_backend_pid()` and the built-in operators and casts in the query. PostgreSQL normally permits these read-only observations, including the login's own TLS state. A permission error is a refusal, not evidence of an acceptable role. `TlsEvidence::Required` refuses missing or false server-side TLS evidence. `NotRequired` allows a false observation but still queries `pg_stat_ssl` and requires catalogue access. Neither option relaxes client-side TLS verification.
+
+The timeout, 1 nanosecond to 60 seconds, is a single monotonic budget shared by admission, secure connection startup (if needed), result query and final observation. Cancellation is cooperative at phase boundaries; it cannot interrupt a blocking checkout, TLS/SCRAM operation or query, and may not be observed before the original timeout or non-interruptible cleanup finishes. Every acquired lease is retired, including a successful one, so no additional reset query or independent reset deadline is required. Failed checkout reservations follow the existing pool refund path. The probe does not retry, warm the pool, create tables, change roles, run migrations or automatically open a listener. A `ProbeError` contains only sanitized refusal categories, not SQLSTATE, database names, role names, credentials or received rows.
+
+The application owns the serving decision and must separately check its schema, migrations, grants and policies. A successful `Report` describes only one observed session, not all other connections, future sessions, a hard real-time deadline or protection against concurrent catalogue changes.
+
+### Measure readiness startup
+
+The existing [secure backend workflow](../../.github/workflows/fang-postgres-secure.yml) exercises the opt-in call against a nonprivileged disposable PostgreSQL role and a single-slot TLS pool under both configured OpenSSL providers. The fixture prints five `Readiness sample=` lines per provider: disabled checkout/retirement time and exchanges, enabled checkout/probe/retirement time and exchanges, in microseconds and logical driver query exchanges respectively. The expected counts are zero and one; a separate ordinary checkout plus explicit SELECT checks that no readiness query is added automatically. These are cold-start diagnostics, not network packet counts, a throughput benchmark or a confidence interval. There is no new query on ordinary paths when the caller does not invoke the probe. Exact hosted results for this candidate are pending.
+
 ## Security policy
 
 The caller supplies a resolved socket address, expected certificate identity, trusted CA file, database, user and password. There is no plaintext fallback: the driver requires the PostgreSQL SSLRequest acceptance byte, then verifies TLS through the OpenSSL adapter, then requires a complete mutually verified SCRAM-SHA-256 exchange. A trust authentication success in place of SCRAM is rejected. Password bytes are never sent directly or included in errors.
