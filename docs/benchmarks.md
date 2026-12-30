@@ -957,35 +957,44 @@ Select `matrix=apart` to compare Fang with Axum while the request generator cann
 gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matrix=apart
 ```
 
-**CPUs.** The server gets one thread of a physical core, and the other thread of this core stays idle. The client gets the other cores. On the usual hosted runner with two cores of two threads, this is one CPU for the server and two for the client. The `single` placement of the fixed-rate matrix has three client CPUs, but one of them is a thread of the server's core.
+**CPUs.** The server and the client get different physical cores. The hosted runners have two cores of two threads:
 
-**Load.** 16, 64, 256 and 1,024 clients send `GET /plaintext` at 50%, 65% and 80% of the unpaced throughput of the slower server. The schedule is that of the [fixed-rate matrix](#fixed-rate-matrix). Six repetitions run Fang, a second copy of the same Fang binary and Axum in each of the six orders once.
+| Server CPUs | Server | Client | Load |
+| ---: | --- | --- | --- |
+| 1 | One thread of a core; the other thread stays idle | Both threads of the other core | 50%, 65% and 80% |
+| 2 | Both threads of a core | Both threads of the other core | 50% and 65% |
 
-**What it measures.** With `-arrivals`, the client asks the kernel for the time at which each response reached its socket (`SO_TIMESTAMPNS`). Each sample has three latencies:
+The `single` placement of the [fixed-rate matrix](#fixed-rate-matrix) also has one server CPU, but there the client uses the other thread of the server's core. The harness keeps itself, the server and the client off the idle thread. Other processes of the runner can still use it, so each sample records how long it was busy.
 
-- **Server time:** from the send of a request until its response is in the socket of the client. It leaves out late sends and the wait until the client reads the response.
+**Load.** 16, 64, 256 and 1,024 clients send `GET /plaintext` at a share of the unpaced throughput of the slower server. The schedule is that of the fixed-rate matrix. Six repetitions run Fang, a second copy of the same Fang binary and Axum in each of the six orders once.
+
+**What it measures.** With `-arrivals`, the client asks the kernel for the receive time of each response (`SO_TIMESTAMPNS`). Over loopback, the kernel takes this time when the send of the server reaches the device, just before it puts the response into the socket of the client. Each sample has three latencies:
+
+- **Server time:** from the send of a request until this receive time. It leaves out late sends and the wait until the client reads the response.
 - **Scheduled:** from the due time, for a client without any delay of its own. A slow response also delays the next request of its client here, which the server time alone would hide. The connect counts too.
 - **Whole:** from the due time until the client has read the response, like the latency of the fixed-rate matrix.
 
 The time of the send comes from the wall clock, like the time of the kernel. A sample is rejected if this clock moves by more than 0.1% of the elapsed time against the monotonic clock, or if a response has no receive time.
 
-**When to trust it.** One run is one runner. Download `apart-results.json` of several runs of the same commit and pool them:
+**When to trust it.** One run is one runner. Download `fang-apart-results-<attempt>` of 8 to 16 runs of the same commit and pool them:
 
 ```sh
 python3 -I benchmarks/apart.py pool --output summary.md run-*/apart-results.json
 ```
 
-The summary states whether each of these checks passes. Do not use its numbers if one does not:
+The summary has one table for each number of server CPUs and states whether these checks pass. Do not use a table if one of its checks does not:
 
 | Check | Limit |
 | --- | --- |
-| The client is not the limit | At most 5% of the samples of a cell fail, miss the rate or have a client that uses at least 90% of its CPUs. |
-| Two copies of one binary do not differ | The mean change of P99 of the server time is at most 5% in each cell. |
+| The client is not the limit | At most 5% of the samples of a cell fail, miss the rate or have a client that uses at least 90% of its CPUs. P99 of the late sends does not differ between Fang and Axum by more than 10% with an interval that excludes zero. |
+| Two copies of one binary do not differ | The mean change of P99 of the server time over all cells is at most 5%. In each cell, the half-width of its interval is at most 10 percentage points. |
+| The result repeats | 8 to 16 runners with at least two CPU models. Where the interval of Fang against Axum excludes zero, at least three quarters of the runners agree on the direction. |
 | A known loss is visible | The [control server](../benchmarks/slow_server.rt) loses 10 µs on each request, or 200 µs on every 50th. The first must raise P50 by 9 to 13 µs. The second must put P99 195 to 240 µs above the P50 without a loss. |
 | The receive times do not change the load | With and without them, P50 of the whole latency differs by at most 5% and P99 by at most 10%. |
-| The result repeats | At least 8 runners with two CPU models. Where the interval of Fang against Axum excludes zero, at least three quarters of the runners agree on the direction. |
 
-**Limits.** The server has one CPU, so this comparison does not show how the servers scale over several. The kernel stamps a response when the server sends it over loopback, so the time of a real network is not included.
+The last two checks run with one server CPU and count for both tables.
+
+**Limits.** The order of the servers can differ between one and two server CPUs, and neither shows how they scale over more. The time of a real network is not included.
 
 ### Axum
 

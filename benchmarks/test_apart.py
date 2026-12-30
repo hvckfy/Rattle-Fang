@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apart
 
 
-PLACES = {"server": [2], "idle": [3], "client": [0, 1]}
-CAPACITIES = {clients: 60000.0 for clients in apart.CLIENTS}
+PLACES = {1: {"server": [2], "idle": [3], "client": [0, 1]}, 2: {"server": [2, 3], "idle": [], "client": [0, 1]}}
+CAPACITIES = {(server_cpus, clients): 60000.0 for server_cpus in apart.SHARES for clients in apart.CLIENTS}
 
 
 def result(runner, p99=lambda arm: 100.0):
@@ -28,17 +28,19 @@ def result(runner, p99=lambda arm: 100.0):
         else:
             p50, tail = 25.0, p99(arm) * noise
         samples.append(dict(
-            arm=arm, clients=clients, repetition=repetition, kind=options["kind"], share=options["offered_share"],
+            arm=arm, cell=[options["server_cpus"], clients, options["offered_share"]], repetition=repetition, kind=options["kind"],
             rate=options["rate"], logs="", status="passed", reason=None, rate_met=True, client_limits=[], client_cpu_share=0.4,
+            idle_cpu_busy_share=0.02 if options["cpus"]["idle"] else None,
             values=dict(server_p50_us=p50, server_p99_us=tail, scheduled_p99_us=tail + 5, latency_p50_us=60.0, latency_p99_us=300.0,
-                        server_cpu_us_per_request=14.0)))
-    return dict(schema_version=1, matrix="apart", samples=samples, metadata=dict(
+                        late_p99_us=70.0, server_cpu_us_per_request=14.0)))
+    # A report is always read from its file.
+    return json.loads(json.dumps(dict(schema_version=2, matrix="apart", samples=samples, metadata=dict(
         cpu_model=f"model {runner % 2}", fang_commit="a" * 40, axum_version="0.8.9", run_id=str(runner), run_attempt="1",
-        binaries={"axum": {"sha256": "b" * 64}}))
+        binaries={"axum": {"sha256": "b" * 64}}))))
 
 
 def failed(reports):
-    return [check["name"] for check in apart.checks(reports) if not check["passed"]]
+    return [(check["name"], check["server_cpus"]) for check in apart.checks(reports) if not check["passed"]]
 
 
 class PlacementTest(unittest.TestCase):
@@ -51,14 +53,22 @@ class PlacementTest(unittest.TestCase):
             (path / "core_id").write_text(f"{core}\n")
         return root
 
-    def test_the_sibling_of_the_server_stays_idle(self):
-        self.assertEqual(apart.placement([0, 1, 2, 3], self.topology([0, 0, 1, 1])), PLACES)
-        self.assertEqual(apart.placement([0, 1, 2, 3], self.topology([0, 1, 0, 1])), {"server": [1], "idle": [3], "client": [0, 2]})
-        self.assertEqual(apart.placement([0, 1], self.topology([0, 1])), {"server": [1], "idle": [], "client": [0]})
+    def test_the_client_never_gets_a_thread_of_the_server_core(self):
+        self.assertEqual(apart.placements([0, 1, 2, 3], self.topology([0, 0, 1, 1])), PLACES)
+        self.assertEqual(apart.placements([0, 1, 2, 3], self.topology([0, 1, 0, 1])), {
+            1: {"server": [1], "idle": [3], "client": [0, 2]}, 2: {"server": [1, 3], "idle": [], "client": [0, 2]}})
 
-    def test_one_core_is_not_enough(self):
-        with self.assertRaisesRegex(ValueError, "different physical cores"):
-            apart.placement([0, 1], self.topology([0, 0]))
+    def test_other_topologies_are_rejected(self):
+        for cores in ([0, 0], [0, 1], [0, 0, 1]):
+            with self.subTest(cores=cores), self.assertRaisesRegex(ValueError, "two threads"):
+                apart.placements(list(range(len(cores))), self.topology(cores))
+
+    def test_the_busy_time_leaves_out_idle_and_guest_time(self):
+        stat = Path(self.enterContext(tempfile.TemporaryDirectory())) / "stat"
+        stat.write_text("cpu  9 9 9 9 9 9 9 9 9 9\ncpu2 1 2 3 40 5 6 7 8 90 90\ncpu3 10 0 0 90 0 0 0 0 0 0\nintr 5\n")
+        self.assertEqual(apart.cpu_times([2], stat), (27, 72))
+        self.assertEqual(apart.cpu_times([2, 3], stat), (37, 172))
+        self.assertEqual(apart.cpu_times([], stat), (0, 0))
 
 
 class CasesTest(unittest.TestCase):
@@ -66,24 +76,22 @@ class CasesTest(unittest.TestCase):
         rows = list(apart.cases(PLACES, CAPACITIES))
         orders = {}
         for arm, clients, repetition, options in rows:
-            orders.setdefault((options["kind"], clients, options["offered_share"], repetition), []).append(arm)
-        for clients in apart.CLIENTS:
-            for share in apart.SHARES:
-                found = {tuple(orders["compared", clients, share, repetition]) for repetition in range(1, apart.REPETITIONS + 1)}
-                self.assertEqual(len(found), 6)
-        controls = {tuple(orders["control", apart.CONTROL_CLIENTS, apart.CONTROL_SHARE, repetition])
-                    for repetition in range(1, apart.REPETITIONS + 1)}
-        self.assertEqual(len(controls), 6)
+            orders.setdefault((options["kind"], options["server_cpus"], clients, options["offered_share"], repetition), []).append(arm)
+        for kind, cell in [("compared", cell) for cells in apart.CELLS.values() for cell in cells] + [("control", apart.CONTROL_CELL)]:
+            found = {tuple(orders[(kind, *cell, repetition)]) for repetition in range(1, apart.REPETITIONS + 1)}
+            self.assertEqual(len(found), 6)
         logs = Counter((options["variant"], clients, repetition, arm) for arm, clients, repetition, options in rows)
         self.assertEqual(max(logs.values()), 1)
 
     def test_all_servers_of_a_cell_get_the_same_load(self):
         loads = {}
-        for _, clients, _, options in apart.cases(PLACES, {**CAPACITIES, 16: 41234.5}):
-            loads.setdefault((options["kind"], clients, options["offered_share"]), set()).add((options["rate"], options["requests"]))
+        for _, clients, _, options in apart.cases(PLACES, {**CAPACITIES, (1, 16): 41234.5}):
+            loads.setdefault((options["kind"], options["server_cpus"], clients, options["offered_share"]), set()).add(
+                (options["rate"], options["requests"]))
             self.assertLessEqual(options["requests"] // clients, apart.MAX_REQUESTS_PER_CLIENT)
         self.assertTrue(all(len(found) == 1 for found in loads.values()))
-        self.assertEqual(loads["compared", 16, 65], {(26802, 65536)})
+        self.assertEqual(loads["compared", 1, 16, 65], {(26802, 65536)})
+        self.assertEqual(loads["compared", 2, 16, 65], {(39000, 65536)})
 
     def test_controls_and_receive_times_reach_the_commands(self):
         rows = list(apart.cases(PLACES, CAPACITIES))
@@ -142,8 +150,9 @@ class CompactTest(unittest.TestCase):
             logs.mkdir()
             (logs / "measurement.json").write_text(json.dumps(dict(raw, **changes)))
             row = dict(framework="fang", clients=2, repetition=repetition, logs=logs.name, status="passed", reason=None,
-                       diagnostic=dict(kind="compared", offered_share=65, rate=1000, arrivals=True),
-                       measurement=dict(load=dict(rate_met=True, client_limits=[], client_cpu_share=0.4)))
+                       idle_cpu_busy_share=0.02,
+                       diagnostic=dict(kind="compared", server_cpus=1, offered_share=65, rate=1000, arrivals=True),
+                       measurement=dict(load=dict(rate_met=True, client_limits=[], client_cpu_share=0.4, late_p99_ms=0.07)))
             with patch.object(apart.run, "latency_metrics", return_value=metrics):
                 found = apart.compact(row, output)
             self.assertEqual(found["status"], status)
@@ -154,70 +163,96 @@ class CompactTest(unittest.TestCase):
 
 
 class ChecksTest(unittest.TestCase):
+    CLIENT, COPIES, REPEATS = "the client is not the limit", "two copies of one binary do not differ", "the result repeats"
+
     def reports(self, count=8, **options):
         return [result(runner, **options) for runner in range(count)]
 
+    def scale(self, reports, metric, factor, **wanted):
+        """Multiply a value in the samples that have the wanted fields."""
+        for runner, report in enumerate(reports):
+            for row in report["samples"]:
+                if all(row[name] == value for name, value in wanted.items()):
+                    row["values"][metric] *= factor(runner) if callable(factor) else factor
+
     def test_a_clean_comparison_passes(self):
         self.assertEqual(failed(self.reports()), [])
+        self.assertEqual(failed(self.reports(16)), [])
         self.assertEqual(failed(self.reports(p99=lambda arm: 130.0 if arm == "axum" else 100.0)), [])
 
     def test_a_busy_client_is_rejected(self):
         reports = self.reports()
-        rows = [row for report in reports for row in apart.cell_rows([report], 64, 80)]
+        rows = apart.cell_rows(reports, (1, 64, 80))
         for row in rows[:7]:
             row["client_limits"] = ["client-cpu"]
         self.assertEqual(failed(reports), [])
         rows[7]["rate_met"] = False
-        self.assertEqual(failed(reports), ["the client is not the limit"])
+        self.assertEqual(failed(reports), [(self.CLIENT, 1)])
+
+    def test_different_late_sends_are_rejected(self):
+        reports = self.reports()
+        self.scale(reports, "late_p99_us", 1.09, arm="fang", cell=[2, 64, 50])
+        self.assertEqual(failed(reports), [])
+        self.scale(reports, "late_p99_us", 1.03, arm="fang", cell=[2, 64, 50])
+        self.assertEqual(failed(reports), [(self.CLIENT, 2)])
+        # An interval that includes zero does not show a difference.
+        reports = self.reports()
+        self.scale(reports, "late_p99_us", lambda runner: 0.6 if runner % 2 else 2.2, arm="fang", cell=[2, 64, 50])
+        self.assertEqual(failed(reports), [])
 
     def test_different_copies_are_rejected(self):
         self.assertEqual(failed(self.reports(p99=lambda arm: 106.0 if arm == "fang-copy" else 100.0)),
-                         ["two copies of one binary do not differ"])
+                         [(self.COPIES, 1), (self.COPIES, 2)])
+
+    def test_a_single_cell_may_differ_but_not_vary(self):
+        reports = self.reports()
+        self.scale(reports, "server_p99_us", 1.09, arm="fang-copy", cell=[1, 1024, 80])
+        self.assertEqual(failed(reports), [])
+        reports = self.reports()
+        self.scale(reports, "server_p99_us", lambda runner: 0.8 if runner % 2 else 1.25, arm="fang-copy", cell=[1, 1024, 80])
+        self.assertEqual(failed(reports), [(self.COPIES, 1)])
 
     def test_a_hidden_loss_is_rejected(self):
-        for arm, metric, value, name in (("slow-all", "server_p50_us", 25.0, "10 µs on each request"),
-                                         ("slow-all", "server_p50_us", 40.0, "10 µs on each request"),
-                                         ("slow-tail", "server_p99_us", 90.0, "200 µs on every 50th request")):
+        for arm, metric, factor, name in (("slow-all", "server_p50_us", 0.8, "10 µs on each request"),
+                                          ("slow-all", "server_p50_us", 1.3, "10 µs on each request"),
+                                          ("slow-tail", "server_p99_us", 0.4, "200 µs on every 50th request")):
             reports = self.reports()
-            for report in reports:
-                for row in report["samples"]:
-                    if row["arm"] == arm:
-                        row["values"][metric] = value
-            with self.subTest(arm=arm, value=value):
-                self.assertEqual(failed(reports), [f"a known loss is visible: {name}"])
+            self.scale(reports, metric, factor, arm=arm)
+            with self.subTest(arm=arm, factor=factor):
+                self.assertEqual(failed(reports), [(f"a known loss is visible: {name}", None)])
 
     def test_receive_times_that_change_the_load_are_rejected(self):
         reports = self.reports()
-        for report in reports:
-            for row in report["samples"]:
-                if row["kind"] == "stamped":
-                    row["values"]["latency_p50_us"] *= 1.06
-        self.assertEqual(failed(reports), ["the receive times do not change the load"])
+        self.scale(reports, "latency_p50_us", 1.06, kind="stamped")
+        self.assertEqual(failed(reports), [("the receive times do not change the load", None)])
 
     def test_the_result_needs_several_different_runners(self):
-        self.assertEqual(failed(self.reports(7)), ["the result repeats"])
+        for count in (7, 17):
+            self.assertEqual(failed(self.reports(count)), [(self.REPEATS, 1), (self.REPEATS, 2)])
         reports = self.reports()
         for report in reports:
             report["metadata"]["cpu_model"] = "one model"
-        self.assertEqual(failed(reports), ["the result repeats"])
+        self.assertEqual(failed(reports), [(self.REPEATS, 1), (self.REPEATS, 2)])
 
     def test_missing_samples_do_not_pass(self):
         reports = self.reports()
         for report in reports:
             report["samples"] = []
-        self.assertEqual(len(failed(reports)), 6)
+        self.assertEqual(len(failed(reports)), len(apart.checks(reports)))
 
     def test_the_change_has_an_interval_over_the_runners(self):
         reports = [result(runner, p99=lambda arm, runner=runner: 100.0 + (10 + runner if arm == "fang" else 0)) for runner in range(8)]
-        found = apart.change(reports, "compared", 16, 65, "fang", "axum", "server_p99_us")
+        found = apart.compared(reports, (1, 16, 65), "server_p99_us")
         self.assertEqual((found["runners"], found["higher"]), (8, 8))
         self.assertAlmostEqual(found["percent"], 13.5, delta=0.1)
         self.assertTrue(10 < found["low"] < found["percent"] < found["high"] < 17)
-        # A run with one failed sample leaves out only the pair of that sample.
+        # A failed sample leaves out only its own pair.
         broken = copy.deepcopy(reports)
-        next(row for row in broken[0]["samples"] if row["arm"] == "axum")["status"] = "failed"
-        self.assertEqual(len(apart.pairs(broken[0], "compared", 16, 50, "fang", "axum", "server_p99_us")), 5)
-        self.assertEqual(apart.change(broken, "compared", 16, 50, "fang", "axum", "server_p99_us")["runners"], 8)
+        row = next(row for row in broken[0]["samples"] if (row["arm"], row["cell"]) == ("axum", [1, 16, 65]))
+        row["status"], row["values"]["server_p99_us"] = "failed", 1.0
+        again = apart.compared(broken, (1, 16, 65), "server_p99_us")
+        self.assertEqual(again["runners"], 8)
+        self.assertAlmostEqual(again["percent"], found["percent"], delta=0.2)
 
 
 class PoolTest(unittest.TestCase):
@@ -232,10 +267,22 @@ class PoolTest(unittest.TestCase):
 
     def test_the_summary_has_every_cell_and_check(self):
         text = self.pool([result(runner) for runner in range(8)])
-        self.assertEqual(sum(line.startswith("| 16 |") for line in text.splitlines()), len(apart.SHARES))
+        self.assertEqual(sum(line.startswith("| 16 |") for line in text.splitlines()), sum(map(len, apart.SHARES.values())))
+        self.assertEqual(text.count("All checks pass for this table."), 2)
+        self.assertEqual(text.count("busy for 2.0% of a sample at the median and 2.0% at most"), 1)
         self.assertNotIn("not passed", text)
         self.assertNotIn("One run is not enough", text)
-        self.assertIn("One run is not enough", self.pool([result(0)]))
+        one = self.pool([result(0)])
+        self.assertIn("One run is not enough", one)
+        self.assertEqual(one.count("Do not use this table"), 2)
+
+    def test_a_failed_check_marks_only_its_table(self):
+        reports = [result(runner) for runner in range(8)]
+        for row in apart.cell_rows(reports, (2, 256, 65)):
+            row["client_limits"] = ["client-cpu"]
+        text = self.pool(reports)
+        self.assertEqual((text.count("All checks pass"), text.count("Do not use this table")), (1, 1))
+        self.assertLess(text.index("All checks pass"), text.index("Do not use this table"))
 
     def test_results_that_do_not_belong_together_are_rejected(self):
         for change, message in ((lambda report: report["metadata"].update(fang_commit="c" * 40), "same servers"),

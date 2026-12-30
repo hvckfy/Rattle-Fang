@@ -390,6 +390,17 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
+      - name: Retain the values that a pool of several runs needs
+        if: ${{ always() && inputs.matrix == 'apart' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fang-apart-results-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/benchmark-output/apart-results.json
+            ${{ runner.temp }}/benchmark-output/summary.md
+          retention-days: 30
+          if-no-files-found: ignore
+
       - name: Stage ordinary successful routine numeric data
         id: routine_numeric
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/master' && env.BENCHMARK_MATRIX == 'routine' && env.FANG_ONLY != 'true' }}

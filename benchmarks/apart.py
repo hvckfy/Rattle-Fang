@@ -23,7 +23,9 @@ import run
 
 ARMS = ("fang", "fang-copy", "axum")
 CLIENTS = (16, 64, 256, 1024)
-SHARES = (50, 65, 80)
+SHARES = {1: (50, 65, 80), 2: (50, 65)}  # By the number of server CPUs, in percent of the capacity.
+CELLS = {server_cpus: [(server_cpus, clients, share) for clients in CLIENTS for share in shares]
+         for server_cpus, shares in SHARES.items()}
 REPETITIONS = 6  # Each order of the three servers once.
 CALIBRATIONS = 3
 MAX_REQUESTS_PER_CLIENT = 4096
@@ -31,12 +33,14 @@ REQUESTS = 131072
 
 # The control server loses a known time: 10 µs on each request, or 200 µs on every 50th.
 CONTROLS = {"slow-none": "--slow=none", "slow-all": "--slow=all", "slow-tail": "--slow=tail"}
-CONTROL_CLIENTS, CONTROL_SHARE = 16, 20
-STAMP_CLIENTS, STAMP_SHARE = 64, 65
+CONTROL_CELL = (1, 16, 20)
+STAMP_CELL = (1, 64, 65)
 
-MIN_RUNNERS, MIN_CPU_MODELS = 8, 2
+MIN_RUNNERS, MAX_RUNNERS, MIN_CPU_MODELS = 8, 16, 2
 LIMITED_SAMPLES = 0.05  # Largest share of samples in a cell with a missed rate or a busy client.
-SAME_BINARY_CHANGE = 5.0  # Percent, for P99 of two copies of one file.
+LATE_CHANGE = 10.0  # Percent, for P99 of the late sends with Fang against Axum.
+SAME_BINARY_CHANGE = 5.0  # Percent, for P99 of two copies of one file over all cells.
+SAME_BINARY_HALF_WIDTH = 10.0  # Percentage points, for the interval of this change in each cell.
 ALL_LOSS_US = (9.0, 13.0)
 TAIL_LOSS_US = (195.0, 240.0)
 STAMP_CHANGE = {"latency_p50_us": 5.0, "latency_p99_us": 10.0}  # Percent.
@@ -46,51 +50,54 @@ CLOCK_DRIFT = 0.001
 STUDENT = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131)
 
 
-def placement(cpus, root=Path("/sys/devices/system/cpu")):
-    """Give the server one CPU of a physical core, leave the rest of that core idle, and give the client the others."""
+def placements(cpus, root=Path("/sys/devices/system/cpu")):
+    """Give the server one physical core and the client the others. The key is the number of CPUs that the server uses.
+
+    With one CPU, the other threads of the server's core stay idle.
+    """
     cores = {}
     for cpu in cpus:
         topology = root / f"cpu{cpu}" / "topology"
         core = tuple(int((topology / name).read_text()) for name in ("physical_package_id", "core_id"))
         cores.setdefault(core, []).append(cpu)
-    if len(cores) < 2:
-        raise ValueError("server and client need different physical cores")
     *others, last = (sorted(threads) for _, threads in sorted(cores.items()))
-    return {"server": last[:1], "idle": last[1:], "client": [cpu for threads in others for cpu in threads]}
+    if not others or len(last) != 2:
+        raise ValueError("the comparison needs a core with two threads for the server and another core for the client")
+    client = [cpu for threads in others for cpu in threads]
+    return {1: {"server": last[:1], "idle": last[1:], "client": client}, 2: {"server": last, "idle": [], "client": client}}
 
 
-def options(places, variant, clients, **rest):
-    return dict(variant=variant, placement="apart", cpus=places, batch=run.RATE_BATCH, stagger_ms=0, trace=False,
-                extended_tail=True, requests=min(REQUESTS, clients * MAX_REQUESTS_PER_CLIENT), **rest)
+def options(places, server_cpus, variant, clients, **rest):
+    return dict(variant=f"{variant}-{server_cpus}", server_cpus=server_cpus, cpus=places[server_cpus], batch=run.RATE_BATCH,
+                stagger_ms=0, trace=False, extended_tail=True, requests=min(REQUESTS, clients * MAX_REQUESTS_PER_CLIENT), **rest)
 
 
 def calibrations(places):
     for repetition in range(1, CALIBRATIONS + 1):
         arms = ("fang", "axum") if repetition % 2 else ("axum", "fang")
-        for clients in CLIENTS:
-            for arm in arms:
-                yield arm, clients, repetition, options(places, "calibration", clients)
+        for server_cpus in SHARES:
+            for clients in CLIENTS:
+                for arm in arms:
+                    yield arm, clients, repetition, options(places, server_cpus, "calibration", clients)
 
 
 def cases(places, capacities):
     """Yield the compared cells and the controls. In each repetition, the servers of a cell run next to each other."""
-    def rated(kind, clients, share, **rest):
-        return options(places, f"{kind}-{share}", clients, kind=kind, offered_share=share,
-                       rate=int(capacities[clients] * share / 100), **rest)
+    def rated(kind, cell, **rest):
+        server_cpus, clients, share = cell
+        return options(places, server_cpus, f"{kind}-{share}", clients, kind=kind, offered_share=share,
+                       rate=int(capacities[server_cpus, clients] * share / 100), **rest)
 
     orders = list(itertools.permutations(ARMS))
     control_orders = list(itertools.permutations(CONTROLS))
     for repetition in range(1, REPETITIONS + 1):
-        for clients in CLIENTS:
-            for share in SHARES:
-                for arm in orders[(repetition - 1) % len(orders)]:
-                    yield arm, clients, repetition, rated("compared", clients, share, arrivals=True)
+        for cell in itertools.chain.from_iterable(CELLS.values()):
+            for arm in orders[(repetition - 1) % len(orders)]:
+                yield arm, cell[1], repetition, rated("compared", cell, arrivals=True)
         for arm in control_orders[(repetition - 1) % len(control_orders)]:
-            yield arm, CONTROL_CLIENTS, repetition, rated(
-                "control", CONTROL_CLIENTS, CONTROL_SHARE, arrivals=True, server_options=[CONTROLS[arm]])
+            yield arm, CONTROL_CELL[1], repetition, rated("control", CONTROL_CELL, arrivals=True, server_options=[CONTROLS[arm]])
         for arrivals in (True, False) if repetition % 2 else (False, True):
-            yield "fang", STAMP_CLIENTS, repetition, rated(
-                "stamped" if arrivals else "unstamped", STAMP_CLIENTS, STAMP_SHARE, arrivals=arrivals)
+            yield "fang", STAMP_CELL[1], repetition, rated("stamped" if arrivals else "unstamped", STAMP_CELL, arrivals=arrivals)
 
 
 def quantile(ordered, permille):
@@ -100,7 +107,7 @@ def quantile(ordered, permille):
 def request_times(raw, clients, rate, arrivals):
     """Return percentiles in µs.
 
-    The server time counts from the send of a request until its response is in the socket of the client. The scheduled
+    The server time counts from the send of a request until the kernel receives its response for the client. The scheduled
     time counts from the due time, for a client that sends and reads without any delay of its own. It includes the wait
     for a slow previous response, which the server time alone would hide.
     """
@@ -137,9 +144,9 @@ def request_times(raw, clients, rate, arrivals):
 def compact(row, output):
     """Reduce a sample to the values of the comparison. The request times of the first repetition stay as a file."""
     diagnostic = row["diagnostic"]
-    result = dict(arm=row["framework"], clients=row["clients"], repetition=row["repetition"], kind=diagnostic["kind"],
-                  share=diagnostic["offered_share"], rate=diagnostic["rate"], logs=row["logs"], status=row["status"],
-                  reason=row["reason"])
+    result = dict(arm=row["framework"], cell=[diagnostic["server_cpus"], row["clients"], diagnostic["offered_share"]],
+                  repetition=row["repetition"], kind=diagnostic["kind"], rate=diagnostic["rate"], logs=row["logs"],
+                  status=row["status"], reason=row["reason"], idle_cpu_busy_share=row["idle_cpu_busy_share"])
     if row["status"] != "passed":
         return result
     path = output / row["logs"] / "measurement.json"
@@ -153,27 +160,41 @@ def compact(row, output):
         (path.parent / "measurement.json.gz").write_bytes(gzip.compress(data, mtime=0))
     path.unlink()
     return dict(result, rate_met=load["rate_met"], client_limits=load["client_limits"], client_cpu_share=load["client_cpu_share"],
-                values=dict(times, **{name: resources[name] for name in (
+                values=dict(times, late_p99_us=1000 * load["late_p99_ms"], **{name: resources[name] for name in (
                     "server_cpu_us_per_request", "client_cpu_us_per_request", "server_switches_per_request",
                     "server_peak_rss_mib")}))
 
 
-def pairs(report, kind, clients, share, first, second, metric):
-    """Return the values of two arms in each repetition in which both passed. An arm is a name, or a kind and a name."""
-    def by_repetition(arm):
-        wanted_kind, name = arm if isinstance(arm, tuple) else (kind, arm)
-        return {row["repetition"]: row["values"][metric] for row in report["samples"]
-                if row["status"] == "passed" and row["values"].get(metric) is not None
-                and (row["kind"], row["arm"], row["clients"], row["share"]) == (wanted_kind, name, clients, share)}
+def cpu_times(cpus, stat=Path("/proc/stat")):
+    """Return the busy and the whole time of these CPUs in clock ticks. The guest times are part of the user times."""
+    busy = whole = 0
+    for line in stat.read_text().splitlines():
+        name, *fields = line.split()
+        if name in {f"cpu{cpu}" for cpu in cpus}:
+            times = [int(field) for field in fields[:8]]
+            whole += sum(times)
+            busy += sum(times) - times[3] - times[4]  # Idle, and idle with outstanding I/O.
+    return busy, whole
 
-    one, other = by_repetition(first), by_repetition(second)
-    return [(one[repetition], other[repetition]) for repetition in sorted(one.keys() & other.keys())]
+
+def values(report, kind, cell, arm, metric):
+    """Return a value of each repetition that passed. Changes are ratios, so zero does not count as a value."""
+    return {row["repetition"]: row["values"][metric] for row in report["samples"]
+            if row["status"] == "passed" and (row["kind"], row["arm"], tuple(row["cell"])) == (kind, arm, cell)
+            and row["values"].get(metric)}
 
 
-def change(reports, *cell):
-    """The mean change of the first arm against the second in percent, with a 95% interval over the runners."""
-    runners = [statistics.mean(math.log(one / other) for one, other in found)
-               for found in (pairs(report, *cell) for report in reports) if found]
+def change(reports, cell, first, second, metric):
+    """The mean change of the first arm against the second in percent, with a 95% interval over the runners.
+
+    An arm is its kind and its name. Only repetitions in which both passed count.
+    """
+    runners = []
+    for report in reports:
+        one, other = values(report, first[0], cell, first[1], metric), values(report, second[0], cell, second[1], metric)
+        ratios = [math.log(one[repetition] / other[repetition]) for repetition in one.keys() & other.keys()]
+        if ratios:
+            runners.append(statistics.mean(ratios))
     if not runners:
         return None
     mean = statistics.mean(runners)
@@ -185,78 +206,105 @@ def change(reports, *cell):
     return result
 
 
-def cell_rows(reports, clients, share):
-    return [row for report in reports for row in report["samples"]
-            if (row["kind"], row["clients"], row["share"]) == ("compared", clients, share)]
+def compared(reports, cell, metric, first="fang", second="axum"):
+    return change(reports, cell, ("compared", first), ("compared", second), metric)
+
+
+def excludes_zero(found):
+    return "low" in found and not found["low"] <= 0 <= found["high"]
+
+
+def cell_rows(reports, cell):
+    return [row for report in reports for row in report["samples"] if (row["kind"], tuple(row["cell"])) == ("compared", cell)]
 
 
 def limited(row):
     return row["status"] == "passed" and (not row["rate_met"] or "client-cpu" in row["client_limits"])
 
 
-def median_value(reports, arm, clients, share, metric, kind="compared"):
-    runners = []
-    for report in reports:
-        values = [row["values"][metric] for row in report["samples"]
-                  if row["status"] == "passed" and row["values"].get(metric) is not None
-                  and (row["kind"], row["arm"], row["clients"], row["share"]) == (kind, arm, clients, share)]
-        if values:
-            runners.append(statistics.median(values))
+def median_value(reports, kind, cell, arm, metric):
+    runners = [statistics.median(found.values()) for report in reports if (found := values(report, kind, cell, arm, metric))]
     return statistics.median(runners) if runners else None
 
 
-def checks(reports):
-    """Decide whether the comparison can be trusted. A check without data does not pass."""
-    cells = [(clients, share) for clients in CLIENTS for share in SHARES]
-    result = []
+def cell_name(cell):
+    return f"{cell[1]} clients at {cell[2]}%"
 
-    def add(name, passed, detail):
-        result.append(dict(name=name, passed=bool(passed), detail=detail))
 
-    busy = {}
+def client_check(reports, cells):
+    problems = []
     for cell in cells:
-        rows = cell_rows(reports, *cell)
+        rows = cell_rows(reports, cell)
         count = sum(row["status"] != "passed" or limited(row) for row in rows)
         if not rows or count > LIMITED_SAMPLES * len(rows):
-            busy[cell] = f"{count}/{len(rows)}"
-    add("the client is not the limit", not busy,
-        "all cells" if not busy else "limited or failed samples: " + ", ".join(f"{c} clients at {s}%: {n}" for (c, s), n in busy.items()))
+            problems.append(f"{cell_name(cell)}: {count} of {len(rows)} samples limited or failed")
+        # Late requests go out together, so a different lateness is a different load.
+        late = compared(reports, cell, "late_p99_us")
+        if late and abs(late["percent"]) > LATE_CHANGE and excludes_zero(late):
+            problems.append(f"{cell_name(cell)}: P99 of the late sends {show_change(late)}")
+    return not problems, "; ".join(problems) or "all cells"
 
-    copies = {cell: change(reports, "compared", *cell, "fang-copy", "fang", "server_p99_us") for cell in cells}
-    worst = None if None in copies.values() else max(copies.items(), key=lambda item: abs(item[1]["percent"]))
-    add("two copies of one binary do not differ", worst is not None and abs(worst[1]["percent"]) <= SAME_BINARY_CHANGE,
-        "missing cells" if worst is None else
-        f"largest P99 change {worst[1]['percent']:+.1f}% with {worst[0][0]} clients at {worst[0][1]}%, limit {SAME_BINARY_CHANGE:.0f}%")
 
-    def loss(arm, metric):
-        values = [(median_value([report], arm, CONTROL_CLIENTS, CONTROL_SHARE, metric, "control"),
-                   median_value([report], "slow-none", CONTROL_CLIENTS, CONTROL_SHARE, "server_p50_us", "control")) for report in reports]
-        return None if not values or any(None in pair for pair in values) else statistics.median(slow - base for slow, base in values)
+def copies_check(reports, cells):
+    found = {cell: compared(reports, cell, "server_p99_us", "fang-copy", "fang") for cell in cells}
+    if any(cell is None or "low" not in cell for cell in found.values()):
+        return False, "missing cells or only one runner"
+    mean = 100 * math.expm1(statistics.mean(math.log1p(cell["percent"] / 100) for cell in found.values()))
+    halves = {cell: (interval["high"] - interval["low"]) / 2 for cell, interval in found.items()}
+    wide = {cell: half for cell, half in halves.items() if half > SAME_BINARY_HALF_WIDTH}
+    return abs(mean) <= SAME_BINARY_CHANGE and not wide, f"P99 {mean:+.1f}% over all cells" + "".join(
+        f"; {cell_name(cell)}: interval of ±{half:.0f} points" for cell, half in wide.items())
 
-    for name, arm, metric, (least, most) in (("10 µs on each request", "slow-all", "server_p50_us", ALL_LOSS_US),
-                                             ("200 µs on every 50th request", "slow-tail", "server_p99_us", TAIL_LOSS_US)):
-        shown = loss(arm, metric)
-        add(f"a known loss is visible: {name}", shown is not None and least <= shown <= most,
-            "missing" if shown is None else f"{shown:.1f} µs above the median without a loss, limits {least:.0f} to {most:.0f} µs")
 
-    stamps = {metric: change(reports, None, STAMP_CLIENTS, STAMP_SHARE, ("stamped", "fang"), ("unstamped", "fang"), metric)
-              for metric in STAMP_CHANGE}
-    add("the receive times do not change the load", all(found and abs(found["percent"]) <= STAMP_CHANGE[metric] for metric, found in stamps.items()),
-        ", ".join(f"{metric} {found['percent']:+.1f}%" if found else f"{metric} missing" for metric, found in stamps.items()))
-
+def repeat_check(reports, cells):
     models = {report["metadata"]["cpu_model"] for report in reports}
-    unclear = []
-    for clients, share in cells:
-        found = change(reports, "compared", clients, share, "fang", "axum", "server_p99_us")
+    problems = []
+    for cell in cells:
+        found = compared(reports, cell, "server_p99_us")
         if found is None:
-            unclear.append(f"{clients} clients at {share}%: missing")
-        elif found.get("low") is not None and not found["low"] <= 0 <= found["high"]:
+            problems.append(f"{cell_name(cell)}: missing")
+        elif excludes_zero(found):
             agreeing = found["higher"] if found["percent"] > 0 else found["runners"] - found["higher"]
             if agreeing < AGREEING_RUNNERS * found["runners"]:
-                unclear.append(f"{clients} clients at {share}%: {agreeing} of {found['runners']} runners agree")
-    add("the result repeats", len(reports) >= MIN_RUNNERS and len(models) >= MIN_CPU_MODELS and not unclear,
-        f"{len(reports)} runners, {len(models)} CPU models" + "".join(f"; {text}" for text in unclear))
-    return result
+                problems.append(f"{cell_name(cell)}: {agreeing} of {found['runners']} runners agree")
+    return (MIN_RUNNERS <= len(reports) <= MAX_RUNNERS and len(models) >= MIN_CPU_MODELS and not problems,
+            "; ".join([f"{len(reports)} runners, {len(models)} CPU models", *problems]))
+
+
+def loss_check(reports, arm, metric, limits):
+    shown = []
+    for report in reports:
+        slow = median_value([report], "control", CONTROL_CELL, arm, metric)
+        base = median_value([report], "control", CONTROL_CELL, "slow-none", "server_p50_us")
+        if slow is None or base is None:
+            return False, "missing"
+        shown.append(slow - base)
+    if not shown:
+        return False, "missing"
+    middle = statistics.median(shown)
+    return limits[0] <= middle <= limits[1], f"{middle:.1f} µs above the median without a loss, limits {limits[0]:.0f} to {limits[1]:.0f} µs"
+
+
+def stamp_check(reports):
+    found = {metric: change(reports, STAMP_CELL, ("stamped", "fang"), ("unstamped", "fang"), metric) for metric in STAMP_CHANGE}
+    return (all(shift and abs(shift["percent"]) <= STAMP_CHANGE[metric] for metric, shift in found.items()),
+            ", ".join(f"{metric} {show_change(shift)}" for metric, shift in found.items()))
+
+
+def checks(reports):
+    """Decide whether the comparison can be trusted. A check without data does not pass.
+
+    The cells with one and with two server CPUs pass or fail on their own. The other checks count for both.
+    """
+    result = []
+    for server_cpus, cells in CELLS.items():
+        for name, check in (("the client is not the limit", client_check), ("two copies of one binary do not differ", copies_check),
+                            ("the result repeats", repeat_check)):
+            result.append((name, server_cpus, *check(reports, cells)))
+    result += [("a known loss is visible: 10 µs on each request", None, *loss_check(reports, "slow-all", "server_p50_us", ALL_LOSS_US)),
+               ("a known loss is visible: 200 µs on every 50th request", None, *loss_check(reports, "slow-tail", "server_p99_us", TAIL_LOSS_US)),
+               ("the receive times do not change the load", None, *stamp_check(reports))]
+    return [dict(name=name, server_cpus=server_cpus, passed=bool(passed), detail=detail) for name, server_cpus, passed, detail in result]
 
 
 def show_change(found):
@@ -275,35 +323,45 @@ def summary(reports):
     lines = [
         f"## Server and client on different cores: {len(reports)} runner(s)", "",
         f"Fang `{first['fang_commit']}` · Axum {first['axum_version']} · `/plaintext`, up to {run.RATE_BATCH} requests per connection", "",
-        "**Server time** counts from the send of a request until its response is in the socket of the client. "
+        "**Server time** counts from the send of a request until the kernel receives its response for the client. "
         "**Scheduled** counts from the due time, for a client without any delay of its own. **Whole** also has the delays of "
         "the client. Values are medians over the runners, written as Fang / Axum. Changes are means of paired log ratios of Fang "
-        "against Axum, with 95% intervals over the runners.", "",
-        "| Clients | Load | Req/s | Server time P50 µs | Server time P99 µs | Change of P99 | Scheduled P99 µs | Change "
-        "| Whole P99 µs | Change | Server CPU µs/req | Client CPU | Limited or failed |",
-        "| ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |",
+        "against Axum, with 95% intervals over the runners.",
     ]
-    for clients in CLIENTS:
-        for share in SHARES:
-            rows = cell_rows(reports, clients, share)
+    found = checks(reports)
+    for server_cpus, cells in CELLS.items():
+        lines += [
+            "", f"### {server_cpus} server CPU{'s' if server_cpus > 1 else ''}", "",
+            "| Clients | Load | Req/s | Server time P50 µs | Server time P99 µs | Change of P99 | Scheduled P99 µs | Change "
+            "| Whole P99 µs | Change | Late sends P99 µs | Server CPU µs/req | Client CPU | Limited or failed |",
+            "| ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |",
+        ]
+        for cell in cells:
+            rows = cell_rows(reports, cell)
             passed = [row for row in rows if row["status"] == "passed"]
 
-            def both(metric, digits=1):
-                return " / ".join(show(median_value(reports, arm, clients, share, metric), digits) for arm in ("fang", "axum"))
-
-            def against(metric):
-                return show_change(change(reports, "compared", clients, share, "fang", "axum", metric))
+            def both(metric, cell=cell):
+                return " / ".join(show(median_value(reports, "compared", cell, arm, metric)) for arm in ("fang", "axum"))
 
             lines.append("| " + " | ".join((
-                str(clients), f"{share}%", f"{statistics.median(row['rate'] for row in rows):,.0f}" if rows else "n/a",
-                both("server_p50_us"), both("server_p99_us"), against("server_p99_us"), both("scheduled_p99_us"), against("scheduled_p99_us"),
-                both("latency_p99_us"), against("latency_p99_us"), both("server_cpu_us_per_request"),
+                str(cell[1]), f"{cell[2]}%", f"{statistics.median(row['rate'] for row in rows):,.0f}" if rows else "n/a",
+                both("server_p50_us"), both("server_p99_us"), show_change(compared(reports, cell, "server_p99_us")),
+                both("scheduled_p99_us"), show_change(compared(reports, cell, "scheduled_p99_us")),
+                both("latency_p99_us"), show_change(compared(reports, cell, "latency_p99_us")),
+                both("late_p99_us"), both("server_cpu_us_per_request"),
                 f"{100 * statistics.median(row['client_cpu_share'] for row in passed):.0f}%" if passed else "n/a",
                 f"{sum(row['status'] != 'passed' or limited(row) for row in rows)}/{len(rows)}")) + " |")
-    lines += ["", "### Can this comparison be trusted?", "", "| Check | Result | Detail |", "| --- | --- | --- |"]
-    lines += [f"| {check['name']} | {'passed' if check['passed'] else '**not passed**'} | {check['detail']} |" for check in checks(reports)]
+        idle = [row["idle_cpu_busy_share"] for cell in cells for row in cell_rows(reports, cell) if row["idle_cpu_busy_share"] is not None]
+        if idle:
+            lines += ["", f"The other thread of the server's core was busy for {statistics.median(idle):.1%} of a sample at the median "
+                          f"and {max(idle):.1%} at most. This includes the start and the warm-up of the servers."]
+        trusted = all(check["passed"] for check in found if check["server_cpus"] in (None, server_cpus))
+        lines += ["", "All checks pass for this table." if trusted else "**Do not use this table: at least one check does not pass.**"]
+    lines += ["", "### Checks", "", "| Check | Server CPUs | Result | Detail |", "| --- | --- | --- | --- |"]
+    lines += [f"| {check['name']} | {check['server_cpus'] or 'all'} | {'passed' if check['passed'] else '**not passed**'} | {check['detail']} |"
+              for check in found]
     if len(reports) < MIN_RUNNERS:
-        lines += ["", f"One run is not enough. Pool at least {MIN_RUNNERS} runners before you use a number from this table."]
+        lines += ["", f"One run is not enough. Pool {MIN_RUNNERS} to {MAX_RUNNERS} runners before you use a number from these tables."]
     return "\n".join(lines) + "\n"
 
 
@@ -314,20 +372,27 @@ def measure(bin_dir, output):
     if copies["fang"] != copies["fang-copy"]:
         raise ValueError("the copy of the Fang binary differs")
     cpus = sorted(os.sched_getaffinity(0))
-    places = placement(cpus)
+    places = placements(cpus)
     env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
     metadata = run.metadata(cpus, binaries, output)
-    metadata.update(axum_version="0.8.9", binaries=run.binary_identity(binaries), placement=places, rustc_version=subprocess.check_output(
+    metadata.update(axum_version="0.8.9", binaries=run.binary_identity(binaries), placements=places, rustc_version=subprocess.check_output(
         ["rustc", "--version"], cwd=Path(__file__).parent / "axum", text=True).strip())
-    report = dict(schema_version=1, matrix="apart", status="incomplete", metadata=metadata, capacities={}, samples=[])
+    report = dict(schema_version=2, matrix="apart", status="incomplete", metadata=metadata, capacities=[], samples=[])
     binaries.update({arm: binaries["slow"] for arm in CONTROLS})
+    # The server and the client get their CPUs below. This process stays away from the core of the server.
+    os.sched_setaffinity(0, places[1]["client"])
 
     def publish():
         (output / "apart-results.json").write_text(json.dumps(report, indent=1) + "\n")
         (output / "summary.md").write_text(summary([report]))
 
     def take(arm, clients, repetition, diagnostic):
-        return run.sample(arm, "plaintext", clients, "keep-alive", repetition, binaries, output, env, diagnostic)
+        idle = diagnostic["cpus"]["idle"]
+        busy, whole = cpu_times(idle)
+        row = run.sample(arm, "plaintext", clients, "keep-alive", repetition, binaries, output, env, diagnostic)
+        busy_after, whole_after = cpu_times(idle)
+        row["idle_cpu_busy_share"] = (busy_after - busy) / (whole_after - whole) if whole_after > whole else None
+        return row
 
     found = {}
     for case in calibrations(places):
@@ -336,10 +401,11 @@ def measure(bin_dir, output):
             report.update(status="failed", reason=f"{row['logs']}: {row['reason']}")
             publish()
             return 1
-        found.setdefault(row["clients"], {}).setdefault(row["framework"], []).append(row["measurement"]["requests_per_second"])
+        found.setdefault((case[-1]["server_cpus"], row["clients"]), {}).setdefault(row["framework"], []).append(row["measurement"]["requests_per_second"])
     # The slower server sets the rate of a cell, so that both get the same rate.
-    capacities = {clients: min(statistics.median(values) for values in arms.values()) for clients, arms in found.items()}
-    report["capacities"] = {str(clients): arms for clients, arms in found.items()}
+    capacities = {cell: min(statistics.median(rates) for rates in arms.values()) for cell, arms in found.items()}
+    report["capacities"] = [dict(server_cpus=server_cpus, clients=clients, requests_per_second=arms)
+                            for (server_cpus, clients), arms in found.items()]
     for case in cases(places, capacities):
         row = compact(take(*case), output)
         report["samples"].append(row)
@@ -354,7 +420,7 @@ def measure(bin_dir, output):
 def pool(output, paths):
     reports = [json.loads(path.read_text()) for path in paths]
     revisions = {(report["metadata"]["fang_commit"], report["metadata"]["binaries"]["axum"]["sha256"]) for report in reports}
-    if len(revisions) != 1 or any(report["matrix"] != "apart" or report["schema_version"] != 1 for report in reports):
+    if len(revisions) != 1 or any(report["matrix"] != "apart" or report["schema_version"] != 2 for report in reports):
         raise ValueError("the results are not from the same servers and version of this comparison")
     if len({(report["metadata"]["run_id"], report["metadata"]["run_attempt"]) for report in reports}) != len(reports):
         raise ValueError("a run is listed twice")
