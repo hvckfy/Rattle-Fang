@@ -10,7 +10,7 @@ on:
       profiles:
         type: string
         description: JSON array of measurement profiles
-        default: '["json","workers","secrets","postgres","jobs","git","resilience","files","git-http"]'
+        default: '["json","workers","secrets","postgres","jobs","git","resilience","files","git-http","transport"]'
 
 permissions:
   contents: read
@@ -48,7 +48,7 @@ jobs:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
 
-      - if: matrix.profile == 'git-http' || matrix.profile == 'transport'
+      - if: matrix.profile == 'git-http'
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh
       - name: Run matched local fixtures
         env:
@@ -68,6 +68,8 @@ jobs:
           } > "$OUT/inputs.txt"
           case "$PROFILE" in
             git|git-http) bash benchmarks/optional/git.sh "$PROFILE"; exit 0 ;;
+            transport)
+              bash .github/package-suite/transport-measure.sh 13d70f31fe70f6d56ecf6b5a5ea0a8b9102142bc "$OUT" ;;
             files)
               source .github/package-suite/common.sh
               cd packages/fang-files/linux
