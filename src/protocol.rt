@@ -688,6 +688,24 @@ impl CompletionFields {
         Self { challenge: CompletionChallenge::Bearer, headers: Vec::new(), bytes: 0 }
     }
 
+    pub(super) fn registered(challenge: CompletionChallenge, headers: &[(&[u8], &[u8])])
+        -> Result<Self, RequestError> {
+        let mut policy = Self::new();
+        policy.challenge = challenge;
+        for &(name, value) in headers {
+            if completion_reserved(name) { return Err(INVALID_METADATA); }
+            policy.policy_field(name, value)?;
+        }
+        Ok(policy)
+    }
+
+    pub(super) fn apply<S: PolicyFieldSink>(&self, target: &mut S) -> Result<(), ApplicationError> {
+        for (name, value) in &self.headers {
+            target.policy_field(name, value).map_err(|_| ApplicationError::Internal)?;
+        }
+        Ok(())
+    }
+
     fn fits(&self, fields: usize, bytes: usize, name: &[u8], value: &[u8]) -> bool {
         let Some(cost) = name.len().checked_add(value.len()).and_then(|n| n.checked_add(4)) else { return false; };
         crate::pool::completion_metadata_fits(fields, bytes, self.headers.len(), self.bytes, cost)
@@ -804,7 +822,8 @@ impl Response {
     }
 
     pub(super) fn completion_header(&mut self, policy: &CompletionFields, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
-        if completion_reserved(name) || !policy.fits(self.headers.len(), self.header_bytes, name, value) {
+        if completion_reserved(name) || !policy.fits(self.headers.len(), self.header_bytes, name, value)
+            || policy.headers.iter().any(|(field, _)| field.eq_ignore_ascii_case(name)) {
             return Err(INVALID_METADATA);
         }
         self.add_header(name, value)

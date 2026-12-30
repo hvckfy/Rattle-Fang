@@ -465,6 +465,9 @@ impl<T: ReadyHttpTransport> Connection<T> {
 }
 
 #[cfg(test)]
+mod preflight_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{run_ready_http1, ReadyHttpConfig, RouterBuilder, ServerConfig};

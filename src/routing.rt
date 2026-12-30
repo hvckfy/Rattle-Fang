@@ -75,7 +75,7 @@ enum Handler {
     Legacy(LegacyHandler),
     Context(OwnedHandler, Vec<ContextMiddleware>),
     Reading(ReadingHandler, BodyLimits),
-    Completion(CompletionHandler, usize, CompletionChallenge),
+    Completion(CompletionHandler, usize, Box<CompletionFields>),
     Binary(BinaryHandler, BodyLimits),
 }
 
@@ -332,7 +332,7 @@ impl Entry {
     // earlier response still gets the ordinary reverse posts and policy;
     // a completion never runs or replays posts on a pretend response.
     fn run_completion(&self, router: &Router, request: &Request, body: &mut BodyReader,
-        admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize, challenge: CompletionChallenge)
+        admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize, policy: &CompletionFields)
         -> Result<CompletionRun, ErrorClass> {
         let mut values = RequestValues::new();
         let mut posts = Vec::new();
@@ -352,7 +352,8 @@ impl Entry {
         }
         let admission = admission.ok_or(ErrorClass::Typed(ApplicationError::ServiceUnavailable))?;
         let (sender, owner) = admission.grant(cap, |fields| {
-            fields.challenge = challenge;
+            fields.challenge = policy.challenge;
+            policy.apply(fields)?;
             router.completion_fields(request, fields)
         }).map_err(ErrorClass::Typed)?;
         // The application sees borrowed request data only during the call.
@@ -533,8 +534,18 @@ impl RouterBuilder {
     pub fn add_pattern_with_completion_challenge<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
         challenge: CompletionChallenge, handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
     where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
+        self.add_pattern_with_completion_policy(method, pattern, body_cap, challenge, &[], handler, layers)
+    }
+
+    /// Copy fixed, protected application fields into the winning route.
+    /// They also decorate matched early responses and dispatch failures.
+    pub fn add_pattern_with_completion_policy<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
+        challenge: CompletionChallenge, fields: &[(&[u8], &[u8])], handler: F, layers: &[ContextLayer])
+        -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
         if body_cap > crate::MAX_BODY_LIMIT { return Err("invalid completion body cap"); }
-        self.add(method, &[], pattern, Handler::Completion(Box::new(handler), body_cap, challenge), &[], &[], layers, false)
+        let policy = Box::new(CompletionFields::registered(challenge, fields)?);
+        self.add(method, &[], pattern, Handler::Completion(Box::new(handler), body_cap, policy), &[], &[], layers, false)
     }
 
     /// Register a handler that reads the request body in parts below a group.
@@ -873,11 +884,20 @@ impl Router {
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
             let draft = match &entry.handler {
-                Handler::Completion(handler, cap, challenge) => {
-                    match entry.run_completion(self, request, body, admission, handler, *cap, *challenge) {
+                Handler::Completion(handler, cap, policy) => {
+                    match entry.run_completion(self, request, body, admission, handler, *cap, policy) {
                         Ok(CompletionRun::Admitted(owner)) => return Ok(DispatchOutcome::Completion(owner)),
-                        Ok(CompletionRun::Response(draft)) => Ok(draft),
-                        Err(class) => Err(class),
+                        Ok(CompletionRun::Response(mut draft)) => {
+                            policy.apply(&mut protocol::ResponsePolicy::new(&mut draft))?;
+                            Ok(draft)
+                        }
+                        Err(class) => {
+                            let mut result = self.answer_failure(request, class, response_limit)?;
+                            if let DispatchOutcome::Response(Outcome::Terminal(response)) = &mut result {
+                                policy.apply(&mut protocol::ResponsePolicy::new(response))?;
+                            }
+                            return Ok(result);
+                        }
                     }
                 }
                 _ => entry.run(&self.global, request, body),
@@ -1016,6 +1036,31 @@ fn each_optional_policy_alone_reaches_an_ordinary_response() {
         b"HTTP/1.0 204 No Content\r\nConnection: close\r\nReferrer-Policy: no-referrer\r\n\r\n");
     assert_eq!(no_content_with(|builder| builder.enable_request_id()).as_slice(),
         b"HTTP/1.0 204 No Content\r\nConnection: close\r\nX-Request-ID: 1\r\n\r\n");
+}
+
+#[test]
+fn completion_policy_follows_the_winning_route_even_on_refusal() {
+    fn never(_: &Request, _: &mut RequestValues, _: CompletionSender) -> Result<(), ApplicationError> {
+        panic!("no completion issuer")
+    }
+    let mut builder = RouterBuilder::new(&[]);
+    let bad: &[(&[u8], &[u8])] = &[(b"WWW-Authenticate", b"x"), (b"Retry-After", b"0"),
+        (b"CONTENT-length", b"3"), (b"x", b"abc\n")];
+    for &(name, value) in bad {
+        assert!(builder.add_pattern_with_completion_policy(b"GET", b"/bad", 1,
+            CompletionChallenge::Token, &[(name, value)], never, &[]).is_err());
+    }
+    assert!(builder.add_pattern_with_completion_policy(b"GET", b"/bad", 1,
+        CompletionChallenge::Token, &[(b"A", b"1"), (b"a", b"2")], never, &[]).is_err());
+    builder.add_pattern_with_completion_policy(b"GET", b"/:id", 1,
+        CompletionChallenge::Token, &[(b"X-Route", b"pattern")], never, &[]).unwrap();
+    builder.add_pattern_with_completion_policy(b"GET", b"/fixed", 1,
+        CompletionChallenge::Bearer, &[(b"X-Route", b"literal")], never, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let wire = crate::testing::exchange(&router, b"GET /fixed HTTP/1.0\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
+    assert!(wire.windows(18).any(|line| line == b"X-Route: literal\r\n"));
+    assert!(!wire.windows(7).any(|line| line == b"pattern"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{ApplicationError, CompletionConfig, CompletionSender, ConcurrentConfig, Request, RequestValues,
+use fang::{ApplicationError, CompletionChallenge, CompletionConfig, CompletionSender, ConcurrentConfig, Request, RequestValues,
     RouterBuilder, Server, ServerConfig, Status};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -13,7 +13,11 @@ fn publish(_: &Request, _: &mut RequestValues, mut sender: CompletionSender) -> 
     // application hands the same move-only owner to its bounded coordinator.
     if !sender.set_status(Status::Created) { return Err(ApplicationError::Internal); }
     sender.content_type(b"text/plain").map_err(|_| ApplicationError::Internal)?;
-    if sender.add_header(b"X-Request-ID", b"forged").is_ok() { return Err(ApplicationError::Internal); }
+    if sender.add_header(b"X-Request-ID", b"forged").is_ok()
+        || sender.add_header(b"atuin-version", b"changed").is_ok()
+        || sender.add_header(b"X-Clacks-Overhead", b"changed").is_ok() {
+        return Err(ApplicationError::Internal);
+    }
     sender.add_header(b"X-App", b"example").map_err(|_| ApplicationError::Internal)?;
     if !sender.append(b"yes") || sender.append(b"x") { return Err(ApplicationError::Internal); }
     match sender.publish() {
@@ -30,7 +34,7 @@ fn client(address: &SocketAddr) -> io::Result<()> {
     stream.write_all(b"POST /result HTTP/1.0\r\nContent-Length: 0\r\n\r\n")?;
     let mut wire = Vec::new();
     stream.read_to_end(&mut wire)?;
-    assert_eq!(wire.as_slice(), b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Type: text/plain\r\nX-App: example\r\nX-Content-Type-Options: nosniff\r\nX-Request-ID: 1\r\nContent-Length: 3\r\n\r\nyes");
+    assert_eq!(wire.as_slice(), b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Type: text/plain\r\nX-App: example\r\nAtuin-Version: 18.29.0\r\nX-Clacks-Overhead: GNU Terry Pratchett\r\nX-Content-Type-Options: nosniff\r\nX-Request-ID: 1\r\nContent-Length: 3\r\n\r\nyes");
     Ok(())
 }
 
@@ -38,7 +42,9 @@ fn main() -> io::Result<()> {
     let mut routes = RouterBuilder::new(&[]);
     routes.enable_nosniff();
     routes.enable_request_id();
-    routes.add_pattern_with_completion(b"POST", b"/result", 3, publish, &[]).unwrap();
+    let policy: &[(&[u8], &[u8])] = &[(b"Atuin-Version", b"18.29.0"), (b"X-Clacks-Overhead", b"GNU Terry Pratchett")];
+    routes.add_pattern_with_completion_policy(b"POST", b"/result", 3, CompletionChallenge::Token,
+        policy, publish, &[]).unwrap();
     let router = routes.build().unwrap();
     let server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
     let address = server.local_addr()?;
