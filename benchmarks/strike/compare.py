@@ -115,8 +115,7 @@ def phase(client, port, workload, clients, per_client, batch, cpus, logs, name, 
     before = proc(server.pid) if server else None
     prior_cpu = child_cpu()
     with file.open("w") as out, (logs / f"{name}.stderr.log").open("w") as err:
-        load = subprocess.Popen(command, stdout=out, stderr=err, preexec_fn=mask(cpus),
-                                env={**os.environ, "GOMAXPROCS": str(len(cpus))})
+        load = subprocess.Popen(command, stdout=out, stderr=err, preexec_fn=mask(cpus))
         try:
             if server:
                 observed_affinity = require_affinity(load.pid, cpus)
@@ -255,7 +254,6 @@ def main():
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--fang-commit", required=True)
     parser.add_argument("--rattle-commit", required=True)
-    parser.add_argument("--go-version", required=True)
     parser.add_argument("--runner-image", required=True)
     args = parser.parse_args()
     if args.rattle_commit != RATTLE_COMMIT or not re.fullmatch(r"[0-9a-f]{40}", args.fang_commit):
@@ -272,7 +270,8 @@ def main():
     cpu_model = next((line.split(":",1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")), "unknown")
     metadata = {"fang_commit": args.fang_commit, "strike_commit": STRIKE_COMMIT, "strike_tree": STRIKE_TREE,
                 "strike_archive_sha256": STRIKE_ARCHIVE_SHA256, "rattle_commit": args.rattle_commit,
-                "go_version": args.go_version, "runner_image": args.runner_image,
+                "client_version": subprocess.check_output([binaries["client"], "--version"], text=True).strip(),
+                "runner_image": args.runner_image,
                 "cpu_model": cpu_model, "kernel": os.uname().release, "placement": policy,
                 "proof_modes": {name: LABELS[name] for name in FRAMEWORKS}, "strike_table_space": 33554432,
                 "requests": REQUESTS, "repetitions": REPETITIONS, "clock_ticks": ticks,

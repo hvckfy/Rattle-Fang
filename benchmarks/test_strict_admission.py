@@ -86,6 +86,7 @@ class AdmissionTests(unittest.TestCase):
 
     def test_actual_ci_job_steps_required(self):
         names = ["Verify the exact harness and unchanged workload inputs",
+                 "Test and build the native HTTP/1 generator",
                  "Build and verify both exact proof-strict images",
                  "Retain both actual images and exact strict proof companion before any measurement",
                  "Retain independent host and measured image observations",
@@ -96,13 +97,14 @@ class AdmissionTests(unittest.TestCase):
         whole = {"jobs": [{"name": "strict", "status": "completed", "conclusion": "success",
                            "steps": [{"name": name, "status": "completed", "conclusion": "success"} for name in names]}]}
         admission.validate_job_steps(whole, True)
-        for status in ("skipped", "failure"):
-            mutated = copy.deepcopy(whole)
-            mutated["jobs"][0]["steps"][1]["conclusion"] = status
-            with self.assertRaises(ValueError):
-                admission.validate_job_steps(mutated, False)
+        for index in range(4):
+            for status in ("skipped", "failure"):
+                mutated = copy.deepcopy(whole)
+                mutated["jobs"][0]["steps"][index]["conclusion"] = status
+                with self.assertRaises(ValueError):
+                    admission.validate_job_steps(mutated, False)
         truncated = copy.deepcopy(whole)
-        truncated["jobs"][0]["steps"] = truncated["jobs"][0]["steps"][:3]
+        truncated["jobs"][0]["steps"] = truncated["jobs"][0]["steps"][:4]
         admission.validate_job_steps(truncated, False)
         with self.assertRaises(ValueError):
             admission.validate_job_steps(truncated, True)

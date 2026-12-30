@@ -50,11 +50,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      GOTOOLCHAIN: local
-      GOOS: linux
-      GOARCH: amd64
-      GOAMD64: v1
-      CGO_ENABLED: '0'
       BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
       BASE_TREE: ${{ inputs.base_tree }}
       CANDIDATE: ${{ inputs.head || github.event.pull_request.head.sha }}
@@ -106,9 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git hash-object --no-filters benchmarks/client/main.go)" = a0fc8c67dcab416418a1ce19943afc6daf92fc6c
-          test "$(git hash-object --no-filters benchmarks/client/main_test.go)" = 7366d6b01ea8ca3e220852a42bab07fa26384c6a
-          test "$(git hash-object --no-filters benchmarks/gin/go.mod)" = 5a308a048582a2d8c27452001db0b8bfbd0ccbbb
+          python3 -I benchmarks/strict_build_inputs.py check-client --repo "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/strict-proof" "$RUNNER_TEMP/controlled-bin" "$RUNNER_TEMP/controlled-output"
           python3 -I benchmarks/strict_build_inputs.py --help
           python3 -I benchmarks/strict_graph.py --help
@@ -132,22 +125,9 @@ jobs:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-        with:
-          go-version-file: benchmarks/gin/go.mod
-          cache: false
-      - name: Test and build the unchanged Go request generator
+      - name: Test and build the native HTTP/1 generator
         run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/controlled-output/go-build.log"
-          exec 3>&1
-          trap 'cat "$log" >&3' EXIT
-          {
-            go version
-            test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
-            go test benchmarks/client/main.go benchmarks/client/main_test.go
-            go build -trimpath -o "$RUNNER_TEMP/controlled-bin/client" benchmarks/client/main.go
-          } > "$log" 2>&1
+          bash benchmarks/client/build.sh "$RUNNER_TEMP/controlled-bin/client" 2>&1 | tee "$RUNNER_TEMP/controlled-output/client-build.log"
       - name: Build and verify both exact proof-strict images
         run: |
           set -euo pipefail
@@ -246,7 +226,7 @@ jobs:
               sha256sum "$binary"
               stat -c '%s %n' "$binary"
             done
-            go version
+            "$RUNNER_TEMP/controlled-bin/client" --version
             bazel --version
             python3 -I - <<'PY'
           import json, os, platform, resource
