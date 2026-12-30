@@ -11,6 +11,7 @@ const MAX_OUTPUT: usize = 65_536;
 const MAX_MODELS: usize = 16;
 const MAX_OPERATIONS: usize = 8;
 const MAX_QUERY_PARAMETERS: usize = 8;
+const MAX_PATH_PARAMETERS: usize = 8;
 const MAX_FIELDS: usize = 16;
 const MAX_NAME: usize = 64;
 const MAX_INFO_TEXT: usize = 256;
@@ -301,10 +302,10 @@ fn model(name: String, value: &JsonValue<'_>, codecs: bool) -> Answer<Model> {
     Ok(Model { name, fields })
 }
 
-enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs, LiteralJsonCodecs, LiteralBufferedAdapters, LiteralBufferedClientAdapters, LiteralBufferedQueryAdapters, LiteralBufferedQueryClientAdapters }
+enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs, LiteralJsonCodecs, LiteralBufferedAdapters, LiteralBufferedClientAdapters, LiteralBufferedQueryAdapters, LiteralBufferedQueryClientAdapters, TemplatedBufferedAdapters }
 
 fn uses_codecs(profile: &Profile) -> bool {
-    matches!(profile, Profile::JsonCodecs | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryAdapters | Profile::LiteralBufferedQueryClientAdapters)
+    matches!(profile, Profile::JsonCodecs | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryAdapters | Profile::LiteralBufferedQueryClientAdapters | Profile::TemplatedBufferedAdapters)
 }
 
 enum LiteralMethod { Get, Post }
@@ -318,12 +319,33 @@ struct QueryParameter {
     required: bool,
 }
 
+struct PathSegment {
+    name: String,
+    capture: bool,
+}
+
+struct PathTemplate {
+    route: String,
+    segments: Vec<PathSegment>,
+}
+
+struct PathParameter {
+    name: String,
+    kind: QueryKind,
+}
+
+struct PathBinding {
+    template: PathTemplate,
+    parameters: Vec<PathParameter>,
+}
+
 struct LiteralOperation {
     path: String,
     id: String,
     request_target: Option<String>,
     response_target: String,
     query: Vec<QueryParameter>,
+    path_binding: Option<PathBinding>,
 }
 
 // There is no URI resolution or parameter substitution in this profile. Use
@@ -347,6 +369,59 @@ fn literal_path(text: &str) -> bool {
         }
     }
     in_segment
+}
+
+// Schema-time validation only: whole named segments and the same literal
+// grammar as the fixed-path profiles. Emit Fang's existing route pattern
+// notation, never a request target builder or an additional router.
+fn path_template(text: &str) -> Answer<PathTemplate> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || bytes.len() > MAX_NAME || bytes[0] != b'/' {
+        return fail("invalid templated path");
+    }
+    let mut segments: Vec<PathSegment> = Vec::new();
+    let mut route = "".to_string();
+    let mut captures = 0usize;
+    let mut start = 1;
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'/' { end += 1; }
+        if end == start || (end < bytes.len() && end + 1 == bytes.len()) {
+            return fail("empty templated path segment");
+        }
+        let segment = std::str::from_utf8(&bytes[start..end]).map_err(|_| "invalid path segment")?;
+        route.push_str("/");
+        if bytes[start] == b'{' && bytes[end - 1] == b'}' && end - start >= 3 {
+            let name = std::str::from_utf8(&bytes[start + 1..end - 1]).map_err(|_| "invalid path capture")?;
+            if !identifier(name) || segments.iter().any(|other| other.capture && other.name.as_str() == name) {
+                return fail("invalid or duplicate path capture");
+            }
+            captures += 1;
+            if captures > MAX_PATH_PARAMETERS { return fail("too many path captures"); }
+            route.push_str(":");
+            route.push_str(name);
+            segments.push(PathSegment { name: name.to_string(), capture: true });
+        } else {
+            if !literal_path(&format!("/{}", segment)) { return fail("invalid literal path segment"); }
+            route.push_str(segment);
+            segments.push(PathSegment { name: segment.to_string(), capture: false });
+        }
+        start = end + 1;
+    }
+    if captures == 0 { return fail("expected at least one path capture"); }
+    Ok(PathTemplate { route, segments })
+}
+
+// The profile refuses intersecting templated paths, including identical
+// shapes with renamed captures. A fully literal route may still coexist.
+fn overlapping_templates(left: &PathTemplate, right: &PathTemplate) -> bool {
+    if left.segments.len() != right.segments.len() { return false; }
+    for i in 0..left.segments.len() {
+        let a = &left.segments[i];
+        let b = &right.segments[i];
+        if !a.capture && !b.capture && a.name.as_str() != b.name.as_str() { return false; }
+    }
+    true
 }
 
 fn json_model_reference(value: &JsonValue<'_>) -> Answer<String> {
@@ -445,11 +520,54 @@ fn query_parameters(value: &JsonValue<'_>) -> Answer<Vec<QueryParameter>> {
     Ok(result)
 }
 
-fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMethod, query_adapters: bool) -> Answer<LiteralOperation> {
+// Every capture has exactly one required scalar declaration on the operation.
+// Input order is irrelevant: emit fields in path order.
+fn path_parameters(value: &JsonValue<'_>, template: &PathTemplate) -> Answer<Vec<PathParameter>> {
+    let items = value.items().map_err(|_| "path parameters must be an array")?;
+    if items.is_empty() || items.len() > MAX_PATH_PARAMETERS { return fail("invalid path parameter count"); }
+    let mut parameters: Vec<PathParameter> = Vec::new();
+    for item in &items {
+        allowed(item, &["name", "in", "required", "schema"])?;
+        let name = literal(&field(item, "name")?)?;
+        if !template.segments.iter().any(|segment| segment.capture && segment.name.as_str() == name.as_str()) {
+            return fail("unknown path parameter");
+        }
+        if parameters.iter().any(|other| other.name.as_str() == name.as_str()) {
+            return fail("duplicate path parameter");
+        }
+        if literal(&field(item, "in")?)? != "path" { return fail("only path parameters are supported"); }
+        if !field(item, "required")?.boolean().map_err(|_| "path required must be boolean")? {
+            return fail("path parameters must be required");
+        }
+        let kind = query_kind(&field(item, "schema")?).map_err(|_| "unsupported path scalar schema")?;
+        parameters.push(PathParameter { name, kind });
+    }
+    let mut ordered_parameters = Vec::new();
+    for segment in &template.segments {
+        if !segment.capture { continue; }
+        let Some(index) = parameters.iter().position(|parameter| parameter.name.as_str() == segment.name.as_str()) else {
+            return fail("missing path parameter");
+        };
+        ordered_parameters.push(PathParameter { name: segment.name.clone(), kind: parameters[index].kind });
+    }
+    Ok(ordered_parameters)
+}
+
+fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMethod, query_adapters: bool,
+    template: Option<PathTemplate>) -> Answer<LiteralOperation> {
     let mut query = Vec::new();
+    let path_binding = match template {
+        Some(template) => {
+            let parameters = path_parameters(&field(operation, "parameters")?, &template)?;
+            Some(PathBinding { template, parameters })
+        },
+        None => None,
+    };
     let request_target = match method {
         LiteralMethod::Get => {
-            if query_adapters {
+            if path_binding.is_some() {
+                allowed(operation, &["operationId", "responses", "parameters"])?;
+            } else if query_adapters {
                 allowed(operation, &["operationId", "responses", "parameters"])?;
                 if let Some(value) = optional(operation, "parameters")? { query = query_parameters(&value)?; }
             } else {
@@ -458,14 +576,18 @@ fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMe
             None
         },
         LiteralMethod::Post => {
-            allowed(operation, &["operationId", "requestBody", "responses"])?;
+            if path_binding.is_some() {
+                allowed(operation, &["operationId", "requestBody", "responses", "parameters"])?;
+            } else {
+                allowed(operation, &["operationId", "requestBody", "responses"])?;
+            }
             Some(post_request(operation)?)
         },
     };
     let id = literal(&field(operation, "operationId")?)?;
     if !identifier(&id) { return fail("invalid operation identifier"); }
     let response_target = response_model(operation)?;
-    Ok(LiteralOperation { path, id, request_target, response_target, query })
+    Ok(LiteralOperation { path, id, request_target, response_target, query, path_binding })
 }
 
 fn push_operation(operations: &mut Vec<LiteralOperation>, operation: LiteralOperation) -> Answer<()> {
@@ -497,7 +619,7 @@ fn literal_operations(paths: &JsonValue<'_>, method: LiteralMethod) -> Answer<Ve
         if !literal_path(&path) { return fail("invalid literal path"); }
         allowed(&item, &[method_name])?;
         let value = field(&item, method_name)?;
-        let operation = literal_operation(path, &value, &method, false)?;
+        let operation = literal_operation(path, &value, &method, false, None)?;
         push_operation(&mut operations, operation)?;
     }
     Ok(operations)
@@ -506,13 +628,22 @@ fn literal_operations(paths: &JsonValue<'_>, method: LiteralMethod) -> Answer<Ve
 // Reuse the same operation parser and renderer. object_names checks literal
 // spelling and duplicate keys, and orders the path and method maps so GET
 // precedes POST at an identical path.
-fn mixed_literal_operations(paths: &JsonValue<'_>, query_adapters: bool) -> Answer<Vec<LiteralOperation>> {
+fn mixed_literal_operations(paths: &JsonValue<'_>, query_adapters: bool, path_adapters: bool) -> Answer<Vec<LiteralOperation>> {
     let names = object_names(paths, MAX_OPERATIONS)?;
     if names.is_empty() { return fail("at least one literal operation path is required"); }
     let mut operations: Vec<LiteralOperation> = Vec::new();
+    let mut templates: Vec<PathTemplate> = Vec::new();
     for path in names {
         let item = field(paths, &path)?;
-        if !literal_path(&path) { return fail("invalid literal path"); }
+        let templated = !literal_path(&path);
+        if templated {
+            if !path_adapters { return fail("invalid literal path"); }
+            let template = path_template(&path)?;
+            if templates.iter().any(|other| overlapping_templates(other, &template)) {
+                return fail("overlapping templated paths");
+            }
+            templates.push(template);
+        }
         let methods = object_names(&item, 2)?;
         if methods.is_empty() { return fail("expected GET or POST operation"); }
         for name in methods {
@@ -522,13 +653,17 @@ fn mixed_literal_operations(paths: &JsonValue<'_>, query_adapters: bool) -> Answ
                 _ => return fail("unsupported path item member"),
             };
             let value = field(&item, &name)?;
-            let operation = literal_operation(path.clone(), &value, &method, query_adapters)?;
+            // Parse the same already validated bounded schema template into
+            // operation-owned data, without retaining parser references.
+            let template = if templated { Some(path_template(&path)?) } else { None };
+            let operation = literal_operation(path.clone(), &value, &method, query_adapters, template)?;
             push_operation(&mut operations, operation)?;
         }
     }
     if query_adapters && !operations.iter().any(|operation| !operation.query.is_empty()) {
         return fail("at least one GET with query parameters is required");
     }
+    if path_adapters && templates.is_empty() { return fail("at least one templated path is required"); }
     Ok(operations)
 }
 
@@ -547,8 +682,9 @@ fn parse(bytes: &[u8], profile: &Profile) -> Answer<(Vec<Model>, Vec<LiteralOper
         Profile::Models | Profile::JsonCodecs => { object_names(&paths, 0)?; Vec::new() },
         Profile::LiteralGet => literal_operations(&paths, LiteralMethod::Get)?,
         Profile::LiteralPost => literal_operations(&paths, LiteralMethod::Post)?,
-        Profile::LiteralOperations | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters => mixed_literal_operations(&paths, false)?,
-        Profile::LiteralBufferedQueryAdapters | Profile::LiteralBufferedQueryClientAdapters => mixed_literal_operations(&paths, true)?,
+        Profile::LiteralOperations | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters => mixed_literal_operations(&paths, false, false)?,
+        Profile::LiteralBufferedQueryAdapters | Profile::LiteralBufferedQueryClientAdapters => mixed_literal_operations(&paths, true, false)?,
+        Profile::TemplatedBufferedAdapters => mixed_literal_operations(&paths, false, true)?,
     };
     let components = field(&root, "components")?;
     allowed(&components, &["schemas"])?;
@@ -989,7 +1125,7 @@ fn append_model_codec(out: &mut String, model: &Model, references: bool, array_t
 
 // These conversions borrow an already buffered request; they neither choose
 // a route nor run application code. The receiver chooses how to handle each error.
-fn append_buffered_adapter_support(out: &mut String, query_adapters: bool) -> Answer<()> {
+fn append_buffered_adapter_support(out: &mut String, query_adapters: bool, path_adapters: bool) -> Answer<()> {
     append(out, "#[derive(Debug)]\n")?;
     append(out, "pub enum OpenApiBufferedAdapterError {\n")?;
     append(out, "    Method,\n    Target,\n    UnexpectedBody,\n")?;
@@ -997,6 +1133,7 @@ fn append_buffered_adapter_support(out: &mut String, query_adapters: bool) -> An
     if query_adapters {
         append(out, "    QueryTooLarge,\n    QueryDocument,\n    UnknownQueryParameter,\n    QueryInput(InputError),\n")?;
     }
+    if path_adapters { append(out, "    PathInput(InputError),\n")?; }
     append(out, "}\n\n")?;
     if query_adapters {
         append(out, "fn query_input_error(kind: InputErrorKind, name: &[u8]) -> OpenApiBufferedAdapterError {\n")?;
@@ -1224,8 +1361,80 @@ fn append_query_client_request(out: &mut String, parameters: &[QueryParameter]) 
     append(out, "        Ok((request, Vec::new()))\n    }\n")
 }
 
+// Path binding uses the existing router's raw and decoded capture APIs.
+// Verify the declared template against the original target using only fixed
+// prefixes and bound raw capture bytes; never re-parse or rewrite a target.
+fn append_path_fields(out: &mut String, binding: &PathBinding) -> Answer<()> {
+    for parameter in &binding.parameters {
+        append(out, &format!("    pub p_{}: {},\n", parameter.name, query_type(parameter.kind)))?;
+    }
+    Ok(())
+}
+
+fn append_path_integer(out: &mut String, parameter: &PathParameter, minimum: u64, maximum: u64) -> Answer<()> {
+    append(out, "        let number = value.unsigned().map_err(|error| OpenApiBufferedAdapterError::PathInput(error))?;\n")?;
+    let range = if minimum == 0 { format!("number > {}u64", maximum) }
+        else { format!("number < {}u64 || number > {}u64", minimum, maximum) };
+    append(out, &format!("        if {} {{ return Err(OpenApiBufferedAdapterError::PathInput(InputError::new(InputErrorKind::OutOfRange, b\"{}\".to_vec()))); }}\n",
+        range, parameter.name))?;
+    append(out, &format!("        let p_{} = number as {};\n", parameter.name, query_type(parameter.kind)))
+}
+
+fn append_path_request(out: &mut String, binding: &PathBinding, model: Option<&str>) -> Answer<()> {
+    append(out, &format!("    /// Register this pattern using the application's ordinary Fang router.\n    pub const ROUTE: &'static str = \"{}\";\n", binding.template.route))?;
+    append(out, "\n    /// Convert a fully buffered request with captures bound by the caller's router.\n")?;
+    append(out, "    pub fn from_request(request: &Request) -> Result<Self, OpenApiBufferedAdapterError> {\n")?;
+    append(out, "        if request.method() != Self::METHOD.as_bytes() { return Err(OpenApiBufferedAdapterError::Method); }\n")?;
+    append(out, "        let mut remaining = request.target();\n")?;
+    append(out, "        if remaining.len() > 2_048 || remaining != request.path() { return Err(OpenApiBufferedAdapterError::Target); }\n")?;
+    for segment in &binding.template.segments {
+        if segment.capture {
+            append(out, "        if !remaining.starts_with(b\"/\") { return Err(OpenApiBufferedAdapterError::Target); }\n")?;
+            append(out, "        remaining = &remaining[1..];\n")?;
+            append(out, &format!("        let Some(raw) = request.param(b\"{}\") else {{ return Err(OpenApiBufferedAdapterError::Target); }};\n", segment.name))?;
+            append(out, "        if raw.is_empty() || raw.iter().any(|byte| *byte == b'/') || !remaining.starts_with(raw) { return Err(OpenApiBufferedAdapterError::Target); }\n")?;
+            append(out, "        remaining = &remaining[raw.len()..];\n")?;
+        } else {
+            append(out, &format!("        if !remaining.starts_with(b\"/{}\") {{ return Err(OpenApiBufferedAdapterError::Target); }}\n", segment.name))?;
+            append(out, &format!("        remaining = &remaining[{}..];\n", segment.name.len() + 1))?;
+        }
+    }
+    append(out, "        if !remaining.is_empty() { return Err(OpenApiBufferedAdapterError::Target); }\n")?;
+    if model.is_none() {
+        append(out, "        if !request.body().is_empty() { return Err(OpenApiBufferedAdapterError::UnexpectedBody); }\n")?;
+    }
+    for parameter in &binding.parameters {
+        append(out, &format!("        let value = request.param_value(\"{}\").map_err(|error| OpenApiBufferedAdapterError::PathInput(error))?;\n", parameter.name))?;
+        match parameter.kind {
+            QueryKind::String => {
+                append(out, "        let text = value.string().map_err(|error| OpenApiBufferedAdapterError::PathInput(error))?;\n")?;
+                append(out, "        if text.is_empty() { return Err(OpenApiBufferedAdapterError::PathInput(value.invalid())); }\n")?;
+                append(out, &format!("        let p_{} = String::from_utf8(text).map_err(|_| OpenApiBufferedAdapterError::PathInput(value.invalid()))?;\n", parameter.name))?;
+            },
+            QueryKind::Bool => {
+                append(out, &format!("        let p_{} = value.boolean().map_err(|error| OpenApiBufferedAdapterError::PathInput(error))?;\n", parameter.name))?;
+            },
+            QueryKind::I32(minimum, maximum) => { append_path_integer(out, parameter, minimum, maximum)?; },
+            QueryKind::I64(minimum, maximum) => { append_path_integer(out, parameter, minimum, maximum)?; },
+        }
+    }
+    if let Some(target) = model {
+        append(out, "        let tree = request.json_tree().map_err(|error| OpenApiBufferedAdapterError::RequestDocument(error))?;\n")?;
+        append(out, "        let root = tree.root();\n")?;
+        append(out, &format!("        let body = Model_{}::decode_value(&root).map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;\n", target))?;
+    }
+    append(out, "        Ok(Self {\n")?;
+    for parameter in &binding.parameters { append(out, &format!("            p_{},\n", parameter.name))?; }
+    if model.is_some() { append(out, "            body,\n")?; }
+    append(out, "        })\n    }\n")
+}
+
 fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters: bool, buffered_client_adapters: bool) -> Answer<()> {
-    if operation.query.is_empty() {
+    if let Some(binding) = &operation.path_binding {
+        append(out, &format!("pub struct GetRequest_{} {{\n", operation.id))?;
+        append_path_fields(out, binding)?;
+        append(out, "}\n\n")?;
+    } else if operation.query.is_empty() {
         append(out, &format!("pub struct GetRequest_{} {{}}\n\n", operation.id))?;
     } else {
         append(out, &format!("pub struct GetRequest_{} {{\n", operation.id))?;
@@ -1244,7 +1453,8 @@ fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters:
     append(out, "    pub const METHOD: &'static str = \"GET\";\n")?;
     append(out, &format!("    pub const PATH: &'static str = \"{}\";\n", operation.path))?;
     if buffered_adapters {
-        if operation.query.is_empty() { append_buffered_request(out, None)?; }
+        if let Some(binding) = &operation.path_binding { append_path_request(out, binding, None)?; }
+        else if operation.query.is_empty() { append_buffered_request(out, None)?; }
         else { append_query_request(out, &operation.query)?; }
     }
     if buffered_client_adapters {
@@ -1264,12 +1474,16 @@ fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters:
 
 fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &str, buffered_adapters: bool, buffered_client_adapters: bool) -> Answer<()> {
     append(out, &format!("pub struct PostRequest_{} {{\n", operation.id))?;
+    if let Some(binding) = &operation.path_binding { append_path_fields(out, binding)?; }
     append(out, &format!("    pub body: Model_{},\n}}\n\n", request_target))?;
     append(out, &format!("impl PostRequest_{} {{\n", operation.id))?;
     append(out, "    pub const METHOD: &'static str = \"POST\";\n")?;
     append(out, &format!("    pub const PATH: &'static str = \"{}\";\n", operation.path))?;
     append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n")?;
-    if buffered_adapters { append_buffered_request(out, Some(request_target))?; }
+    if buffered_adapters {
+        if let Some(binding) = &operation.path_binding { append_path_request(out, binding, Some(request_target))?; }
+        else { append_buffered_request(out, Some(request_target))?; }
+    }
     if buffered_client_adapters { append_buffered_client_request(out, true)?; }
     append(out, "}\n\n")?;
     append(out, &format!("pub struct PostResponse_{} {{\n", operation.id))?;
@@ -1287,7 +1501,8 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     validate(&models)?;
     let codecs = uses_codecs(&profile);
     let query_adapters = matches!(&profile, Profile::LiteralBufferedQueryAdapters);
-    let buffered_adapters = matches!(&profile, Profile::LiteralBufferedAdapters | Profile::LiteralBufferedQueryAdapters);
+    let path_adapters = matches!(&profile, Profile::TemplatedBufferedAdapters);
+    let buffered_adapters = matches!(&profile, Profile::LiteralBufferedAdapters | Profile::LiteralBufferedQueryAdapters | Profile::TemplatedBufferedAdapters);
     let query_client_adapters = matches!(&profile, Profile::LiteralBufferedQueryClientAdapters);
     let buffered_client_adapters = matches!(&profile, Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryClientAdapters);
     if codecs {
@@ -1315,6 +1530,7 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         Profile::LiteralBufferedClientAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered outbound request and response adapters.\n\n".to_string(),
         Profile::LiteralBufferedQueryAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered query request and response adapters.\n\n".to_string(),
         Profile::LiteralBufferedQueryClientAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered outbound query request and response adapters.\n\n".to_string(),
+        Profile::TemplatedBufferedAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; templated buffered request and response adapters.\n\n".to_string(),
         Profile::JsonCodecs => {
             if has_codec_reference_arrays(&models) {
                 "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; closed model reference-array JSON codecs.\n\n".to_string()
@@ -1334,7 +1550,7 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         append(&mut out, "use fang_http_client::{BodyKind, Error as HttpClientError, Header, Method, Request as OutboundRequest, Response as OutboundResponse, TimedTransport};\n")?;
     }
     if codecs { append_codec_support(&mut out, &models)?; }
-    if buffered_adapters { append_buffered_adapter_support(&mut out, query_adapters)?; }
+    if buffered_adapters { append_buffered_adapter_support(&mut out, query_adapters, path_adapters)?; }
     if buffered_client_adapters { append_buffered_client_support(&mut out, query_client_adapters)?; }
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
@@ -1387,8 +1603,9 @@ fn main() {
         Some(flag) if flag == b"--literal-buffered-client-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedClientAdapters,
         Some(flag) if flag == b"--literal-buffered-query-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedQueryAdapters,
         Some(flag) if flag == b"--literal-buffered-query-client-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedQueryClientAdapters,
+        Some(flag) if flag == b"--templated-buffered-adapters" && args.next_bytes().is_none() => Profile::TemplatedBufferedAdapters,
         _ => {
-            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs | --literal-json-codecs | --literal-buffered-adapters | --literal-buffered-client-adapters | --literal-buffered-query-adapters | --literal-buffered-query-client-adapters]");
+            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs | --literal-json-codecs | --literal-buffered-adapters | --literal-buffered-client-adapters | --literal-buffered-query-adapters | --literal-buffered-query-client-adapters | --templated-buffered-adapters]");
             std::process::exit(1);
         },
     };

@@ -1623,7 +1623,211 @@ fn literal_buffered_query_client_required_contracts() {
     assert_eq!(input.path(), b"offset");
 }
 
+// Application-owned synthetic mapping for the generated path adapter's
+// typed errors. No route registration appears in generated source.
+fn templated_fixture_error(error: fang_templated_buffered_adapters::OpenApiBufferedAdapterError) -> Response {
+    let label = match error {
+        fang_templated_buffered_adapters::OpenApiBufferedAdapterError::Method => "method".to_string(),
+        fang_templated_buffered_adapters::OpenApiBufferedAdapterError::Target => "target".to_string(),
+        fang_templated_buffered_adapters::OpenApiBufferedAdapterError::UnexpectedBody => "body".to_string(),
+        fang_templated_buffered_adapters::OpenApiBufferedAdapterError::RequestDocument(_) => "document".to_string(),
+        fang_templated_buffered_adapters::OpenApiBufferedAdapterError::ResponseDocument(_) => "response".to_string(),
+        fang_templated_buffered_adapters::OpenApiBufferedAdapterError::Codec(_) => "codec".to_string(),
+        fang_templated_buffered_adapters::OpenApiBufferedAdapterError::PathInput(input) => {
+            let category = match input.kind() {
+                fang::InputErrorKind::Document => "document",
+                fang::InputErrorKind::Missing => "missing",
+                fang::InputErrorKind::Duplicate => "duplicate",
+                fang::InputErrorKind::WrongType => "wrong-type",
+                fang::InputErrorKind::OutOfRange => "range",
+                fang::InputErrorKind::Invalid => "invalid",
+            };
+            format!("{}:{}", category, std::str::from_utf8(input.path()).unwrap())
+        },
+    };
+    Response::new(Status::BadRequest, label.into_bytes()).unwrap()
+}
+
+fn templated_fixture_get(request: &Request) -> Result<Response, RequestError> {
+    let path = match fang_templated_buffered_adapters::GetRequest_readPath::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(templated_fixture_error(error)),
+    };
+    if request.target() == b"/unit/a%2Fb+%C3%A9%252F/true/007/0" {
+        assert_eq!(path.p_slug.as_bytes(), b"a/b+\xc3\xa9%2F");
+        assert!(path.p_enabled);
+        assert_eq!(path.p_limit, 7);
+        assert_eq!(path.p_offset, 0);
+    }
+    if request.target() == b"/unit/x/false/100/9223372036854775807" {
+        assert_eq!(path.p_slug.as_str(), "x");
+        assert!(!path.p_enabled);
+        assert_eq!(path.p_limit, 100);
+        assert_eq!(path.p_offset, i64::MAX);
+    }
+    let body = fang_templated_buffered_adapters::Model_Snapshot { f_revision: path.p_offset };
+    let result = fang_templated_buffered_adapters::GetResponse_readPath { body };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => templated_fixture_error(error),
+    })
+}
+
+fn templated_fixture_post(request: &Request) -> Result<Response, RequestError> {
+    let path = match fang_templated_buffered_adapters::PostRequest_writePath::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(templated_fixture_error(error)),
+    };
+    assert_eq!(path.p_slug.as_str(), "entry");
+    assert!(path.p_enabled);
+    assert_eq!(path.p_limit, 7);
+    assert_eq!(path.p_offset, 1);
+    let result = fang_templated_buffered_adapters::PostResponse_writePath {
+        body: fang_templated_buffered_adapters::Model_UpdateResult { f_accepted: path.body.f_label.as_str() == "ok" },
+    };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => templated_fixture_error(error),
+    })
+}
+
+fn templated_fixture_fixed_get(request: &Request) -> Result<Response, RequestError> {
+    if let Err(error) = fang_templated_buffered_adapters::GetRequest_read::from_request(request) {
+        return Ok(templated_fixture_error(error));
+    }
+    let result = fang_templated_buffered_adapters::GetResponse_read {
+        body: fang_templated_buffered_adapters::Model_Snapshot { f_revision: 10 },
+    };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => templated_fixture_error(error),
+    })
+}
+
+fn templated_fixture_fixed_precedence(request: &Request) -> Result<Response, RequestError> {
+    if let Err(error) = fang_templated_buffered_adapters::GetRequest_fixedPrecedence::from_request(request) {
+        return Ok(templated_fixture_error(error));
+    }
+    let result = fang_templated_buffered_adapters::GetResponse_fixedPrecedence {
+        body: fang_templated_buffered_adapters::Model_Snapshot { f_revision: 99 },
+    };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => templated_fixture_error(error),
+    })
+}
+
+fn templated_fixture_fixed_post(request: &Request) -> Result<Response, RequestError> {
+    let body = match fang_templated_buffered_adapters::PostRequest_update::from_request(request) {
+        Ok(value) => value.body,
+        Err(error) => return Ok(templated_fixture_error(error)),
+    };
+    let result = fang_templated_buffered_adapters::PostResponse_update {
+        body: fang_templated_buffered_adapters::Model_UpdateResult { f_accepted: body.f_label.as_str() == "ok" },
+    };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => templated_fixture_error(error),
+    })
+}
+
+fn templated_buffered_adapter_contracts() {
+    assert_eq!(fang_templated_buffered_adapters::GetRequest_readPath::PATH, "/unit/{slug}/{enabled}/{limit}/{offset}");
+    assert_eq!(fang_templated_buffered_adapters::GetRequest_readPath::ROUTE, "/unit/:slug/:enabled/:limit/:offset");
+    assert_eq!(fang_templated_buffered_adapters::PostRequest_writePath::PATH, "/unit/{slug}/{enabled}/{limit}/{offset}");
+    assert_eq!(fang_templated_buffered_adapters::PostRequest_writePath::ROUTE, "/unit/:slug/:enabled/:limit/:offset");
+    let mut routes = RouterBuilder::new(&[]);
+    routes.add_pattern(b"GET", fang_templated_buffered_adapters::GetRequest_readPath::ROUTE.as_bytes(), templated_fixture_get, &[]).unwrap();
+    routes.add_pattern(b"POST", fang_templated_buffered_adapters::PostRequest_writePath::ROUTE.as_bytes(), templated_fixture_post, &[]).unwrap();
+    routes.add_pattern(b"PUT", fang_templated_buffered_adapters::GetRequest_readPath::ROUTE.as_bytes(), templated_fixture_get, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/other/:slug/:enabled/:limit/:offset", templated_fixture_get, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/unit", templated_fixture_fixed_get, &[]).unwrap();
+    routes.add_pattern(b"POST", b"/unit", templated_fixture_fixed_post, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/unit/literal/true/7/0", templated_fixture_fixed_precedence, &[]).unwrap();
+    let router = routes.build().unwrap();
+
+    expect_query_revision(&router, b"GET /unit/a%2Fb+%C3%A9%252F/true/007/0 HTTP/1.0\r\n\r\n", 0);
+    expect_query_revision(&router, b"GET /unit/x/false/100/9223372036854775807 HTTP/1.0\r\n\r\n", i64::MAX);
+    expect_query_revision(&router, b"GET /unit HTTP/1.0\r\n\r\n", 10);
+    expect_query_revision(&router, b"GET /unit/literal/true/7/0 HTTP/1.0\r\n\r\n", 99);
+    expect_query_revision(&router, b"GET /unit/x/%74rue/%30%37/%30%32 HTTP/1.0\r\n\r\n", 2);
+
+    let invalid_paths: &[(&[u8], &str)] = &[
+        (b"GET /unit/x/True/1/0 HTTP/1.0\r\n\r\n", "wrong-type:enabled"),
+        (b"GET /unit/x/true/0/0 HTTP/1.0\r\n\r\n", "range:limit"),
+        (b"GET /unit/x/true/101/0 HTTP/1.0\r\n\r\n", "range:limit"),
+        (b"GET /unit/x/true/2147483648/0 HTTP/1.0\r\n\r\n", "range:limit"),
+        (b"GET /unit/x/true/-1/0 HTTP/1.0\r\n\r\n", "wrong-type:limit"),
+        (b"GET /unit/x/true/+1/0 HTTP/1.0\r\n\r\n", "wrong-type:limit"),
+        (b"GET /unit/x/true/1/9223372036854775808 HTTP/1.0\r\n\r\n", "range:offset"),
+        (b"GET /unit/x/true/1/-1 HTTP/1.0\r\n\r\n", "wrong-type:offset"),
+        (b"GET /unit/%FF/true/1/0 HTTP/1.0\r\n\r\n", "wrong-type:slug"),
+        (b"GET /unit/%00/true/1/0 HTTP/1.0\r\n\r\n", "wrong-type:slug"),
+        (b"GET /unit/%7F/true/1/0 HTTP/1.0\r\n\r\n", "wrong-type:slug"),
+        (b"GET /unit/x/true/1/0? HTTP/1.0\r\n\r\n", "target"),
+        (b"GET /unit/x/true/1/0?other=x HTTP/1.0\r\n\r\n", "target"),
+        (b"GET /unit/x/true/1/0 HTTP/1.0\r\nContent-Length: 1\r\n\r\nx", "body"),
+        (b"PUT /unit/x/true/1/0 HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "method"),
+        (b"GET /other/x/true/1/0 HTTP/1.0\r\n\r\n", "target"),
+        (b"GET /unit?x=1 HTTP/1.0\r\n\r\n", "target"),
+        (b"POST /unit?x=1 HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "target"),
+        (b"POST /unit/entry/true/7/1?x=1 HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "target"),
+        (b"POST /unit/entry/true/7/1 HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}", "document"),
+        (b"POST /unit/entry/true/7/1 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", "codec"),
+    ];
+    for &(request, category) in invalid_paths {
+        expect_buffered_fixture_error(&router, request, category);
+    }
+
+    assert_eq!(
+        fang::testing::exchange(&router, b"POST /unit/entry/true/7/1 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"label\":\"ok\"}").unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+    );
+    assert_eq!(
+        fang::testing::exchange(&router, b"POST /unit HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"label\":\"ok\"}").unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+    );
+
+    // This parser-level failure never reaches the adapter.
+    assert_eq!(
+        fang::testing::exchange(&router, b"GET /unit/%GG/true/1/0 HTTP/1.0\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n",
+    );
+
+    // The entire inbound line cap is tighter than the adapter's defensive
+    // raw-target ceiling. Test the actual parser boundary, not a bypass.
+    let prefix = b"GET /unit/";
+    let suffix = b"/true/1/0 HTTP/1.0\r\n";
+    let payload_len = 2_048 - prefix.len() - suffix.len();
+    let mut exact_line = prefix.to_vec();
+    exact_line.extend_from_slice(&vec![b'x'; payload_len]);
+    exact_line.extend_from_slice(suffix);
+    assert_eq!(exact_line.len(), 2_048);
+    exact_line.extend_from_slice(b"\r\n");
+    expect_query_revision(&router, &exact_line, 0);
+    let mut over_line = prefix.to_vec();
+    over_line.extend_from_slice(&vec![b'x'; payload_len + 1]);
+    over_line.extend_from_slice(suffix);
+    over_line.extend_from_slice(b"\r\n");
+    assert_eq!(
+        fang::testing::exchange(&router, &over_line).unwrap().as_slice(),
+        b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n",
+    );
+
+    // A caller can bind the generated adapter to an incompatible pattern.
+    // These synthetic routes deliberately do that without changing routing.
+    let mut wrong_names = RouterBuilder::new(&[]);
+    wrong_names.add_pattern(b"GET", b"/unit/:different/:enabled/:limit/:offset", templated_fixture_get, &[]).unwrap();
+    let router_wrong_names = wrong_names.build().unwrap();
+    expect_buffered_fixture_error(&router_wrong_names, b"GET /unit/x/true/1/0 HTTP/1.0\r\n\r\n", "target");
+    let mut wrong_shape = RouterBuilder::new(&[]);
+    wrong_shape.add_pattern(b"GET", b"/unit/:slug/:enabled/:limit/*offset", templated_fixture_get, &[]).unwrap();
+    let router_wrong_shape = wrong_shape.build().unwrap();
+    expect_buffered_fixture_error(&router_wrong_shape, b"GET /unit/x/true/1/0/extra HTTP/1.0\r\n\r\n", "target");
+}
+
 fn main() {
+    templated_buffered_adapter_contracts();
     literal_buffered_query_client_required_contracts();
     literal_buffered_query_client_adapter_contracts();
     literal_buffered_query_adapter_contracts();
