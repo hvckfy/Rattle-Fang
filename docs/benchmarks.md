@@ -717,7 +717,7 @@ These runs use the split of two CPUs each for server and client, shared CPUs, an
 - **Take a ready report before waiting:** no effect beyond the variation between pairs.
 - **Take up to eight reports at once:** requests get stuck behind a busy worker while others are free. With 64 clients and handlers that wait for 1 ms, P50 is 5.5 times as high.
 
-**The expiration sweep is not the dominant cause.** Fang visits every connection slot about every 10 ms to find expired connections. [Run 51205308330](https://github.com/hvckfy/Rattle-Fang/actions/runs/51205308330) changes only that sweep (split, 80% rate, eight runners, 48 pairs per cell). Values are paired medians for P99 with 95% intervals:
+**The expiration sweep is not the dominant cause.** The measured version visits every connection slot about every 10 ms to find expired connections. Since [#551](https://github.com/hvckfy/Rattle-Fang/issues/551) `run_concurrent` does so only once a deadline has passed. [Run 51205308330](https://github.com/hvckfy/Rattle-Fang/actions/runs/51205308330) changes only that sweep (split, 80% rate, eight runners, 48 pairs per cell). Values are paired medians for P99 with 95% intervals:
 
 | Variant | 64 clients | 256 clients |
 | --- | ---: | ---: |

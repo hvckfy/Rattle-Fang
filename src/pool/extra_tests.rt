@@ -18,7 +18,7 @@ fn ready(pool: &Pool<'_>) -> u64 {
     }
 }
 
-fn claimed(pool: &Pool<'_>, listener: &TcpListener) -> (TcpStream, Lease) {
+pub(super) fn claimed(pool: &Pool<'_>, listener: &TcpListener) -> (TcpStream, Lease) {
     let (client, stream) = requested(listener);
     pool.admit(stream, None, Instant::now());
     let token = ready(pool);
@@ -49,7 +49,7 @@ fn source_pair() -> (TcpStream, TcpStream) {
     (peer, source)
 }
 
-fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0, seen: None } }
+pub(super) fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0, seen: None } }
 
 fn deferred_reply(source: TcpStream, flag: Arc<AtomicBool>) -> Box<Reply> {
     Box::new(Reply { version: Version::V10, is_head: false,
@@ -247,4 +247,156 @@ fn ready_and_cancel_orders_refund_once_and_callback_does_not_hold_wait_permit() 
         assert!(pool.is_empty());
         assert_eq!(pool.extra_counts(), (0, 0, false));
     }
+}
+
+pub(super) fn long_waits() -> ServerConfig {
+    let mut config = ServerConfig::default();
+    config.read_timeout = Duration::from_secs(60);
+    config.idle_timeout = Duration::from_secs(60);
+    config
+}
+
+pub(super) fn waits(pool: &Pool<'_>, index: usize) -> bool { pool.slots[index].lock().unwrap().parked.is_some() }
+
+/// Call `park` while a sweep waits for a slot that this test holds. The sweep takes the three slots
+/// in order. Before the visit the test holds the first slot, and `park` uses the second. After the
+/// visit it holds the last slot, and `park` uses the first: the sweep has left it once the expired
+/// connection in the second slot is gone.
+pub(super) fn during_sweep(pool: &Pool<'_>, now: Instant, visited: bool, park: impl FnOnce()) {
+    assert_eq!(waits(pool, 1), visited);
+    pool.due_ms.store(0, Ordering::Release);
+    let held = pool.slots[if visited { 2 } else { 0 }].lock().unwrap();
+    thread::scope(|scope| {
+        let sweep = scope.spawn(move || pool.sweep(now));
+        let start = Instant::now();
+        while pool.due_ms.load(Ordering::Acquire) != u64::MAX || (visited && waits(pool, 1)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "the sweep did not reach the held slot");
+            thread::sleep(Duration::from_millis(1));
+        }
+        park();
+        drop(held);
+        sweep.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn a_connection_that_parks_during_a_sweep_keeps_its_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = long_waits();
+    let stop = AtomicBool::new(false);
+    for visited in [false, true] {
+        for drained in [false, true] {
+            let pool = Pool::new(3, Service::Fixed, &config, &stop, 1).unwrap();
+            let mut clients = Vec::new();
+            let mut leases = [None, None, None];
+            for _ in 0..3 {
+                let (client, lease) = claimed(&pool, &listener);
+                clients.push(client);
+                let index = lease.index;
+                leases[index] = Some(lease);
+            }
+            let target = if visited { 0 } else { 1 };
+            let mut lease = leases[target].take().unwrap();
+            lease.connection.drained = drained;
+            let now = lease.connection.since.checked_add(config.read_timeout).unwrap();
+            if visited {
+                let mut expired = leases[1].take().unwrap();
+                expired.connection.since = lease.connection.since;
+                pool.park(expired);
+                assert!(waits(&pool, 1));
+            }
+            lease.connection.since = now;
+            during_sweep(&pool, now, visited, || pool.park(lease));
+            assert!(waits(&pool, target));
+            let end = now.checked_add(config.read_timeout).unwrap();
+            pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
+            assert!(waits(&pool, target));
+            pool.sweep(end).unwrap();
+            assert!(!waits(&pool, target));
+            for index in 0..3 {
+                if let Some(other) = leases[index].take() { pool.release(other); }
+            }
+            assert!(pool.is_empty());
+        }
+    }
+}
+
+#[test]
+fn deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for is_session in [false, true] {
+        let mut config = long_waits();
+        config.read_timeout = Duration::from_secs(10);
+        for stops in [false, true] {
+            let stop = AtomicBool::new(false);
+            let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+            pool.enable_deferred(1);
+            pool.enable_websockets(1);
+            let (_client, mut special) = claimed(&pool, &listener);
+            let (_other, mut ordinary) = claimed(&pool, &listener);
+            // Both have had an answer, so an ordinary wait of either could last for the idle timeout.
+            special.connection.served = 1;
+            ordinary.connection.served = 1;
+            let index = special.index;
+            let (_peer, source) = source_pair();
+            let called = Arc::new(AtomicBool::new(false));
+            let before = Instant::now();
+            // Their first waits gave a time, which could hide that the next ones give none. No connection
+            // waits during this sweep, so it leaves no time.
+            pool.sweep(before.checked_add(config.idle_timeout).unwrap()).unwrap();
+            assert_eq!(pool.due_ms.load(Ordering::Acquire), u64::MAX);
+            if is_session {
+                let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
+                let handler: EventHandler = Box::new(|_, _| Ok(()));
+                // The frame that begins here has to end within the read timeout.
+                let mut frame = input();
+                frame.bytes[0] = 0x81;
+                frame.end = 1;
+                pool.upgrade(special, &mut frame, head, handler);
+            } else {
+                pool.suspend(special, &mut input(), deferred_reply(source, called.clone()));
+            }
+            let after = Instant::now();
+            pool.park(ordinary);
+            // Each sweep must ask for the next one.
+            let limit = if is_session { config.read_timeout } else { Duration::from_secs(30) };
+            pool.sweep(before).unwrap();
+            pool.sweep(before.checked_add(limit - Duration::from_nanos(1)).unwrap()).unwrap();
+            assert!(waits(&pool, index));
+            if stops {
+                stop.store(true, Ordering::Release);
+                assert!(pool.end_admission((), Ok(()), Duration::from_secs(60)).is_ok());
+                pool.sweep(before).unwrap();
+            } else {
+                pool.sweep(after.checked_add(limit).unwrap()).unwrap();
+            }
+            assert!(!waits(&pool, index));
+            assert!(!called.load(Ordering::Acquire));
+            assert_eq!(pool.extra_counts(), (0, 0, false));
+            pool.close();
+        }
+    }
+}
+
+#[test]
+fn an_answered_connection_closes_in_time_while_no_slot_is_due() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = long_waits();
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(2, Service::Fixed, &config, &stop, 2).unwrap();
+    let _silent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    pool.admit(stream, None, Instant::now());
+    let (mut client, stream) = requested(&listener);
+    pool.admit(stream, None, Instant::now());
+    assert!(pool.step(&mut input()));
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+    let since = pool.room.lock().unwrap().lingering.front().unwrap().since;
+    pool.sweep(since).unwrap();
+    assert_eq!(pool.room.lock().unwrap().lingering.len(), 1);
+    pool.sweep(since.checked_add(close_budget(&config)).unwrap()).unwrap();
+    assert!(pool.room.lock().unwrap().lingering.is_empty());
+    assert!(!pool.is_empty());
 }

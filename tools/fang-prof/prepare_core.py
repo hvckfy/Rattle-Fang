@@ -232,8 +232,14 @@ DEFERRED_LIFECYCLE = {
 # The completion-enabled source uses the same legacy Suspended owner in
 # a distinct private Pending variant. Historical exact sources still use
 # the untagged owner. Select the whole coherent layout, never a partial guess.
+# The current layout also publishes the deadline of the wait before the wait.
 DEFERRED_PUBLISH_OLD = (
     "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            slot.parked = Some(lease.connection);"
+)
+DEFERRED_PUBLISH_NEW = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            self.expect(&slot, &lease.connection);\n"
     "            slot.parked = Some(lease.connection);"
 )
 DEFERRED_RELEASE_OLD = "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }"
@@ -249,6 +255,7 @@ DEFERRED_COMPLETION_PUBLISH = (
     "                    pending.profile_wait = Some(wait);\n"
     "                }\n"
     "            }\n"
+    "            self.expect(&slot, &lease.connection);\n"
     "            slot.parked = Some(lease.connection);\n"
     "            crate::profile_meter::note_deferred_publication();"
 )
@@ -282,7 +289,7 @@ def deferred_layout(text):
     if (old, new) == (1, 0) and text.count(DEFERRED_RELEASE_OLD) == 1 and not text.count(DEFERRED_RELEASE_NEW):
         return DEFERRED_LIFECYCLE
     if (old, new) == (0, 1) and not text.count(DEFERRED_RELEASE_OLD) and text.count(DEFERRED_RELEASE_NEW) == 1:
-        return {key if key != DEFERRED_RELEASE_OLD else DEFERRED_RELEASE_NEW:
+        return {{DEFERRED_PUBLISH_OLD: DEFERRED_PUBLISH_NEW, DEFERRED_RELEASE_OLD: DEFERRED_RELEASE_NEW}.get(key, key):
                 DEFERRED_COMPLETION_PUBLISH if key == DEFERRED_PUBLISH_OLD else
                 DEFERRED_COMPLETION_RELEASE if key == DEFERRED_RELEASE_OLD else value
                 for key, value in DEFERRED_LIFECYCLE.items()}

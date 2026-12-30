@@ -1,0 +1,29 @@
+#![dialect(Rattle)]
+
+// Pure rules of the slot sweep. All times are milliseconds from one start. The rules do not prove
+// when a caller publishes a visit.
+
+/// The first time at which a connection that waits since `since_ms` may end. It is
+/// never later than the exact time, so a sweep that waits for it is not late.
+#[total]
+pub(super) fn first_visit(since_ms: u64, idle_ms: u64, read_ms: u64, is_followup: bool) -> u64
+    ensures visit {
+        result ≡ min 18446744073709551615 (since_ms + cond is_followup idle_ms (min idle_ms read_ms))
+    }
+{
+    let wait_ms = if is_followup || idle_ms <= read_ms { idle_ms } else { read_ms };
+    let time_ms = since_ms as u128 + wait_ms as u128;
+    if time_ms > 18446744073709551615 { return 18446744073709551615; }
+    time_ms as u64
+}
+
+/// Every tick after a stop visits the slots. Before that a visit waits for the
+/// earliest time that a parked connection has given.
+#[total]
+pub(super) fn needs_visit(now_ms: u64, due_ms: u64, may_continue: bool) -> bool
+    ensures {
+        result ≡ cond may_continue (leb due_ms now_ms) true
+    }
+{
+    !may_continue || due_ms <= now_ms
+}

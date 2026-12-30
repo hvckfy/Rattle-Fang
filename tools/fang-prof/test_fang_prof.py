@@ -784,15 +784,30 @@ class ProfileTests(unittest.TestCase):
         for replacement in prepare_core.DEFERRED_CALLBACKS.values():
             self.assertEqual(replacement.count("DEFERRED_CALLBACK"), 1)
 
+    def test_deferred_publication_anchor_matches_the_current_pool(self):
+        source = (Path(__file__).resolve().parents[2] / "src/pool.rt").read_text()
+        anchor = prepare_core.DEFERRED_PUBLISH_NEW
+        replacement = prepare_core.deferred_layout(source)[anchor]
+        prepared = prepare_core.replace_once(source, anchor, replacement)
+        self.assertEqual(prepared.replace(replacement, anchor), source)
+        published = "            self.expect(&slot, &lease.connection);\n"
+        self.assertEqual(anchor.count(published), 1)
+        self.assertEqual(anchor.replace(published, ""), prepare_core.DEFERRED_PUBLISH_OLD)
+        # Without the publication, or with a second match, the copy must not be made.
+        for text in (source.replace(anchor, prepare_core.DEFERRED_PUBLISH_OLD), source + anchor):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(text, anchor, replacement)
+
     def test_completion_owner_layout_keeps_exact_legacy_wait_and_dispatch_anchors(self):
         old = prepare_core.DEFERRED_LAYOUT_OLD + "\n" + prepare_core.DEFERRED_RELEASE_OLD
         new = prepare_core.DEFERRED_LAYOUT_NEW + "\n" + prepare_core.DEFERRED_RELEASE_NEW
         self.assertEqual(prepare_core.deferred_layout(old), prepare_core.DEFERRED_LIFECYCLE)
         variants = prepare_core.deferred_layout(new)
         self.assertEqual(len(variants), len(prepare_core.DEFERRED_LIFECYCLE))
-        publish = variants[prepare_core.DEFERRED_PUBLISH_OLD]
+        publish = variants[prepare_core.DEFERRED_PUBLISH_NEW]
         self.assertLess(publish.index("Pending::Legacy"), publish.index("DEFERRED_WAIT"))
-        self.assertLess(publish.index("Completion::Terminal"), publish.index("slot.parked"))
+        self.assertLess(publish.index("Completion::Terminal"), publish.index("self.expect("))
+        self.assertLess(publish.index("self.expect("), publish.index("slot.parked"))
         self.assertLess(publish.index("slot.parked"), publish.index("note_deferred_publication"))
         release = variants[prepare_core.DEFERRED_RELEASE_NEW]
         self.assertLess(release.index("profile_wait.take()"), release.index("remove_wait"))
