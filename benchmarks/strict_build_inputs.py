@@ -25,12 +25,12 @@ FANG_FIXED = {
     "BUILD.bazel": "633c7ef3ad9679cbe6581a6ec5f1860be7526ff6",
     "MODULE.bazel": "d0bf398fec93f8ad27c0f5162b434bf5d50a9843",
     "benchmarks/.bazelversion": "3b74042132a683b3543766b643b14c4e8ad6d698",
-    "benchmarks/BUILD.bazel": "f9ae65e6bcf0353ff5c42d2381e49fd4dea24fd2",
+    "benchmarks/BUILD.bazel": "d4f0f10900d1c13eb262e57070ffa7061a14bbeb",
     "benchmarks/MODULE.bazel": "1d0484c8ee2a3009ac2f9aba223a2d8abb50079d",
     "benchmarks/fang_server.rt": "800f17476cc7b5805b95e18b5aad61d8d134328a",
 }
 # The reviewed flat client tree includes its build script, headers and tests.
-CLIENT_TREE = "0692c1b5257e8e5628197c74dde1242f455b91cf"
+CLIENT_TREE = "42a2106aba13c966c6751678f40e6f28494e23b4"
 STD_BUILDS = {
     "core": "a5addf06d5972eb92228258bdf803ec5c995414a",
     "access": "ba862fd3489aac00bcf809cab73aed109a893b7e",
