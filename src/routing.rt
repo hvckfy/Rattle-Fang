@@ -889,26 +889,10 @@ impl Router {
             let mut captures = Vec::new();
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
-            let draft = match &entry.handler {
-                Handler::Completion(handler, cap, policy) => {
-                    match entry.run_completion(self, request, body, admission, handler, *cap, policy) {
-                        Ok(CompletionRun::Admitted(owner)) => return Ok(DispatchOutcome::Completion(owner)),
-                        Ok(CompletionRun::Response(mut draft)) => {
-                            policy.apply(&mut protocol::ResponsePolicy::new(&mut draft))?;
-                            Ok(draft)
-                        }
-                        Err(class) => {
-                            let mut result = self.answer_failure(request, class, response_limit)?;
-                            if let DispatchOutcome::Response(Outcome::Terminal(response)) = &mut result {
-                                policy.apply(&mut protocol::ResponsePolicy::new(response))?;
-                            }
-                            return Ok(result);
-                        }
-                    }
-                }
-                _ => entry.run(&self.global, request, body),
-            };
-            return match draft {
+            if let Handler::Completion(handler, cap, policy) = &entry.handler {
+                return self.dispatch_completion(entry, request, body, response_limit, admission, handler, *cap, policy);
+            }
+            return match entry.run(&self.global, request, body) {
                 Ok(draft) => {
                     let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
                     // Name every policy that `add_optional_fields` applies, or a response silently loses its field.
@@ -922,6 +906,30 @@ impl Router {
         }
         if request.upgrade { return Err(ApplicationError::BadRequest); }
         self.answer_unmatched(request, response_limit)
+    }
+
+    // O3 inlined the grant and response-policy branches into ordinary
+    // dispatch, adding 320 bytes of stack even on a synchronous GET.
+    #[inline(never)]
+    fn dispatch_completion(&self, entry: &Entry, request: &Request, body: &mut BodyReader,
+        response_limit: usize, admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler,
+        cap: usize, policy: &CompletionFields) -> Result<DispatchOutcome, ApplicationError> {
+        match entry.run_completion(self, request, body, admission, handler, cap, policy) {
+            Ok(CompletionRun::Admitted(owner)) => Ok(DispatchOutcome::Completion(owner)),
+            Ok(CompletionRun::Response(mut draft)) => {
+                policy.apply(&mut protocol::ResponsePolicy::new(&mut draft))?;
+                let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
+                self.add_optional_fields(request, &mut response)?;
+                Ok(DispatchOutcome::Response(Outcome::Normal(response)))
+            }
+            Err(class) => {
+                let mut result = self.answer_failure(request, class, response_limit)?;
+                if let DispatchOutcome::Response(Outcome::Terminal(response)) = &mut result {
+                    policy.apply(&mut protocol::ResponsePolicy::new(response))?;
+                }
+                Ok(result)
+            }
+        }
     }
 
     // The functions below serve optional policies and requests that no handler answers. They are not inlined, so
