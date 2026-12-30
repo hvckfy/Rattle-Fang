@@ -142,6 +142,16 @@ fn secure_operations(ca: &str, password: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+fn read_boundaries(ca: &str, password: &[u8], enabled: bool) -> Result<(), Error> {
+    let timeout = Duration::from_secs(5);
+    let settings = config(15434, "localhost", ca, password)?.with_read_ahead(enabled);
+    let mut conn = connect(&settings, timeout, timeout)?;
+    let result = conn.query("SELECT repeat('x', 8193), 7::int4", &[])?;
+    assert_eq!(result.rows, vec![vec![Field::Text(vec![b'x'; 8193]), Field::I32(7)]]);
+    assert_eq!(conn.query("SELECT 8::int4", &[])?.rows, vec![vec![Field::I32(8)]]);
+    conn.close()
+}
+
 fn main() -> Result<(), Error> {
     let mut args = std::env::args();
     args.next_bytes();
@@ -161,6 +171,8 @@ fn main() -> Result<(), Error> {
         Err(Error::Database(code)) if code == *b"28P01"));
     assert!(matches!(connect(&config(15436, "localhost", &ca, &password)?, timeout, timeout),
         Err(Error::AuthenticationFailed)));
+    read_boundaries(&ca, &password, false)?;
+    read_boundaries(&ca, &password, true)?;
     let mut conn = connect(&config(15434, "localhost", &ca, &password)?, timeout, timeout)?;
     assert_eq!(conn.query("SELECT current_setting('server_version_num')::int4", &[])?.rows,
         vec![vec![Field::I32(170006)]]);

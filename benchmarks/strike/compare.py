@@ -2,6 +2,7 @@
 """Dedicated comparison: proof-enabled Fang vs explicitly UNPROVED external Strike."""
 import argparse
 import hashlib
+import importlib.util
 import itertools
 import json
 import math
@@ -13,6 +14,15 @@ import signal
 import statistics
 import subprocess
 import time
+
+_READINESS_SPEC = importlib.util.spec_from_file_location(
+    "strike_readiness_record", Path(__file__).resolve().with_name("readiness_record.py")
+)
+if _READINESS_SPEC is None or _READINESS_SPEC.loader is None:
+    raise RuntimeError("readiness parser source unavailable")
+READINESS = importlib.util.module_from_spec(_READINESS_SPEC)
+_READINESS_SPEC.loader.exec_module(READINESS)
+
 
 FRAMEWORKS = ("fang", "strike")
 CLIENTS = (16, 64, 256, 1024)
@@ -68,14 +78,13 @@ def child_cpu():
 def ready(server, framework, logs):
     deadline = time.monotonic() + 15
     source = logs / ("server.stdout.log" if framework == "fang" else "server.stderr.log")
-    pattern = r"^READY (\d+)\s*$" if framework == "fang" else r"^strike: listening on http://127\.0\.0\.1:(\d+)\s*$"
+    reader = READINESS.ReadinessLog(framework)
     while time.monotonic() < deadline:
         if server.poll() is not None:
             raise RuntimeError(f"server exited before ready: {server.returncode}")
-        text = source.read_text(errors="replace")
-        match = re.search(pattern, text, re.MULTILINE)
-        if match and 1 <= int(match.group(1)) <= 65535:
-            return int(match.group(1))
+        port = reader.read(source)
+        if port is not None and time.monotonic() < deadline:
+            return port
         time.sleep(0.01)
     raise RuntimeError("no valid server readiness line")
 

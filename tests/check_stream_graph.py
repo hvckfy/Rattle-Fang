@@ -65,9 +65,13 @@ shared = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(shared)
 
 ROOT = Path(__file__).resolve().parents[1]
-SPECS = ("specs/Framing.antt", "specs/HeadLines.antt", "specs/Lib.antt", "specs/StreamFrame.antt")
-PROOFS = ("proofs/Framing.antt", "proofs/HeadLines.antt", "proofs/Invariants.antt", "proofs/Lib.antt",
-          "proofs/StreamFrame.antt")
+SPECS = ("specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt", "specs/HeadLines.antt",
+         "specs/Html.antt", "specs/InputErrors.antt", "specs/Lib.antt", "specs/Mime.antt", "specs/RecordErrors.antt",
+         "specs/StreamFrame.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt", "specs/Whitespace.antt")
+PROOFS = ("proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt", "proofs/HeadLines.antt",
+          "proofs/Html.antt", "proofs/InputErrors.antt", "proofs/Invariants.antt", "proofs/Lib.antt",
+          "proofs/Mime.antt", "proofs/StreamFrame.antt", "proofs/TextInput.antt", "proofs/TrustedProxies.antt",
+          "proofs/Whitespace.antt")
 # The writer that calls the helpers, the helpers, their tests, and the other checked modules of the crate. Every
 # other source of the crate must be read as well; a step without one of these would say nothing about a stream.
 CALLERS = ("src/stream.rt", "src/stream/frame.rt", "src/stream/frame_tests.rt", "src/stream_tests.rt",

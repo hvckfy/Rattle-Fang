@@ -47,6 +47,14 @@ class StartupPhasesTests(unittest.TestCase):
         self.assertIsNone(result["initial"]["dial"])
         self.assertIsNone(result["interior"]["exchange"])
 
+    def test_tail_rounds_up_and_prefers_earlier_requests(self):
+        for count, interior in ((100, 0), (101, 1)):
+            raw = dict(errors=[], elapsed_ns=200 * MS, connections=7, latency_ns=[MS] * count)
+            result = phases(raw, 1, count, 16, trace=False, rate=0, stagger_ms=0)
+            with self.subTest(count=count):
+                self.assertEqual({k: v["tail_count"] for k, v in result.items()},
+                                 dict(initial=1, reconnect=0, last=0, interior=interior))
+
     def test_untraced_nearest_ranks_and_slowest_request(self):
         raw = dict(errors=[], elapsed_ns=150 * MS, connections=4, latency_ns=[n * MS for n in range(1, 17)])
         result = phases(raw, 2, 8, 4, trace=False, rate=0, stagger_ms=0)

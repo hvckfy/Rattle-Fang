@@ -1,0 +1,45 @@
+name: HTTP/2 benchmark client tests
+
+# The tests of the HTTP/2 load clients and their records. It builds no server and measures nothing: the comparison and the
+# sampling have their own opt-in workflow.
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/h2_*'
+      - 'benchmarks/test_h2_*'
+      - 'benchmarks/controlled.py'
+      - 'benchmarks/run.py'
+      - 'benchmarks/BUILD.bazel'
+      - '.github/workflows/http2-client-tests.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: HTTP/2 client tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        # This shell stops at a failure within a pipe too.
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Run the tests at the exact head
+        env:
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD"
+          python3 -I -m unittest discover -s benchmarks -p 'test_h2*.py' -v 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+          # Discovery that finds nothing must not pass: each file has tests that ran.
+          for module in test_h2_pair test_h2_paced; do
+            grep -q "($module\..*ok$" "$RUNNER_TEMP/tests.txt"
+          done

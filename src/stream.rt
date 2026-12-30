@@ -1,6 +1,4 @@
-use crate::{remaining, RequestError, ServerConfig};
-use std::io::Write;
-use std::net::TcpStream;
+use crate::{remaining, RequestError, ServerConfig, StreamTransport};
 use std::time::{Duration, Instant};
 
 mod frame;
@@ -23,14 +21,14 @@ struct Latch {
 /// The size line of each chunk, the pieces of an event, the failure latch and the choice of how the body ends
 /// are checked in `frame`. This writer offers those bytes to the socket in that order and reads the clock.
 pub struct StreamWriter<'a> {
-    socket: &'a mut TcpStream,
+    socket: StreamTransport<'a>,
     start: Instant,
     timeout: Duration,
     limit: usize,
     latch: Latch,
 }
 
-pub(super) fn send(socket: &mut TcpStream, head: &[u8], is_head: bool, producer: crate::protocol::Producer,
+pub(super) fn send(socket: StreamTransport<'_>, head: &[u8], is_head: bool, producer: crate::protocol::Producer,
     config: &ServerConfig) -> Option<()> {
     let mut writer = StreamWriter { socket, start: Instant::try_now().ok()?, timeout: config.write_timeout,
         limit: config.response_body_limit, latch: Latch::open() };
@@ -70,8 +68,7 @@ impl<'a> StreamWriter<'a> {
     fn bytes(&mut self, mut bytes: &[u8]) -> Result<(), RequestError> {
         while !bytes.is_empty() {
             let left = self.budget()?;
-            if self.socket.set_write_timeout(Some(left)).is_err() { return self.fail(); }
-            let report = self.socket.write(bytes).ok();
+            let report = self.socket.write_with_timeout(bytes, left).ok();
             let Some(count) = self.latch.took(bytes.len(), report) else { return Err(CLOSED) };
             bytes = frame::unsent(bytes, count);
         }
@@ -114,8 +111,8 @@ impl<'a> StreamWriter<'a> {
 #[test]
 fn nonreading_peer_fills_socket_then_releases_only_worker() {
     use crate::{ConcurrentConfig, Request, RequestValues, Response, RouterBuilder, Server, ServerConfig};
-    use std::io::Read;
-    use std::net::Shutdown;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpStream};
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,7 +133,8 @@ fn nonreading_peer_fills_socket_then_releases_only_worker() {
                     // probe distinguishes kernel backpressure from a delayed reader
                     // whose entire response fit in the send buffer.
                     const POLLOUT: u8 = 4;
-                    assert_eq!(crate::server::poll_one(writer.socket.as_raw_fd(), POLLOUT, 0), 0);
+                    let StreamTransport::Tcp(socket) = &writer.socket else { panic!("expected TCP") };
+                    assert_eq!(crate::server::poll_one(socket.as_raw_fd(), POLLOUT, 0), 0);
                     return Ok(());
                 }
             }

@@ -25,19 +25,31 @@ const FAIL:&[u8]=b"CREATE TABLE rollback_witness(id integer);\nALTER TABLE missi
 const D_FAIL:[u8;48]=[0x19, 0xf6, 0x47, 0xf5, 0xe6, 0x73, 0x87, 0xb2, 0xb5, 0xcf, 0x72, 0xb0, 0x6c, 0xae, 0x65, 0xc9, 0xc1, 0x32, 0x93, 0x40, 0x09, 0x8d, 0x3f, 0xec, 0x4f, 0x8d, 0xf0, 0x40, 0x95, 0x77, 0xf9, 0xcc, 0x6d, 0x8b, 0xde, 0x84, 0x93, 0xcf, 0xa6, 0xc9, 0xf4, 0x94, 0x77, 0x38, 0x6f, 0xce, 0x53, 0x18];
 const MULTI:&[u8]=b"CREATE TABLE forbidden_multi(id integer);\nCOMMIT;\n";
 const D_MULTI:[u8;48]=[0x13, 0x63, 0x79, 0xc0, 0xcf, 0xb2, 0x0e, 0xcb, 0x89, 0x51, 0x8f, 0x21, 0xef, 0xda, 0x15, 0xaa, 0x80, 0xe9, 0xdc, 0x08, 0xfb, 0xeb, 0xac, 0xa5, 0x2c, 0x1a, 0x32, 0x7e, 0x9e, 0x98, 0x7d, 0x91, 0x15, 0xbe, 0xb1, 0x52, 0x54, 0x8f, 0x48, 0x48, 0xdc, 0xc5, 0x81, 0x16, 0x2e, 0xa5, 0x60, 0xf5];
+const FIVE1:&[u8]=b"CREATE TABLE drift_first(id integer);\n";
+const D_FIVE1:[u8;48]=[0x6c, 0xc6, 0xaa, 0x52, 0xbd, 0x94, 0x74, 0xa4, 0x9e, 0x1e, 0x54, 0x93, 0x24, 0x2f, 0xf5, 0xf5, 0x4e, 0xf8, 0x6c, 0xcb, 0xce, 0x24, 0xc9, 0x32, 0x49, 0xe9, 0x5c, 0xca, 0x46, 0xb7, 0xbd, 0x05, 0x96, 0xe4, 0x1d, 0x53, 0x9d, 0x0e, 0xcf, 0x41, 0x51, 0xe2, 0xef, 0xbf, 0x2e, 0x1d, 0x2d, 0x93];
+const FIVE2:&[u8]=b"ALTER TABLE drift_first ADD COLUMN note text;\n";
+const D_FIVE2:[u8;48]=[0xef, 0xbd, 0xe8, 0x13, 0x07, 0xfb, 0xc8, 0x1d, 0x69, 0x7a, 0x6e, 0x57, 0x46, 0x69, 0x56, 0xa5, 0x9d, 0x8d, 0x7c, 0xba, 0xe7, 0xbb, 0xd3, 0x2c, 0xb8, 0x22, 0xc1, 0x3b, 0x08, 0xd9, 0x5f, 0xd0, 0x32, 0x7e, 0xf2, 0xfb, 0xfa, 0x30, 0x9a, 0xe3, 0x28, 0x98, 0xa7, 0xe7, 0x3e, 0xac, 0xd4, 0xec];
+const FIVE:&[u8]=b"CREATE TABLE drift_first(id integer);\nALTER TABLE drift_first ADD COLUMN note text;\n";
+const D_FIVE:[u8;48]=[0xfa, 0x95, 0x97, 0x28, 0x43, 0x1c, 0x1a, 0x46, 0xd2, 0x17, 0x6f, 0xb9, 0x34, 0x9c, 0x6f, 0xd9, 0x96, 0xc4, 0x7d, 0xcf, 0x03, 0x32, 0xc0, 0x12, 0x16, 0xd7, 0x5a, 0xaf, 0xfd, 0x7a, 0xd5, 0x1d, 0x4c, 0xec, 0xe8, 0x4f, 0xd4, 0xaf, 0x98, 0x9b, 0xf6, 0xa5, 0xaa, 0xda, 0xbf, 0x3c, 0x63, 0x42];
+const SIX:&[u8]=b"CREATE TABLE drift_second(id integer);\n";
+const D_SIX:[u8;48]=[0xce, 0xf3, 0xbc, 0xd7, 0x6f, 0x81, 0x83, 0x49, 0x97, 0xb9, 0xe2, 0xa3, 0x49, 0xc3, 0xd4, 0xc6, 0x6f, 0xf6, 0x6e, 0xd7, 0xfb, 0x11, 0xc7, 0x74, 0x0a, 0xb8, 0xde, 0x3d, 0x03, 0x4f, 0xc9, 0x55, 0x56, 0xf3, 0xcc, 0x3d, 0xce, 0xaf, 0x5d, 0xe8, 0x80, 0x57, 0xce, 0x5d, 0x93, 0x64, 0x67, 0x94];
 const LOCK_KEY:i64=3340474187764806130;
 const LOCK:&str="SELECT pg_catalog.pg_try_advisory_lock($1::bigint)";
 const UNLOCK:&str="SELECT pg_catalog.pg_advisory_unlock($1::bigint)";
 const INSERT_SQL:&[u8]=b"INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES ($1,$2,true,$3,-1)";
 const TIMING_SQL:&[u8]=b"UPDATE public._sqlx_migrations SET execution_time=$1 WHERE version OPERATOR(pg_catalog.=) $2::pg_catalog.int8";
+const DIGEST_SQL:&[u8]=b"SELECT pg_catalog.sha384($1::pg_catalog.bytea) AS digest";
+// Six files, and only version 5 has more than one span: 6 sources and 2 spans.
+const DIGEST_REQUESTS:usize=8;
 const EMPTY:&[&str]=&["SELECT pg_catalog.to_regclass('public.apply_rows') IS NULL AS admitted"];
 const PREFIX1:&[&str]=&["SELECT pg_catalog.to_regclass('public.apply_rows') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::pg_catalog.regclass AND attname='flag' AND NOT attisdropped) AS admitted"];
 const PREFIX2:&[&str]=&["SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::pg_catalog.regclass AND attname='flag' AND atttypid=16 AND NOT attisdropped) AND pg_catalog.to_regclass('public.done_witness') IS NULL AS admitted"];
 const PREFIX3:&[&str]=&["SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::pg_catalog.regclass AND attname='flag' AND atttypid=16 AND NOT attisdropped) AND pg_catalog.to_regclass('public.done_witness') IS NOT NULL AS admitted"];
+const PREFIX4:&[&str]=&["SELECT pg_catalog.to_regclass('public.shadow_witness') IS NOT NULL AND pg_catalog.to_regclass('public.drift_first') IS NULL AS admitted"];
 const DENY:&[&str]=&["SELECT false AS admitted"];
 const CREATE:&[DdlCommand]=&[DdlCommand::CreateTable];
 const ALTER:&[DdlCommand]=&[DdlCommand::AlterTable];
-const FAIL_TAGS:&[DdlCommand]=&[DdlCommand::CreateTable,DdlCommand::AlterTable];
+const CREATE_ALTER:&[DdlCommand]=&[DdlCommand::CreateTable,DdlCommand::AlterTable];
 
 fn connect()->Connection {
     Connection::connect_loopback_trust(15435,"fang_sqlx","fang_sqlx_apply",Duration::from_secs(5)).unwrap()
@@ -83,10 +95,10 @@ impl Authenticator for FixtureTrust {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Fault { AfterCommitSend, BeforeTimingSend, CancelAfterInsertSend }
+enum Fault { AfterCommitSend, BeforeTimingSend, CancelAfterInsertSend, LedgerDriftBeforeTiming(&'static str) }
 struct Trace {
     commits:AtomicUsize, timings:AtomicUsize, cut:AtomicUsize,
-    complete_inserts:AtomicUsize, rollbacks:AtomicUsize, cancelled:AtomicBool,
+    complete_inserts:AtomicUsize, rollbacks:AtomicUsize, digests:AtomicUsize, cancelled:AtomicBool,
 }
 struct FaultTransport {
     stream:TcpStream,
@@ -118,6 +130,7 @@ impl Transport for FaultTransport {
         if self.left==0 {
             self.inserting=parse_eq(bytes,INSERT_SQL);
             if parse_eq(bytes,b"ROLLBACK"){self.trace.rollbacks.fetch_add(1,Ordering::SeqCst);}
+            if parse_eq(bytes,DIGEST_SQL){self.trace.digests.fetch_add(1,Ordering::SeqCst);}
             if parse_eq(bytes,b"COMMIT") {
                 self.trace.commits.fetch_add(1,Ordering::SeqCst);
                 if self.fault==Fault::AfterCommitSend {self.armed=true;}
@@ -127,6 +140,12 @@ impl Transport for FaultTransport {
                 if self.fault==Fault::BeforeTimingSend {
                     self.trace.cut.fetch_add(1,Ordering::SeqCst);
                     return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                // The migration is committed and the next one has not begun.
+                if let Fault::LedgerDriftBeforeTiming(change)=self.fault {
+                    let mut other=connect();
+                    statement(&mut other,change);
+                    other.close().unwrap();
                 }
             }
         }
@@ -151,11 +170,35 @@ fn fault_session(fault:Fault)->(Session<FaultTransport>,Arc<Trace>) {
     socket.set_nodelay(true).unwrap();
     let trace=Arc::new(Trace{commits:AtomicUsize::new(0),timings:AtomicUsize::new(0),
         cut:AtomicUsize::new(0),complete_inserts:AtomicUsize::new(0),rollbacks:AtomicUsize::new(0),
-        cancelled:AtomicBool::new(false)});
+        digests:AtomicUsize::new(0),cancelled:AtomicBool::new(false)});
     let transport=FaultTransport{stream:socket,fault,left:0,armed:false,inserting:false,trace:trace.clone()};
     let session=Session::authenticate(transport,"fang_sqlx","fang_sqlx_apply",&mut FixtureTrust,
         Duration::from_secs(5),Duration::from_secs(5)).unwrap();
     (session,trace)
+}
+
+// Another session changes the row of an old migration after version 5 commits.
+// The first ledger read for version 6 must refuse, although the source and
+// the plan are unchanged since their check.
+fn ledger_drift_between_files(admin:&mut Connection,migrations:&[ReviewedMigration<'_>]) {
+    for (change,reason) in [
+        ("UPDATE public._sqlx_migrations SET description='drifted' WHERE version=1",fang_sqlx_profile::Error::LedgerMismatch),
+        ("UPDATE public._sqlx_migrations SET success=false WHERE version=1",fang_sqlx_profile::Error::DirtyLedger),
+        ("UPDATE public._sqlx_migrations SET checksum=pg_catalog.substring(checksum,1,47) WHERE version=1",fang_sqlx_profile::Error::DigestWidth),
+    ] {
+        let (session,trace)=fault_session(Fault::LedgerDriftBeforeTiming(change));
+        let stopped=run(session,migrations,4,6,LedgerStart::Existing,PREFIX4).unwrap_err();
+        assert_eq!(stopped.problem,ApplyProblem::Operation(Error::Profile(reason)));
+        assert_eq!(stopped.confirmed_prefix,Some(5));assert!(stopped.lock_released);
+        assert_eq!(trace.commits.load(Ordering::SeqCst),1);
+        assert_eq!(trace.complete_inserts.load(Ordering::SeqCst),1);
+        assert_eq!(trace.digests.load(Ordering::SeqCst),DIGEST_REQUESTS);
+        assert!(flag(admin,"SELECT pg_catalog.to_regclass('public.drift_first') IS NOT NULL AND pg_catalog.to_regclass('public.drift_second') IS NULL AND (SELECT count(*)=5 FROM public._sqlx_migrations)",&[]));
+        assert!(admin.query("UPDATE public._sqlx_migrations SET description='create rows',success=true,checksum=$1 WHERE version=1",&[Parameter::Bytes(&D_ONE)]).is_ok());
+        statement(admin,"DELETE FROM public._sqlx_migrations WHERE version=5");
+        statement(admin,"DROP TABLE public.drift_first");
+        assert_eq!(check_prefix(connect(),migrations),4);
+    }
 }
 
 fn main() {
@@ -168,10 +211,14 @@ fn main() {
     let d1=Digest384::from_bytes(D_ONE);let d2=Digest384::from_bytes(D_TWO);
     let d3=Digest384::from_bytes(D_THREE);let df=Digest384::from_bytes(D_FAIL);
     let d4=Digest384::from_bytes(D_FOUR);
+    let d5=Digest384::from_bytes(D_FIVE);let d6=Digest384::from_bytes(D_SIX);
     let s1=[Span{start:0,end:ONE.len(),digest:d1}];
     let s2=[Span{start:0,end:TWO.len(),digest:d2}];
     let s3=[Span{start:0,end:THREE.len(),digest:d3}];
     let s4=[Span{start:0,end:FOUR.len(),digest:d4}];
+    let s5=[Span{start:0,end:FIVE1.len(),digest:Digest384::from_bytes(D_FIVE1)},
+        Span{start:FIVE1.len(),end:FIVE.len(),digest:Digest384::from_bytes(D_FIVE2)}];
+    let s6=[Span{start:0,end:SIX.len(),digest:d6}];
     let sf=[Span{start:0,end:FAIL1.len(),digest:Digest384::from_bytes(D_FAIL1)},
         Span{start:FAIL1.len(),end:FAIL.len(),digest:Digest384::from_bytes(D_FAIL2)}];
     assert_eq!(FAIL1.len()+FAIL2.len(),FAIL.len());
@@ -180,11 +227,13 @@ fn main() {
         ReviewedMigration{version:2,description:"add flag",source:TWO,digest:d2,spans:&s2,commands:ALTER},
         ReviewedMigration{version:3,description:"done witness",source:THREE,digest:d3,spans:&s3,commands:CREATE},
         ReviewedMigration{version:4,description:"shadow witness",source:FOUR,digest:d4,spans:&s4,commands:CREATE},
+        ReviewedMigration{version:5,description:"drift first",source:FIVE,digest:d5,spans:&s5,commands:CREATE_ALTER},
+        ReviewedMigration{version:6,description:"drift second",source:SIX,digest:d6,spans:&s6,commands:CREATE},
     ];
     let failure=[
         ReviewedMigration{version:1,description:"create rows",source:ONE,digest:d1,spans:&s1,commands:CREATE},
         ReviewedMigration{version:2,description:"add flag",source:TWO,digest:d2,spans:&s2,commands:ALTER},
-        ReviewedMigration{version:3,description:"rollback witness",source:FAIL,digest:df,spans:&sf,commands:FAIL_TAGS},
+        ReviewedMigration{version:3,description:"rollback witness",source:FAIL,digest:df,spans:&sf,commands:CREATE_ALTER},
     ];
     assert!(TrustedPlan::from_reviewed_sources(&migrations,0,1,LedgerStart::InitializeEmpty,&[]).is_err());
     let bad_tag=[ReviewedMigration{version:1,description:"create rows",source:ONE,digest:d1,spans:&s1,commands:ALTER}];
@@ -227,6 +276,7 @@ fn main() {
     assert_eq!(stopped.confirmed_prefix,Some(1));assert!(stopped.lock_released);
     assert!(trace.cancelled.load(Ordering::SeqCst));
     assert_eq!(trace.complete_inserts.load(Ordering::SeqCst),1);
+    assert_eq!(trace.digests.load(Ordering::SeqCst),DIGEST_REQUESTS);
     assert_eq!(trace.commits.load(Ordering::SeqCst),0);
     assert_eq!(trace.timings.load(Ordering::SeqCst),0);
     assert_eq!(trace.cut.load(Ordering::SeqCst),0);
@@ -329,6 +379,7 @@ fn main() {
     assert_eq!(check_prefix(connect(),&migrations),4);
     assert!(flag(&mut admin,"SELECT execution_time=-1 FROM public._sqlx_migrations WHERE version=3",&[]));
     assert!(flag(&mut admin,"SELECT count(*)=1 AND bool_and(id=9 AND label='synthetic retained' AND flag IS NULL) FROM public.apply_rows",&[]));
+    ledger_drift_between_files(&mut admin,&migrations);
     admin.close().unwrap();
-    println!("Actual PG explicit migration apply: initialization, held lock, cancellation and rollback, ambiguous COMMIT, separate timing interruption, reconciled no-op and verified catalog-only shadow bypass");
+    println!("Actual PG explicit migration apply: initialization, held lock, cancellation and rollback, ambiguous COMMIT, ledger drift between files, separate timing interruption, reconciled no-op and verified catalog-only shadow bypass");
 }
