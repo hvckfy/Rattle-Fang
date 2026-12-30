@@ -902,7 +902,9 @@ class ClientResultTests(unittest.TestCase):
         log = runpy.run_path(str(Path(__file__).parent / "request_log" / "run.py"))
 
         def measure(server, client, output, repetition):
-            with patch.dict(log["HARNESS"], await_port=Mock(return_value=1), listener_context=Mock(), verify_backlog=Mock()):
+            # The fake server has no listener, so its CORS policy cannot be read either.
+            with patch.dict(log["HARNESS"], await_port=Mock(return_value=1), listener_context=Mock(), verify_backlog=Mock()), \
+                    patch.dict(log["sample"].__globals__, require_policy=Mock()):
                 return log["sample"](server, client, output, {}, "disabled", "json", "keep-alive", 16, repetition, {})
         self.run_sequence(measure, log["REQUESTS"])
 

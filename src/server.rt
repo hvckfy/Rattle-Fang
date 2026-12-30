@@ -219,6 +219,8 @@ impl Server {
     /// owns the socket. Wait from dispatch is at most read_timeout or the
     /// earlier handler_timeout (sampled, not hard real-time). No normal,
     /// adaptive, serial, HTTP/2 or buffered transport implicitly enables it.
+    /// Returns `InvalidInput` before any worker starts if a completion route
+    /// can never fit `response_body_limit` or `CompletionConfig::initialized_bytes`.
     pub fn run_concurrent_with_completion(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig,
         completion: CompletionConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
@@ -328,7 +330,10 @@ fn concurrent_mode<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
     let mut pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
     pool.admission_wait = wait;
     if let Some(completion) = completion {
-        if completion.extra_count > limits.queue_capacity { return Err(io::ErrorKind::InvalidInput.into()); }
+        // Otherwise a route within its own ceiling could never be admitted.
+        if completion.extra_count > limits.queue_capacity || !router.completions_fit(&completion, config.response_body_limit) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         pool.enable_completion(completion)?;
     }
     if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
@@ -1344,6 +1349,15 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
     });
 }
 
+/// Stops a server even if the test that started it panics.
+#[cfg(test)]
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+#[cfg(test)]
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+}
+
 #[test]
 fn completion_route_actual_wire_precedence_and_one_worker_progress() {
     use crate::{ApplicationError, CompletionSender, ContextLayer, Cors, ReferrerPolicy, Request, RequestLogDraft,
@@ -1415,10 +1429,6 @@ fn completion_route_actual_wire_precedence_and_one_worker_progress() {
     let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 2).unwrap();
     let address = server.local_addr().unwrap();
     let stop = AtomicBool::new(false);
-    struct StopOnDrop<'a>(&'a AtomicBool);
-    impl Drop for StopOnDrop<'_> {
-        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
-    }
     thread::scope(|scope| {
         let guard = StopOnDrop(&stop);
         let stop_ref = &stop;
@@ -1520,10 +1530,6 @@ fn completion_timeout_holds_real_charge_until_external_owner_drops() {
     let server = Server::bind("127.0.0.1:0", config).unwrap();
     let address = server.local_addr().unwrap();
     let stop = AtomicBool::new(false);
-    struct StopOnDrop<'a>(&'a AtomicBool);
-    impl Drop for StopOnDrop<'_> {
-        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
-    }
     thread::scope(|scope| {
         let guard = StopOnDrop(&stop);
         let router_ref = &router;
@@ -1560,4 +1566,160 @@ fn completion_timeout_holds_real_charge_until_external_owner_drops() {
         drop(guard);
         running.join().unwrap().unwrap();
     });
+}
+
+#[test]
+fn a_completion_route_that_never_fits_stops_startup() {
+    use crate::RouterBuilder;
+
+    // A route charges twice its body ceiling plus 16,512 bytes.
+    for (cap, initialized_bytes, response_body_limit, fits) in [
+        (0, 16512, 1, true),
+        (3, 16517, 3, false),
+        (3, 16518, 3, true),
+        (3, 16518, 2, false),
+        (2, 16518, 2, true),
+    ] {
+        let mut builder = RouterBuilder::new(&[]);
+        builder.add_pattern_with_completion(b"GET", b"/empty", 0, |_, _, _| Ok(()), &[]).unwrap();
+        builder.add_pattern_with_completion(b"GET", b"/body", cap, |_, _, _| Ok(()), &[]).unwrap();
+        let router = builder.build().unwrap();
+        // A server that passes validation returns at once.
+        let stop = AtomicBool::new(true);
+        let bind = || Server::bind("127.0.0.1:0", ServerConfig { response_body_limit, ..ServerConfig::default() }).unwrap();
+        let limits = || ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO };
+        match bind().run_concurrent_with_completion(&router, &stop, limits(), CompletionConfig { extra_count: 1, initialized_bytes }) {
+            Ok(()) => assert!(fits),
+            Err(error) => {
+                assert!(!fits);
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+        // No other listener admits completions, so the mismatch does not concern it.
+        bind().run_concurrent(&router, &stop, limits()).unwrap();
+    }
+}
+
+/// Open timers and event counters of this process. Every test has a process of its own.
+#[cfg(test)]
+fn wait_descriptors() -> (usize, usize) {
+    let mut timers = 0;
+    let mut events = 0;
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        // A worker can close a descriptor after the listing has named it.
+        let Ok(target) = std::fs::read_link(entry.unwrap().path()) else { continue; };
+        if target.to_str() == Some("anon_inode:[timerfd]") { timers += 1; }
+        if target.to_str() == Some("anon_inode:[eventfd]") { events += 1; }
+    }
+    (timers, events)
+}
+
+#[test]
+fn waits_share_one_count_and_hold_one_descriptor_each() {
+    use crate::{CompletionSender, Response, RouterBuilder};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    const WAITS: usize = 64;
+    const SOON: &[u8] = b"GET /soon HTTP/1.0\r\n\r\n";
+    const LATER: &[u8] = b"GET /later HTTP/1.0\r\n\r\n";
+    const JOB: &[u8] = b"GET /job HTTP/1.0\r\n\r\n";
+    const UPGRADE: &[u8] = b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    fn connect(address: SocketAddr, bytes: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(bytes).unwrap();
+        client
+    }
+
+    fn is_refused(address: SocketAddr, bytes: &[u8]) -> bool {
+        let mut status = [0; 12];
+        connect(address, bytes).read_exact(&mut status).unwrap();
+        status.ends_with(b" 503")
+    }
+
+    fn wait_until<F: Fn() -> bool>(is_done: F) {
+        let start = Instant::now();
+        while !is_done() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    for with_completion in [false, true] {
+        assert_eq!(wait_descriptors(), (0, 0));
+        let senders: Arc<Mutex<Vec<CompletionSender>>> = Arc::new(Mutex::new(Vec::new()));
+        let handoff = senders.clone();
+        let mut builder = RouterBuilder::new(&[]);
+        builder.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("ok"), &[]).unwrap();
+        builder.add_pattern_with_context(b"GET", b"/later", |_, _| {
+            Response::defer_after(Duration::from_secs(60), || Ok(Vec::new()))
+        }, &[]).unwrap();
+        builder.add_pattern_with_context(b"GET", b"/soon", |_, _| {
+            Response::defer_after(Duration::from_millis(1), || Ok(Vec::new()))
+        }, &[]).unwrap();
+        builder.add_pattern_with_completion(b"GET", b"/job", 0, move |_, _, sender| {
+            handoff.lock().unwrap().push(sender);
+            Ok(())
+        }, &[]).unwrap();
+        builder.add_websocket_with_context(b"/ws", |_, _| Response::websocket(None, |_, _| Ok(())), &[]).unwrap();
+        let router = builder.build().unwrap();
+        let patience = Duration::from_secs(60);
+        let config = ServerConfig { idle_timeout: patience, read_timeout: patience, ..ServerConfig::default() };
+        let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 2).unwrap();
+        let address = server.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let guard = StopOnDrop(&stop);
+            let router_ref = &router;
+            let stop_ref = &stop;
+            let running = scope.spawn(move || {
+                let mut limits = ConcurrentConfig { workers: 4, queue_capacity: WAITS, drain_timeout: Duration::ZERO };
+                if !with_completion { return server.run_concurrent(router_ref, stop_ref, limits); }
+                // Now the smaller `extra_count` is the limit, also for timers and sessions.
+                limits.queue_capacity = 2 * WAITS;
+                server.run_concurrent_with_completion(router_ref, stop_ref, limits,
+                    CompletionConfig { extra_count: WAITS, initialized_bytes: WAITS * 16512 })
+            });
+            // The answer to the first request stays unread, so dropping the client resets the connection.
+            let mut hold = b"GET /health HTTP/1.1\r\nHost:x\r\n\r\n".to_vec();
+            hold.extend_from_slice(if with_completion { JOB } else { LATER });
+            // One event counter belongs to the pool.
+            let held = |count: usize| if with_completion { (0, 1 + count) } else { (count, 1) };
+            let mut clients = Vec::new();
+            for count in 1..WAITS + 1 {
+                clients.push(connect(address, &hold));
+                wait_until(|| wait_descriptors() == held(count));
+            }
+            for request in [SOON, JOB, UPGRADE] { assert!(is_refused(address, request)); }
+            assert_eq!(wait_descriptors(), held(WAITS));
+
+            let abandoned = clients.pop().unwrap();
+            assert_eq!(abandoned.peek(&mut [0; 1]).unwrap(), 1);
+            drop(abandoned);
+            if with_completion {
+                // The connection is gone, but its sender keeps the place and the descriptor.
+                wait_until(|| senders.lock().unwrap().iter().any(|sender| sender.is_cancelled()));
+                assert!(is_refused(address, SOON));
+                assert_eq!(wait_descriptors(), held(WAITS));
+                senders.lock().unwrap().retain(|sender| !sender.is_cancelled());
+            }
+            wait_until(|| wait_descriptors() == held(WAITS - 1));
+            // The place returns just after the descriptor closes.
+            wait_until(|| !is_refused(address, SOON));
+            let mut session = connect(address, UPGRADE);
+            let mut status = [0; 12];
+            session.read_exact(&mut status).unwrap();
+            assert_eq!(&status, b"HTTP/1.1 101");
+            assert!(is_refused(address, SOON));
+            assert_eq!(wait_descriptors(), held(WAITS - 1));
+            drop(guard);
+            running.join().unwrap().unwrap();
+        });
+        // Senders also outlive the server.
+        assert_eq!(wait_descriptors(), (0, if with_completion { WAITS - 1 } else { 0 }));
+        senders.lock().unwrap().clear();
+        assert_eq!(wait_descriptors(), (0, 0));
+    }
 }
