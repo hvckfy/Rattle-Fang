@@ -1,0 +1,170 @@
+//! Canonical, bounded form-style query pair encoding. No URI or request construction.
+use crate::Error;
+
+const QUERY_PAIR_LIMIT: usize = 32;
+const QUERY_BYTE_LIMIT: usize = 2048;
+const HEX: &[u8] = b"0123456789ABCDEF";
+
+fn unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+}
+
+fn component_length(bytes: &[u8], limit: usize) -> Result<usize, Error> {
+    // Encoding cannot shorten a component. Refuse an over-limit input
+    // before inspecting it or allocating output.
+    if bytes.len() > limit { return Err(Error::Limit); }
+    if std::str::from_utf8(bytes).is_err() { return Err(Error::Input); }
+    let mut length = 0usize;
+    for &byte in bytes {
+        if byte < 32 || byte == 127 { return Err(Error::Input); }
+        let count = if unreserved(byte) { 1 } else { 3 };
+        if count > limit - length { return Err(Error::Limit); }
+        length += count;
+    }
+    Ok(length)
+}
+
+// The complete input and output length have already been checked.
+fn append_component(output: &mut Vec<u8>, bytes: &[u8]) {
+    for &byte in bytes {
+        if unreserved(byte) {
+            output.push(byte);
+        } else {
+            output.push(b'%');
+            output.push(HEX[(byte >> 4) as usize]);
+            output.push(HEX[(byte & 15) as usize]);
+        }
+    }
+}
+
+/// Encode at most 32 decoded UTF-8 name/value pairs as canonical query bytes,
+/// without a leading question mark, path, origin or request. Names must be
+/// nonempty; values may be empty. Refuse invalid UTF-8, C0 or DEL bytes.
+/// Preserve supplied pair order and repeated names. Unreserved ASCII is
+/// unchanged; all other bytes use uppercase percent escapes (space is %20).
+/// The caller's encoded-byte limit must be at most 2,048, including every
+/// separator and escape. The caller budgets its complete target separately.
+/// Errors return no partial document and retain no submitted bytes.
+pub fn encode_query_pairs(pairs: &[(&[u8], &[u8])], limit: usize) -> Result<Vec<u8>, Error> {
+    if limit > QUERY_BYTE_LIMIT || pairs.len() > QUERY_PAIR_LIMIT { return Err(Error::Limit); }
+
+    let mut total = 0usize;
+    for (index, &(name, value)) in pairs.iter().enumerate() {
+        if name.is_empty() { return Err(Error::Input); }
+        // Count '=' and, except for the first pair, '&'. Every addition
+        // is admitted against the remaining budget before it is performed.
+        let separators = if index == 0 { 1 } else { 2 };
+        if separators > limit - total { return Err(Error::Limit); }
+        total += separators;
+        total += component_length(name, limit - total)?;
+        total += component_length(value, limit - total)?;
+    }
+
+    // Only the fully admitted input reaches emission. Each component costs
+    // exactly the bytes charged above, including the fixed separators.
+    let mut output = Vec::with_capacity(total);
+    for (index, &(name, value)) in pairs.iter().enumerate() {
+        if index != 0 { output.push(b'&'); }
+        append_component(&mut output, name);
+        output.push(b'=');
+        append_component(&mut output, value);
+    }
+    Ok(output)
+}
+
+#[test]
+fn canonical_query_pairs_keep_order_and_escape_bytes() {
+    let pairs: &[(&[u8], &[u8])] = &[
+        (b"AZaz09-._~", b"AZaz09-._~"),
+        (b"a b+", b"!$&'()*+,;=:@/?#%"),
+        (b"\xc3\xa9", b"\xf0\x9f\x98\x80"),
+        (b"tag", b"one"),
+        (b"tag", b""),
+    ];
+    let expected = b"AZaz09-._~=AZaz09-._~&a%20b%2B=%21%24%26%27%28%29%2A%2B%2C%3B%3D%3A%40%2F%3F%23%25&%C3%A9=%F0%9F%98%80&tag=one&tag=";
+    assert_eq!(encode_query_pairs(pairs, 2048).unwrap().as_slice(), expected);
+    assert_eq!(encode_query_pairs(pairs, expected.len()).unwrap().as_slice(), expected);
+    assert!(matches!(encode_query_pairs(pairs, expected.len() - 1), Err(Error::Limit)));
+
+    let empty: &[(&[u8], &[u8])] = &[];
+    assert!(encode_query_pairs(empty, 0).unwrap().is_empty());
+    assert!(encode_query_pairs(empty, 2048).unwrap().is_empty());
+    assert!(matches!(encode_query_pairs(empty, 2049), Err(Error::Limit)));
+    let one: &[(&[u8], &[u8])] = &[(b"x", b"")];
+    assert_eq!(encode_query_pairs(one, 2).unwrap().as_slice(), b"x=");
+    assert!(matches!(encode_query_pairs(one, 0), Err(Error::Limit)));
+    assert!(matches!(encode_query_pairs(one, 1), Err(Error::Limit)));
+}
+
+#[test]
+fn invalid_query_components_return_no_output() {
+    let invalid: &[&[u8]] = &[b"\xff", b"\xc3", b"\xc0\x80", b"\xed\xa0\x80", b"\x00", b"\t", b"\n", b"\r", b"\x1f", b"\x7f"];
+    for &bytes in invalid {
+        let name: &[(&[u8], &[u8])] = &[(b"first", b"ok"), (bytes, b"valid")];
+        let value: &[(&[u8], &[u8])] = &[(b"first", b"ok"), (b"valid", bytes)];
+        assert!(matches!(encode_query_pairs(name, 2048), Err(Error::Input)));
+        assert!(matches!(encode_query_pairs(value, 2048), Err(Error::Input)));
+    }
+    let empty_name: &[(&[u8], &[u8])] = &[(b"first", b"ok"), (b"", b"value")];
+    assert!(matches!(encode_query_pairs(empty_name, 2048), Err(Error::Input)));
+    let recovered: &[(&[u8], &[u8])] = &[(b"first", b"ok"), (b"second", b"value")];
+    assert_eq!(encode_query_pairs(recovered, 21).unwrap().as_slice(), b"first=ok&second=value");
+}
+
+#[test]
+fn encoded_query_limits_charge_expansion_and_separators() {
+    let pairs: &[(&[u8], &[u8])] = &[(b"x", b" "), (b"y", b"&")];
+    assert_eq!(encode_query_pairs(pairs, 11).unwrap().as_slice(), b"x=%20&y=%26");
+    assert!(matches!(encode_query_pairs(pairs, 10), Err(Error::Limit)));
+
+    let raw = vec![b'a'; 2046];
+    let exact: &[(&[u8], &[u8])] = &[(b"x", raw.as_slice())];
+    let encoded = encode_query_pairs(exact, 2048).unwrap();
+    assert_eq!(encoded.len(), 2048);
+    assert_eq!(&encoded[..2], b"x=");
+    assert_eq!(&encoded[2..], raw.as_slice());
+
+    let long = vec![b'a'; 2047];
+    let over: &[(&[u8], &[u8])] = &[(b"x", long.as_slice())];
+    assert!(matches!(encode_query_pairs(over, 2048), Err(Error::Limit)));
+    let exact_name = vec![b'a'; 2047];
+    let name_pair: &[(&[u8], &[u8])] = &[(exact_name.as_slice(), b"")];
+    let encoded = encode_query_pairs(name_pair, 2048).unwrap();
+    assert_eq!(encoded.len(), 2048);
+    assert_eq!(&encoded[..2047], exact_name.as_slice());
+    assert_eq!(encoded[2047], b'=');
+    assert!(matches!(encode_query_pairs(name_pair, 2047), Err(Error::Limit)));
+    let long_name = vec![b'a'; 2049];
+    let over: &[(&[u8], &[u8])] = &[(long_name.as_slice(), b"")];
+    assert!(matches!(encode_query_pairs(over, 2048), Err(Error::Limit)));
+
+    let expansion = vec![b'%'; 682];
+    let expanded: &[(&[u8], &[u8])] = &[(b"x", expansion.as_slice())];
+    let encoded = encode_query_pairs(expanded, 2048).unwrap();
+    assert_eq!(encoded.len(), 2048);
+    assert_eq!(&encoded[..2], b"x=");
+    for i in 0..682 {
+        let start = 2 + i * 3;
+        assert_eq!(&encoded[start..start + 3], b"%25");
+    }
+    assert!(matches!(encode_query_pairs(expanded, 2047), Err(Error::Limit)));
+    let too_much_expansion = vec![b'%'; 683];
+    let expanded_over: &[(&[u8], &[u8])] = &[(b"x", too_much_expansion.as_slice())];
+    assert!(matches!(encode_query_pairs(expanded_over, 2048), Err(Error::Limit)));
+}
+
+#[test]
+fn query_pair_count_limit_is_independent_of_bytes() {
+    let mut pairs: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..32 {
+        pairs.push((b"x", b""));
+        if i != 0 { expected.push(b'&'); }
+        expected.extend_from_slice(b"x=");
+    }
+    assert_eq!(expected.len(), 95);
+    assert_eq!(encode_query_pairs(&pairs, 95).unwrap().as_slice(), expected.as_slice());
+    assert!(matches!(encode_query_pairs(&pairs, 94), Err(Error::Limit)));
+    pairs.push((b"x", b""));
+    assert!(matches!(encode_query_pairs(&pairs, 2048), Err(Error::Limit)));
+}

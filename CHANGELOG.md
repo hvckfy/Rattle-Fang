@@ -53,6 +53,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- The optional `fang_http_client` 0.1.0 [query-pair encoder](packages/fang-http-client/README.md#encode-decoded-query-pairs) adds pure canonical encoding of up to 32 decoded UTF-8 name/value pairs with a caller-selected encoded limit at most 2,048 bytes. It preserves pair order and duplicates, refuses invalid or oversized input, and leaves complete-target composition and transport to the caller. See [#710](https://github.com/hvckfy/Rattle-Fang/issues/710).
+
 - The optional [SQLite row decoder](packages/fang-sqlite/README.md#decode-a-typed-result-row) checks exact width, storage class and NULL when mapping materialized result rows. Text and blobs borrow from the row. See [#389](https://github.com/hvckfy/Rattle-Fang/issues/389).
 
 - The optional `fang_sha384` 0.1.0 [migration integrity adapter](packages/fang-sha384/README.md) adds a bounded unkeyed SHA-384 adapter over the existing shared OpenSSL backend. Input at most 65,536 bytes, exactly 48 bytes on success; no core or default SQLite dependency. Both selected provider build/test jobs completed in the [ordinary run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52510027528); broad SQLite migration integration remains open under [#385](https://github.com/hvckfy/Rattle-Fang/issues/385).
