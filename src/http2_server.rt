@@ -360,6 +360,22 @@ impl<'a> Peer<'a> {
         Ok(())
     }
 
+    /// A completion can use an ordinary write turn only when the previous
+    /// turn left no writable interest and there is no input or work to process.
+    /// Keep the normal socket-event path when that is not the case.
+    fn write_completion(&mut self, time: u64) -> Result<(), PeerError> {
+        if !self.armed || !self.read_interest || self.write_interest || self.write_started.is_some()
+            || self.phase != Input::Header || !self.input.is_empty()
+            || !self.session.can_read() || self.session.has_work() {
+            return Ok(());
+        }
+        self.tick(time)?;
+        if self.session.can_read() && !self.session.has_work() && !readiness::is_readable(&self.socket) {
+            self.write_turn(time)?;
+        }
+        Ok(())
+    }
+
     fn submit(&mut self, mailbox: &Mailbox<'a>, time: u64) -> Result<(), PeerError> {
         for _ in 0..TURN_FRAMES {
             if !self.session.has_work() { break; }
@@ -526,9 +542,9 @@ fn complete<'a>(slots: &mut [Slot<'a>], mailbox: &Mailbox<'a>, readiness: &Readi
         if index >= slots.len() || slots[index].generation != generation { continue; }
         let slot = &mut slots[index];
         let keep = if let Some(peer) = &mut slot.peer {
-            let keep = match peer.session.complete_at(completion, time) {
-                Ok(()) => true,
-                Err(error) => peer.handle(PeerError::Fatal(error)),
+            let keep = match peer.session.complete_at(completion, time).map_err(PeerError::Fatal)
+                .and_then(|_| peer.write_completion(time)) {
+                Ok(()) => true, Err(error) => peer.handle(error),
             };
             keep && peer.arm(readiness, token(index, generation), time)?
         } else { false };
@@ -607,8 +623,9 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
             }
         } else if event == MAILBOX {
             wake.drain()?;
-            complete(&mut slots, mailbox, readiness, time)?;
             readiness.arm(wake.fd(), MAILBOX)?;
+            // Process the mailbox at the top of the next owner turn, after
+            // sampling stop and drain. Every turn checks the mailbox before waiting.
         } else {
             let index = (event & ((1 << SLOT_BITS) - 1)) as usize;
             let generation = event >> SLOT_BITS;
@@ -686,6 +703,218 @@ fn cancelled_waiting_work_reclaims_saturated_slots_but_not_dequeued_work() {
     // Dequeued work remains owned until its worker drops it.
     drop(dequeued);
     assert_eq!(budget.left(), CHARGE * (WAITING + 1));
+}
+
+#[test]
+fn a_finished_response_is_sent_without_waiting_for_a_socket_event() {
+    use crate::http2_frame as frame;
+    use crate::http2_session::{established_as, queue_test_work};
+    use std::io::Read;
+    fn answer(_: &crate::Request) -> Result<crate::Response, crate::RequestError> {
+        crate::Response::new(crate::Status::Ok, b"hello".to_vec()).ok_or("invalid response")
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", answer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(2 * 65536);
+    let readiness = Readiness::new().unwrap();
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (socket, address) = listener.accept().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let mut peer = Peer::new(socket, address, Identity::new(0, 1), &budget, 0).unwrap();
+    peer.session = established_as(Identity::new(0, 1), &budget);
+    peer.phase = Input::Header;
+    peer.want = frame::HEADER_BYTES;
+    peer.read_started = None;
+    readiness.add(peer.fd(), token(0, 1)).unwrap();
+    assert!(mailbox.submit(queue_test_work(&mut peer.session, 1)));
+    assert_eq!(budget.left(), 0);
+    let work = mailbox.queue.lock().unwrap().waiting.pop_front().unwrap();
+    let completion = work.run_at(&router, 0, Instant::now());
+    mailbox.queue.lock().unwrap().complete.push_back(completion);
+    let mut slots = vec![Slot { generation: 1, peer: Some(peer), closing: None }];
+    complete(&mut slots, &mailbox, &readiness, 0).unwrap();
+    // No socket readiness event was consumed. Read two complete frames.
+    expect_small_response_frame(&mut client, 1, frame::Kind::Headers);
+    expect_small_response_frame(&mut client, 1, frame::Kind::Data);
+
+    let peer = slots[0].peer.as_mut().unwrap();
+    assert!(peer.session.output().unwrap().is_none());
+    assert!(peer.armed && peer.read_interest && !peer.write_interest);
+    assert!(peer.write_started.is_none());
+    assert_eq!(budget.left(), 2 * 65536);
+    {
+        let queue = mailbox.queue.lock().unwrap();
+        assert!(queue.waiting.is_empty() && queue.complete.is_empty());
+        assert_eq!(queue.outstanding, 0);
+    }
+    client.set_nonblocking(true).unwrap();
+    let mut extra = [0; 1];
+    assert!(matches!(client.read(&mut extra), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    assert_eq!(readiness.look().unwrap(), None);
+
+    pending_completion_keeps_ordinary_turn_and_drain(&router);
+
+    // An operator may stop the listener before it accepts any connections.
+    // No requests or callbacks are needed for this synchronous stop check.
+    let stopped = Http2Server::bind("127.0.0.1:0", Http2Config {
+        connections: 1, workers: 1, drain_timeout: Duration::ZERO,
+    }).unwrap();
+    let stop = AtomicBool::new(true);
+    assert!(stopped.run(&router, &stop).is_ok());
+}
+
+#[cfg(test)]
+fn expect_small_response_frame(client: &mut TcpStream, id: u32, kind: crate::http2_frame::Kind) {
+    use crate::http2_frame as frame;
+    use std::io::Read;
+    let mut head = [0; frame::HEADER_BYTES];
+    client.read_exact(&mut head).unwrap();
+    let header = frame::raw_header(&head).unwrap();
+    assert_eq!(header.kind(), kind);
+    assert_eq!(header.stream(), id);
+    assert!(header.length() <= frame::DEFAULT_FRAME_LIMIT);
+    let mut payload = vec![0; header.length()];
+    client.read_exact(&mut payload).unwrap();
+    let mut wire = head.to_vec();
+    wire.extend_from_slice(&payload);
+    let mut block = frame::FieldBlock::new();
+    let decoded = block.decode(&wire, frame::FrameLimit::initial(), frame::Peer::Server).unwrap().unwrap();
+    assert_eq!(decoded.consumed, wire.len());
+    match decoded.payload {
+        frame::Payload::Headers { fragment, priority } => {
+            assert_eq!(kind, frame::Kind::Headers);
+            assert!(header.ends_headers() && !header.ends_stream());
+            assert!(priority.is_none());
+            let fields = crate::hpack::Decoder::new(crate::hpack::MAX_TABLE_BYTES).unwrap().push(fragment, true).unwrap().unwrap();
+            assert_eq!(fields.len(), 2);
+            assert_eq!(fields[0].name, b":status");
+            assert_eq!(fields[0].value, b"200");
+            assert_eq!(fields[1].name, b"content-length");
+            assert_eq!(fields[1].value, b"5");
+        },
+        frame::Payload::Data(body) => {
+            assert_eq!(kind, frame::Kind::Data);
+            assert!(header.ends_stream());
+            assert_eq!(head, [0,0,5,0,1,0,0,0,id as u8]);
+            assert_eq!(body, b"hello");
+        },
+        _ => panic!("expected response frame"),
+    }
+}
+
+#[cfg(test)]
+fn pending_completion_keeps_ordinary_turn_and_drain(router: &Router) {
+    use crate::http2_frame as frame;
+    use crate::http2_session::{established_as, queue_test_work};
+    use std::io::Read;
+    fn socket_turn<'a>(peer: &mut Peer<'a>, mailbox: &Mailbox<'a>, readiness: &Readiness) -> bool {
+        assert_eq!(readiness.wait_for(5000).unwrap(), Some(token(0, 1)));
+        peer.armed = false;
+        assert!(peer.tick(0).and_then(|_| peer.read_turn(0))
+            .and_then(|_| peer.submit(mailbox, 0)).and_then(|_| peer.write_turn(0)).is_ok());
+        peer.arm(readiness, token(0, 1), 0).unwrap()
+    }
+    fn expect_no_bytes(client: &mut TcpStream) {
+        client.set_nonblocking(true).unwrap();
+        let mut extra = [0; 1];
+        assert!(matches!(client.read(&mut extra), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        client.set_nonblocking(false).unwrap();
+    }
+
+    let budget = BodyBudget::new(6 * 65536);
+    let readiness = Readiness::new().unwrap();
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (socket, address) = listener.accept().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let mut peer = Peer::new(socket, address, Identity::new(0, 1), &budget, 0).unwrap();
+    peer.session = established_as(Identity::new(0, 1), &budget);
+    peer.phase = Input::Header;
+    peer.want = frame::HEADER_BYTES;
+    peer.read_started = None;
+    readiness.add(peer.fd(), token(0, 1)).unwrap();
+
+    // Start from ordinary output already registered for a writable event.
+    // Three small normal responses provide six frames without a large write.
+    let first = queue_test_work(&mut peer.session, 1).run_at(router, 0, Instant::now());
+    assert!(peer.session.complete_at(first, 0).is_ok());
+    assert!(peer.arm(&readiness, token(0, 1), 0).unwrap());
+    assert!(peer.write_interest);
+    let selected = peer.session.output().unwrap().unwrap().to_vec();
+
+    for id in [3, 5] {
+        assert!(mailbox.submit(queue_test_work(&mut peer.session, id)));
+        let work = mailbox.queue.lock().unwrap().waiting.pop_front().unwrap();
+        let completion = work.run_at(router, 0, Instant::now());
+        mailbox.queue.lock().unwrap().complete.push_back(completion);
+    }
+    assert_eq!(budget.left(), 0);
+    let mut slots = vec![Slot { generation: 1, peer: Some(peer), closing: None }];
+    complete(&mut slots, &mailbox, &readiness, 0).unwrap();
+    {
+        let peer = slots[0].peer.as_mut().unwrap();
+        assert!(peer.armed && peer.write_interest);
+        assert_eq!(peer.session.output().unwrap().unwrap(), selected.as_slice());
+    }
+    assert_eq!(budget.left(), 0);
+    expect_no_bytes(&mut client);
+
+    // The usual owner turn emits four frames, leaving two ordinary responses
+    // pending for a subsequent turn.
+    assert!(socket_turn(slots[0].peer.as_mut().unwrap(), &mailbox, &readiness));
+    expect_small_response_frame(&mut client, 1, frame::Kind::Headers);
+    expect_small_response_frame(&mut client, 3, frame::Kind::Headers);
+    expect_small_response_frame(&mut client, 5, frame::Kind::Headers);
+    expect_small_response_frame(&mut client, 1, frame::Kind::Data);
+    assert!(slots[0].peer.as_ref().unwrap().write_interest);
+    assert_eq!(budget.left(), 2 * 65536);
+    expect_no_bytes(&mut client);
+
+    assert!(socket_turn(slots[0].peer.as_mut().unwrap(), &mailbox, &readiness));
+    expect_small_response_frame(&mut client, 3, frame::Kind::Data);
+    expect_small_response_frame(&mut client, 5, frame::Kind::Data);
+    assert_eq!(budget.left(), 6 * 65536);
+    {
+        let peer = slots[0].peer.as_mut().unwrap();
+        assert!(peer.session.output().unwrap().is_none());
+        assert!(peer.armed && peer.read_interest && !peer.write_interest);
+        assert!(peer.write_started.is_none());
+        assert!(peer.session.begin_drain().is_ok());
+        assert!(peer.arm(&readiness, token(0, 1), 0).unwrap());
+        assert!(peer.write_interest);
+    }
+    {
+        let queue = mailbox.queue.lock().unwrap();
+        assert!(queue.waiting.is_empty() && queue.complete.is_empty());
+        assert_eq!(queue.outstanding, 0);
+    }
+
+    // Ordinary operator drain after these completed requests. The final
+    // control frame is written before the write side closes.
+    assert!(!socket_turn(slots[0].peer.as_mut().unwrap(), &mailbox, &readiness));
+    retire(&mut slots[0], &readiness, token(0, 1), 0).unwrap();
+    assert!(slots[0].peer.is_none() && slots[0].closing.is_some());
+    let mut goodbye = [0; frame::HEADER_BYTES + 8];
+    client.read_exact(&mut goodbye).unwrap();
+    let decoded = frame::FieldBlock::new().decode(&goodbye, frame::FrameLimit::initial(), frame::Peer::Server).unwrap().unwrap();
+    assert_eq!(decoded.header.kind(), frame::Kind::Goaway);
+    assert_eq!(decoded.header.stream(), 0);
+    assert_eq!(decoded.consumed, goodbye.len());
+    let frame::Payload::Goaway { last, error, debug } = decoded.payload else { panic!("expected GOAWAY"); };
+    assert_eq!(last, 5);
+    assert_eq!(error, 0);
+    assert!(debug.is_empty());
+    let mut end = [0; 1];
+    assert_eq!(client.read(&mut end).unwrap(), 0);
+    assert_eq!(budget.left(), 6 * 65536);
 }
 
 #[cfg(test)]

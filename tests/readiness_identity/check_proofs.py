@@ -157,6 +157,7 @@ NATIVE_NAMES = (
     "fang::http2_frame::preface_is_exact_at_every_split_and_preserves_tail",
     "fang::http2_frame::stream_error_preserves_exact_discard_boundary_and_data_accounting_metadata",
     "fang::http2_server::a_closing_connection_ends_at_the_deadline_at_the_byte_limit_or_with_its_peer",
+    "fang::http2_server::a_finished_response_is_sent_without_waiting_for_a_socket_event",
     "fang::http2_server::a_new_connection_takes_a_free_slot_or_the_oldest_closing_one",
     "fang::http2_server::cancelled_waiting_work_reclaims_saturated_slots_but_not_dequeued_work",
     "fang::http2_server::http2_listener_configuration_and_generation_tokens_are_bounded",

@@ -122,6 +122,10 @@ WS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("ws_"))
 WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "park", "release", "finish",
                              "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del"))
 H2_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("h2_"))
+H2_COMPLETION_POLICY = "h2_completion_attempt_v2"
+H2_SOCKET_CORRELATION_POLICY = "h2_connection_socket_observation_v1"
+H2_SOCKET_STAGE_MAP_SHA256 = "3371831c77dc71f363f2b3e638c94b4809c6f9405f0b1d18d18905e50d631f0e"
+H2_SOCKET_PEEK_STAGE = 17
 TLS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("tls_"))
 GRPC_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("grpc_"))
 GRPC_H2_ADDITION = frozenset(("h2_terminal_trailer_written",))
@@ -240,6 +244,8 @@ def parse_timeline(stdout):
     meta = None
     events = []
     row_width = None
+    phase_policy = None
+    socket_policy = None
     for line in stdout.splitlines():
         if line.startswith("TRACE_STAGE "):
             parts = line.split()
@@ -250,6 +256,24 @@ def parse_timeline(stdout):
             if stage >= len(CORE_NAMES) or stage in names or name in names.values() or name not in CORE_NAMES:
                 raise RuntimeError("invalid timeline stage")
             names[stage] = name
+        elif line.startswith("TRACE_PHASE_POLICY"):
+            if (phase_policy is not None or meta is not None
+                    or line != f"TRACE_PHASE_POLICY {H2_COMPLETION_POLICY}"
+                    or frozenset(names.values()) != frozenset(CORE_NAMES)
+                    or set(names) != set(range(len(names)))):
+                raise RuntimeError("invalid timeline phase policy")
+            phase_policy = H2_COMPLETION_POLICY
+        elif line.startswith("TRACE_CORRELATION_POLICY"):
+            if (socket_policy is not None or meta is not None or phase_policy != H2_COMPLETION_POLICY
+                    or line != f"TRACE_CORRELATION_POLICY {H2_SOCKET_CORRELATION_POLICY} {H2_SOCKET_STAGE_MAP_SHA256}"
+                    or frozenset(names.values()) != frozenset(CORE_NAMES)
+                    or set(names) != set(range(len(names)))):
+                raise RuntimeError("invalid H2 socket correlation policy")
+            stage_map = "".join(f"{index} {names[index]}\n" for index in range(len(names)))
+            if (hashlib.sha256(stage_map.encode("ascii")).hexdigest() != H2_SOCKET_STAGE_MAP_SHA256
+                    or names.get(H2_SOCKET_PEEK_STAGE) != "socket_peek"):
+                raise RuntimeError("invalid H2 socket correlation stage map")
+            socket_policy = H2_SOCKET_CORRELATION_POLICY
         elif line.startswith("TRACE_META "):
             if meta is not None:
                 raise RuntimeError("duplicate timeline metadata")
@@ -276,16 +300,24 @@ def parse_timeline(stdout):
             if stage not in names or domain not in (0, 1, 2, 3, 4, 5, 6, 7):
                 raise RuntimeError("invalid timeline correlation")
             name = names[stage]
+            # One prospective generated socket observation, never shared with H2 streams.
+            connection_peek = (socket_policy == H2_SOCKET_CORRELATION_POLICY and count == 9
+                               and stage == H2_SOCKET_PEEK_STAGE and name == "socket_peek"
+                               and domain == 3 and ordinal == 0 and generation != 0
+                               and logical_bytes == 1 and completion == 0)
             if ((domain == 0 and (generation != 0 or slot != 0 or ordinal != 0))
                     or (domain != 0 and generation == 0)
                     or (domain == 1 and (ordinal == 0 or name in WS_NAMES | H2_NAMES | TLS_NAMES | GRPC_NAMES))
                     or (domain == 2 and (ordinal != 0 or name not in WS_NAMES | WS_SHARED_NAMES))
-                    or (domain == 3 and (ordinal != 0 or name not in (H2_NAMES - H2_STREAM_ONLY) | H2_CONNECTION_SHARED))
+                    or (domain == 3 and (ordinal != 0 or (name not in ((H2_NAMES - H2_STREAM_ONLY) | H2_CONNECTION_SHARED)
+                                                          and not connection_peek)))
                     or (domain == 4 and (not 0 < ordinal <= 0x7fff_ffff or name not in (H2_NAMES - H2_CONNECTION_ONLY) | H2_SHARED_NAMES))
                     or (domain == 5 and (slot != 0 or ordinal != 0 or name not in TLS_NAMES - TLS_REQUEST_ONLY - TLS_UNOWNED_ONLY))
                     or (domain == 6 and (slot != 0 or not 1 <= ordinal <= 100
                                          or name not in (TLS_NAMES - TLS_CONNECTION_ONLY - TLS_UNOWNED_ONLY) | TLS_REQUEST_SHARED))
                     or (domain == 7 and (not 0 < ordinal <= 0x7fff_ffff or name not in GRPC_NAMES))):
+                if socket_policy is not None and name == "socket_peek":
+                    raise RuntimeError("invalid timeline correlation: current socket observation")
                 raise RuntimeError("invalid timeline correlation")
             wait = name in ("deferred_wait", "h2_queue_wait")
             if (wait and completion not in (1, 2)) or (not wait and completion != 0):
@@ -306,7 +338,7 @@ def parse_timeline(stdout):
                            "start_ns": start, "duration_ns": duration, "logical_bytes": logical_bytes,
                            "completion": outcomes[completion]})
     if meta is None:
-        if names or events:
+        if names or events or phase_policy is not None or socket_policy is not None:
             raise RuntimeError("timeline lacks metadata")
         return None
     vocabulary = frozenset(names.values())
@@ -333,6 +365,86 @@ def parse_timeline(stdout):
     if "h2_queue_wait" in groups:
         result["h2_queue_outcomes"] = {outcome: trace_distribution([event for event in groups["h2_queue_wait"]
             if event["completion"] == outcome]) for outcome in ("dequeued", "terminal")}
+        result["h2_completion_phase_policy"] = phase_policy
+    if socket_policy is not None:
+        result["h2_socket_correlation_policy"] = socket_policy
+        result["h2_socket_stage_map_sha256"] = H2_SOCKET_STAGE_MAP_SHA256
+    return result
+
+
+def require_h2_completion_policy(timeline):
+    if timeline is None or timeline.get("h2_completion_phase_policy") != H2_COMPLETION_POLICY:
+        raise RuntimeError("missing current H2 completion phase policy")
+
+
+def require_h2_socket_correlation_policy(timeline):
+    if (timeline is None or timeline.get("h2_socket_correlation_policy") != H2_SOCKET_CORRELATION_POLICY
+            or timeline.get("h2_socket_stage_map_sha256") != H2_SOCKET_STAGE_MAP_SHA256):
+        raise RuntimeError("missing current H2 socket correlation policy")
+
+
+def h2_connection_socket_observations(timeline):
+    """Only for the current H2-only and gRPC-over-H2 exercises."""
+    require_h2_completion_policy(timeline)
+    require_h2_socket_correlation_policy(timeline)
+    lifetimes, observations = {}, []
+    for event in timeline["events"]:
+        name = event["stage"]
+        if name not in ("h2_connection", "socket_peek"):
+            continue
+        identity = event["correlation"]
+        if identity is None and name == "h2_connection":
+            # An uncorrelated lifetime is not a witness.
+            continue
+        if (identity is None or identity.get("kind") != "http2_connection"
+                or identity.get("stream_id") != 0 or "ordinal" in identity
+                or not identity["generation"]):
+            raise RuntimeError("missing H2 connection socket observation identity")
+        key = (identity["slot"], identity["generation"])
+        if name == "h2_connection":
+            if key in lifetimes:
+                raise RuntimeError("duplicate H2 connection lifetime")
+            lifetimes[key] = event
+        else:
+            if event["logical_bytes"] != 1 or event["completion"] is not None:
+                raise RuntimeError("invalid H2 connection socket observation receipt")
+            observations.append((key, event))
+    pairs = 0
+    for key, event in observations:
+        lifetime = lifetimes.get(key)
+        if lifetime is None:
+            continue
+        if not (lifetime["start_ns"] <= event["start_ns"] and span_end(event) <= span_end(lifetime)):
+            raise RuntimeError("H2 connection socket observation outside retained lifetime")
+        pairs += 1
+    return {"status": "observed" if pairs else "no_retained_pair" if observations else "not_observed",
+            "retained_observations": len(observations), "retained_own_lifetime_pairs": pairs,
+            "without_retained_own_lifetime": len(observations) - pairs}
+
+
+def require_normal_h2_socket_observations(rows):
+    # The ordinary matched rows, not a separate targeted scenario, supply the positive witness.
+    reports = [row["correlation_checks"]["socket_observations"] for row in rows
+               if row["arm"] == "core_instrumented"]
+    count = sum(report["retained_observations"] for report in reports)
+    pairs = sum(report["retained_own_lifetime_pairs"] for report in reports)
+    if not reports or not pairs:
+        raise RuntimeError("no retained normal H2 socket observation with own lifetime")
+    return {"status": "observed", "normal_core_rows": len(reports),
+            "retained_observations": count, "retained_own_lifetime_pairs": pairs,
+            "without_retained_own_lifetime": count - pairs}
+
+
+def h2_profile_inputs(binary, core_binary, driver):
+    """Digests of the input files, not a certificate of a running process."""
+    source = Path(__file__).resolve()
+    paths = {"binary_sha256": binary, "core_binary_sha256": core_binary,
+             "prepare_core_sha256": source.with_name("prepare_core.py"),
+             "exercise_sha256": source, "driver_sha256": driver}
+    result = {}
+    for name, path in paths.items():
+        with path.open("rb") as stream:
+            result[name] = hashlib.file_digest(stream, "sha256").hexdigest()
     return result
 
 

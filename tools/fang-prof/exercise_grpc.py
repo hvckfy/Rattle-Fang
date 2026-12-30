@@ -68,6 +68,8 @@ def inside(outer, inner):
 def validate(trace, stages, target, rpcs=None, connections=None):
     if trace is None or set(stages) != set(ex.CORE_NAMES):
         raise RuntimeError("missing gRPC core profile")
+    ex.require_h2_completion_policy(trace)
+    socket_observations = ex.h2_connection_socket_observations(trace)
     meta = trace["metadata"]
     assert meta["recorded"] and not meta["counter_overflow"] and not meta["generation_exhausted"], meta
     for stage in stages.values():
@@ -185,6 +187,7 @@ def validate(trace, stages, target, rpcs=None, connections=None):
         assert decode_borrow and encode_copy and proto_handler and proto_copy and terminal_dispatch and terminal_completion
         assert deadline_terminal and cancel_discard, "no retained deadline/terminal or cancellation/discard identity pairs"
     return {"retained_pair_status": "observed" if dispatch_worker else "no_retained_pair",
+            "socket_observations": socket_observations,
             "retained_rpc_identities": len(rpc), "retained_h2_stream_identities": len(stream),
             "retained_h2_connection_identities": len(conn), "dispatch_inside_h2_worker_pairs": dispatch_worker,
             "dispatch_inside_outer_handler_pairs": dispatch_outer_handler, "handler_inside_dispatch_pairs": handler_dispatch,
@@ -265,6 +268,7 @@ def main():
     parser.add_argument("--core-binary", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    inputs = ex.h2_profile_inputs(args.binary.resolve(), args.core_binary.resolve(), Path(__file__).resolve())
     args.output.mkdir()
     masks = ex.placements(sorted(os.sched_getaffinity(0)), "both")
     rows = []
@@ -274,6 +278,7 @@ def main():
                 row = run((args.core_binary if core else args.binary).resolve(), core, False,
                           args.output / f"{name}-{rep}-{int(core)}", name, mask)
                 rows.append(dict(row, repetition=rep))
+    normal_socket_observations = ex.require_normal_h2_socket_observations(rows)
     target = run(args.core_binary.resolve(), True, True, args.output / "target", "shared", masks["shared"])
     comparisons = {}
     fields = ("rpcs_per_second_including_connections", "rpc_status_roundtrip_p99_ns", "server_cpu_ns_per_completed_rpc",
@@ -291,7 +296,13 @@ def main():
             comparisons[name][field] = {"pairs": len(changes),
                 "median_percent": statistics.median(changes) if changes else None,
                 "min_percent": min(changes) if changes else None, "max_percent": max(changes) if changes else None}
-    report = {"schema_version": 1, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    if ex.h2_profile_inputs(args.binary.resolve(), args.core_binary.resolve(), Path(__file__).resolve()) != inputs:
+        raise RuntimeError("H2 profiling input files changed")
+    report = {"schema_version": 3, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "h2_completion_phase_policy": ex.H2_COMPLETION_POLICY, "profile_input_files": inputs,
+              "h2_socket_correlation_policy": ex.H2_SOCKET_CORRELATION_POLICY,
+              "h2_socket_stage_map_sha256": ex.H2_SOCKET_STAGE_MAP_SHA256,
+              "normal_socket_observations": normal_socket_observations,
               "toolchain": os.environ.get("RATTLE_COMMIT"), "cpu_model": ex.cpu_model(), "kernel": platform.release(),
               "placements": masks, "samples": rows, "target": target, "paired_by_placement": comparisons}
     (args.output / "grpc-comparison.json").write_text(json.dumps(report, indent=2) + "\n")
