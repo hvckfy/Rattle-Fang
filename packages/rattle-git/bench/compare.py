@@ -1,8 +1,9 @@
-"""Cold consumer comparison. Pass a local RattleForge checkout containing REV."""
+"""Compare Forge with the package, or two package revisions in a fixed consumer."""
 
 import argparse
 import csv
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -25,20 +26,26 @@ from repositories import ENV, git, populate, repository
 
 
 REV = "4619a1422b8c93291a7da035fead59bb277fcddf"
+BASE_REVISION = "f16de548f1004beed0155d31c906d2d727037dfe"
+REVISION_OPERATIONS = ("tree", "log-pages", "diff", "edit", "ff", "merge")
 
 
-def build(root, forge, process):
-    consumer = workspace(root)
-    source = subprocess.check_output(["git", "-C", forge, "archive", REV, "forge_git"])
+def extract(root, repository, revision, *paths):
+    source = subprocess.check_output(["git", "-C", repository, "archive", revision, *paths])
     with tarfile.open(fileobj=io.BytesIO(source)) as archive:
         archive.extractall(root, filter="data")
+
+
+def configure(root, forge, reader):
+    consumer = root / "consumer"
+    extract(root, forge, REV, "forge_git")
     (root / "forge_git/MODULE.bazel").write_text(
         'module(name = "forge_git", version = "0.1.0")\n'
         'bazel_dep(name = "rattle")\nbazel_dep(name = "rattle_process", version = "0.1.0")\n')
     with (consumer / "MODULE.bazel").open("a") as module:
         module.write('\nbazel_dep(name = "forge_git", version = "0.1.0")\n'
                      'local_path_override(module_name = "forge_git", path = "../forge_git")\n')
-    (consumer / "read.rt").write_bytes((PACKAGE / "bench/read.rt").read_bytes())
+    (consumer / "read.rt").write_bytes(reader.read_bytes())
     with (consumer / "BUILD.bazel").open("a") as targets:
         targets.write("""
 rattle_binary(
@@ -53,6 +60,9 @@ rattle_binary(
     o3 = True,
 )
 """)
+
+
+def build(consumer, process):
     options = ["--sandbox_default_allow_network=false"]
     if "RATTLE_WORKSPACE" in os.environ:
         options.append("--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"])
@@ -62,9 +72,39 @@ rattle_binary(
     return consumer / "bazel-bin/read"
 
 
-def measure(command):
+def comparison(root, args, head):
+    forge = args.forge.resolve()
+    if not args.base_revision:
+        consumer = workspace(root)
+        configure(root, forge, PACKAGE / "bench/read.rt")
+        binary = build(consumer, args.process)
+        return {"forge": (binary, "forge"), "package": (binary, "package")}
+
+    # Freeze all consumer inputs once. Only the package source tree varies.
+    fang = PACKAGE.parents[1]
+    before = args.base_revision + ":packages/rattle-git"
+    after = head + ":packages/rattle-git"
+    if git(fang, "rev-parse", before + "/src") == git(fang, "rev-parse", after + "/src"):
+        raise ValueError("the two rattle-git source trees are identical")
+    for path in ("/BUILD.bazel", "/MODULE.bazel"):
+        if git(fang, "rev-parse", before + path) != git(fang, "rev-parse", after + path):
+            raise ValueError("package build inputs differ at " + path)
+    common = root / "common"
+    common.mkdir()
+    extract(common, fang, before, "consumer", "bench/read.rt", "BUILD.bazel", "MODULE.bazel")
+    configure(common, forge, common / "bench/read.rt")
+    arms = {}
+    for name, tree in (("before", before), ("after", after)):
+        directory = root / name
+        shutil.copytree(common, directory)
+        extract(directory, fang, tree, "src")
+        arms[name] = (build(directory / "consumer", args.process), "package")
+    return arms
+
+
+def measure(command, output=subprocess.DEVNULL):
     start = time.perf_counter_ns()
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL) as child:
+    with subprocess.Popen(command, stdout=output) as child:
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
         if child.returncode:
@@ -139,30 +179,49 @@ def invoke(binary, repo, side, operation, base, tip, expected, trace):
             metrics = len(re.findall(rb'execve\("/(?:usr/)?bin/git".* = 0$', result.stderr, re.M))
             if not metrics:
                 raise RuntimeError("no Git exec observed")
+        elif expected is not None:
+            # The timed reader prints one integer. Check it after wait4, with
+            # no disk I/O or pipe capacity limit in the measured interval.
+            with os.fdopen(os.memfd_create("git-result"), "w+b") as output:
+                metrics = measure(command, output)
+                output.seek(0)
+                if output.read(len(expected) + 1) != expected:
+                    raise RuntimeError(f"timed result differs for {side} {operation}")
         else:
             metrics = measure(command)
         tree = check_write(work, operation, base, tip) if writing else None
         return metrics, tree
 
 
-def preflight(binary, repo, algorithm, extended):
+def preflight(arms, repo, algorithm, args):
+    extended = args.raw is not None
     first, tip, diverged, outputs = fixture(repo, algorithm, extended)
     jobs = []
     for operation, expected in outputs.items():
         base = diverged if operation == "merge" else first
         counts = {}
         trees = {}
-        for side in ("forge", "package"):
-            counts[side], trees[side] = invoke(binary, repo, side, operation, base, tip, expected, True)
-        if trees["forge"] != trees["package"]:
+        for label, (binary, source) in arms.items():
+            counts[label], trees[label] = invoke(binary, repo, source, operation, base, tip, expected, True)
+        if len(set(trees.values())) != 1:
             raise RuntimeError(f"mismatched {operation} trees")
-        jobs.append((repo, algorithm, operation, base, tip, counts, trees["forge"]))
+        # Keep the entire extended fixture oracle even when timing only the
+        # changed operations and the tree control.
+        timed = None
+        if args.base_revision:
+            if operation not in REVISION_OPERATIONS:
+                continue
+            timed = (f"{len(expected)}\n".encode("ascii") if operation == "diff"
+                     else expected.partition(b"\n")[0] + b"\n")
+        jobs.append((repo, algorithm, operation, base, tip, counts, next(iter(trees.values())), timed))
+    if args.base_revision and tuple(job[2] for job in jobs) != REVISION_OPERATIONS:
+        raise RuntimeError("incomplete package comparison matrix")
     return jobs
 
 
-def compare(binary, args, raw, job):
-    repo, algorithm, operation, base, tip, counts, expected_tree = job
-    sides = ("forge", "package")
+def compare(arms, args, raw, job):
+    repo, algorithm, operation, base, tip, counts, expected_tree, timed = job
+    sides = tuple(arms)
     for run in range(args.rounds):
         records = {side: [] for side in sides}
         pairs = []
@@ -170,7 +229,8 @@ def compare(binary, args, raw, job):
             order = sides if (pair + run) % 2 == 0 else sides[::-1]
             values = {}
             for position, side in enumerate(order):
-                measures, tree = invoke(binary, repo, side, operation, base, tip, None, False)
+                binary, source = arms[side]
+                measures, tree = invoke(binary, repo, source, operation, base, tip, timed, False)
                 if tree != expected_tree:
                     raise RuntimeError(f"inconsistent {operation} tree")
                 values[side] = measures
@@ -178,7 +238,7 @@ def compare(binary, args, raw, job):
                 if raw is not None:
                     raw.writerow([algorithm, base, tip, operation, run, pair, position, side,
                                   counts[side], *measures])
-            pairs.append(pair_row(pair + 1, order, values))
+            pairs.append(pair_row(pair + 1, order, values, revisions=args.base_revision is not None))
         summary = {side: summarize(results) for side, results in records.items()}
         for side, result in summary.items():
             if raw is None:
@@ -205,13 +265,17 @@ def revision(directory):
 
 def options(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("forge", type=Path)
+    parser.add_argument("forge", type=Path, help=f"local RattleForge checkout containing {REV}")
+    parser.add_argument("--base-revision", choices=[BASE_REVISION],
+                        help="compare this package baseline with HEAD using --raw (before/after)")
     parser.add_argument("--process", type=Path, help="local checkout of either supported process revision")
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--samples", type=int)
     parser.add_argument("--raw", type=Path, help="select the extended matrix and create a raw CSV")
     parser.add_argument("--raw-json", type=Path, help="create a paired JSON report after successful completion")
     args = parser.parse_args(argv)
+    if args.base_revision and not args.raw:
+        parser.error("--base-revision requires --raw")
     if args.raw is None and (args.rounds is not None or args.samples is not None):
         parser.error("--rounds and --samples apply to the extended --raw matrix")
     if args.rounds is None:
@@ -235,36 +299,67 @@ def options(argv):
     return args
 
 
-if __name__ == "__main__":
-    args = options(sys.argv[1:])
+def collect(root, arms, args, output):
+    jobs = []
+    for algorithm in ("sha1", "sha256"):
+        jobs.extend(preflight(arms, repository(root, algorithm), algorithm, args))
+    raw = csv.writer(output) if output is not None else None
+    if raw is None:
+        print("format,oid,operation,implementation,n,git_execs,cpu_ms_op,p99_ms,peak_rss_kib")
+    else:
+        raw.writerow(["format", "base", "tip", "operation", "round", "pair", "position",
+                      "implementation", "git_execs", "wall_ms", "cpu_ms", "peak_rss_kib"])
+        print("format,base,tip,operation,round,implementation,n,git_execs,cpu_ms_op,"
+              "median_ms,sd_ms,p99_ms,peak_rss_kib")
+    return [cell for job in jobs for cell in compare(arms, args, raw, job)]
+
+
+def main(args):
+    head = revision(PACKAGE)
     metadata = {
-        "fang": revision(PACKAGE), "forge": REV, "process": args.pin, "rattle": RATTLE,
+        "fang": head, "process": args.pin, "rattle": RATTLE,
         "runner": platform.platform(), "runner_image": os.environ.get("ImageVersion"),
         "workflow_run": os.environ.get("GITHUB_RUN_ID"),
         "git": subprocess.check_output(["git", "--version"], env=ENV, text=True).strip(),
         "rounds": args.rounds, "pairs": args.samples,
     }
-    print(json.dumps(metadata), file=sys.stderr)
-    cells = []
-    destination = args.raw.open("x", newline="") if args.raw else nullcontext()
-    with destination as output, tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        binary = build(root, args.forge.resolve(), args.process)
-        jobs = []
-        for algorithm in ("sha1", "sha256"):
-            jobs.extend(preflight(binary, repository(root, algorithm), algorithm, args.raw is not None))
-        raw = csv.writer(output) if output is not None else None
-        if raw is None:
-            print("format,oid,operation,implementation,n,git_execs,cpu_ms_op,p99_ms,peak_rss_kib")
+        if args.base_revision:
+            if args.raw.exists():
+                raise FileExistsError(args.raw)
+            arms = comparison(root, args, head)
+            digests = {}
+            for name, (binary, _) in arms.items():
+                with binary.open("rb") as image:
+                    digests[name] = hashlib.file_digest(image, "sha256").hexdigest()
+            if digests["before"] == digests["after"]:
+                raise RuntimeError("identical package executables")
+            metadata.update(comparison="package_revisions", before=args.base_revision, after=head,
+                            consumer_revision=args.base_revision, linked_forge_revision=REV,
+                            executable_sha256=digests)
+            print(json.dumps(metadata), file=sys.stderr)
+            # Publish revision rows only after every pair in both formats passed.
+            raw, summary = io.StringIO(newline=""), io.StringIO()
+            with redirect_stdout(summary):
+                cells = collect(root, arms, args, raw)
+            with args.raw.open("x", newline="") as output:
+                output.write(raw.getvalue())
+            print(summary.getvalue(), end="", flush=True)
+            identity = dict(schema_version=2, **metadata)
         else:
-            raw.writerow(["format", "base", "tip", "operation", "round", "pair", "position",
-                          "implementation", "git_execs", "wall_ms", "cpu_ms", "peak_rss_kib"])
-            print("format,base,tip,operation,round,implementation,n,git_execs,cpu_ms_op,"
-                  "median_ms,sd_ms,p99_ms,peak_rss_kib")
-        for job in jobs:
-            cells.extend(compare(binary, args, raw, job))
+            print(json.dumps(dict(metadata, forge=REV)), file=sys.stderr)
+            destination = args.raw.open("x", newline="") if args.raw else nullcontext()
+            with destination as output:
+                arms = comparison(root, args, head)
+                cells = collect(root, arms, args, output)
+            identity = dict(schema_version=1, forge_revision=REV)
     if args.raw_json is not None:
         with args.raw_json.open("x", encoding="utf-8") as report:
-            json.dump(dict(schema_version=1, forge_revision=REV, cell=CELL, scope=SCOPE, cells=cells),
+            json.dump(dict(**identity, cell=CELL, scope=SCOPE, cells=cells),
                       report, indent=2, allow_nan=False)
             report.write("\n")
+
+
+if __name__ == "__main__":
+    main(options(sys.argv[1:]))

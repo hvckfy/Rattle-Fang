@@ -65,12 +65,13 @@ class ComparisonTests(unittest.TestCase):
 
     def test_extended_csv_and_json_describe_the_same_order_and_measurements(self):
         args = compare.options(["forge", "--raw", "pairs.csv", "--rounds", "2", "--samples", "2"])
-        job = (None, "sha1", "tree", "first", "tip", {"forge": 2, "package": 3}, None)
+        job = (None, "sha1", "tree", "first", "tip", {"forge": 2, "package": 3}, None, None)
+        arms = {"forge": ("read", "forge"), "package": ("read", "package")}
         out = io.StringIO()
         summary = io.StringIO()
         values = [((float(i), i / 2, 100 + i), None) for i in range(1, 9)]
         with patch.object(compare, "invoke", side_effect=values), redirect_stdout(summary):
-            cells = list(compare.compare(None, args, csv.writer(out), job))
+            cells = list(compare.compare(arms, args, csv.writer(out), job))
         self.assertEqual(len(summary.getvalue().splitlines()), 4)
         self.assertEqual(len(cells), 2)
         raw = list(csv.reader(io.StringIO(out.getvalue())))
@@ -86,6 +87,66 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(tuple(map(float, row[9:])), values[i][0])
             self.assertEqual(entry["samples"][side], dict(wall_ms=float(row[9]),
                              cpu_ms=float(row[10]), peak_rss_kib=int(row[11])))
+
+    def test_package_pairs_require_the_pinned_base_and_raw_output(self):
+        argv = ["forge", "--base-revision", compare.BASE_REVISION]
+        args = compare.options([*argv, "--raw", "pairs.csv"])
+        self.assertEqual((args.rounds, args.samples), (2, 100))
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                compare.options(argv)
+            with self.assertRaises(SystemExit):
+                compare.options(["forge", "--base-revision", "HEAD", "--raw", "pairs.csv"])
+        with patch.object(compare, "git", return_value="same"):
+            with self.assertRaisesRegex(ValueError, "source trees are identical"):
+                compare.comparison(Path("root"), args, "head")
+
+    def test_revisions_trace_every_operation_and_alternate_package_images(self):
+        args = compare.options(["forge", "--base-revision", compare.BASE_REVISION,
+                                "--raw", "pairs.csv", "--samples", "2"])
+        arms = {"before": ("old", "package"), "after": ("new", "package")}
+        outputs = {
+            "tree": b"6\ntree\n", "tree-pages": b"6\ntree\n", "log": b"2\nlog\n",
+            "log-pages": b"2\nlog\n", "refs": b"4\n", "blob": b"1048576\n",
+            "zip": b"zip", "diff": b"patch\n", "edit": b"1\n", "ff": b"1\n", "merge": b"1\n",
+        }
+        with (patch.object(compare, "fixture", return_value=("first", "tip", "side", outputs)),
+              patch.object(compare, "invoke", return_value=(2, None)) as traced):
+            jobs = compare.preflight(arms, "repo", "sha256", args)
+        self.assertEqual([(call.args[0], call.args[2], call.args[3], *call.args[-2:])
+                          for call in traced.call_args_list],
+                         [(image, "package", op, expected, True)
+                          for op, expected in outputs.items() for image in ("old", "new")])
+        self.assertEqual([job[2] for job in jobs], ["tree", "log-pages", "diff", "edit", "ff", "merge"])
+        self.assertEqual([job[-1] for job in jobs], [b"6\n", b"2\n", b"6\n", b"1\n", b"1\n", b"1\n"])
+        self.assertEqual(jobs[-1][3], "side")
+        raw = io.StringIO()
+        with (patch.object(compare, "invoke", return_value=((1, 2, 3), None)) as measured,
+              redirect_stdout(io.StringIO())):
+            cells = list(compare.compare(arms, args, csv.writer(raw), jobs[2]))
+        order = ["before", "after", "after", "before", "after", "before", "before", "after"]
+        self.assertEqual([row[7] for row in csv.reader(io.StringIO(raw.getvalue()))], order)
+        self.assertEqual([label for cell in cells for pair in cell["pairs"] for label in pair["order"]], order)
+        self.assertEqual([(call.args[0], call.args[2], *call.args[-2:]) for call in measured.call_args_list],
+                         [(*arms[label], b"6\n", False) for label in order])
+        with self.assertRaises(ValueError):
+            pair_row(1, ["before", "after"], {"before": (1, 2, 3), "after": (1, 2, 3)})
+
+    def test_revision_write_tree_disagreement_aborts_before_timing(self):
+        args = compare.options(["forge", "--base-revision", compare.BASE_REVISION, "--raw", "pairs.csv"])
+        arms = {"before": ("old", "package"), "after": ("new", "package")}
+        with (patch.object(compare, "fixture", return_value=("first", "tip", "side", {"edit": b"1\n"})),
+              patch.object(compare, "invoke", side_effect=[(5, "a"), (4, "b")])):
+            with self.assertRaisesRegex(RuntimeError, "mismatched edit trees"):
+                compare.preflight(arms, "repo", "sha1", args)
+
+    def test_timed_revision_rejects_wrong_length_result(self):
+        with (patch.object(compare.tempfile, "TemporaryDirectory", return_value=nullcontext("scratch")),
+              patch.object(compare.os, "memfd_create", return_value=123, create=True),
+              patch.object(compare.os, "fdopen", return_value=io.BytesIO(b"0\n")),
+              patch.object(compare, "measure", return_value=(1, 2, 3))):
+            with self.assertRaisesRegex(RuntimeError, "timed result differs"):
+                compare.invoke("read", Path("repo"), "package", "diff", "first", "tip", b"6\n", False)
 
     def test_trace_rejects_equal_length_wrong_bytes(self):
         result = subprocess.CompletedProcess([], 0, stdout=b"wrong\n", stderr=b'execve("/usr/bin/git") = 0')
