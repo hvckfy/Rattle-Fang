@@ -54,6 +54,6 @@ python3 -I -B replay_parity.py "$OUT/parity.jsonl" > "$OUT/parity.csv"
 python3 -I -B run.py > "$OUT/samples.jsonl"
 ```
 
-The artifact `fang-json-page-<run-id>-<attempt>` records checkout, toolchain, kernel, CPU topology, executable hashes and both raw series with checksums. The workflow replays the borrowed series against those checksums. Use [replay.py](replay.py) for the ordinary series. Each series has a separate 30-minute measurement envelope and a 36-minute step limit. Report only completed jobs with matching identities and successful replay. Incomplete artifacts are diagnostic only.
+The artifact `fang-json-page-<run-id>-<attempt>` records checkout, toolchain, kernel, CPU topology, executable hashes and both raw series with checksums. The workflow verifies the borrowed series and runs [replay.py](replay.py) on the ordinary series. Each series has a separate 30-minute measurement envelope and a 36-minute step limit. Report only completed jobs with matching identities and successful replay. Incomplete artifacts are diagnostic only.
 
 Compare allocator traffic only after both calibrated control modes pass on the measured host. The original measurements predate the optional `JsonQuoted` path. Follow the [indexed request guidance](../../docs/DESIGN.md) to distinguish malformed input from a valid document too large to index. Application migration, semantic validation and error precedence remain the consumer's responsibility.

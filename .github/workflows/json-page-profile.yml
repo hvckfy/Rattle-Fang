@@ -38,8 +38,8 @@ jobs:
           mkdir "$OUT"
           echo "OUT=$OUT" >> "$GITHUB_ENV"
           {
+            echo "$CANDIDATE"
             echo "Base $BASE"
-            echo "Candidate $CANDIDATE"
             echo "Tree $(git rev-parse HEAD^{tree})"
             echo "Workflow $GITHUB_WORKFLOW_REF $GITHUB_WORKFLOW_SHA"
             echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
@@ -48,7 +48,7 @@ jobs:
             python3 --version
             sha256sum .github/workflows/json-page-profile.yml \
               benchmarks/json-page/{.bazelversion,MODULE.bazel,BUILD.bazel,main.rt,run.py,test_run.py,README.md} \
-              benchmarks/json-page/{parity.rt,parity.py,test_parity.py,replay_parity.py} \
+              benchmarks/json-page/{parity.rt,parity.py,test_parity.py,replay.py,replay_parity.py} \
               benchmarks/sync/measure.py src/lib.rt src/json_record.rt src/json.rt
           } > "$OUT/inputs.txt"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
@@ -109,6 +109,7 @@ jobs:
           (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
           test "$result" -eq 0
           sha256sum -c "$OUT/binary.sha256"
+          python3 -I -B replay.py "$OUT" "$CANDIDATE"
           test -z "$(git status --porcelain --untracked-files=no)"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()

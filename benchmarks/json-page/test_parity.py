@@ -6,9 +6,10 @@ from pathlib import Path
 import unittest
 from uuid import UUID
 
-spec = importlib.util.spec_from_file_location("parity", Path(__file__).with_name("parity.py"))
-parity = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(parity)
+spec = importlib.util.spec_from_file_location("replay", Path(__file__).with_name("replay_parity.py"))
+replay = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(replay)
+parity = replay.parity
 
 
 class Tests(unittest.TestCase):
@@ -34,6 +35,7 @@ class Tests(unittest.TestCase):
 
     def test_balanced_pairs(self):
         jobs = list(parity.schedule())
+        self.assertEqual(jobs, list(replay.schedule()))
         self.assertEqual(len(set(jobs)), 108)
         self.assertEqual(len(jobs), 108)
         cells = set(itertools.product(("page-plain", "page-escaped"), (0, 1, 100)))
@@ -44,6 +46,21 @@ class Tests(unittest.TestCase):
                 self.assertEqual([job[3] for job in group], [0, 1, 2])
                 orders.append(tuple(job[4] for job in group))
             self.assertEqual(set(orders), set(itertools.permutations(("buffer", "fixed", "nested"))))
+
+    def test_replay_rejects_inconsistent_metrics(self):
+        metrics = dict(latencies_ns=list(range(1, 513)), cpu_ns=1024000, cpu_ns_per_op=2000,
+                       peak_rss_kib=512, ops_per_s=500000,
+                       **{f"p{p}_ns": (512*p+99)//100 for p in (50, 55, 95, 99)})
+        row = dict(parent_envelope_ns=2048000, elapsed_ns_reconstructed_from_rate=1024000)
+        replay.verify_sample(dict(row, metrics=metrics), [0])
+        for key in ("p50_ns", "p55_ns", "p95_ns", "p99_ns", "cpu_ns_per_op", "ops_per_s"):
+            altered = dict(metrics)
+            altered[key] += 1
+            with self.assertRaises(ValueError):
+                replay.verify_sample(dict(row, metrics=altered), [0])
+        for raw in ([0] + list(range(2, 513)), list(range(1, 512)), [1] * 512):
+            with self.assertRaises(ValueError):
+                replay.verify_sample(dict(row, metrics=dict(metrics, latencies_ns=raw)), [0])
 
 
 if __name__ == "__main__":
