@@ -4,12 +4,15 @@
 mod upload;
 pub use upload::{stage_body, stage_part};
 
-use fang::{ApplicationError, Request, Response, Status, mime_type_for_name};
+use fang::{ApplicationError, Request, Response, Status, StreamOptions, StreamWriter, mime_type_for_name};
 use fang_files::{Download, Error, Request as Method, Snapshot};
 use fang_files::ranges::{select, Selection};
 use fang_files_linux::Root;
+use std::sync::Mutex;
 
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
+pub const MAX_STREAM_BYTES: usize = 1_099_511_627_776;
+const STREAM_BLOCK: usize = 16_384;
 
 /// The application promises never to reuse this object ID for different
 /// bytes at this URL. A replacement must have a new ID and a new Asset.
@@ -17,13 +20,27 @@ pub struct Asset {
     route: Vec<u8>,
     id: u64,
     limit: usize,
+    stream: bool,
     tag: String,
 }
 
 impl Asset {
-    /// Configure one literal URL. The public path supplies only the MIME hint.
+    /// Buffer responses for an object of at most 64 KiB. The limit covers
+    /// the entire version, including when a request only asks for a range.
     pub fn new(path: &[u8], id: u64, limit: usize) -> Result<Self, Error> {
-        if id == 0 || limit > MAX_RESPONSE_BYTES || path.len() < 2 || path.len() > 256 ||
+        if limit > MAX_RESPONSE_BYTES { return Err(Error::Invalid); }
+        Self::configure(path, id, limit, false)
+    }
+
+    /// Stream a pinned object of at most 1 TiB on a synchronous HTTP/1.1
+    /// listener. Full and partial GETs use the same fixed-size buffer.
+    pub fn streamed(path: &[u8], id: u64, limit: usize) -> Result<Self, Error> {
+        if limit > MAX_STREAM_BYTES { return Err(Error::Invalid); }
+        Self::configure(path, id, limit, true)
+    }
+
+    fn configure(path: &[u8], id: u64, limit: usize, stream: bool) -> Result<Self, Error> {
+        if id == 0 || path.len() < 2 || path.len() > 256 ||
             path[0] != b'/' { return Err(Error::Invalid); }
         for piece in path[1..].split(|b| *b == b'/') {
             if piece.is_empty() || piece == b"." || piece == b".." ||
@@ -31,7 +48,7 @@ impl Asset {
                 return Err(Error::Invalid);
             }
         }
-        Ok(Self { route: path.to_vec(), id, limit, tag: format!("\"object-{}\"", id) })
+        Ok(Self { route: path.to_vec(), id, limit, stream, tag: format!("\"object-{}\"", id) })
     }
 
     pub fn respond(&self, root: &Root, request: &Request) -> Result<Response, ApplicationError> {
@@ -43,6 +60,9 @@ impl Asset {
         };
         let version = root.snapshot(self.id).map_err(|_| ApplicationError::NotFound)?;
         let total = version.length().ok_or(ApplicationError::Internal)?;
+        // A failed If-Range must be able to fall back to the full version.
+        // Reject oversized objects before evaluating even a matching validator.
+        if total > self.limit as u64 { return Err(ApplicationError::NotFound); }
         let tag = self.tag.as_bytes();
         if request.matches_if_none_match(tag).map_err(|_| ApplicationError::Internal)? {
             let response = Response::new(Status::NotModified, Vec::new()).ok_or(ApplicationError::Internal)?;
@@ -67,6 +87,25 @@ impl Asset {
             .map_err(|_| ApplicationError::NotFound)?;
         let length = reader.content_length().ok_or(ApplicationError::Internal)? as usize;
         let mime = mime_type_for_name(&self.route);
+        if self.stream {
+            if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+            let options = StreamOptions { content_length: Some(length), ..StreamOptions::default() };
+            // Drop the HEAD snapshot here. For GET move the reader exactly once
+            // out of Fang's Fn callback before performing any blocking I/O.
+            let pending = Mutex::new(if method == Method::Head { None } else { Some(reader) });
+            let mut response = Response::stream_with(status, options, move |writer: &mut StreamWriter| {
+                let mut file = pending.lock().map_err(|_| "file unavailable")?.take().ok_or("file unavailable")?;
+                let mut block = [0u8; STREAM_BLOCK];
+                loop {
+                    writer.flush()?;
+                    let n = file.read(&mut block).map_err(|_| "file read failed")?;
+                    if n == 0 { return Ok(()); }
+                    writer.write(&block[..n])?;
+                }
+            }).map_err(|_| ApplicationError::Internal)?;
+            response.content_type(mime).map_err(|_| ApplicationError::Internal)?;
+            return self.metadata(response, content_range);
+        }
         if method == Method::Head {
             let mut response = Response::binary(status, mime, Vec::new())?;
             response.head_length(length).map_err(|_| ApplicationError::Internal)?;

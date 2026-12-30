@@ -18,7 +18,7 @@ let root = Arc::new(Root::open("/srv/example/private").unwrap());
 let mut app = App::new();
 for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
     let directory = root.clone();
-    let asset = Asset::new(b"/public/manual.pdf", 42, 65536).unwrap();
+    let asset = Asset::streamed(b"/public/manual.pdf", 42, 16 * 1024 * 1024).unwrap();
     app.route(method, b"/public/manual.pdf", move |request: &Request, _: &mut RequestValues| {
         asset.respond(&directory, request)
     })?;
@@ -26,8 +26,10 @@ for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
 ```
 
 - A path has 2–256 bytes and starts with a slash. Nonempty components use ASCII letters, digits, dot, underscore and hyphen. Dot and dot-dot components are excluded. Compare the original path before the query string exactly. There is no percent decoding, filename inference or request-derived storage name. The configured URL supplies the MIME hint through Fang's `mime_type_for_name`. Unknown extensions get `application/octet-stream` and the response carries `nosniff`. Publish only trusted content under active MIME types and isolate untrusted user uploads on an appropriate origin.
-- The per-response byte limit is 0–65,536 inclusive. Configure the Fang server to admit at least that many bytes. The cap applies to the selected response, so a small range may succeed on a larger object. Missing, disallowed and oversized objects map to fixed 404 responses. Read failure before returning the buffered response maps to a fixed error. Directories, paths and storage diagnostics never appear in application errors.
-- Every lookup acquires one pinned version for metadata and all reads. GET buffers the selected bytes before the response is sent. HEAD opens the same version, emits the equivalent full-representation length using the explicit HEAD API and performs no data read. Ordinary return, interruption and errors release descriptors. No file descriptor is retained for socket writes. This bounded handler has no large streamed response mode.
+- Set a limit for the complete object. Missing, disallowed and oversized objects return a fixed 404 before validator or range selection, even for a small slice. This keeps the full response available whenever a stale `If-Range` requires it. Directories, paths and storage diagnostics never appear in application errors.
+- `Asset::new` accepts a limit of 0–65,536 bytes. Configure Fang's response body limit to cover this amount. GET buffers only the selected bytes and releases the file before sending them. A read failure before returning the buffered response maps to a fixed error.
+- `Asset::streamed` accepts a limit of 0–1 TiB on a synchronous HTTP/1.1 listener. Configure a response body limit of at least 16 KiB per write and a finite write timeout appropriate for the transfer. Full and partial GETs send an exact length, use one 16 KiB scratch buffer and close the connection. A read failure after the headers terminates delivery. File I/O is synchronous and a blocked read must return before the next deadline check.
+- Every lookup acquires one pinned version for metadata and all reads. HEAD emits the equivalent full-representation length and releases the version without reading data. A streamed GET keeps its descriptor in the response draft until the producer takes it. Replacement of the draft, failed headers, early termination and ordinary completion all release the descriptor.
 - Assign globally unique immutable positive IDs per deployment. The strong entity tag is a quoted `object-<id>`. Never reuse a published ID for another byte sequence at the same URL, including after deletion or backup restore. Allocate a new ID and install a new mapping. This is an application-maintained version identifier. The adapter does not hash the file.
 
 ## Identity representation and range handling
@@ -48,7 +50,7 @@ The opening delimiter and part headers together have a 1,024-byte cap. The scann
 
 ## Hosted Linux consumer
 
-Run in this directory on a disposable Linux x86-64 runner satisfying the [storage assumptions](../linux/README.md). The [independent Python client](tests/routes.py) starts the built listener on an assigned loopback port using fresh synthetic objects. It checks method parity, MIME, malicious or absent paths, unsuitable inodes, limits, conditional requests, range metadata, early disconnects, incomplete input, oversized uploads, multipart failure after a prefix, collision and descriptor release.
+Run in this directory on a disposable Linux x86-64 runner satisfying the [storage assumptions](../linux/README.md). The [independent Python client](tests/routes.py) starts the built listener on an assigned loopback port using fresh synthetic objects. It reads HEAD through socket EOF, checks the digest after resuming a 1 MiB download and switches the same URL to a second immutable ID. A stale validator must then return the complete replacement even for an unsatisfiable range. The client also checks access denial, MIME, malicious or absent paths, unsuitable inodes, limits, conditional requests, early disconnects, incomplete input, oversized uploads, multipart failure after a prefix, collision and descriptor release.
 
 ```sh
 bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:routes

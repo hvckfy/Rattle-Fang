@@ -3,7 +3,7 @@
 //! Loopback only. These fixed IDs belong to one fresh disposable directory.
 use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, RequestValues, Response};
 use fang_files::Uploads;
-use fang_files_http::{Asset, stage_body, stage_part};
+use fang_files_http::{Asset, MAX_STREAM_BYTES, stage_body, stage_part};
 use fang_files_linux::Root;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -21,12 +21,38 @@ fn register(app: &mut App, root: &Arc<Root>, path: &[u8], id: u64, limit: usize)
     Ok(())
 }
 
+// Both IDs are immutable and already present. Switch the mapping only,
+// so the public URL stays the same when the application publishes v2.
+fn releases(app: &mut App, root: &Arc<Root>) -> io::Result<()> {
+    let replaced = Arc::new(AtomicBool::new(false));
+    let path = b"/static/release.bin";
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        let current = replaced.clone();
+        let directory = root.clone();
+        let original = Asset::streamed(path, 8, 1_048_576).unwrap();
+        let replacement = Asset::streamed(path, 9, 1_048_576).unwrap();
+        app.route(method, path, move |request: &Request, _: &mut RequestValues| {
+            let access = request.header_values(b"X-Fixture-Access");
+            if access.len() != 1 || access[0] != b"granted" { return Err(ApplicationError::NotFound); }
+            let asset = if current.load(Ordering::Acquire) { &replacement } else { &original };
+            asset.respond(&directory, request)
+        })?;
+    }
+    app.post(b"/replace", move |_: &Request, _: &mut RequestValues| {
+        replaced.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     for url in ["/..", "/a/../b", "/a//b", "/%2e%2e", "/a\\b", "/:file", "/a?b"] {
         assert!(Asset::new(url.as_bytes(), 1, 16).is_err());
     }
     assert!(Asset::new(b"/one", 0, 0).is_err());
     assert!(Asset::new(b"/one", 1, 65537).is_err());
+    assert!(Asset::streamed(b"/one", 1, MAX_STREAM_BYTES + 1).is_err());
+    assert!(Asset::streamed(b"/one", 1, MAX_STREAM_BYTES).is_ok());
     let root = Arc::new(Root::open(&std::env::args().nth(1).unwrap()).unwrap());
     let pool = Arc::new(Uploads::new(1, 8200).unwrap());
     let mut app = App::new();
@@ -37,6 +63,7 @@ fn main() -> io::Result<()> {
     register(&mut app, &root, b"/static/hard", 5, 16)?;
     register(&mut app, &root, b"/static/large", 6, 8)?;
     register(&mut app, &root, b"/static/empty", 7, 0)?;
+    releases(&mut app, &root)?;
     let limits = BodyLimits { bytes: 16384, time: Duration::from_secs(5) };
     let destination = root.clone();
     let budget = pool.clone();
