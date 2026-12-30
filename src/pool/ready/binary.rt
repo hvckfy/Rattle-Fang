@@ -259,8 +259,9 @@ impl<T: ReadyHttpTransport> Connection<T> {
             self.idle = Some(super::deadline(now, owner.config.idle_timeout)?);
         }
         if state.pending == 0 {
-            if let Some(chunks) = &mut state.chunks {
+            if let Some(mut chunks) = state.chunks.take() {
                 let mut finished = false;
+                let remaining = state.left;
                 while self.next < self.end {
                     state.pending = chunks.take_payload(self.end - self.next);
                     if state.pending != 0 { break; }
@@ -268,7 +269,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
                     self.next += 1;
                     // Payload is always borrowed above. Only framing bytes
                     // reach push, with the remaining decoded route ceiling.
-                    match chunks.push(b, &mut state.request.body, state.left) {
+                    match chunks.push(b, &mut state.request.body, remaining) {
                         Ok(false) => (),
                         Ok(true) => { finished = true; break; }
                         Err(error) => {
@@ -278,15 +279,18 @@ impl<T: ReadyHttpTransport> Connection<T> {
                     }
                 }
                 if finished {
-                    state.chunks = None;
                     state.left = 0;
-                } else if state.pending == 0 { return Ok(Wait::Again); }
+                } else {
+                    state.chunks = Some(chunks);
+                    if state.pending == 0 { return Ok(Wait::Again); }
+                }
             } else {
                 state.pending = state.left.min(self.end - self.next);
             }
         }
         if state.pending != 0 {
-            let progress = state.app.consume(&self.input[self.next..self.next + state.pending]);
+            let end = self.next + state.pending;
+            let progress = state.app.consume(&self.input[self.next..end]);
             match progress {
                 Ok(BinaryProgress::Pending) => return Ok(Wait::Source),
                 Ok(BinaryProgress::Bytes(n)) => {
