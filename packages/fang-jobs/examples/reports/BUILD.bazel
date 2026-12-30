@@ -23,7 +23,7 @@ DEPS = [
 rattle_binary(
     name = "reports",
     root = "reports.rt",
-    srcs = ["reports.rt"],
+    srcs = ["reports.rt", "eligibility.rt", "platforms.rt"],
     deps = DEPS,
     cc_deps = [],
     axioms = SQLITE_AXIOMS,

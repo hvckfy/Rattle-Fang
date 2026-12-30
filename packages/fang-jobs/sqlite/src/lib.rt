@@ -106,8 +106,30 @@ pub fn claim(tx: &mut Transaction<'_>, worker_id: i64) -> Result<Option<Lease>, 
     recover(tx)?;
     let rows = tx.query("SELECT id,attempt,payload FROM fang_jobs
         WHERE state='queued' ORDER BY id LIMIT 1", &[])?;
+    lease_selected(tx, worker_id, &rows)
+}
+
+/// Run recover before the application's ordered selection, in this transaction.
+/// The expected attempt is the count observed before leasing (zero for a new job).
+/// A missing, cancelled, already leased or retried candidate returns no lease.
+pub fn claim_by_id(
+    tx: &mut Transaction<'_>, worker_id: i64, id: i64, expected_attempt: i64,
+) -> Result<Option<Lease>, Error> {
+    if worker_id <= 0 || id <= 0 || expected_attempt < 0 || expected_attempt > MAX_ATTEMPTS {
+        return Err(Error::Invalid);
+    }
+    let rows = tx.query("SELECT id,attempt,payload FROM fang_jobs
+        WHERE id=? AND state='queued' AND attempt=?
+        AND attempt<(SELECT max_attempts FROM fang_jobs_policy)",
+        &[Integer(id), Integer(expected_attempt)])?;
+    lease_selected(tx, worker_id, &rows)
+}
+
+fn lease_selected(
+    tx: &mut Transaction<'_>, worker_id: i64, rows: &[Vec<Value>],
+) -> Result<Option<Lease>, Error> {
     if rows.is_empty() { return Ok(None); }
-    let [row] = rows.as_slice() else { return Err(Error::InvalidData); };
+    let [row] = rows else { return Err(Error::InvalidData); };
     let [Integer(id), Integer(previous), Value::Blob(payload)] = row.as_slice() else {
         return Err(Error::InvalidData);
     };

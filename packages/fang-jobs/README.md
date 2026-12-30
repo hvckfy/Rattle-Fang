@@ -2,6 +2,8 @@
 
 ## Unreleased changes
 
+[Issue #745](https://github.com/hvckfy/Rattle-Fang/issues/745) adds guarded leasing by ID for an application-selected job. The existing FIFO operation remains available.
+
 [Issue #734](https://github.com/hvckfy/Rattle-Fang/issues/734) adds the experimental `fang_jobs` types and optional `fang_jobs_sqlite` coordinator. The source includes a [report worker](examples/reports/reports.rt), failure fixtures and a contention benchmark. Hosted builds, proof verdicts, runtime checks and comparative measurements are pending.
 
 Use one coordinator with a trusted local SQLite file. Remote workers communicate with the consuming application. It authenticates workers, binds their stable positive integer IDs, authorizes operations and supplies a bounded transport. A worker can depend on the [types alone](MODULE.bazel). The queue has no dependency on HTTP, Fang core or the [local executor](../fang-workers/README.md). Neither package launches jobs or manages remote processes.
@@ -42,9 +44,35 @@ succeeded, failed or cancelled --forget--> removed
 
 - Claim selects the smallest queued ID, increments the attempt number and assigns the authenticated worker. A retry retains the original ID and place in this order. A leased job never blocks selection of another queued job. `Ok(None)` means no ready job at selection time.
 - Ownership requires the committed tuple of database, job ID, attempt number and worker ID, a leased state and a live deadline. The coordinator uses SQLite `unixepoch()` in whole seconds. A lease is invalid at its deadline, even before a sweep. Renewal resets the deadline from the current second. Renew early to account for rounding, network and lock waits. Wall-clock jumps can shorten or extend outstanding leases. Operate with a reliable nondecreasing clock and isolate restored backups from earlier workers.
-- Startup, claim, status and explicit `recover` reconcile expired leases in the caller's transaction. Worker loss spends one attempt. On expiry the job returns to the queue immediately if another attempt is available, otherwise it fails. No background timer runs. Call `recover` periodically if an idle queue needs prompt reconciliation.
+- Startup, FIFO claim, status and explicit `recover` reconcile expired leases in the caller's transaction. Worker loss spends one attempt. On expiry the job returns to the queue immediately if another attempt is available, otherwise it fails. No background timer runs. Call `recover` periodically if an idle queue needs prompt reconciliation.
 - Explicit failure stays failed until an authorized application calls `retry(tx, id, observed_attempt)` with attempts remaining. The application chooses backoff. A stale retry cannot retry a newer failure. Success and cancellation are final. A cancellation that commits after a claim revokes that lease. The worker may still be running.
 - `Error::Conflict` covers missing rows, stale workers or attempts, duplicate completion, exhausted retry and illegal transitions. Invalid arguments return `Invalid`. Unexpected row shapes return `InvalidData`. `Storage` wraps redacted driver errors. Bound retries on lock contention and account for possible commit ambiguity separately.
+
+### Oldest eligible job
+
+Keep permissions, trusted labels and capacity in the application. In the [selection example](examples/reports/eligibility.rt), the application writes a targets row alongside each enqueue. Index `targets(platform,job_id)` so the engine can seek to the label and consider IDs in order, looking up queue rows by primary key. Include any project or scope equality keys before the ordering key. Remove metadata with `forget`. Ineligible or already leased rows can still require index visits. Only one candidate reaches the caller.
+
+```sql
+SELECT q.id,q.attempt FROM targets t JOIN fang_jobs q ON q.id=t.job_id
+WHERE t.platform=? AND q.state='queued' ORDER BY t.job_id LIMIT 1
+```
+
+[The consumer](examples/reports/platforms.rt) authenticates workers outside the example and uses a unique worker slot as a capacity limit. Use a single transaction for the whole decision.
+
+```rattle
+let mut tx = db.transaction()?;
+// take calls recover, binds the platform to the query above and passes the
+// observed pair to claim_by_id(&mut tx, worker, id, observed_attempt).
+let lease = eligibility::take(&mut tx, worker, "linux")?;
+if let Some(selected) = &lease {
+    tx.execute("INSERT INTO slots(worker,job,attempt) VALUES(?,?,?)",
+        &[Integer(worker), Integer(selected.attempt.job_id), Integer(selected.attempt.number)])?;
+}
+tx.commit()?;
+Ok(lease)
+```
+
+Recover once **before** selecting. Unlike FIFO, `claim_by_id` only examines the specified job. The observed count starts at zero. A missing row, wrong count, cancellation, lease or terminal state returns `Ok(None)`. Commit recovery alone on an empty or stale selection, then repeat selection on a later request. Never fall back to a possibly ineligible FIFO head. If the slot insert fails, propagating the error drops the transaction and rolls back both changes. Release reservations on completion or cancellation and reconcile them with live attempts after recovery in the same transaction. The example stops after demonstrating reservation and rollback.
 
 ### Execution and side effects
 
@@ -71,7 +99,7 @@ Each directory is a standalone Bazel root. Use the pinned Rattle checkout with `
 | --- | --- | --- |
 | This directory | `//:jobs_test` | Model and policy bounds without storage |
 | [sqlite](sqlite) | `//:queue_test` | Admission, retention, FIFO, expiry, retry exhaustion, stale attempts, metadata rollback |
-| [examples/reports](examples/reports) | `//:reports` | Fresh file path argument, competing claims and cancellation, worker loss, restart and duplicate delivery |
+| [examples/reports](examples/reports) | `//:reports` | Fresh file path argument, competing FIFO and Linux-only claims, slot rollback, cancellation, worker loss, restart and duplicate delivery |
 | [examples/reports](examples/reports) | `//:queue_benchmark` | Fresh file path and worker count arguments |
 
 The [benchmark](examples/reports/benchmark.rt) preloads 1,024 jobs of 64 bytes on a fresh local file. Run separately with 1, 4 and 16 workers. Each connection uses zero busy timeout, yields on a busy transaction start and stops on prolonged contention. The timed phase includes one committed claim and one committed renewal per job. It reports claims per second over that mix, nearest-rank p99 in nanoseconds for each operation including retries, and busy starts. Recovery times file reopen, install, reconciliation and commit for 1,024 forced expirations.
