@@ -142,6 +142,10 @@ with subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE, text=True) as serve
         assert "json_tree" in example and "ApplicationError::BadRequest" in example
         setup = send("tools/call", {"name": "fang_example", "arguments": {"input": "app"}})
         assert "RequestValues" in setup["result"]["content"][0]["text"]
+        evidence = send("tools/call", {"name": "fang_evidence"})["result"]["content"][0]["text"]
+        assert "3940fba0369e02903afc6f233d429991dba9bbaa" in evidence
+        assert "51212738249/job/158183441209" in evidence
+        assert "content_length::decode" in evidence and "outside that contract" in evidence
         res = send("resources/read", {"uri": "fang://docs/index"})["result"]
         assert "GUARANTEES" in res["contents"][0]["text"]
         strange = 'a☃\r\n"\\'

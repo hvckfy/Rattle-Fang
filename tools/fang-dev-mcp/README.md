@@ -6,7 +6,9 @@ prints its ephemeral IPv4 loopback address. Connect an HTTP client to
 `/mcp` there without a token or Origin header. Keep it local.
 
 - Ask `fang_example` for `app`, `json` or `middleware`.
-- Use `fang_evidence` to check the revision and scope of the package run.
+- Use `fang_evidence` to inspect separate revisions for the package run
+  and a historical AnTT verdict, including the boundary of the decimal
+  length decoder's contract.
 - Read `fang://docs/index` and `fang://api/routes` for the pinned references.
 - Request `review_contract` with a handler description for a review prompt.
 
