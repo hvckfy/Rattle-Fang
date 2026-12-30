@@ -47,7 +47,18 @@ readonly bench="$work/candidate/packages/fang-https-openssl/bench"
     uname -a
     lscpu
     ulimit -n
-    cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
+    # Hosted VMs do not always expose limits at the cgroup v2 root.
+    # Retain the effective affinity and label missing observations explicitly.
+    grep -E '^(Cpus_allowed_list|Mems_allowed_list):' /proc/self/status
+    grep '^MemTotal:' /proc/meminfo
+    for metric in cpu.max memory.max; do
+        if [[ -r /sys/fs/cgroup/$metric ]]; then
+            printf 'cgroup_root_%s=' "$metric"
+            cat "/sys/fs/cgroup/$metric"
+        else
+            printf 'cgroup_root_%s=unavailable\n' "$metric"
+        fi
+    done
 } > "$out/transport-inputs.txt"
 
 # git archive omits gitlink contents. Resolve exactly the same recorded
