@@ -829,7 +829,7 @@ def main():
         try:
             mark_stage("source-receipt")
             exact=snapshot_sha(location,rows)
-            receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=62,
+            receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=63,
                 bazel_version_shapes={"native":native_version,"consumer":consumer_version},
                 bazel_version_controls=version_count,failure_report_controls=reporter_count,aquery_stream_controls=aquery_count,
                 prerequisite_diagnostic_controls=prerequisite_count,prerequisite_reporter_controls=prerequisite_report_count,

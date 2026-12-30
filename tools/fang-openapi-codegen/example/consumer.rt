@@ -2533,7 +2533,178 @@ fn buffered_operation_bodyless_client_contracts() {
     drop(response);
 }
 
+// Bare array contracts are not model wrappers. Both generated directions
+// operate on application-owned, fully buffered synthetic bytes.
+fn post_arrays_batch(request: &Request) -> Result<Response, RequestError> {
+    let draft = match fang_buffered_operation_post_array_server::PostRequest_batchWrite::from_request(request) {
+        Ok(draft) => draft,
+        Err(fang_buffered_operation_post_array_server::OpenApiBufferedAdapterError::Codec(fang_buffered_operation_post_array_server::OpenApiCodecError::Input(input))) => {
+            let label = match input.kind() {
+                fang::InputErrorKind::WrongType => "wrong-type",
+                fang::InputErrorKind::OutOfRange => "range",
+                _ => "input",
+            };
+            return Ok(Response::new(Status::BadRequest, label.as_bytes().to_vec()).unwrap());
+        },
+        Err(fang_buffered_operation_post_array_server::OpenApiBufferedAdapterError::Codec(_)) => return Ok(Response::new(Status::BadRequest, b"codec".to_vec()).unwrap()),
+        Err(fang_buffered_operation_post_array_server::OpenApiBufferedAdapterError::RequestDocument(_)) => return Ok(Response::new(Status::BadRequest, b"document".to_vec()).unwrap()),
+        Err(_) => panic!("unexpected batch adapter error"),
+    };
+    if draft.body.len() == 1 {
+        assert_eq!(draft.body[0].f_count, 0);
+        assert_eq!(draft.body[0].f_name.len(), 65_513);
+        assert!(draft.body[0].f_active.is_none());
+    } else if !draft.body.is_empty() {
+        assert_eq!(draft.body.len(), 2);
+        assert_eq!(draft.body[0].f_count, -2);
+        assert_eq!(draft.body[0].f_name.as_str(), "a");
+        assert_eq!(draft.body[0].f_active, Some(false));
+        assert_eq!(draft.body[1].f_count, 7);
+        assert_eq!(draft.body[1].f_name.as_str(), "b");
+        assert!(draft.body[1].f_active.is_none());
+    }
+    Ok(fang_buffered_operation_post_array_server::PostResponse_batchWrite {}.to_response().unwrap())
+}
+
+fn post_arrays_zero(request: &Request) -> Result<Response, RequestError> {
+    let draft = match fang_buffered_operation_post_array_server::PostRequest_zeroWrite::from_request(request) {
+        Ok(draft) => draft,
+        Err(fang_buffered_operation_post_array_server::OpenApiBufferedAdapterError::Codec(fang_buffered_operation_post_array_server::OpenApiCodecError::Input(input))) => {
+            assert_eq!(input.kind(), fang::InputErrorKind::OutOfRange);
+            return Ok(Response::new(Status::BadRequest, b"range".to_vec()).unwrap());
+        },
+        Err(_) => panic!("unexpected zero array adapter error"),
+    };
+    assert_eq!(draft.p_id, 7);
+    assert!(draft.body.is_empty());
+    let body = fang_buffered_operation_post_array_server::Model_Record { f_active: None, f_count: 7, f_name: "ok".to_string() };
+    Ok(fang_buffered_operation_post_array_server::PostResponse_zeroWrite { body }.to_response().unwrap())
+}
+
+fn post_arrays_single(request: &Request) -> Result<Response, RequestError> {
+    let draft = fang_buffered_operation_post_array_server::PostRequest_singleWrite::from_request(request).unwrap();
+    assert_eq!(draft.body.f_name.as_str(), "ok");
+    Ok(fang_buffered_operation_post_array_server::PostResponse_singleWrite { body: draft.body }.to_response().unwrap())
+}
+
+fn post_arrays_wire(path: &str, body: &[u8]) -> Vec<u8> {
+    let mut wire = format!("POST {} HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", path, body.len()).into_bytes();
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn buffered_operation_post_array_server_contracts() {
+    let mut routes = RouterBuilder::new(&[]);
+    routes.add_pattern(b"POST", b"/batch", post_arrays_batch, &[]).unwrap();
+    routes.add_pattern(b"POST", fang_buffered_operation_post_array_server::PostRequest_zeroWrite::ROUTE.as_bytes(), post_arrays_zero, &[]).unwrap();
+    routes.add_pattern(b"POST", b"/single", post_arrays_single, &[]).unwrap();
+    let router = routes.build().unwrap();
+    for body in [
+        &b"[]"[..],
+        &b"[{\"name\":\"a\",\"count\":-2,\"active\":false},{\"count\":7,\"name\":\"b\"}]"[..],
+    ] {
+        assert_eq!(
+            fang::testing::exchange(&router, &post_arrays_wire("/batch", body)).unwrap().as_slice(),
+            b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+    }
+    for body in [&b"{}"[..], &b"null"[..], &b"[null]"[..], &b"[[]]"[..], &b"[{\"name\":\"x\",\"count\":\"1\"}]"[..]] {
+        expect_buffered_fixture_error(&router, &post_arrays_wire("/batch", body), "wrong-type");
+    }
+    for body in [
+        &b"[{\"name\":\"x\"}]"[..],
+        &b"[{\"name\":\"x\",\"count\":1,\"active\":null}]"[..],
+    ] {
+        // Missing and explicitly null differ, and both are refusals.
+        let label = if body == b"[{\"name\":\"x\"}]" { "input" } else { "wrong-type" };
+        expect_buffered_fixture_error(&router, &post_arrays_wire("/batch", body), label);
+    }
+    expect_buffered_fixture_error(&router, &post_arrays_wire("/batch", b"[{\"name\":\"x\",\"count\":1,\"other\":true}]"), "codec");
+    expect_buffered_fixture_error(&router, &post_arrays_wire("/batch", b"[{\"name\":\"x\",\"count\":1,\"\\u0063ount\":2}]"), "input");
+    expect_buffered_fixture_error(&router, &post_arrays_wire("/batch", b"[{\"name\":\"x\",\"count\":2147483648}]"), "range");
+    expect_buffered_fixture_error(&router, &post_arrays_wire("/batch", b"[{},{},{}]"), "range");
+    expect_buffered_fixture_error(&router, &post_arrays_wire("/zero/7", b"[{}]"), "range");
+    let mut exact_body = b"[{\"count\":0,\"name\":\"".to_vec();
+    exact_body.extend_from_slice(&vec![b'x'; 65_513]);
+    exact_body.extend_from_slice(b"\"}]");
+    assert_eq!(exact_body.len(), 65_536);
+    assert_eq!(
+        fang::testing::exchange(&router, &post_arrays_wire("/batch", &exact_body)).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    );
+    let oversized_body = vec![b' '; 65_537];
+    // This exceeds the existing transport body cap before a JSON adapter.
+    assert!(fang::testing::exchange(&router, &post_arrays_wire("/batch", &oversized_body)).unwrap().starts_with(b"HTTP/1.0 413 "));
+    let expected_json = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"count\":7,\"name\":\"ok\"}";
+    assert_eq!(fang::testing::exchange(&router, &post_arrays_wire("/zero/7", b"[]")).unwrap().as_slice(), expected_json);
+    assert_eq!(fang::testing::exchange(&router, &post_arrays_wire("/single", b"{\"name\":\"ok\",\"count\":7}")).unwrap().as_slice(), expected_json);
+}
+
+fn post_arrays_record(name: &str, count: i32, active: Option<bool>) -> fang_buffered_operation_post_array_client::Model_Record {
+    fang_buffered_operation_post_array_client::Model_Record { f_active: active, f_count: count, f_name: name.to_string() }
+}
+
+fn post_arrays_client_batch(body: Vec<fang_buffered_operation_post_array_client::Model_Record>, expected_body: &[u8]) {
+    let draft = fang_buffered_operation_post_array_client::PostRequest_batchWrite { body };
+    let (request, request_body) = draft.to_request().unwrap();
+    assert_eq!(request_body.as_slice(), expected_body);
+    let (mut connection, sent) = outbound_fixture_connection(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let mut writer = connection.start(&request, request_body.len(), outbound_fixture_timeouts(), None).unwrap();
+    writer.write(&request_body).unwrap();
+    let mut response = writer.finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    let _stored = fang_buffered_operation_post_array_client::PostResponse_batchWrite::from_response(&response, &bytes).unwrap();
+    drop(response);
+    let mut expected = format!("POST /batch HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n", expected_body.len()).into_bytes();
+    expected.extend_from_slice(expected_body);
+    assert_eq!(sent.lock().unwrap().as_slice(), expected.as_slice());
+}
+
+fn buffered_operation_post_array_client_contracts() {
+    post_arrays_client_batch(Vec::new(), b"[]");
+    post_arrays_client_batch(
+        vec![post_arrays_record("a", -2, Some(false)), post_arrays_record("b", 7, None)],
+        b"[{\"active\":false,\"count\":-2,\"name\":\"a\"},{\"count\":7,\"name\":\"b\"}]",
+    );
+    let over = fang_buffered_operation_post_array_client::PostRequest_batchWrite {
+        body: vec![post_arrays_record("a", 0, None), post_arrays_record("b", 0, None), post_arrays_record("c", 0, None)],
+    };
+    assert!(matches!(over.to_request(), Err(fang_buffered_operation_post_array_client::OpenApiBufferedClientAdapterError::Codec(fang_buffered_operation_post_array_client::OpenApiCodecError::Encode(fang::JsonError::TooLarge)))));
+    let over = fang_buffered_operation_post_array_client::PostRequest_zeroWrite { p_id: 7, body: vec![post_arrays_record("a", 0, None)] };
+    assert!(matches!(over.to_request(), Err(fang_buffered_operation_post_array_client::OpenApiBufferedClientAdapterError::Codec(fang_buffered_operation_post_array_client::OpenApiCodecError::Encode(fang::JsonError::TooLarge)))));
+
+    let draft = fang_buffered_operation_post_array_client::PostRequest_zeroWrite { p_id: 7, body: Vec::new() };
+    let (request, body) = draft.to_request().unwrap();
+    assert_eq!(body.as_slice(), b"[]");
+    let (mut connection, sent) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"count\":7,\"name\":\"ok\"}",
+    );
+    let mut writer = connection.start(&request, body.len(), outbound_fixture_timeouts(), None).unwrap();
+    writer.write(&body).unwrap();
+    let mut response = writer.finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    let result = fang_buffered_operation_post_array_client::PostResponse_zeroWrite::from_response(&response, &bytes).unwrap();
+    assert_eq!(result.body.f_count, 7);
+    assert_eq!(result.body.f_name.as_str(), "ok");
+    drop(response);
+    assert_eq!(sent.lock().unwrap().as_slice(), b"POST /zero/7 HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n[]");
+
+    let single = fang_buffered_operation_post_array_client::PostRequest_singleWrite { body: post_arrays_record("ok", 7, None) };
+    assert_eq!(single.to_request().unwrap().1.as_slice(), b"{\"count\":7,\"name\":\"ok\"}");
+
+    // The global 64 KiB document cap applies to the complete bare array.
+    // The prefix/suffix of [{"count":0,"name":"..."}] total 23 bytes.
+    let text = String::from_utf8(vec![b'x'; 65_513]).unwrap();
+    let exact = fang_buffered_operation_post_array_client::PostRequest_batchWrite { body: vec![post_arrays_record(text.as_str(), 0, None)] };
+    assert_eq!(exact.to_request().unwrap().1.len(), 65_536);
+    let text = String::from_utf8(vec![b'x'; 65_514]).unwrap();
+    let over = fang_buffered_operation_post_array_client::PostRequest_batchWrite { body: vec![post_arrays_record(text.as_str(), 0, None)] };
+    assert!(matches!(over.to_request(), Err(fang_buffered_operation_post_array_client::OpenApiBufferedClientAdapterError::Codec(fang_buffered_operation_post_array_client::OpenApiCodecError::Encode(fang::JsonError::TooLarge)))));
+}
+
 fn main() {
+    buffered_operation_post_array_server_contracts();
+    buffered_operation_post_array_client_contracts();
     buffered_operation_bodyless_server_contracts();
     buffered_operation_bodyless_client_contracts();
     buffered_operation_server_contracts();

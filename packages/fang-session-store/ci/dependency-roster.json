@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-postgres and fang-tls-openssl updated to 553336e5154ebbeecfcc51225a39e95b9e5cbbf0 for #663. Any source change requires independent repin.",
+  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-tls-openssl updated to 553336e5154ebbeecfcc51225a39e95b9e5cbbf0 and fang-postgres to 836bf97f6da49b5ce0d194f046859406c8d29f1d. Any source change requires independent repin.",
   "rows": [
     {
       "path": "packages/fang-api-auth/.bazelrc",
