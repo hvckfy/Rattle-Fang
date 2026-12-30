@@ -880,6 +880,12 @@ fn body_budget_does_not_charge_chunk_framing() {
         assert_eq!(wire.as_slice(), answer);
         assert_eq!(budget.left(), 1024);
     }
+    let mut fixed = b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 1024\r\n\r\n".to_vec();
+    fixed.extend_from_slice(&[b'x'; 1024]);
+    let (next, wire) = exchange_under(&budget, &fixed);
+    assert!(matches!(next, Some(Next::Request)));
+    assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n1024");
+    assert_eq!(budget.left(), 1024);
     let (_, wire) = exchange_under(&budget, b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 1025\r\n\r\n");
     assert!(wire.starts_with(b"HTTP/1.0 503 "));
     let (_, wire) = exchange_under(&budget, &chunked_request(b"401", 1025));
