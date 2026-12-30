@@ -21,7 +21,7 @@ not replace the trusted PR review. [The runner](next.sh) lists the targets.
 | mysql | SQL plans with MySQL and MariaDB, including parameterized controls |
 | files | Linux descriptor ownership, staging, uploads and HTTP ranges |
 | jobs | SQLite leases, eligible worker selection and restart recovery |
-| resilience | Circuit policy, timeout, outage and recovery against a loopback peer |
+| resilience | Circuit policy and loopback recovery, transfer limits through cancellation and child cleanup |
 | workers | Bounded queue and completion consumer |
 | secrets | Buffers, private files and import ledger |
 | postgres | Transaction driver, protocol peer and PostgreSQL sessions |

@@ -29,7 +29,11 @@ case "$1" in
         suite_test //:policy_test
         cd example
         suite_build //:resilience_example
-        timeout 50s python3 -I -B ../tests/peer.py ./bazel-bin/resilience_example ;;
+        timeout 50s python3 -I -B ../tests/peer.py ./bazel-bin/resilience_example
+        cd ../transfer
+        suite_build //:transfer
+        grep -F 'axiom rattle_process::ffi::' bazel-bin/transfer.verdict.axioms
+        timeout --kill-after=10s 90s python3 -I -B client.py ./bazel-bin/transfer ;;
     files)
         cd packages/fang-files
         suite_test //:transfer_test
@@ -39,8 +43,9 @@ case "$1" in
         bash check-imports.sh bazel-bin/storage.verdict.axioms
         timeout 90s python3 -I -B tests/storage.py
         cd ../http
-        suite_build //:routes
+        suite_build //:routes //bench:memory
         bash ../linux/check-imports.sh bazel-bin/routes.verdict.axioms
+        timeout 30s python3 -I -B bench/memory.py
         timeout 90s python3 -I -B tests/routes.py ;;
     config)
         cd packages/fang-config
