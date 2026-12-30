@@ -795,7 +795,6 @@ impl Router {
         protocol::handler_response(version, &draft, request.method(), reuse).ok_or(ApplicationError::Internal)
     }
 
-    #[inline(never)]
     pub(super) fn binary_failure(&self, request: &Request, version: protocol::Version, class: ErrorClass,
         limit: usize) -> Result<Vec<u8>, ApplicationError> {
         let DispatchOutcome::Response(Outcome::Terminal(response)) = self.answer_failure(request, class, limit)?
