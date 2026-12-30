@@ -75,7 +75,7 @@ def main():
                  "planned_samples": len(jobs), "cells": CELLS, "arms": ARMS, "pairs": 6,
                  "limit_bytes": page.MAX_DOCUMENT_BYTES, "rattle": os.environ.get("RATTLE_COMMIT"),
                  "workflow_run": os.environ.get("GITHUB_RUN_ID"), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT")})
-    if page.emit(binary, "verify") != b"VERIFIED 16\n":
+    if page.emit(binary, "verify") != b"VERIFIED 256\n":
         raise ValueError("borrowed page bounds failed")
     for kind, size in CELLS:
         expected = expected_page(kind, size)
@@ -94,7 +94,7 @@ def main():
         elapsed = page.validate_sample(metrics, after - before, mask)
         page.record({"type": "sample", "phase": "parity", "kind": kind, "rows": size,
                      "pair": pair, "position": position, "arm": arm, "operations": page.OPERATIONS,
-                     "documents_per_operation": 16 if size == 0 else 1,
+                     "documents_per_operation": 256 if size == 0 else 1,
                      "parent_envelope_ns": after - before, "elapsed_ns_reconstructed_from_rate": elapsed,
                      "metrics": metrics})
     if (source_identity() != identity or page.affinity() != mask or BINARY.resolve(strict=True) != binary

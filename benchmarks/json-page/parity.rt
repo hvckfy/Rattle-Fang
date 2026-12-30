@@ -8,7 +8,7 @@ const MAX_LABEL_BYTES: usize = 1024;
 const MAX_DATA_BYTES: usize = 32768;
 const MAX_KEY_BYTES: usize = 8192;
 const MAX_PAGE_ROWS: usize = 128;
-const EMPTY_BATCH: usize = 16;
+const EMPTY_BATCH: usize = 256;
 
 struct RowMetadata {
     id: [u8; 36],

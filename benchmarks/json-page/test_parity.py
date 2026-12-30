@@ -21,7 +21,7 @@ class Tests(unittest.TestCase):
         output = io.StringIO()
         replay.write_csv(samples, output)
         for row in csv.DictReader(io.StringIO(output.getvalue())):
-            batch = 16 if row["rows"] == "0" else 1
+            batch = 256 if row["rows"] == "0" else 1
             self.assertEqual(int(row["documents_per_operation"]), batch)
             self.assertEqual(float(row["median_cpu_ns_per_doc"]), 1600 / batch)
             self.assertEqual(float(row["median_docs_per_s"]), 400 * batch)
