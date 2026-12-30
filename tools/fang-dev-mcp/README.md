@@ -15,5 +15,12 @@ read credentials, start commands or write files. The links describe the
 documented revision. They make no claims about newer builds.
 
 On hosted Linux, build `//:dev_mcp` in this module with the pinned Rattle
-override. Run `python3 -I client.py ./bazel-bin/dev_mcp` to exercise the
+override. Run `timeout 90s python3 -I client.py ./bazel-bin/dev_mcp` to exercise the
 adapter against an independent HTTP client with synthetic input.
+
+
+The client includes malformed JSON, ambiguous and out-of-range IDs, invalid
+metadata, mismatched and repeated HTTP fields, byte-boundary strings, error
+redaction and a final successful ping. The separate [package fixtures](../../packages/fang-mcp/src/tests.rt)
+exercise principal changes, active grant revocation, cancellation and overload.
+No test-only access controls or blocking callbacks are exposed by this executable.

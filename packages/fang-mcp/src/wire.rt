@@ -1,5 +1,5 @@
 use crate::{Application, Budget, Entry, Kind, Server};
-use fang::{quote_json_string, ApplicationError as Error, JsonText, Request, Response, Status};
+use fang::{quote_json_string, ApplicationError as Error, JsonError, JsonText, Request, Response, Status};
 
 type Reply = Result<Response, Error>;
 const MODERN: &str = "2026-07-28";
@@ -30,6 +30,10 @@ fn failure(status: Status, id: &str, code: i64, message: &str) -> Reply {
     send(status, id, "error", &format!(r#"{{"code":{},"message":{}}}"#, code, quote(message)?))
 }
 
+pub(super) fn invalid_request() -> Reply {
+    failure(Status::BadRequest, "null", -32600, "Invalid Request")
+}
+
 fn quote(value: &str) -> Result<String, Error> {
     let bytes = quote_json_string(value.as_bytes()).map_err(|_| Error::Internal)?;
     String::from_utf8(bytes).map_err(|_| Error::Internal)
@@ -49,6 +53,12 @@ fn object<'a>(value: &JsonText<'a>, name: &str) -> Result<JsonText<'a>, Error> {
     let item = field(value, name)?.ok_or(Error::BadRequest)?;
     if item.as_bytes().first() != Some(&b'{') { return Err(Error::BadRequest); }
     Ok(item)
+}
+
+fn valid_client(params: &JsonText<'_>, info_name: &str, capabilities: &str) -> bool {
+    let Ok(info) = object(params, info_name) else { return false; };
+    text(&info, "name", 256).is_ok() && text(&info, "version", 64).is_ok()
+        && object(params, capabilities).is_ok()
 }
 
 fn matches_header(req: &Request, name: &[u8], expected: &str) -> bool {
@@ -80,19 +90,26 @@ fn descriptor(entry: &Entry) -> Result<String, Error> {
 }
 
 impl<A: Application> Server<A> {
-    fn list(&self, user: u64, id: &str, kind: Kind, label: &str) -> Reply {
+    fn list(&self, user: u64, id: &str, kind: Kind, label: &str, budget: &Budget<'_>,
+        disclosed: &mut Vec<usize>) -> Reply {
         let mut rows = Vec::new();
-        for entry in self.entries {
-            if entry.kind == kind && self.app.allows(user, entry) { rows.push(descriptor(entry)?); }
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.kind != kind { continue; }
+            if budget.stopped() { return empty(Status::ServiceUnavailable); }
+            if self.app.allows(user, entry) {
+                disclosed.push(index);
+                rows.push(descriptor(entry)?);
+            }
         }
         result(id, &format!(r#"{{"{}":[{}]}}"#, label, rows.join(",")))
     }
 
     fn call(&self, user: u64, id: &str, kind: Kind, key: &str, params: &JsonText<'_>,
-        budget: &Budget<'_>) -> Reply {
-        let Some(entry) = self.entries.iter().find(|e| e.kind == kind && e.key == key) else {
+        budget: &Budget<'_>, disclosed: &mut Vec<usize>) -> Reply {
+        let Some(index) = self.entries.iter().position(|e| e.kind == kind && e.key == key) else {
             return failure(Status::Ok, id, -32602, "Unknown entry");
         };
+        let entry = &self.entries[index];
         if !self.app.allows(user, entry) { return failure(Status::Ok, id, -32602, "Unknown entry"); }
         let input = if entry.input {
             let Ok(value) = object(params, "arguments").and_then(|args| text(&args, "input", 4096)) else {
@@ -106,8 +123,9 @@ impl<A: Application> Server<A> {
             None
         };
         if budget.stopped() { return empty(Status::ServiceUnavailable); }
+        disclosed.push(index);
         let reply = self.app.invoke(user, entry, input.as_deref(), budget);
-        if !self.app.allows(user, entry) { return Err(Error::Forbidden); }
+        if budget.stopped() { return empty(Status::ServiceUnavailable); }
         let value = match reply {
             Ok(data) if data.len() <= 8192 => quote(&data)?,
             _ if kind == Kind::Tool => return result(id,
@@ -123,11 +141,17 @@ impl<A: Application> Server<A> {
         result(id, &payload)
     }
 
-    pub(super) fn dispatch(&self, req: &Request, user: u64, budget: &Budget<'_>) -> Reply {
-        let Ok(body) = req.json() else { return failure(Status::BadRequest, "null", -32700, "Parse error"); };
+    pub(super) fn dispatch(&self, req: &Request, user: u64, budget: &Budget<'_>,
+        disclosed: &mut Vec<usize>) -> Reply {
+        let body = match req.json() {
+            Ok(document) => document,
+            Err(JsonError::MediaType) => return failure(Status::UnsupportedMediaType, "null", -32600, "Expected application/json"),
+            Err(JsonError::TooLarge | JsonError::TooDeep) => return invalid_request(),
+            Err(_) => return failure(Status::BadRequest, "null", -32700, "Parse error"),
+        };
         if text(&body, "jsonrpc", 8).ok().as_deref() != Some("2.0") ||
             field(&body, "result")?.is_some() || field(&body, "error")?.is_some() {
-            return failure(Status::BadRequest, "null", -32600, "Invalid Request");
+            return invalid_request();
         }
         let method = text(&body, "method", 64)?;
         let versions = req.header_values(b"MCP-Protocol-Version");
@@ -152,10 +176,9 @@ impl<A: Application> Server<A> {
             let Ok(meta) = object(&params, "_meta") else { return header_error(id); };
             if text(&meta, "io.modelcontextprotocol/protocolVersion", 32).ok().as_deref() != Some(MODERN)
                 || !matches_header(req, b"Mcp-Method", &method) { return header_error(id); }
-            let info = object(&meta, "io.modelcontextprotocol/clientInfo")?;
-            text(&info, "name", 256)?;
-            text(&info, "version", 64)?;
-            object(&meta, "io.modelcontextprotocol/clientCapabilities")?;
+            if !valid_client(&meta, "io.modelcontextprotocol/clientInfo", "io.modelcontextprotocol/clientCapabilities") {
+                return failure(Status::Ok, id, -32602, "Invalid client metadata");
+            }
         } else if !versions.is_empty() && versions[0] != LEGACY.as_bytes() {
             return send(Status::BadRequest, id, "error",
                 r#"{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28","2025-11-25"]}}"#);
@@ -173,24 +196,25 @@ impl<A: Application> Server<A> {
         if let Some((kind, key)) = target {
             let Ok(name) = text(&params, key, 256) else { return failure(Status::Ok, id, -32602, "Missing key"); };
             if modern && !matches_header(req, b"Mcp-Name", &name) { return header_error(id); }
-            return self.call(user, id, kind, &name, &params, budget);
+            return self.call(user, id, kind, &name, &params, budget, disclosed);
         }
         if modern && !req.header_values(b"Mcp-Name").is_empty() { return header_error(id); }
         match method.as_str() {
             "initialize" if !modern => {
-                text(&params, "protocolVersion", 32)?;
-                object(&params, "clientInfo")?;
-                object(&params, "capabilities")?;
+                if text(&params, "protocolVersion", 32).is_err() ||
+                    !valid_client(&params, "clientInfo", "capabilities") {
+                    return failure(Status::Ok, id, -32602, "Invalid initialization parameters");
+                }
                 result(id, &format!(r#"{{"protocolVersion":"{}","serverInfo":{},"capabilities":{}}}"#, LEGACY, INFO, CAPS))
             }
             "server/discover" if modern => result(id, &format!(
                 r#"{{"supportedVersions":["{}","{}"],"capabilities":{},"_meta":{{"io.modelcontextprotocol/serverInfo":{}}}}}"#,
                 MODERN, LEGACY, CAPS, INFO)),
             "ping" => result(id, "{}"),
-            "tools/list" => self.list(user, id, Kind::Tool, "tools"),
-            "resources/list" => self.list(user, id, Kind::Resource, "resources"),
+            "tools/list" => self.list(user, id, Kind::Tool, "tools", budget, disclosed),
+            "resources/list" => self.list(user, id, Kind::Resource, "resources", budget, disclosed),
             "resources/templates/list" => result(id, r#"{"resourceTemplates":[]}"#),
-            "prompts/list" => self.list(user, id, Kind::Prompt, "prompts"),
+            "prompts/list" => self.list(user, id, Kind::Prompt, "prompts", budget, disclosed),
             _ => failure(if modern { Status::NotFound } else { Status::Ok }, id, -32601, "Method not found"),
         }
     }

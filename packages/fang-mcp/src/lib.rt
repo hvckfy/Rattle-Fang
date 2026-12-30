@@ -2,8 +2,10 @@
 
 //! Stateless JSON-only MCP over HTTP. The application owns all grants.
 mod wire;
+#[cfg(test)]
+mod tests;
 
-use fang::{ApplicationError, Request, Response, Status};
+use fang::{ApplicationError, Cors, Request, Response, Status};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,7 @@ impl Entry {
 }
 
 pub struct Budget<'a> {
+    request: &'a Request,
     started: Instant,
     timeout: Duration,
     cancelled: &'a AtomicBool,
@@ -40,7 +43,14 @@ pub struct Budget<'a> {
 
 impl<'a> Budget<'a> {
     pub fn stopped(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) || self.started.elapsed() >= self.timeout
+        if self.cancelled.load(Ordering::Acquire) || self.request.interruption().is_some() {
+            return true;
+        }
+        let Ok(now) = Instant::try_now() else { return true; };
+        match now.checked_duration_since(self.started) {
+            Some(elapsed) => elapsed >= self.timeout,
+            None => true,
+        }
     }
 }
 
@@ -73,8 +83,8 @@ impl<A: Application> Server<A> {
         concurrency: usize, timeout: Duration) -> Option<Self> {
         if entries.len() > 16 || concurrency == 0 || concurrency > 256 ||
             timeout.is_zero() || timeout > Duration::from_secs(60) { return None; }
-        if !origin.is_empty() && (!origin.starts_with("https://") || origin.len() > 512 ||
-            !origin.as_bytes().iter().all(|c| c.is_ascii_graphic())) { return None; }
+        if !origin.is_empty() && (!origin.starts_with("https://") ||
+            Cors::new().allow_origin(origin.as_bytes()).is_err()) { return None; }
         for (i, entry) in entries.iter().enumerate() {
             if !entry.valid() || entries[..i].iter().any(|e| e.kind == entry.kind && e.key == entry.key) {
                 return None;
@@ -98,12 +108,29 @@ impl<A: Application> Server<A> {
             }
         }
         let _permit = Permit(&self.active);
-        let budget = Budget { started: Instant::now(), timeout: self.timeout, cancelled };
+        let Ok(started) = Instant::try_now() else { return wire::empty(Status::ServiceUnavailable); };
+        let budget = Budget { request: req, started, timeout: self.timeout, cancelled };
         if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
-        let Some(principal) = self.app.principal(req) else { return wire::challenge(); };
-        let response = self.dispatch(req, principal, &budget)?;
+        let principal = self.app.principal(req);
         if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
-        if self.app.principal(req) != Some(principal) { return wire::challenge(); }
-        Ok(response)
+        let Some(principal) = principal else { return wire::challenge(); };
+
+        // Remember the exact entries disclosed in this response, including
+        // list descriptors. Recheck after the application has returned.
+        let mut disclosed = Vec::new();
+        let reply = self.dispatch(req, principal, &budget, &mut disclosed);
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        let current = self.app.principal(req);
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        if current != Some(principal) { return wire::challenge(); }
+        for index in disclosed {
+            let allowed = self.app.allows(principal, &self.entries[index]);
+            if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+            if !allowed { return Err(ApplicationError::Forbidden); }
+        }
+        match reply {
+            Err(ApplicationError::BadRequest) => wire::invalid_request(),
+            other => other,
+        }
     }
 }
