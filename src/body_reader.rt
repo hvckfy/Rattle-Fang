@@ -67,19 +67,17 @@ impl<'a> Wire<'a> {
         }
     }
 
-    /// The next byte. Without `may_wait`, None means that none has arrived.
-    fn byte(&mut self, may_wait: bool) -> Result<Option<u8>, BodyError> {
+    /// Once the caller has payload to return, never wait for another fill.
+    fn ready(&mut self, may_wait: bool) -> Result<bool, BodyError> {
         if self.input.next == self.input.end {
-            if !may_wait { return Ok(None); }
+            if !may_wait { return Ok(false); }
             let timeout = self.wait()?;
             let (start, time, idle) = (self.start, self.time, self.idle);
             let count = read_with_completion_budget(&mut self.stream, &mut self.input.bytes, timeout,
                 || remaining(start, time, idle))?;
             self.input.filled(count).ok_or(BodyError::Interrupted)?;
         }
-        let byte = self.input.bytes[self.input.next];
-        self.input.next += 1;
-        Ok(Some(byte))
+        Ok(true)
     }
 }
 
@@ -168,19 +166,26 @@ impl<'a> BodyReader<'a> {
             Source::Chunked(wire, chunks, left) => {
                 check_buffered_read_admission(wire.input.next < wire.input.end, || wire.wait())?;
                 let mut count = 0;
-                let mut data = Vec::new();
-                while count < buffer.len() {
-                    let Some(byte) = wire.byte(count == 0)? else { break };
-                    match chunks.push(byte, &mut data, *left) {
+                while count < buffer.len() && wire.ready(count == 0)? {
+                    let input = &mut *wire.input;
+                    let available = (input.end - input.next).min(buffer.len() - count).min(*left);
+                    let size = chunks.take_payload(available);
+                    if size != 0 {
+                        buffer[count..count + size].copy_from_slice(&input.bytes[input.next..input.next + size]);
+                        input.next += size;
+                        count += size;
+                        *left -= size;
+                        continue;
+                    }
+                    // Only framing reaches push. The limit already excludes delivered payload.
+                    let byte = input.bytes[input.next];
+                    input.next += 1;
+                    match chunks.push(byte, &mut Vec::new(), *left) {
                         Ok(true) => {
                             self.ended = true;
                             break;
                         }
-                        Ok(false) => if let Some(byte) = data.pop() {
-                            buffer[count] = byte;
-                            count += 1;
-                            *left -= 1;
-                        },
+                        Ok(false) => (),
                         Err(ChunkError::Malformed) => return Err(BodyError::Malformed),
                         Err(ChunkError::TooLarge) => return Err(BodyError::TooLarge),
                     }
@@ -226,6 +231,12 @@ fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize)
             body.extend_from_slice(&buffer[..count]);
         }
         assert_eq!(reader.has_ended(), reader.failure().is_none());
+        match reader.failure() {
+            Some(BodyError::Malformed) => assert!(matches!(reader.read(&mut buffer), Err(BodyError::Malformed))),
+            Some(BodyError::TooLarge) => assert!(matches!(reader.read(&mut buffer), Err(BodyError::TooLarge))),
+            Some(BodyError::Interrupted) => assert!(matches!(reader.read(&mut buffer), Err(BodyError::Interrupted))),
+            None => assert!(matches!(reader.read(&mut buffer), Ok(0))),
+        }
         reader.failure()
     };
     // What follows the body stays on the connection.
@@ -327,6 +338,29 @@ fn check_external_read_completion_budget() {
             assert!(matches!(result, Err(BodyError::Interrupted)));
         }
         assert!(called.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn chunked_reads_stop_at_the_limit_and_the_first_error() {
+    let head = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let valid = b"4;tag=x\r\n\xff\r\n\x00\r\n3\r\nabc\r\n0\r\n\r\nGET";
+    let bad = b"4\r\nabcd\rXGET";
+    for size in [1, 3, 4, 5, 7, 16] {
+        for split in 0..=valid.len() {
+            let (body, failure, rest) = read_split(head, valid, split, size, 7);
+            assert!(failure.is_none());
+            assert_eq!(body.as_slice(), b"\xff\r\n\x00abc");
+            assert_eq!(rest, 3);
+            let (_, failure, rest) = read_split(head, valid, split, size, 6);
+            assert!(matches!(failure, Some(BodyError::TooLarge)));
+            assert_eq!(rest, b"abc\r\n0\r\n\r\nGET".len());
+        }
+        for split in 0..=bad.len() {
+            let (_, failure, rest) = read_split(head, bad, split, size, 4);
+            assert!(matches!(failure, Some(BodyError::Malformed)));
+            assert_eq!(rest, 3);
+        }
     }
 }
 
