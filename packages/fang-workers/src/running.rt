@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+
+//! Single-owner accounting separate from the queue's stored-job budget.
+
+use super::{math, Refusal};
+use std::cell::Cell;
+
+/// Largest supported configured number of outstanding running charges.
+pub const MAX_RUNNING: usize = 1024;
+
+/// Passive local running counters. The refused count saturates at u64::MAX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunningSnapshot {
+    pub running_jobs: usize,
+    pub running_cost: u64,
+    pub max_jobs: usize,
+    pub max_cost: u64,
+    pub refused: u64,
+    pub closed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    jobs: usize,
+    cost: u64,
+    refused: u64,
+    closed: bool,
+}
+
+/// A local coordinator's separate running-job count and declared cost budget.
+/// It does not own job data, execute work or synchronize between threads.
+pub struct RunningBudget {
+    max_jobs: usize,
+    max_cost: u64,
+    state: Cell<State>,
+}
+
+impl RunningBudget {
+    /// Configure 1..=MAX_RUNNING charges and a caller-defined cost budget.
+    pub fn new(max_jobs: usize, max_cost: u64) -> Option<Self> {
+        if max_jobs == 0 || max_jobs > MAX_RUNNING {
+            return None;
+        }
+        Some(Self { max_jobs, max_cost, state: Cell::new(State {
+            jobs: 0, cost: 0, refused: 0, closed: false,
+        }) })
+    }
+
+    /// Reserve one running charge without starting any work or taking a job.
+    /// Retain the permit until the local physical work actually terminates.
+    pub fn try_reserve(&self, cost: u64) -> Result<RunningPermit<'_>, Refusal> {
+        let mut state = self.state.get();
+        if state.closed {
+            return Err(self.reject(state, Refusal::Closed));
+        }
+        if !math::has_room(state.jobs, self.max_jobs) {
+            return Err(self.reject(state, Refusal::Full));
+        }
+        let Some(next) = math::reserve_cost(state.cost, cost, self.max_cost) else {
+            return Err(self.reject(state, Refusal::CostLimit));
+        };
+        state.jobs += 1;
+        state.cost = next;
+        self.state.set(state);
+        Ok(RunningPermit { budget: self, cost })
+    }
+
+    /// Permanently refuse new running charges without releasing active ones.
+    pub fn close(&self) {
+        let mut state = self.state.get();
+        state.closed = true;
+        self.state.set(state);
+    }
+
+    pub fn snapshot(&self) -> RunningSnapshot {
+        let state = self.state.get();
+        RunningSnapshot {
+            running_jobs: state.jobs,
+            running_cost: state.cost,
+            max_jobs: self.max_jobs,
+            max_cost: self.max_cost,
+            refused: state.refused,
+            closed: state.closed,
+        }
+    }
+
+    fn reject(&self, mut state: State, reason: Refusal) -> Refusal {
+        state.refused = state.refused.saturating_add(1);
+        self.state.set(state);
+        reason
+    }
+
+    fn release(&self, cost: u64) {
+        let mut state = self.state.get();
+        // Private noncopyable permits each own one charge in this exact budget.
+        // An inconsistent release is an internal invariant failure.
+        state.jobs = state.jobs.checked_sub(1).unwrap();
+        state.cost = math::release_cost(state.cost, cost).unwrap();
+        self.state.set(state);
+    }
+}
+
+/// One owned local running charge tied to the issuing budget's lifetime.
+/// The owner must not drop it merely because a timeout or cancel request
+/// occurred while the physical work continues. Forgetting it retains the charge.
+pub struct RunningPermit<'a> {
+    budget: &'a RunningBudget,
+    cost: u64,
+}
+
+impl RunningPermit<'_> {
+    /// The original declared charge, not a physical resource measurement.
+    pub fn cost(&self) -> u64 { self.cost }
+
+    /// Release the charge after actual local termination.
+    /// This does not cancel work, invoke a handler or publish a result.
+    pub fn finish(self) { drop(self); }
+}
+
+impl Drop for RunningPermit<'_> {
+    fn drop(&mut self) {
+        self.budget.release(self.cost);
+    }
+}

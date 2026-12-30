@@ -1,0 +1,98 @@
+use super::*;
+
+// This is the pinned SQLx 0.9.1 SQLite CREATE text, not an asserted raw
+// sqlite_schema.sql observation. The actual SQLx-owned fixture is separate.
+const SOURCE_LEDGER_DDL: &str = "CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL);";
+
+fn fresh_ledger() -> Connection {
+    let mut db = Connection::memory(0).unwrap();
+    db.execute(SOURCE_LEDGER_DDL, &[]).unwrap();
+    db
+}
+
+#[test]
+fn actual_fixed_manifest_digest_provider() {
+    let entries = stock::fixed_entries();
+    let migrations = stock::descriptors(&entries);
+    assert_eq!(migrations.len(), 9);
+    let mut spans = 0usize;
+    let mut bytes = 0usize;
+    for migration in &migrations {
+        spans += migration.spans.len();
+        bytes += migration.source.len();
+    }
+    assert_eq!(spans, 15);
+    assert_eq!(bytes, 2986);
+    let mut provider = NativeDigest;
+    assert_eq!(verify_manifest(&migrations, &mut provider), Ok(()));
+}
+
+#[test]
+fn fixed_ledger_declarations_not_loose_text() {
+    assert!(catalog::stock_table_shape(SOURCE_LEDGER_DDL));
+    // Illustrative spelling/whitespace, not an actual catalog observation.
+    assert!(catalog::stock_table_shape("create table _sqlx_migrations (version bigint primary key,description text not null,installed_on timestamp not null default current_timestamp,success boolean not null,checksum blob not null,execution_time bigint not null)"));
+    assert!(!catalog::stock_table_shape("CREATE TABLE _sqlx_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)"));
+    assert!(!catalog::stock_table_shape("CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL, other TEXT)"));
+    assert!(!catalog::stock_table_shape("CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)"));
+    assert!(!catalog::stock_table_shape("CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOTNULL)"));
+    assert!(!catalog::stock_table_shape("create table _sqlx_migrations (version bigint primary key,description text not null,installed_on timestamp not null default current_timestamp,success boolean not null,checksum blob not null,execution_time bigint not null); select 1"));
+}
+
+#[test]
+fn empty_canonical_shape_and_refusals() {
+    // Actual isolated native engine; no application database. The source
+    // creates only the default ledger, not any account/session fixture row.
+    let db = fresh_ledger();
+    assert_eq!(apply_atuin_v18_29_0(db, 0), Ok(ApplyReport { confirmed_prefix: 9 }));
+    let db = Connection::memory(0).unwrap();
+    let missing = apply_atuin_v18_29_0(db, 0).unwrap_err();
+    assert_eq!(missing.confirmed_prefix, None);
+    assert_eq!(missing.problem, Problem::CatalogShape);
+
+    let mut db = fresh_ledger();
+    db.execute("CREATE INDEX extra_ledger_index ON _sqlx_migrations(description)", &[]).unwrap();
+    let extra = apply_atuin_v18_29_0(db, 0).unwrap_err();
+    assert_eq!(extra.confirmed_prefix, None);
+    assert_eq!(extra.problem, Problem::CatalogShape);
+
+    let mut db = fresh_ledger();
+    db.execute("CREATE TRIGGER extra_ledger_trigger AFTER INSERT ON _sqlx_migrations BEGIN SELECT 1; END", &[]).unwrap();
+    let trigger = apply_atuin_v18_29_0(db, 0).unwrap_err();
+    assert_eq!(trigger.confirmed_prefix, None);
+    assert_eq!(trigger.problem, Problem::CatalogShape);
+
+    let mut db = fresh_ledger();
+    db.execute("CREATE TEMP TABLE ordinary_shadow(id INTEGER)", &[]).unwrap();
+    let temp = apply_atuin_v18_29_0(db, 0).unwrap_err();
+    assert_eq!(temp.confirmed_prefix, None);
+    assert_eq!(temp.problem, Problem::TempObjects);
+
+    let db = fresh_ledger();
+    let wrong = apply_atuin_v18_29_0(db, 8).unwrap_err();
+    assert_eq!(wrong.confirmed_prefix, None);
+    assert_eq!(wrong.problem, Problem::ExpectedPrefix);
+}
+
+#[test]
+fn dirty_row_and_mismatched_metadata() {
+    let mut db = fresh_ledger();
+    let entries = stock::fixed_entries();
+    let migrations = stock::descriptors(&entries);
+    let first = &migrations[0];
+    let mut checksum = Vec::new();
+    for byte in first.digest.as_bytes() { checksum.push(*byte); }
+    // Ordinary negative fixture only. Do not mark anything applied.
+    db.execute("INSERT INTO _sqlx_migrations(version, description, success, checksum, execution_time) VALUES(?, ?, 0, ?, -1)", &[
+        Value::Integer(first.version), Value::Text(String::from(first.description)),
+        Value::Blob(checksum),
+    ]).unwrap();
+    let result = apply_atuin_v18_29_0(db, 1).unwrap_err();
+    assert_eq!(result.confirmed_prefix, None);
+    assert_eq!(result.problem, Problem::Ledger(fang_sqlx_profile::Error::DirtyLedger));
+
+    let row = vec![Value::Integer(first.version), Value::Text(String::from(first.description)),
+        Value::Integer(1), Value::Blob(vec![0u8; 48]), Value::Integer(-1)];
+    assert_eq!(read_prefix(&[row], &migrations),
+        Err(Problem::Ledger(fang_sqlx_profile::Error::LedgerMismatch)));
+}

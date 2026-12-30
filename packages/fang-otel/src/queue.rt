@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+use crate::{Span, MAX_BATCH};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+pub const MAX_QUEUE: usize = 4096;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Admission { Accepted, Full, Contended, Closed }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueueError { Limit, Unavailable }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct QueueCounts {
+    pub accepted: u64, pub full: u64, pub contended: u64,
+    pub closed: u64, pub handed_to_worker: u64, pub discarded_on_drop: u64,
+}
+struct State {
+    spans: Mutex<VecDeque<Span>>, limit: usize, closed: AtomicBool,
+    accepted: AtomicU64, full: AtomicU64, contended: AtomicU64, rejected_closed: AtomicU64,
+    handed: AtomicU64, discarded: AtomicU64,
+}
+#[derive(Clone)]
+pub struct Sender { state: Arc<State> }
+pub struct Receiver { state: Arc<State> }
+
+/// Creates one bounded queue and no worker thread. The application gives the receiver to a
+/// dedicated worker; no writer callback or network operation runs while this mutex is held.
+pub fn bounded_queue(capacity: usize) -> Result<(Sender, Receiver), QueueError> {
+    if capacity == 0 || capacity > MAX_QUEUE { return Err(QueueError::Limit); }
+    let state = Arc::new(State {
+        spans: Mutex::new(VecDeque::with_capacity(capacity)), limit: capacity, closed: AtomicBool::new(false),
+        accepted: AtomicU64::new(0), full: AtomicU64::new(0), contended: AtomicU64::new(0),
+        rejected_closed: AtomicU64::new(0), handed: AtomicU64::new(0), discarded: AtomicU64::new(0),
+    });
+    Ok((Sender { state: state.clone() }, Receiver { state }))
+}
+impl Sender {
+    /// One try-lock, no retry, waiting, heap growth, I/O or wall-clock sampling.
+    pub fn submit(&self, span: Span) -> Admission {
+        let s = &self.state;
+        if s.closed.load(Ordering::Acquire) {
+            s.rejected_closed.fetch_add(1, Ordering::Relaxed); return Admission::Closed;
+        }
+        let mut spans = match s.spans.try_lock() {
+            Ok(q) => q,
+            Err(_) => { s.contended.fetch_add(1, Ordering::Relaxed); return Admission::Contended; }
+        };
+        if s.closed.load(Ordering::Acquire) {
+            s.rejected_closed.fetch_add(1, Ordering::Relaxed); return Admission::Closed;
+        }
+        if spans.len() >= s.limit {
+            s.full.fetch_add(1, Ordering::Relaxed); return Admission::Full;
+        }
+        spans.push_back(span);
+        s.accepted.fetch_add(1, Ordering::Relaxed);
+        Admission::Accepted
+    }
+    /// Independent modulo-u64 operational counters, not an atomic snapshot. Hand-off is not delivery.
+    pub fn counts(&self) -> QueueCounts {
+        let s = &self.state;
+        QueueCounts { accepted: s.accepted.load(Ordering::Relaxed), full: s.full.load(Ordering::Relaxed),
+            contended: s.contended.load(Ordering::Relaxed), closed: s.rejected_closed.load(Ordering::Relaxed),
+            handed_to_worker: s.handed.load(Ordering::Relaxed), discarded_on_drop: s.discarded.load(Ordering::Relaxed) }
+    }
+}
+impl Receiver {
+    /// Quiesce admissions before draining. An already entered submission may complete first.
+    pub fn close(&mut self) -> Result<(), QueueError> {
+        self.state.closed.store(true, Ordering::Release);
+        let guard = self.state.spans.lock().map_err(|_| QueueError::Unavailable)?;
+        drop(guard);
+        Ok(())
+    }
+    /// Remove at most `limit` records in FIFO order. Only the worker may wait for this guard.
+    pub fn take(&mut self, limit: usize) -> Result<Vec<Span>, QueueError> {
+        if limit == 0 || limit > MAX_BATCH { return Err(QueueError::Limit); }
+        let mut out = Vec::with_capacity(limit);
+        let mut q = self.state.spans.lock().map_err(|_| QueueError::Unavailable)?;
+        for _ in 0..limit { match q.pop_front() { Some(span) => out.push(span), None => break } }
+        self.state.handed.fetch_add(out.len() as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+}
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::Release);
+        if let Ok(mut q) = self.state.spans.lock() {
+            let discarded = q.len() as u64;
+            q.clear();
+            self.state.discarded.fetch_add(discarded, Ordering::Relaxed);
+        }
+    }
+}

@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+
+use fang_migrate::{apply, plan, Error, Manifest};
+use fang_postgres::{AuthResponse, Authenticator, Connection, Field, Parameter, Session, TransactionStatus, Transport};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+fn connect() -> Connection {
+    Connection::connect_loopback_trust(15432,"fang","fang",Duration::from_secs(5)).unwrap()
+}
+
+fn exists(db:&mut Connection, qualified:&str) -> bool {
+    db.query("SELECT pg_catalog.to_regclass($1::text) IS NOT NULL",&[Parameter::Text(qualified)]).unwrap().rows==vec![vec![Field::Bool(true)]]
+}
+
+const HISTORY_TABLE:&str="CREATE TABLE public.__fang_migrations (version integer PRIMARY KEY CHECK (version BETWEEN 1 AND 64), digest bytea NOT NULL CHECK (pg_catalog.octet_length(digest)=32))";
+
+// The writer must not inherit this session default.
+fn connect_repeatable_read() -> Connection {
+    let mut db=connect();
+    db.query("SET default_transaction_isolation = 'repeatable read'",&[]).unwrap();
+    db
+}
+
+/// Create a compatible history table whose trigger refuses a record.
+fn trap_history(db:&mut Connection, function:&str, trigger:&str) {
+    db.query(HISTORY_TABLE,&[]).unwrap();
+    db.query(function,&[]).unwrap();
+    db.query(trigger,&[]).unwrap();
+}
+
+fn drop_history(db:&mut Connection) {
+    db.query("DROP TABLE public.__fang_migrations",&[]).unwrap();
+    db.query("DROP FUNCTION IF EXISTS public.refuse_history()",&[]).unwrap();
+}
+
+/// Neither DDL nor history remains and the writer lock is free.
+fn check_unapplied(db:&mut Connection, manifest:&Manifest<'_>) {
+    assert!(!exists(db,"public.first_table"));
+    assert_eq!(db.query("SELECT version FROM public.__fang_migrations",&[]).unwrap().rows.len(),0);
+    check_lock_free(db);
+    assert_eq!(plan(db,manifest).unwrap(),vec![1,2]);
+}
+
+fn check_lock_free(db:&mut Connection) {
+    db.begin().unwrap();
+    assert_eq!(db.query("SELECT pg_catalog.pg_try_advisory_xact_lock(1178685005,1)",&[]).unwrap().rows,vec![vec![Field::Bool(true)]]);
+    db.rollback().unwrap();
+}
+
+/// Loses the reply to COMMIT after PostgreSQL has started to send it.
+struct LostCommit { stream:TcpStream, committing:bool }
+impl Transport for LostCommit {
+    fn read_with_timeout(&mut self, buffer:&mut [u8], timeout:Duration) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        let count=self.stream.read(buffer)?;
+        if self.committing { return Err(io::ErrorKind::ConnectionReset.into()); }
+        Ok(count)
+    }
+    fn write_with_timeout(&mut self, bytes:&[u8], timeout:Duration) -> io::Result<usize> {
+        // The unnamed Parse frame: a five-byte header, an empty name and the SQL.
+        if bytes.len()>13 && &bytes[5..13]==b"\0COMMIT\0" { self.committing=true; }
+        self.stream.set_write_timeout(Some(timeout))?;
+        self.stream.write(bytes)
+    }
+}
+
+struct Trust;
+impl Authenticator for Trust {
+    fn respond(&mut self, body:&[u8]) -> Result<AuthResponse,fang_postgres::Error> {
+        if body==b"\0\0\0\0" { Ok(AuthResponse::Complete) } else { Err(fang_postgres::Error::AuthenticationRequired) }
+    }
+}
+
+const ROOT:&str="fang-migrate-v1\n1 create first_table id i32\n2 add first_table name text\n";
+const FAILURE:&str="fang-migrate-v1\n1 create first_table id i32\n2 add missing_table name text\n";
+const APPEND_FAILURE:&str="fang-migrate-v1\n1 create first_table id i32\n2 add first_table name text\n3 create second_table n i64\n4 add missing_table nope text\n";
+
+fn main() {
+    let mut db=connect_repeatable_read();
+    let mut other=connect();
+    assert_eq!(db.query("SELECT current_setting('server_version_num')::int4",&[]).unwrap().rows,vec![vec![Field::I32(170006)]]);
+    let root=Manifest::parse(ROOT).unwrap();
+    assert_eq!(plan(&mut db,&root).unwrap(),vec![1,2]);
+    assert!(!exists(&mut db,"public.__fang_migrations"));
+    assert!(!exists(&mut db,"public.first_table"));
+    assert_eq!(apply(&mut db,&Manifest::parse(FAILURE).unwrap()),Err(Error::Backend));
+    assert!(!exists(&mut db,"public.__fang_migrations"));
+    assert!(!exists(&mut db,"public.first_table"));
+    // INSERT 0 0: the trigger suppresses the row without an SQL error.
+    trap_history(&mut db,
+        "CREATE FUNCTION public.refuse_history() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE TRIGGER refuse BEFORE INSERT ON public.__fang_migrations FOR EACH ROW EXECUTE FUNCTION public.refuse_history()");
+    assert_eq!(apply(&mut db,&root),Err(Error::Backend));
+    assert_eq!(db.transaction_status(),Some(TransactionStatus::Idle));
+    check_unapplied(&mut db,&root);
+    drop_history(&mut db);
+    // INSERT 0 1, then PostgreSQL refuses COMMIT itself. Only a new session may
+    // establish the outcome.
+    trap_history(&mut db,
+        "CREATE FUNCTION public.refuse_history() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION USING MESSAGE = TG_NAME; END'",
+        "CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON public.__fang_migrations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.refuse_history()");
+    assert_eq!(apply(&mut db,&root),Err(Error::Backend));
+    assert_eq!(db.transaction_status(),None);
+    db=connect_repeatable_read();
+    check_unapplied(&mut db,&root);
+    drop_history(&mut db);
+    // PostgreSQL commits, but the acknowledgement is lost.
+    let address:SocketAddr="127.0.0.1:15432".parse().unwrap();
+    let limit=Duration::from_secs(5);
+    let stream=TcpStream::connect_timeout(&address,limit).unwrap();
+    let mut lost=Session::authenticate(LostCommit{stream,committing:false},"fang","fang",&mut Trust,limit,limit).unwrap();
+    assert_eq!(apply(&mut lost,&root),Err(Error::Backend));
+    assert_eq!(lost.transaction_status(),None);
+    assert!(plan(&mut db,&root).unwrap().is_empty());
+    assert!(exists(&mut db,"public.first_table"));
+    check_lock_free(&mut db);
+    db.query("DROP TABLE public.first_table",&[]).unwrap();
+    drop_history(&mut db);
+    other.begin().unwrap();
+    assert_eq!(other.query("SELECT pg_catalog.pg_try_advisory_xact_lock(1178685005,1)",&[]).unwrap().rows,vec![vec![Field::Bool(true)]]);
+    assert_eq!(apply(&mut db,&root),Err(Error::Busy));
+    other.rollback().unwrap();
+    assert_eq!(apply(&mut db,&root).unwrap(),vec![1,2]);
+    assert!(plan(&mut db,&root).unwrap().is_empty());
+    assert!(apply(&mut db,&root).unwrap().is_empty());
+    assert!(exists(&mut db,"public.first_table"));
+    db.query("INSERT INTO public.first_table(id,name) VALUES ($1,$2)",&[Parameter::I32(7),Parameter::Text("sample")]).unwrap();
+    assert_eq!(db.query("SELECT id,name FROM public.first_table",&[]).unwrap().rows,vec![vec![Field::I32(7), Field::Text(b"sample".to_vec())]]);
+    assert_eq!(apply(&mut db,&Manifest::parse(APPEND_FAILURE).unwrap()),Err(Error::Backend));
+    assert!(!exists(&mut db,"public.second_table"));
+    let changed=Manifest::parse("fang-migrate-v1\n1 create first_table id i64\n2 add first_table name text\n").unwrap();
+    assert_eq!(plan(&mut db,&changed),Err(Error::Drift));
+    let shorter=Manifest::parse("fang-migrate-v1\n1 create first_table id i32\n").unwrap();
+    assert_eq!(apply(&mut db,&shorter),Err(Error::Drift));
+    db.begin().unwrap();
+    assert_eq!(plan(&mut db,&root),Err(Error::State));
+    db.rollback().unwrap();
+    // An altered history record prevents plan/apply; private migration bytes
+    // are not included in the error.
+    db.query("UPDATE public.__fang_migrations SET digest=$1 WHERE version=$2",&[Parameter::Bytes(&[0;32]),Parameter::I32(2)]).unwrap();
+    assert_eq!(apply(&mut db,&root),Err(Error::Drift));
+    db.close().unwrap(); other.close().unwrap();
+    println!("PostgreSQL 17.6 migration fixture passed");
+}

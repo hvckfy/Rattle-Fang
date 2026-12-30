@@ -1,0 +1,111 @@
+from Rattle.fang_nats.types use lex-Number as Number, lex-Quoted as Quoted, protocol-Error as Error
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ℕ,
+    ◌+◌, ◌&&◌, ◌||◌, ◌∷◌
+
+abbrev pub space_scan : ℕ → List ℕ → ℕ
+space_scan n [] = n
+space_scan n (b ∷ rest) =
+    cond (eqb b 32 || eqb b 9 || eqb b 13 || eqb b 10) (space_scan (n + 1) rest) n
+
+abbrev pub whitespace : List ℕ → ℕ
+whitespace bytes = space_scan 0 bytes
+
+abbrev pub digit : ℕ → Bool
+digit b = ltb 47 b && ltb b 58
+
+abbrev pub integer_start : ℕ → Result Number Error
+integer_start b = cond (eqb b 48) (Ok Number.Zero) (cond (digit b) (Ok Number.Whole) (Err Error.Protocol))
+
+abbrev pub exponent_mark : ℕ → Option Number
+exponent_mark b = cond (eqb b b'e' || eqb b b'E') (Some Number.Mark) None
+
+-- A decimal point and exponent may follow either form of integer.
+-- Another digit is legal only in the nonzero form.
+abbrev pub integer_suffix : ℕ → Option Number
+integer_suffix b = cond (eqb b b'.') (Some Number.Dot) (exponent_mark b)
+
+abbrev pub numeric_step : Number → ℕ → Result (Option Number) Error
+numeric_step Number.Minus b =
+    elim (integer_start b) [ Err reason ↦ Err reason | Ok state ↦ Ok (Some state) ]
+numeric_step Number.Zero b = cond (digit b) (Err Error.Protocol) (Ok (integer_suffix b))
+numeric_step Number.Whole b = cond (digit b) (Ok (Some Number.Whole)) (Ok (integer_suffix b))
+numeric_step Number.Dot b = cond (digit b) (Ok (Some Number.Fraction)) (Err Error.Protocol)
+numeric_step Number.Fraction b = cond (digit b) (Ok (Some Number.Fraction)) (Ok (exponent_mark b))
+numeric_step Number.Mark b =
+    cond (eqb b b'+' || eqb b b'-') (Ok (Some Number.Sign))
+        (cond (digit b) (Ok (Some Number.Exponent)) (Err Error.Protocol))
+numeric_step Number.Sign b = cond (digit b) (Ok (Some Number.Exponent)) (Err Error.Protocol)
+numeric_step Number.Exponent b = cond (digit b) (Ok (Some Number.Exponent)) (Ok None)
+
+-- A delimiter ends the token before that byte. At end of input only
+-- a complete integer, fraction or exponent permits success.
+abbrev pub numeric_scan : Number → ℕ → List ℕ → Result ℕ Error
+numeric_scan state n [] = elim state [
+    Number.Zero ↦ Ok n
+  | Number.Whole ↦ Ok n
+  | Number.Fraction ↦ Ok n
+  | Number.Exponent ↦ Ok n
+  | _ ↦ Err Error.Protocol
+]
+numeric_scan state n (b ∷ rest) =
+    elim (numeric_step state b) [
+        Err reason ↦ Err reason
+      | Ok step ↦ elim step [ None ↦ Ok n | Some next ↦ numeric_scan next (n + 1) rest ]
+    ]
+
+abbrev pub numeric : List ℕ → Result ℕ Error
+numeric [] = Err Error.Protocol
+numeric (b ∷ rest) =
+    cond (eqb b b'-') (numeric_scan Number.Minus 1 rest)
+        (elim (integer_start b) [ Err reason ↦ Err reason | Ok state ↦ numeric_scan state 1 rest ])
+
+abbrev pub hex_next : ℕ → Quoted → Result (Option Quoted) Error
+hex_next b next =
+    cond (digit b || (ltb 96 b && ltb b 103) || (ltb 64 b && ltb b 71))
+        (Ok (Some next)) (Err Error.Protocol)
+
+abbrev pub simple_escape : ℕ → Bool
+simple_escape b =
+    eqb b 34 || eqb b 92 || eqb b b'/' || eqb b b'b'
+    || eqb b b'f' || eqb b b'n' || eqb b b'r' || eqb b b't'
+
+-- After D, only 0..7 and 8..B start standalone and paired escapes
+-- respectively. C..F can occur here only in a required second escape.
+abbrev pub string_step : Bool → Quoted → ℕ → Result (Option Quoted) Error
+string_step plain Quoted.Text b =
+    cond (eqb b 34) (Ok None)
+        (cond (ltb b 32) (Err Error.Protocol)
+            (cond (eqb b 92) (cond plain (Err Error.Protocol) (Ok (Some Quoted.Escape)))
+                (Ok (Some Quoted.Text))))
+string_step _ Quoted.Escape b =
+    cond (eqb b b'u') (Ok (Some Quoted.First))
+        (cond (simple_escape b) (Ok (Some Quoted.Text)) (Err Error.Protocol))
+string_step _ Quoted.First b =
+    cond (eqb b b'd' || eqb b b'D') (Ok (Some Quoted.AfterD)) (hex_next b Quoted.Second)
+string_step _ Quoted.Second b = hex_next b (Quoted.Third false)
+string_step _ Quoted.AfterD b =
+    cond (ltb 47 b && ltb b 56) (Ok (Some (Quoted.Third false)))
+        (cond (eqb b 56 || eqb b 57 || eqb b b'a' || eqb b b'A' || eqb b b'b' || eqb b b'B')
+            (Ok (Some (Quoted.Third true))) (Err Error.Protocol))
+string_step _ (Quoted.Third high) b = hex_next b (Quoted.Fourth high)
+string_step _ (Quoted.Fourth high) b = hex_next b (cond high Quoted.PairSlash Quoted.Text)
+string_step _ Quoted.PairSlash b = cond (eqb b 92) (Ok (Some Quoted.PairU)) (Err Error.Protocol)
+string_step _ Quoted.PairU b = cond (eqb b b'u') (Ok (Some Quoted.PairD)) (Err Error.Protocol)
+string_step _ Quoted.PairD b =
+    cond (eqb b b'd' || eqb b b'D') (Ok (Some Quoted.PairLow)) (Err Error.Protocol)
+string_step _ Quoted.PairLow b =
+    cond ((ltb 98 b && ltb b 103) || (ltb 66 b && ltb b 71))
+        (Ok (Some (Quoted.Third false))) (Err Error.Protocol)
+
+abbrev pub string_scan : Bool → Quoted → ℕ → List ℕ → Result ℕ Error
+string_scan _ _ _ [] = Err Error.Protocol
+string_scan plain state n (b ∷ rest) =
+    elim (string_step plain state b) [
+        Err reason ↦ Err reason
+      | Ok step ↦ elim step [ None ↦ Ok (n + 1) | Some next ↦ string_scan plain next (n + 1) rest ]
+    ]
+
+abbrev pub string : Bool → List ℕ → Result ℕ Error
+string _ [] = Err Error.Protocol
+string plain (b ∷ rest) = cond (eqb b 34) (string_scan plain Quoted.Text 1 rest) (Err Error.Protocol)

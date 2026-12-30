@@ -2,6 +2,8 @@
 import copy
 import importlib.util
 from pathlib import Path
+import shutil
+import tempfile
 import unittest
 
 SPEC = importlib.util.spec_from_file_location("revision_compare", Path(__file__).with_name("revision_compare.py"))
@@ -44,6 +46,123 @@ class ComparisonTests(unittest.TestCase):
         for key in rev.COMMON_PATHS:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 rev.require_common({key: "aa"}, {key: "bb"})
+
+    def test_generated_accumulator_is_exact_input_and_legacy_revision_is_supported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "ordinary"
+            isolated = Path(temporary) / "isolated"
+            canonical = "tools/fang-prof/src/accumulator.rt"
+            generated = "src/profile_meter/accumulator.rt"
+            meter = "src/profile_meter.rt"
+            source.mkdir()
+            (isolated / meter).parent.mkdir(parents=True)
+            (isolated / meter).write_bytes(b"old meter")
+            # Existing source manifests keep their exact previous path inventory.
+            self.assertEqual(rev.isolated_input_paths(source, isolated, []), [meter])
+            self.assertEqual(rev.input_digest(isolated, [meter]),
+                             rev.input_digest(isolated, rev.isolated_input_paths(source, isolated, [])))
+
+            (source / canonical).parent.mkdir(parents=True)
+            (source / canonical).write_bytes(b"exact accumulator")
+            (isolated / canonical).parent.mkdir(parents=True)
+            (isolated / canonical).write_bytes(b"exact accumulator")
+            paths = [canonical]
+            with self.assertRaises(ValueError):
+                rev.isolated_input_paths(source, isolated, paths)
+            (isolated / generated).parent.mkdir()
+            (isolated / generated).write_bytes(b"exact accumulator")
+            all_inputs = rev.isolated_input_paths(source, isolated, paths)
+            self.assertEqual(all_inputs, paths + [meter, generated])
+            before = rev.input_digest(isolated, all_inputs)
+            (isolated / generated).write_bytes(b"changed accumulator")
+            self.assertNotEqual(before, rev.input_digest(isolated, all_inputs))
+            with self.assertRaisesRegex(ValueError, "differs from canonical"):
+                rev.isolated_input_paths(source, isolated, paths)
+            (isolated / generated).unlink()
+            (isolated / generated).symlink_to(source / canonical)
+            with self.assertRaisesRegex(ValueError, "regular native accumulator"):
+                rev.isolated_input_paths(source, isolated, paths)
+            (isolated / generated).unlink()
+            (isolated / generated).write_bytes(b"exact accumulator")
+            (isolated / generated).with_name("extra.rt").write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError, "unexpected generated profiler module"):
+                rev.isolated_input_paths(source, isolated, paths)
+            with self.assertRaises(ValueError):
+                rev.isolated_input_paths(source, isolated, [])
+
+    def test_committed_gitlink_input_identity(self):
+        def git(repo, *args):
+            return rev.git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                           "-c", "commit.gpgsign=false", *args)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, isolated, nested = root / "ordinary", root / "isolated", root / "nested"
+            for repo in (source, nested):
+                repo.mkdir()
+                git(repo, "init", "--quiet", "--object-format=sha1")
+            name = "packages/submodule"
+            for directory in (source, isolated):
+                directory.mkdir(exist_ok=True)
+                (directory / "regular.txt").write_bytes(b"ordinary input")
+                (directory / "symbolic").symlink_to("regular.txt")
+            (isolated / "src").mkdir()
+            (isolated / "src/profile_meter.rt").write_bytes(b"generated meter")
+            git(source, "add", "regular.txt", "symbolic")
+            git(source, "commit", "--quiet", "-m", "Ordinary inputs")
+            ordinary_sha = git(source, "rev-parse", "HEAD")
+            paths, gitlinks = rev.tracked_inputs(source, ordinary_sha)
+            self.assertEqual(paths, ["regular.txt", "symbolic"])
+            self.assertEqual(gitlinks, {})
+            ordinary = rev.source_identity(source, isolated, ordinary_sha)
+            self.assertEqual(ordinary["ordinary_input_sha256"], rev.input_digest(source, paths))
+            self.assertEqual(ordinary["isolated_input_sha256"],
+                             rev.input_digest(isolated, paths + ["src/profile_meter.rt"]))
+
+            (nested / "child.txt").write_bytes(b"not an input to the superproject digest")
+            git(nested, "add", "child.txt")
+            git(nested, "commit", "--quiet", "-m", "First submodule revision")
+            first = git(nested, "rev-parse", "HEAD")
+            git(source, "update-index", "--add", "--cacheinfo", "160000," + first + "," + name)
+            git(source, "commit", "--quiet", "-m", "First Gitlink")
+            first_sha = git(source, "rev-parse", "HEAD")
+            link = source / name
+            link.mkdir(parents=True)
+            paths, gitlinks = rev.tracked_inputs(source, first_sha)
+            self.assertEqual(paths, [name, "regular.txt", "symbolic"])
+            self.assertEqual(gitlinks, {name: first})
+            uninitialized = rev.source_identity(source, isolated, first_sha)
+            # The isolated archive need not contain even an empty Gitlink directory.
+            self.assertFalse((isolated / name).exists())
+            shutil.copytree(nested, link, dirs_exist_ok=True)
+            self.assertEqual(rev.source_identity(source, isolated, first_sha), uninitialized)
+            # Fingerprinting uses committed metadata, even if local checkout bytes differ.
+            # The separate clean-revision admission check remains unchanged.
+            (link / "child.txt").write_bytes(b"changed submodule file")
+            self.assertEqual(rev.input_digest(source, paths, gitlinks=gitlinks),
+                             uninitialized["ordinary_input_sha256"])
+            git(link, "add", "child.txt")
+            git(link, "commit", "--quiet", "-m", "Second submodule revision")
+            second = git(link, "rev-parse", "HEAD")
+            self.assertNotEqual(second, first)
+            git(source, "update-index", "--cacheinfo", "160000," + second + "," + name)
+            git(source, "commit", "--quiet", "-m", "Second Gitlink")
+            second_sha = git(source, "rev-parse", "HEAD")
+            second_paths, second_gitlinks = rev.tracked_inputs(source, second_sha)
+            self.assertEqual(second_paths, paths)
+            self.assertEqual(second_gitlinks, {name: second})
+            changed = rev.source_identity(source, isolated, second_sha)
+            for field in ("ordinary_input_sha256", "isolated_input_sha256"):
+                self.assertNotEqual(changed[field], uninitialized[field])
+
+            (source / "regular.txt").unlink()
+            with self.assertRaisesRegex(ValueError, "expected tracked input is unavailable"):
+                rev.input_digest(source, second_paths, gitlinks=second_gitlinks)
+            with self.assertRaisesRegex(ValueError, "exact clean checked-out revision"):
+                rev.source_identity(source, isolated, second_sha)
+            (isolated / "regular.txt").unlink()
+            with self.assertRaisesRegex(ValueError, "expected tracked input is unavailable"):
+                rev.input_digest(isolated, second_paths, gitlinks=second_gitlinks)
 
     def test_rotation_and_group_validation(self):
         self.assertEqual(len(rev.validate_rows(self.rows, self.masks, self.revisions, self.meta)), 32)

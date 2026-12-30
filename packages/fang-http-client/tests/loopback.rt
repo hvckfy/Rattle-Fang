@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang_http_client::{Method,Origin,Pool,Request,TcpConnector,Timeouts,Error};
+use fang_http_client::{Header,Method,Origin,Pool,Request,TcpConnector,Timeouts,Error};
 use std::io::{self,Read,Write};
 use std::net::{TcpListener,TcpStream};
 use std::thread;
@@ -21,6 +21,53 @@ fn request(stream:&mut TcpStream)->io::Result<()>{
     let mut body=[0;3];stream.read_exact(&mut body)?;assert_eq!(&body,b"abc");
     Ok(())
 }
+fn write_bytewise(stream:&mut TcpStream,data:&[u8])->io::Result<()>{
+    for b in data{stream.write_all(&[*b])?;}
+    Ok(())
+}
+// 62 user fields reach the peer beside the two generated ones. The longest field line without a
+// space after its colon arrives in a head and in a trailer. One more byte is refused.
+fn field_limits()->io::Result<()>{
+    let listener=TcpListener::bind("127.0.0.1:0")?;
+    let origin=Origin::new(listener.local_addr()?,"localhost").unwrap();
+    let mut q=Request::new(Method::Get,b"/fields").unwrap();
+    for i in 0..62{q.add_header(Header::new(format!("x-{}",i).as_bytes(),b"v").unwrap()).unwrap();}
+    let value=vec![b'v';4094];
+    let mut connection=fang_http_client::Connection::connect(&TcpConnector,&origin,timeouts()).unwrap();
+    thread::scope(|scope|->io::Result<()>{
+        let peer=scope.spawn(||->io::Result<()>{
+            let (mut stream,_)=listener.accept()?;
+            stream.set_nodelay(true)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            for exchange in 0..2{
+                let mut request=Vec::new();let mut b=[0;1];
+                while !request.ends_with(b"\r\n\r\n"){stream.read_exact(&mut b)?;request.push(b[0]);}
+                // The request line, 64 fields and the empty line.
+                assert_eq!(request.iter().filter(|b|**b==b'\n').count(),66);
+                write_bytewise(&mut stream,b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nX:")?;
+                write_bytewise(&mut stream,&value)?;
+                if exchange==1{stream.write_all(b"v")?;break;}
+                write_bytewise(&mut stream,b"\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nb\r\n0\r\nX:")?;
+                write_bytewise(&mut stream,&value)?;
+                write_bytewise(&mut stream,b"\r\n\r\n")?;
+            }
+            let mut byte=[0;1];assert_eq!(stream.read(&mut byte)?,0);
+            Ok(())
+        });
+        let mut response=connection.start(&q,0,timeouts(),None).unwrap().finish().unwrap();
+        assert!(response.head().fields()[0].value()==value.as_slice());
+        let mut out=[0;2];
+        assert_eq!(response.read(&mut out),Ok(1));assert_eq!(out[0],b'b');
+        assert_eq!(response.read(&mut out),Ok(0));
+        assert!(response.trailers()[0].value()==value.as_slice());
+        drop(response);assert!(connection.is_open());
+        assert_eq!(connection.start(&q,0,timeouts(),None).unwrap().finish().err(),Some(Error::Limit));
+        assert!(!connection.is_open());
+        peer.join().unwrap()
+    })?;
+    println!("field limits hold with one octet per peer write");
+    Ok(())
+}
 fn exchange(pool:&Pool<TcpConnector,fang_http_client::TcpTransport>,q:&Request)->Result<(),Error>{
     let mut lease=pool.checkout(timeouts())?;
     let mut writer=lease.start(q,3,None)?;
@@ -33,6 +80,7 @@ fn exchange(pool:&Pool<TcpConnector,fang_http_client::TcpTransport>,q:&Request)-
     lease.release()
 }
 fn main()->io::Result<()>{
+    field_limits()?;
     let listener=TcpListener::bind("127.0.0.1:0")?;
     let origin=Origin::new(listener.local_addr()?,"localhost").unwrap();
     let pool=Pool::new(TcpConnector,origin,1,Duration::from_secs(10)).unwrap();

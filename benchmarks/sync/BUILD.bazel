@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+_COMMON = ["driver.rt", "legacy.rt", "optimized.rt"]
+_DEPS = ["@fang//:fang", "@fang_postgres//:fang_postgres", "@rattle//library/std"]
+
+rattle_binary(
+    name = "sync_profile",
+    root = "main.rt",
+    srcs = ["main.rt"] + _COMMON,
+    deps = _DEPS,
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "sync_allocations",
+    root = "counted.rt",
+    fuel = 0,
+    srcs = ["counted.rt"] + _COMMON,
+    deps = _DEPS,
+    const_eval = True,
+    fallback = False,
+)

@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+-- Discharge only add_within's integer bounds and exact Some/None contract.
+pub from Rattle.core.specs.Lemmas.Auto use auto as cap-add_within-default_tactic
