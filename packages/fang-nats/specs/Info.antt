@@ -1,0 +1,195 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.fang_nats.specs.Lex use numeric, string, whitespace
+from Rattle.fang_nats.specs.Metadata use complete, empty_metadata, field, same, update
+from Rattle.fang_nats.types use
+    info-Cursor as Cursor, info-Step as Step, metadata-Field as Field, metadata-Info as Info,
+    metadata-Scope as Scope, metadata-Seen as Seen, metadata-Value as Value, protocol-Error as Error
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, length, ltb, take, true, ℕ,
+    ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌∷◌
+from RattleOwnership.References use RefValue
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+abbrev pub Slice : Type 0
+Slice = RefValue Bytes
+
+abbrev pub borrow : Bytes → Slice
+borrow bytes = record { now = bytes }
+
+abbrev pub trim : Bytes → Bytes
+trim bytes = drop (whitespace bytes) bytes
+
+abbrev pub text : Bool → Bytes → Result (Slice × Slice) Error
+text plain bytes =
+    elim (string plain bytes) [
+        Err reason ↦ Err reason
+      | Ok n ↦ Ok (borrow (take (n - 2) (drop 1 (take n bytes))), borrow (drop n bytes))
+    ]
+
+abbrev pub literal : Bytes → Bytes → Result Slice Error
+literal bytes word =
+    cond (ltb (length bytes) (length word)) (Err Error.Protocol)
+        (cond (same (take (length word) bytes) word)
+            (Ok (borrow (drop (length word) bytes))) (Err Error.Protocol))
+
+abbrev pub Atom : Type 0
+Atom = Result (Value × Slice) Error
+
+abbrev pub keyword : Bytes → Bytes → Value → Atom
+keyword bytes word value =
+    elim (literal bytes word) [ Ok tail ↦ Ok (value, tail) | Err reason ↦ Err reason ]
+
+abbrev pub atom : Bool → Bytes → Atom
+atom _ [] = Err Error.Protocol
+atom plain (b ∷ tail) =
+    let bytes = b ∷ tail in
+    cond (eqb b 123) (Ok (Value.Object, borrow tail))
+    (cond (eqb b 91) (Ok (Value.Array, borrow tail))
+    (cond (eqb b 34)
+        (elim (text plain bytes) [ Ok pair ↦ Ok (Value.Text pair.0, pair.1) | Err reason ↦ Err reason ])
+    (cond (eqb b b't') (keyword bytes [ b't', b'r', b'u', b'e' ] (Value.Flag true))
+    (cond (eqb b b'f') (keyword bytes [ b'f', b'a', b'l', b's', b'e' ] (Value.Flag false))
+    (cond (eqb b b'n') (keyword bytes [ b'n', b'u', b'l', b'l' ] Value.Null)
+        (elim (numeric bytes) [
+            Err reason ↦ Err reason
+          | Ok n ↦ Ok (Value.Number (borrow (take n bytes)), borrow (drop n bytes))
+        ]))))))
+
+-- Only an explicitly recognized config opens another recognized scope.
+abbrev pub ignored : Scope → Bool
+ignored Scope.Array = true
+ignored Scope.Object = true
+ignored _ = false
+
+abbrev pub safe_child : Option Scope → Type 0
+safe_child None = ⊤
+safe_child (Some scope) = ignored scope ≡ true
+
+abbrev pub named : Scope → Bool → Bytes → Result (Field × Slice) Error
+named scope plain bytes =
+    elim (text plain bytes) [
+        Err reason ↦ Err reason
+      | Ok pair ↦ elim (trim pair.1.now) [
+            [] ↦ Err Error.Protocol
+          | b ∷ tail ↦ cond (eqb b 58) (Ok (field scope pair.0.now, borrow (trim tail))) (Err Error.Protocol)
+        ]
+    ]
+
+abbrev pub key : Scope → Bytes → Result (Field × Slice) Error
+key Scope.Array bytes = Ok (Field.Ignore, borrow bytes)
+key Scope.Object bytes = named Scope.Object false bytes
+key scope bytes = named scope true bytes
+
+abbrev pub child : Field → Value → Option Scope
+child Field.ConfigObject Value.Object = Some Scope.Config
+child _ Value.Object = Some Scope.Object
+child _ Value.Array = Some Scope.Array
+child _ _ = None
+
+abbrev pub plain_value : Field → Bool
+plain_value Field.Ignore = false
+plain_value _ = true
+
+abbrev pub advance : Cursor → Field → Bytes → Bytes → Bytes → Result Step Error
+advance c k stream name raw =
+    cond (eqb c.left 0) (Err Error.Limit)
+        (elim (atom (plain_value k) raw) [
+            Err reason ↦ Err reason
+          | Ok pair ↦ elim (update c.seen k pair.0 stream name) [
+                Err reason ↦ Err reason
+              | Ok seen ↦ Ok (Step.Next (record { rest = pair.1; left = c.left - 1; seen = seen })
+                    (child k pair.0))
+            ]
+        ])
+
+abbrev pub closer : Scope → ℕ
+closer Scope.Array = 93
+closer _ = 125
+
+abbrev pub item : Cursor → Bool → Scope → Bytes → Bytes → Result Step Error
+item c first scope stream name =
+    elim (trim c.rest.now) [
+        [] ↦ Err Error.Protocol
+      | b ∷ tail ↦ cond (eqb b (closer scope)) (Ok (Step.Closed (record c { rest = borrow tail })))
+            (cond (cond first true (eqb b 44))
+                (elim (key scope (cond first (b ∷ tail) (trim tail))) [
+                    Err reason ↦ Err reason
+                  | Ok pair ↦ advance c pair.0 stream name pair.1.now
+                ])
+                (Err Error.Protocol))
+    ]
+
+abbrev pub progress : Cursor → Scope → Result Step Error → Type 0
+progress _ _ (Err _) = ⊤
+progress c _ (Ok (Step.Closed end)) =
+    (length end.rest.now < length c.rest.now) × (end.left ≡ c.left) × (end.seen ≡ c.seen)
+progress c scope (Ok (Step.Next next inner)) =
+    (length next.rest.now < length c.rest.now) × (next.left + 1 ≡ c.left)
+    × (ignored scope ≡ true → (next.seen ≡ c.seen) × safe_child inner)
+
+abbrev pub Parser : Type 0
+Parser = Scope → Bytes → Bytes → Cursor → Result Cursor Error
+
+-- One sibling step per available byte is sufficient even for invalid
+-- input. A child starts with the charged cursor and hands back the
+-- remaining budget. Consuming a closer never charges a value.
+abbrev pub many : Parser → Scope → Bytes → Bytes → Bytes → Bool → Cursor → Result Cursor Error
+many _ _ _ _ [] _ _ = Err Error.Protocol
+many nested scope stream name (_ ∷ fuel) first c =
+    elim (item c first scope stream name) [
+        Err reason ↦ Err reason
+      | Ok token ↦ elim token [
+            Step.Closed end ↦ Ok end
+          | Step.Next next inner ↦ elim inner [
+                None ↦ many nested scope stream name fuel false next
+              | Some sub ↦ elim (nested sub stream name next) [
+                    Err reason ↦ Err reason
+                  | Ok end ↦ many nested scope stream name fuel false end
+                ]
+            ]
+        ]
+    ]
+
+abbrev pub descend : Parser → Parser
+descend nested scope stream name c = many nested scope stream name c.rest.now true c
+
+abbrev pub too_deep : Parser
+too_deep _ _ _ _ = Err Error.Limit
+
+unfoldable pub parse : ℕ → Parser
+parse zero = descend too_deep
+parse (suc n) = descend (parse n)
+
+abbrev pub below : ℕ → Parser
+below levels = cond (eqb levels 0) too_deep (parse (levels - 1))
+
+unfoldable pub members : ℕ → Parser
+members levels = parse levels
+
+-- The public limits include the root object, which has already
+-- consumed one value and one nesting level on entry to members.
+abbrev pub document : Scope → Bytes → Bytes → Bytes → Result Seen Error
+document scope stream name bytes =
+    elim (trim bytes) [
+        [] ↦ Err Error.Protocol
+      | b ∷ rest ↦ cond (eqb b 123)
+            (elim (members 15 scope stream name
+                (record { rest = borrow rest; left = 1023; seen = empty_metadata })) [
+                Err reason ↦ Err reason
+              | Ok end ↦ cond (eqb (length (trim end.rest.now)) 0) (Ok end.seen) (Err Error.Protocol)
+            ])
+            (Err Error.Protocol)
+    ]
+
+abbrev pub server_info : Bytes → Result Info Error
+server_info bytes =
+    elim (document Scope.Server [] [] bytes) [ Ok seen ↦ Ok seen.info | Err reason ↦ Err reason ]
+
+abbrev pub consumer_info : Bytes → Bytes → Bytes → Result Unit Error
+consumer_info stream name bytes =
+    elim (document Scope.Consumer stream name bytes) [
+        Err reason ↦ Err reason
+      | Ok seen ↦ cond (complete seen) (Ok tt) (Err Error.Protocol)
+    ]

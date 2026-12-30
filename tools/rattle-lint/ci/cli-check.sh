@@ -45,6 +45,7 @@ grep -Fx 'bad.rt:2:4: suppressed[RL001] BadName: explicit scoped reason' output
 run 2 --config generated.tsv good.rs
 grep -F 'coverage=excluded' output
 run 2 --config duplicate.tsv bad.rt
+grep -Fx 'duplicate.tsv:2:1: error[RL091] invalid or duplicate exemption' output
 run 2 symlink.rs
 run 2 pipe.rs
 run 2 oversized.rs

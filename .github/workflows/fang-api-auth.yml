@@ -1,0 +1,115 @@
+name: Fang optional opaque token profiles
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-api-auth/**'
+      - 'packages/fang-crypto/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-api-auth.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-api-auth/**'
+      - 'packages/fang-crypto/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-api-auth.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  provider:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install pinned independent peer and system-mode reference
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Validate finite exact-graph checker controls
+        working-directory: packages/fang-api-auth
+        run: python3 -I -m unittest discover -s ci -p 'test_check_verdict.py'
+      - name: Check linked native conditional verdict, proof graph and exact tests
+        working-directory: packages/fang-api-auth
+        env:
+          MODE: ${{ matrix.provider }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
+        run: bash ci/check-provider.sh "$MODE" token_test_harness
+      - name: Targeted dual-owner semantic proof mutations and restored positive
+        working-directory: packages/fang-api-auth
+        env:
+          MODE: ${{ matrix.provider }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          python3 -I tests/check_policy_proofs.py mutations "$MODE" "$RUNNER_TEMP/token-mutations-$MODE.json"
+      - name: Check independent consumer conditional verdict and synthetic digest oracle
+        working-directory: packages/fang-api-auth/consumer
+        env:
+          MODE: ${{ matrix.provider }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          bash ../ci/check-provider.sh "$MODE" consumer
+          cmp <(grep '^axiom ' "$RUNNER_TEMP/fang-api-auth-$MODE-token_test_harness/verdict.axioms" | LC_ALL=C sort) \
+              <(grep '^axiom ' "$RUNNER_TEMP/fang-api-auth-$MODE-consumer/verdict.axioms" | LC_ALL=C sort)
+      - name: Retain exact proof/provider/native/consumer evidence (no runtime token output)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-api-auth-${{ matrix.provider }}-${{ github.run_attempt }}-proof-evidence
+          path: |
+            ${{ runner.temp }}/fang-api-auth-${{ matrix.provider }}-token_test_harness/
+            ${{ runner.temp }}/fang-api-auth-${{ matrix.provider }}-consumer/
+            ${{ runner.temp }}/token-mutations-${{ matrix.provider }}.json
+          if-no-files-found: error
+          retention-days: 30

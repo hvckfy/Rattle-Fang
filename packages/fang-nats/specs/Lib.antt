@@ -2,9 +2,24 @@ pub mod Tokens
 pub mod Lines
 pub mod Control
 pub mod Headers
+pub mod Credentials
+pub mod Lex
+pub mod Metadata
+pub mod Info
 
 from RattleGenerated.Prelude use Err, List, Ok, Result, cond, drop, eqb, false, length, ltb, take, ℕ, ◌+◌, ◌||◌
 use Rattle.fang_nats.types as types
+pub from Rattle.core.specs.Text.Utf8 use IsUtf8
+pub from Rattle.fang_nats.specs.Lex use
+    digit, exponent_mark, hex_next, integer_start, numeric, numeric_scan, numeric_step,
+    simple_escape, space_scan, string, string_scan, string_step, whitespace
+pub from Rattle.fang_nats.specs.Credentials use
+    credential, credential_bound, credential_fields, credentials_valid, escaped, quote_bound, quoted,
+    unprintable, unprintable_byte
+pub from Rattle.fang_nats.specs.Info use
+    atom, below, child, consumer_info, document, ignored, item, key, literal, many, members, progress,
+    safe_child, server_info, text, trim
+pub from Rattle.fang_nats.specs.Metadata use complete, empty_metadata, exact, field, flag, payload_limit, update
 pub from Rattle.fang_nats.specs.Tokens use
     decimal_fold, number, part_step, pub_command, pub_line_bound, publish, size, subject, subject_byte,
     subject_bytes, subject_scan

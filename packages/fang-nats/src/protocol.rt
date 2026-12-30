@@ -173,6 +173,19 @@ pub(crate) fn body(envelope: Envelope, bytes: &[u8]) -> Result<Frame, Error>
     }))
 }
 
+// The streaming reader owns the body and its CRLF. A message without headers
+// keeps that buffer as its payload.
+pub(crate) fn owned_body(envelope: Envelope, mut bytes: Vec<u8>) -> Result<Frame, Error>
+    ensures { result ≡ specs.message_body envelope bytes }
+{
+    if envelope.headers > 0 { return body(envelope, &bytes); }
+    let Envelope { subject, sid, reply, total, .. } = envelope;
+    if total > MAX_PAYLOAD_BYTES || bytes.len() != total + 2 { return Err(Error::Protocol); }
+    if !lines::terminator(bytes.split_at(total).1) { return Err(Error::Protocol); }
+    bytes.truncate(total);
+    Ok(Frame::Message(Message { subject, sid, reply, headers: Vec::new(), payload: bytes, status: None }))
+}
+
 /// Decode one bounded server frame. The returned count stops immediately
 /// after its final CRLF. Keep any remaining bytes for the next call.
 pub fn decode(bytes: &[u8]) -> Result<(Frame, usize), Error>
@@ -219,6 +232,17 @@ fn binary_and_header_frames() {
     let (frame, _) = decode(b"HMSG inbox 2 16 16\r\nNATS/1.0 503\r\n\r\n\r\n").unwrap();
     assert!(matches!(frame, Frame::Message(m) if m.status==Some(503) && m.payload.is_empty()));
     assert_eq!(publish_frame(b"a.b", Some(b"r"), b"\x00\xff").unwrap().as_slice(), b"PUB a.b r 2\r\n\x00\xff\r\n");
+}
+
+#[test]
+fn owned_body_keeps_the_buffer_of_a_plain_message() {
+    let mut bytes = vec![0xff; MAX_PAYLOAD_BYTES];
+    bytes.extend_from_slice(b"\r\n");
+    let start = bytes.as_ptr();
+    let Control::Body(envelope) = control(b"MSG a 1 1048576").unwrap() else { panic!("expected a body"); };
+    let Frame::Message(message) = owned_body(envelope, bytes).unwrap() else { panic!("expected MSG"); };
+    assert_eq!(message.payload.len(), MAX_PAYLOAD_BYTES);
+    assert!(message.payload.as_ptr() == start);
 }
 
 #[test]

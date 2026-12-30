@@ -93,7 +93,7 @@ jobs:
             done
           done
           timeout 45s bazel-bin/tests/fault_integration
-      - name: Check NATS frame proof rejection on package changes or manual runs
+      - name: Check NATS frame and metadata proof rejection on package changes or manual runs
         if: github.event_name != 'push'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -102,7 +102,7 @@ jobs:
               git diff --quiet --no-renames "$base" HEAD -- \
               packages/fang-nats/{BUILD.bazel,'MODULE.bazel*','.bazel*',src,specs,proofs,tests} \
               .github/workflows/fang-nats.yml; then
-            echo "No NATS frame proof changes"
+            echo "No NATS frame or metadata proof changes"
             exit 0
           fi
           python3 -I packages/fang-nats/tests/check_frame_proofs.py
@@ -110,7 +110,8 @@ jobs:
         working-directory: packages/fang-nats/examples/consumer
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:publish_example
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:publish_example //:metadata_check
+          timeout 30s bazel-bin/metadata_check
       - name: Exercise Core NATS against pinned service
         working-directory: packages/fang-nats
         env:

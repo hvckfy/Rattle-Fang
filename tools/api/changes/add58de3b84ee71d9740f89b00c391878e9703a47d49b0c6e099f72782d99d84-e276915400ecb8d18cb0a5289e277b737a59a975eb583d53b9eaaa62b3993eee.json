@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "add58de3b84ee71d9740f89b00c391878e9703a47d49b0c6e099f72782d99d84",
+  "candidate_manifest_sha256": "e276915400ecb8d18cb0a5289e277b737a59a975eb583d53b9eaaa62b3993eee",
+  "classification": "potentially_breaking",
+  "issue": 508,
+  "reason": "Opt-in fixed HTTP/1 completion listener and compiled route registration with a move-only, issuer-bounded producer. Existing signatures and public layouts remain unchanged. Review classification is conservative for new fields and explicit Drop implementation.",
+  "schema_version": 1
+}

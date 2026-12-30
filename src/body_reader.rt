@@ -1,9 +1,7 @@
 //! Request bodies that a handler reads while they arrive.
 
 use crate::protocol::{ChunkError, Chunks, Head};
-use crate::{remaining, Input, MAX_STREAM_LIMIT};
-use std::io::Read;
-use std::net::TcpStream;
+use crate::{remaining, Input, StreamTransport, MAX_STREAM_LIMIT};
 use std::time::{Duration, Instant};
 
 const MAX_SECONDS: u64 = 86400;
@@ -40,7 +38,7 @@ pub enum BodyError {
 }
 
 struct Wire<'a> {
-    stream: &'a mut TcpStream,
+    stream: StreamTransport<'a>,
     input: &'a mut Input,
     start: Instant,
     time: Duration,
@@ -62,28 +60,49 @@ impl<'a> Wire<'a> {
             self.input.next += count;
             return Ok(count);
         }
-        if self.stream.set_read_timeout(Some(timeout)).is_err() { return Err(BodyError::Interrupted); }
-        match self.stream.read(buffer) {
-            Ok(0) | Err(_) => Err(BodyError::Interrupted),
-            Ok(count) => Ok(count),
+        let (start, time, idle) = (self.start, self.time, self.idle);
+        match read_with_completion_budget(&mut self.stream, buffer, timeout, || remaining(start, time, idle)) {
+            Ok(count) if count > 0 && count <= buffer.len() => Ok(count),
+            _ => Err(BodyError::Interrupted),
         }
     }
 
-    /// The next byte. Without `may_wait`, None means that none has arrived.
-    fn byte(&mut self, may_wait: bool) -> Result<Option<u8>, BodyError> {
+    /// Once the caller has payload to return, never wait for another fill.
+    fn ready(&mut self, may_wait: bool) -> Result<bool, BodyError> {
         if self.input.next == self.input.end {
-            if !may_wait { return Ok(None); }
+            if !may_wait { return Ok(false); }
             let timeout = self.wait()?;
-            if self.input.fill(self.stream, timeout).is_none() { return Err(BodyError::Interrupted); }
+            let (start, time, idle) = (self.start, self.time, self.idle);
+            let count = read_with_completion_budget(&mut self.stream, &mut self.input.bytes, timeout,
+                || remaining(start, time, idle))?;
+            self.input.filled(count).ok_or(BodyError::Interrupted)?;
         }
-        let byte = self.input.bytes[self.input.next];
-        self.input.next += 1;
-        Ok(Some(byte))
+        Ok(true)
     }
 }
 
+// A refill already checks the total budget. A fresh read which starts with
+// buffered input instead needs one admission observation before consuming it.
+fn check_buffered_read_admission<F: Fn() -> Result<Duration, BodyError>>(buffered: bool, check: F)
+    -> Result<(), BodyError> {
+    if buffered { check().map(|_| ()) } else { Ok(()) }
+}
+
+// A caller-owned transport can report valid progress just as the total body
+// budget expires. Sample that same budget after a successful external read,
+// before either caller publishes the count or consumes the refilled input.
+// Invalid counts and transport errors retain each caller's existing handling.
+fn read_with_completion_budget<F: Fn() -> Option<Duration>>(stream: &mut StreamTransport<'_>,
+    buffer: &mut [u8], timeout: Duration, confirm: F) -> Result<usize, BodyError> {
+    let count = stream.read_with_timeout(buffer, timeout).map_err(|_| BodyError::Interrupted)?;
+    if matches!(&*stream, StreamTransport::External(_)) && count > 0 && count <= buffer.len() {
+        confirm().ok_or(BodyError::Interrupted)?;
+    }
+    Ok(count)
+}
+
 enum Source<'a> {
-    /// The rest of a body that is already complete.
+    /// The unread part of a body already received in memory.
     Memory(&'a [u8]),
     /// The bytes that are still missing.
     Length(Wire<'a>, usize),
@@ -108,7 +127,7 @@ impl<'a> BodyReader<'a> {
     }
 
     /// Read the body that follows `head`. A declared length must already be within the limit.
-    pub(super) fn wire(stream: &'a mut TcpStream, input: &'a mut Input, head: &Head, limits: BodyLimits,
+    pub(super) fn wire(stream: StreamTransport<'a>, input: &'a mut Input, head: &Head, limits: BodyLimits,
         idle: Duration) -> Option<Self> {
         let wire = Wire { stream, input, start: Instant::try_now().ok()?, time: limits.time, idle };
         let source = if head.chunked() { Source::Chunked(wire, Chunks::new(limits.bytes), limits.bytes) }
@@ -145,20 +164,28 @@ impl<'a> BodyReader<'a> {
                 Ok(count)
             }
             Source::Chunked(wire, chunks, left) => {
+                check_buffered_read_admission(wire.input.next < wire.input.end, || wire.wait())?;
                 let mut count = 0;
-                let mut data = Vec::new();
-                while count < buffer.len() {
-                    let Some(byte) = wire.byte(count == 0)? else { break };
-                    match chunks.push(byte, &mut data, *left) {
+                while count < buffer.len() && wire.ready(count == 0)? {
+                    let input = &mut *wire.input;
+                    let available = (input.end - input.next).min(buffer.len() - count).min(*left);
+                    let size = chunks.take_payload(available);
+                    if size != 0 {
+                        buffer[count..count + size].copy_from_slice(&input.bytes[input.next..input.next + size]);
+                        input.next += size;
+                        count += size;
+                        *left -= size;
+                        continue;
+                    }
+                    // Only framing reaches push. The limit already excludes delivered payload.
+                    let byte = input.bytes[input.next];
+                    input.next += 1;
+                    match chunks.push(byte, &mut Vec::new(), *left) {
                         Ok(true) => {
                             self.ended = true;
                             break;
                         }
-                        Ok(false) => if let Some(byte) = data.pop() {
-                            buffer[count] = byte;
-                            count += 1;
-                            *left -= 1;
-                        },
+                        Ok(false) => (),
                         Err(ChunkError::Malformed) => return Err(BodyError::Malformed),
                         Err(ChunkError::TooLarge) => return Err(BodyError::TooLarge),
                     }
@@ -178,8 +205,8 @@ impl<'a> BodyReader<'a> {
 #[cfg(test)]
 fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize) -> (Vec<u8>, Option<BodyError>, usize) {
     use crate::protocol::Progress;
-    use std::io::Write;
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
 
     let mut parsed = Head::new(true);
     for &byte in head {
@@ -190,12 +217,13 @@ fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize)
     let (mut stream, _) = listener.accept().unwrap();
     client.write_all(&wire[split..]).unwrap();
     drop(client);
-    let mut input = Input { bytes: [0; 1024], next: 0, end: split };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: split, seen: None };
     for i in 0..split { input.bytes[i] = wire[i]; }
     let limits = BodyLimits { bytes: limit, time: Duration::from_secs(5) };
     let mut body = Vec::new();
     let failure = {
-        let mut reader = BodyReader::wire(&mut stream, &mut input, &parsed, limits, Duration::from_secs(5)).unwrap();
+        let mut reader = BodyReader::wire(StreamTransport::Tcp(&mut stream), &mut input, &parsed, limits,
+            Duration::from_secs(5)).unwrap();
         let mut buffer = vec![0; size];
         assert!(matches!(reader.read(&mut []), Ok(0)));
         while let Ok(count) = reader.read(&mut buffer) {
@@ -203,6 +231,12 @@ fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize)
             body.extend_from_slice(&buffer[..count]);
         }
         assert_eq!(reader.has_ended(), reader.failure().is_none());
+        match reader.failure() {
+            Some(BodyError::Malformed) => assert!(matches!(reader.read(&mut buffer), Err(BodyError::Malformed))),
+            Some(BodyError::TooLarge) => assert!(matches!(reader.read(&mut buffer), Err(BodyError::TooLarge))),
+            Some(BodyError::Interrupted) => assert!(matches!(reader.read(&mut buffer), Err(BodyError::Interrupted))),
+            None => assert!(matches!(reader.read(&mut buffer), Ok(0))),
+        }
         reader.failure()
     };
     // What follows the body stays on the connection.
@@ -215,8 +249,34 @@ fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize)
     (body, failure, rest)
 }
 
+// The admission decision is tested with a finite scripted budget, without
+// a transport, socket or clock. An unavailable budget ends only a buffered
+// admission; an unbuffered read still uses its existing refill check.
+#[cfg(test)]
+fn check_buffered_read_admission_budget() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let total = Duration::from_secs(1);
+    for buffered in [false, true] {
+        for elapsed in [Duration::from_millis(999), total, Duration::from_millis(1001)] {
+            let checked = AtomicBool::new(false);
+            let result = check_buffered_read_admission(buffered, || {
+                assert!(!checked.swap(true, Ordering::AcqRel));
+                crate::budget_left(elapsed, total, total).ok_or(BodyError::Interrupted)
+            });
+            assert_eq!(checked.load(Ordering::Acquire), buffered);
+            if buffered && elapsed >= total {
+                assert!(matches!(result, Err(BodyError::Interrupted)));
+            } else {
+                assert!(matches!(result, Ok(())));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_reader_returns_the_body_and_leaves_the_next_message() {
+    check_buffered_read_admission_budget();
     let fixed = b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 6\r\n\r\n";
     let chunked = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n";
     let wire = b"4\r\nab\r\n\r\n2\r\ncd\r\n0\r\n\r\nGET";
@@ -234,10 +294,97 @@ fn a_reader_returns_the_body_and_leaves_the_next_message() {
             assert_eq!(rest, 3);
         }
     }
+
+    // Reuse the same decoder across several input fills and small handler reads.
+    let mut expected = [0; 1280];
+    for i in 0..expected.len() { expected[i] = b'a' + (i % 26) as u8; }
+    let mut repeated = Vec::new();
+    repeated.extend_from_slice(b"400\r\n");
+    repeated.extend_from_slice(&expected[..1024]);
+    repeated.extend_from_slice(b"\r\n100\r\n");
+    repeated.extend_from_slice(&expected[1024..]);
+    repeated.extend_from_slice(b"\r\n0\r\n\r\nGET");
+    for split in [0, 5, 6, 1024] {
+        for size in [1, 17, 257, 1024, 2048] {
+            let (body, failure, rest) = read_split(chunked, &repeated, split, size, expected.len());
+            assert_eq!(body.as_slice(), &expected[..]);
+            assert!(failure.is_none());
+            assert_eq!(rest, 3);
+        }
+    }
+}
+
+// The transport is a private in-memory fixture, with a scripted budget
+// sampled only after the actual callback returns. No sleep or peer is needed.
+#[cfg(test)]
+fn check_external_read_completion_budget() {
+    use crate::BufferedHttpTransport;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Fixture<'a> {
+        read: &'a AtomicBool,
+    }
+
+    impl BufferedHttpTransport for Fixture<'_> {
+        fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            assert!(!timeout.is_zero());
+            data[0] = b'x';
+            self.read.store(true, Ordering::Release);
+            Ok(1)
+        }
+
+        fn write_with_timeout(&mut self, _: &[u8], _: Duration) -> io::Result<usize> {
+            panic!("body reader must not write")
+        }
+    }
+
+    let total = Duration::from_secs(1);
+    for elapsed in [Duration::from_millis(999), total, Duration::from_millis(1001)] {
+        let called = AtomicBool::new(false);
+        let mut fixture = Fixture { read: &called };
+        let mut stream = StreamTransport::External(&mut fixture);
+        let mut buffer = [0; 1];
+        let result = read_with_completion_budget(&mut stream, &mut buffer, total, || {
+            assert!(called.load(Ordering::Acquire));
+            crate::budget_left(elapsed, total, total)
+        });
+        if elapsed < total {
+            assert!(matches!(result, Ok(1)));
+            assert_eq!(buffer[0], b'x');
+        } else {
+            assert!(matches!(result, Err(BodyError::Interrupted)));
+        }
+        assert!(called.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn chunked_reads_stop_at_the_limit_and_the_first_error() {
+    let head = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let valid = b"4;tag=x\r\n\xff\r\n\x00\r\n3\r\nabc\r\n0\r\n\r\nGET";
+    let bad = b"4\r\nabcd\rXGET";
+    for size in [1, 3, 4, 5, 7, 16] {
+        for split in 0..=valid.len() {
+            let (body, failure, rest) = read_split(head, valid, split, size, 7);
+            assert!(failure.is_none());
+            assert_eq!(body.as_slice(), b"\xff\r\n\x00abc");
+            assert_eq!(rest, 3);
+            let (_, failure, rest) = read_split(head, valid, split, size, 6);
+            assert!(matches!(failure, Some(BodyError::TooLarge)));
+            assert_eq!(rest, b"abc\r\n0\r\n\r\nGET".len());
+        }
+        for split in 0..=bad.len() {
+            let (_, failure, rest) = read_split(head, bad, split, size, 4);
+            assert!(matches!(failure, Some(BodyError::Malformed)));
+            assert_eq!(rest, 3);
+        }
+    }
 }
 
 #[test]
 fn a_reader_reports_why_a_body_ended_early() {
+    check_external_read_completion_budget();
     let fixed = b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 6\r\n\r\n";
     let chunked = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n";
     let (body, failure, _) = read_split(fixed, b"abc", 1, 8, 6);

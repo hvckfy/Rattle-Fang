@@ -1,8 +1,9 @@
 #![dialect(Rust)]
 
 use crate::{Error, Frame, Message, MAX_LINE_BYTES, MAX_PAYLOAD_BYTES};
-use crate::protocol::{Control, body, control, publish_frame, subject_valid};
-use crate::info::{parse_info, quote};
+use crate::protocol::{Control, control, owned_body, publish_frame, subject_valid};
+use crate::info::parse_info;
+pub use crate::credentials::Credentials;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,55 +12,11 @@ use std::time::{Duration, Instant};
 pub const MAX_SUBSCRIPTIONS: usize = 32;
 pub const MAX_QUEUED_MESSAGES: usize = 64;
 pub const MAX_QUEUED_BYTES: usize = 4 * MAX_PAYLOAD_BYTES;
-const MAX_CREDENTIAL_BYTES: usize = 128;
 const BUFFER_BYTES: usize = 8192;
 
 // A process-wide monotonically increasing identity prevents stale or foreign
 // subscription tokens from naming a fresh session's reused wire SID.
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-
-pub enum Credentials {
-    UserPassword(Vec<u8>, Vec<u8>),
-    Token(Vec<u8>),
-}
-
-fn credential_valid(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_CREDENTIAL_BYTES { return false; }
-    for b in bytes {
-        if *b < 32 || *b > 126 { return false; }
-    }
-    true
-}
-
-impl Credentials {
-    pub fn user_password(user: &[u8], password: &[u8]) -> Result<Self, Error> {
-        if !credential_valid(user) || !credential_valid(password) { return Err(Error::InvalidInput); }
-        Ok(Self::UserPassword(user.to_vec(), password.to_vec()))
-    }
-
-    pub fn token(token: &[u8]) -> Result<Self, Error> {
-        if !credential_valid(token) { return Err(Error::InvalidInput); }
-        Ok(Self::Token(token.to_vec()))
-    }
-
-    fn append(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        match self {
-            Self::UserPassword(user, password) => {
-                if !credential_valid(user) || !credential_valid(password) { return Err(Error::InvalidInput); }
-                out.extend_from_slice(b",\"user\":");
-                quote(out, user);
-                out.extend_from_slice(b",\"pass\":");
-                quote(out, password);
-            }
-            Self::Token(token) => {
-                if !credential_valid(token) { return Err(Error::InvalidInput); }
-                out.extend_from_slice(b",\"auth_token\":");
-                quote(out, token);
-            }
-        }
-        Ok(())
-    }
-}
 
 pub struct Options {
     timeout: Duration,
@@ -195,7 +152,7 @@ impl<T: Transport> Wire<T> {
             Control::Body(envelope) => {
                 let mut data = vec![0; envelope.total+2];
                 self.take(&mut data, until)?;
-                body(envelope, &data)?
+                owned_body(envelope, data)?
             }
         };
         remaining(until)?;
@@ -323,13 +280,13 @@ impl<T: Transport> Session<T> {
             if self.subscriptions[i] == token { self.subscriptions.remove(i); break; }
             i += 1;
         }
-        i = 0;
-        while i < self.queue.len() {
-            if self.queue[i].sid == token.sid {
-                let message = self.queue.remove(i);
-                self.queued_bytes -= message_size(&message);
-            } else { i += 1; }
-        }
+        let mut freed = 0;
+        self.queue.retain(|message| {
+            let kept = message.sid != token.sid;
+            if !kept { freed += message_size(message); }
+            kept
+        });
+        self.queued_bytes -= freed;
     }
 
     fn unsubscribe(&mut self, token: Subscription, until: Instant) -> Result<(), Error> {
@@ -343,8 +300,9 @@ impl<T: Transport> Session<T> {
     }
 
     fn receive(&mut self, token: Subscription, until: Instant) -> Result<Message, Error> {
+        // Dispatch only appends, so inspected messages need no second look.
+        let mut i = 0;
         loop {
-            let mut i = 0;
             while i < self.queue.len() {
                 if self.queue[i].sid == token.sid {
                     remaining(until)?;
@@ -362,6 +320,9 @@ impl<T: Transport> Session<T> {
     fn request(&mut self, subject: &[u8], inbox: &[u8], payload: &[u8], until: Instant) -> Result<Message, Error> {
         let command = publish_frame(subject, Some(inbox), payload)?;
         let token = self.subscribe(inbox, None, until)?;
+        // INFO may have lowered the limit before the PONG. This error closes
+        // the connection, which also ends the temporary subscription.
+        if payload.len() > self.max_payload { return Err(Error::Limit); }
         let mut unsub = b"UNSUB ".to_vec();
         unsub.extend_from_slice(token.sid.to_string().as_bytes());
         unsub.extend_from_slice(b" 1\r\n");
@@ -569,4 +530,157 @@ fn secure_connector_contract_without_real_tls() {
     let session = client.session.unwrap();
     assert_eq!(session.wire.stream.written.as_slice(),
         b"CONNECT {\"verbose\":false,\"pedantic\":true,\"lang\":\"rattle\",\"version\":\"0.1.0\",\"protocol\":1,\"tls_required\":true,\"auth_token\":\"a\\\\\\\"b\"}\r\nPING\r\n");
+}
+
+#[cfg(test)]
+struct ScriptedTransport {
+    input: Vec<u8>,
+    position: usize,
+    chunk: usize,
+}
+
+#[cfg(test)]
+impl Transport for ScriptedTransport {
+    fn read_with_timeout(&mut self, out: &mut [u8], _timeout: Duration) -> Result<usize, Error> {
+        let count = out.len().min(self.input.len()-self.position).min(self.chunk);
+        out[..count].copy_from_slice(&self.input[self.position..self.position+count]);
+        self.position += count;
+        Ok(count)
+    }
+    fn write_with_timeout(&mut self, bytes: &[u8], _timeout: Duration) -> Result<usize, Error> { Ok(bytes.len()) }
+}
+
+// A live session with subscriptions 1 and 2, reading `input` in pieces.
+#[cfg(test)]
+fn scripted_session(input: Vec<u8>, chunk: usize) -> Session<ScriptedTransport> {
+    let subscriptions = vec![Subscription { session: 1, sid: 1 }, Subscription { session: 1, sid: 2 }];
+    Session { wire: Wire::new(ScriptedTransport { input, position: 0, chunk }), identity: 1, secure: false,
+        max_payload: MAX_PAYLOAD_BYTES, headers: true, next_sid: 3, subscriptions, queue: Vec::new(), queued_bytes: 0 }
+}
+
+// Payload i holds i bytes, so the ledger differs for every message.
+#[cfg(test)]
+fn numbered_messages(sids: &[u64]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    for i in 0..sids.len() {
+        wire.extend_from_slice(b"MSG a ");
+        wire.extend_from_slice(sids[i].to_string().as_bytes());
+        wire.extend_from_slice(b" r ");
+        wire.extend_from_slice(i.to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(&vec![b'x'; i]);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire
+}
+
+// Each message also holds a one-byte subject and a one-byte reply.
+#[cfg(test)]
+fn assert_queue(session: &Session<ScriptedTransport>, expected: &[usize]) {
+    let mut bytes = 0;
+    assert_eq!(session.queue.len(), expected.len());
+    for i in 0..expected.len() {
+        assert_eq!(session.queue[i].payload.len(), expected[i]);
+        bytes += expected[i] + 2;
+    }
+    assert_eq!(session.queued_bytes, bytes);
+}
+
+#[test]
+fn removing_a_subscription_keeps_other_messages_in_order() {
+    let first = Subscription { session: 1, sid: 1 };
+    let patterns: &[&[u64]] = &[&[], &[1], &[2], &[1, 2], &[2, 1, 1, 2, 1], &[1; 64], &[2; 64]];
+    let mut alternating = Vec::new();
+    for i in 0..MAX_QUEUED_MESSAGES { alternating.push(1 + (i % 2) as u64); }
+    let mut cases = vec![alternating];
+    for &pattern in patterns { cases.push(pattern.to_vec()); }
+    for sids in &cases {
+        let mut wire = numbered_messages(sids);
+        wire.extend_from_slice(b"PONG\r\n");
+        let mut session = scripted_session(wire, BUFFER_BYTES);
+        session.flush(deadline(Duration::from_secs(60)).unwrap()).unwrap();
+        assert_eq!(session.queue.len(), sids.len());
+        let mut kept = Vec::new();
+        for i in 0..sids.len() { if sids[i] == 2 { kept.push(i); } }
+        session.remove_subscription(first);
+        assert_queue(&session, &kept);
+        assert!(!session.owns(first));
+        // A second removal finds nothing.
+        session.remove_subscription(first);
+        assert_queue(&session, &kept);
+        assert_eq!(session.subscriptions.len(), 1);
+    }
+}
+
+#[test]
+fn receive_takes_the_first_match_from_the_queue_or_the_wire() {
+    let first = Subscription { session: 1, sid: 1 };
+    let second = Subscription { session: 1, sid: 2 };
+    let until = deadline(Duration::from_secs(60)).unwrap();
+    let mut session = scripted_session(numbered_messages(&[1, 1, 2, 1, 2, 2, 1]), 5);
+    // The first call reads past two unmatched messages. Later calls start
+    // again from the front of the queue.
+    assert_eq!(session.receive(second, until).unwrap().payload.len(), 2);
+    assert_queue(&session, &[0, 1]);
+    assert_eq!(session.receive(second, until).unwrap().payload.len(), 4);
+    assert_queue(&session, &[0, 1, 3]);
+    assert_eq!(session.receive(first, until).unwrap().payload.len(), 0);
+    assert_eq!(session.receive(second, until).unwrap().payload.len(), 5);
+    assert_eq!(session.receive(first, until).unwrap().payload.len(), 1);
+    assert_eq!(session.receive(first, until).unwrap().payload.len(), 3);
+    assert_eq!(session.receive(first, until).unwrap().payload.len(), 6);
+    assert_queue(&session, &[]);
+
+    let mut full = vec![1u64; MAX_QUEUED_MESSAGES];
+    full.push(2);
+    let mut session = scripted_session(numbered_messages(&full), BUFFER_BYTES);
+    assert!(matches!(session.receive(second, until), Err(Error::Backpressure)));
+    full[MAX_QUEUED_MESSAGES-1] = 2;
+    let mut session = scripted_session(numbered_messages(&full), BUFFER_BYTES);
+    assert_eq!(session.receive(second, until).unwrap().payload.len(), MAX_QUEUED_MESSAGES-1);
+    assert_eq!(session.queue.len(), MAX_QUEUED_MESSAGES-1);
+}
+
+#[test]
+fn a_removed_token_cannot_be_unsubscribed_again() {
+    let first = Subscription { session: 1, sid: 1 };
+    let session = scripted_session(b"PONG\r\n".to_vec(), 1);
+    let mut client = Connection { session: Some(session), timeout: Duration::from_secs(60) };
+    client.unsubscribe(first).unwrap();
+    assert_eq!(client.unsubscribe(first), Err(Error::InvalidInput));
+    assert!(client.is_open());
+}
+
+#[test]
+fn streamed_frames_match_the_buffered_decoder() {
+    let mut large = b"MSG a 1 1048576\r\n".to_vec();
+    large.extend_from_slice(&vec![0xff; MAX_PAYLOAD_BYTES]);
+    large.extend_from_slice(b"\r\n");
+    let frames: &[&[u8]] = &[
+        b"MSG a 1 0\r\n\r\n", b"MSG a 1 r 4\r\n\x00\r\n\xff\r\n",
+        b"HMSG a 1 12 12\r\nNATS/1.0\r\n\r\n\r\n", b"HMSG a 1 r 16 18\r\nNATS/1.0 503\r\n\r\nok\r\n",
+        large.as_slice(),
+    ];
+    let until = deadline(Duration::from_secs(60)).unwrap();
+    for &bytes in frames {
+        let (Frame::Message(expected), _) = crate::decode(bytes).unwrap() else { panic!("expected a message"); };
+        let mut input = bytes.to_vec();
+        input.extend_from_slice(b"PING\r\n");
+        for chunk in [1, 7, BUFFER_BYTES] {
+            let mut wire = Wire::new(ScriptedTransport { input: input.clone(), position: 0, chunk });
+            let Frame::Message(message) = wire.frame(until).unwrap() else { panic!("expected a message"); };
+            assert!(message.subject == expected.subject && message.reply == expected.reply);
+            assert!(message.sid == expected.sid && message.status == expected.status);
+            assert!(message.headers == expected.headers && message.payload == expected.payload);
+            assert!(matches!(wire.frame(until), Ok(Frame::Ping)));
+        }
+    }
+    let invalid: &[&[u8]] = &[
+        b"MSG a 1 2\r\nabxx", b"MSG a 1 0\r\n\rX", b"MSG a 1 1\r\nxx\r\n",
+        b"HMSG a 1 12 12\r\nBAD!/1.0\r\n\r\n\r\n", b"HMSG a 1 12 12\r\nBAD!/1.0\r\n\r\nxx",
+    ];
+    for &bytes in invalid {
+        let mut wire = Wire::new(ScriptedTransport { input: bytes.to_vec(), position: 0, chunk: 1 });
+        assert!(matches!(wire.frame(until), Err(Error::Protocol)));
+    }
 }

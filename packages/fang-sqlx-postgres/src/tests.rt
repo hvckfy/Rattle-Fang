@@ -1,0 +1,174 @@
+use super::*;
+use fang_postgres::Column;
+
+fn column(name:&[u8],oid:u32)->Column { Column{name:name.to_vec(),oid} }
+
+fn select(columns:Vec<Column>,rows:Vec<Vec<Field>>)->QueryResult {
+    let count=rows.len();
+    QueryResult {columns,rows,command:format!("SELECT {}",count).into_bytes()}
+}
+
+#[test]
+fn scalar_boundaries() {
+    assert!(!policy::identity_bytes(0)); assert!(policy::identity_bytes(1));
+    assert!(policy::identity_bytes(63)); assert!(!policy::identity_bytes(64));
+    assert!(!policy::one_row(0)); assert!(policy::one_row(1)); assert!(!policy::one_row(2));
+    assert!(policy::ledger_rows(0)); assert!(policy::ledger_rows(64)); assert!(!policy::ledger_rows(65));
+}
+
+#[test]
+fn scalar_reply_is_exact() {
+    assert_eq!(boolean(&select(vec![column(b"locked",16)],vec![vec![Field::Bool(true)]]),b"locked"),Ok(true));
+    assert_eq!(boolean(&select(vec![column(b"locked",16)],vec![vec![Field::Bool(false)]]),b"locked"),Ok(false));
+    assert_eq!(boolean(&select(vec![column(b"other",16)],vec![vec![Field::Bool(true)]]),b"locked"),Err(Error::UnexpectedReply));
+    assert_eq!(boolean(&select(vec![column(b"locked",25)],vec![vec![Field::Bool(true)]]),b"locked"),Err(Error::UnexpectedReply));
+    assert_eq!(boolean(&select(vec![column(b"locked",16)],vec![vec![Field::Null]]),b"locked"),Err(Error::UnexpectedReply));
+    assert_eq!(boolean(&select(vec![column(b"locked",16)],vec![vec![Field::Bool(true)],vec![Field::Bool(true)]]),b"locked"),Err(Error::UnexpectedReply));
+    let mut wrong=select(vec![column(b"locked",16)],vec![vec![Field::Bool(true)]]);
+    wrong.command=b"SELECT 01".to_vec();
+    assert_eq!(boolean(&wrong,b"locked"),Err(Error::UnexpectedReply));
+}
+
+#[test]
+fn typed_digest_reply_shape() {
+    assert_eq!(digest_reply(&select(vec![column(b"digest",17)],vec![vec![Field::Bytes(vec![3;48])]])),
+        Ok(Digest384::from_bytes([3;48])));
+    assert_eq!(digest_reply(&select(vec![column(b"digest",17)],vec![vec![Field::Bytes(vec![3;47])]])),
+        Err(Error::Profile(fang_sqlx_profile::Error::DigestWidth)));
+    assert_eq!(digest_reply(&select(vec![column(b"digest",17)],vec![vec![Field::Bytes(vec![3;49])]])),
+        Err(Error::Profile(fang_sqlx_profile::Error::DigestWidth)));
+    assert_eq!(digest_reply(&select(vec![column(b"digest",25)],vec![vec![Field::Bytes(vec![3;48])]])),Err(Error::UnexpectedReply));
+}
+
+fn ledger_columns()->Vec<Column> {
+    vec![column(b"version",20),column(b"description",25),column(b"success",16),
+        column(b"checksum",17),column(b"execution_time",20)]
+}
+fn ledger_row(version:i64,desc:&[u8],success:bool,digest:u8,elapsed:i64)->Vec<Field> {
+    vec![Field::I64(version),Field::Text(desc.to_vec()),Field::Bool(success),
+        Field::Bytes(vec![digest;48]),Field::I64(elapsed)]
+}
+
+#[test]
+fn ledger_shape_and_exact_metadata_prefix() {
+    let d=Digest384::from_bytes([7;48]);
+    let spans=[fang_sqlx_profile::Span{start:0,end:1,digest:d}];
+    let entries=[Migration{version:1,description:"one",source:b"a",digest:d,spans:&spans}];
+    let manifest=CheckedManifest::check(&entries).unwrap();
+    assert_eq!(validate_prefix(&select(ledger_columns(),vec![]),&manifest),Ok(0));
+    assert_eq!(validate_prefix(&select(ledger_columns(),vec![ledger_row(1,b"one",true,7,-1)]),&manifest),Ok(1));
+    assert_eq!(validate_prefix(&select(ledger_columns(),vec![ledger_row(1,b"bad",true,7,-1)]),&manifest),
+        Err(Error::Profile(fang_sqlx_profile::Error::LedgerMismatch)));
+    assert_eq!(validate_prefix(&select(ledger_columns(),vec![ledger_row(1,b"one",false,7,0)]),&manifest),
+        Err(Error::Profile(fang_sqlx_profile::Error::DirtyLedger)));
+    assert_eq!(validate_prefix(&select(ledger_columns(),vec![ledger_row(1,b"one",true,7,-2)]),&manifest),
+        Err(Error::Profile(fang_sqlx_profile::Error::LedgerTiming)));
+    assert_eq!(validate_prefix(&select(ledger_columns(),vec![ledger_row(1,&[0xff],true,7,0)]),&manifest),Err(Error::UnexpectedReply));
+    let mut many=Vec::new();
+    for _ in 0..65 {many.push(ledger_row(1,b"one",true,7,0));}
+    assert_eq!(validate_prefix(&select(ledger_columns(),many),&manifest),Err(Error::Profile(fang_sqlx_profile::Error::LedgerLength)));
+    let mut wrong=select(ledger_columns(),vec![ledger_row(1,b"one",true,7,0)]);
+    wrong.command=b"SELECT 0".to_vec();
+    assert_eq!(validate_prefix(&wrong,&manifest),Err(Error::UnexpectedReply));
+}
+
+#[test]
+fn malformed_ledger_digest_is_refused_before_the_prefix_check() {
+    let d=Digest384::from_bytes([7;48]);
+    let spans=[fang_sqlx_profile::Span{start:0,end:1,digest:d}];
+    let entries=[Migration{version:1,description:"one",source:b"a",digest:d,spans:&spans},
+        Migration{version:2,description:"two",source:b"a",digest:d,spans:&spans}];
+    let manifest=CheckedManifest::check(&entries).unwrap();
+    for width in [0usize,47,49] {
+        // The first row is dirty, but a malformed later row is found earlier.
+        let mut second=ledger_row(2,b"two",true,7,0);
+        second[3]=Field::Bytes(vec![7;width]);
+        let rows=vec![ledger_row(1,b"one",false,7,0),second];
+        assert_eq!(validate_prefix(&select(ledger_columns(),rows),&manifest),
+            Err(Error::Profile(fang_sqlx_profile::Error::DigestWidth)));
+    }
+    let mut row=ledger_row(1,b"one",true,7,0);
+    row[3]=Field::Null;
+    assert_eq!(validate_prefix(&select(ledger_columns(),vec![row]),&manifest),Err(Error::UnexpectedReply));
+}
+
+#[test]
+fn unchecked_migrations_never_become_a_manifest() {
+    let d=Digest384::from_bytes([7;48]);
+    let spans=[fang_sqlx_profile::Span{start:0,end:1,digest:d}];
+    let short=[fang_sqlx_profile::Span{start:0,end:2,digest:d}];
+    assert_eq!(CheckedManifest::check(&[]).err(),Some(fang_sqlx_profile::Error::ManifestCount));
+    let entries=[Migration{version:0,description:"one",source:b"a",digest:d,spans:&spans}];
+    assert_eq!(CheckedManifest::check(&entries).err(),Some(fang_sqlx_profile::Error::VersionOrder));
+    let entries=[Migration{version:1,description:"one",source:b"\0",digest:d,spans:&spans}];
+    assert_eq!(CheckedManifest::check(&entries).err(),Some(fang_sqlx_profile::Error::Source));
+    let entries=[Migration{version:1,description:"one",source:b"\xff",digest:d,spans:&spans}];
+    assert_eq!(CheckedManifest::check(&entries).err(),Some(fang_sqlx_profile::Error::Source));
+    let entries=[Migration{version:1,description:"one",source:b"abc",digest:d,spans:&short}];
+    assert_eq!(CheckedManifest::check(&entries).err(),Some(fang_sqlx_profile::Error::SpanExtent));
+}
+
+// The row checks repeat the public `check_prefix` without its source scan.
+// Every defect at every position must give the same answer from both.
+#[test]
+fn checked_prefix_agrees_with_the_public_check() {
+    let d=Digest384::from_bytes([7;48]);
+    let spans=[fang_sqlx_profile::Span{start:0,end:1,digest:d}];
+    for total in [1usize,8,64] {
+        let mut entries=Vec::new();
+        for n in 0..total {
+            entries.push(Migration{version:n as i64+1,description:"file",source:b"a",digest:d,spans:&spans});
+        }
+        let manifest=CheckedManifest::check(&entries).unwrap();
+        for count in 0..total+2 {
+            let rows=applied_rows(count);
+            let expected:Result<usize,fang_sqlx_profile::Error>=if count<=total {Ok(count)} else {Err(fang_sqlx_profile::Error::LedgerLength)};
+            assert_eq!(manifest.check_prefix(&rows),expected);
+            assert_eq!(fang_sqlx_profile::check_prefix(&entries,&rows),expected);
+        }
+        for position in 0..total {
+            for defect in 0..DEFECTS {
+                let mut rows=applied_rows(total);
+                let expected:Result<usize,fang_sqlx_profile::Error>=Err(spoil(&mut rows[position],defect));
+                assert_eq!(manifest.check_prefix(&rows),expected);
+                assert_eq!(fang_sqlx_profile::check_prefix(&entries,&rows),expected);
+            }
+        }
+    }
+}
+
+fn applied_rows(count:usize)->Vec<Applied<'static>> {
+    let mut rows=Vec::new();
+    for n in 0..count {
+        rows.push(Applied{version:n as i64+1,description:"file",success:true,
+            digest:Digest384::from_bytes([7;48]),execution_time:-1});
+    }
+    rows
+}
+
+const DEFECTS:usize=7;
+fn spoil(row:&mut Applied<'static>,defect:usize)->fang_sqlx_profile::Error {
+    match defect {
+        0=>{row.success=false;fang_sqlx_profile::Error::DirtyLedger},
+        1=>{row.version=1000;fang_sqlx_profile::Error::LedgerMismatch},
+        2=>{row.description="other";fang_sqlx_profile::Error::LedgerMismatch},
+        3=>{row.digest=Digest384::from_bytes([8;48]);fang_sqlx_profile::Error::LedgerMismatch},
+        4=>{row.execution_time=-2;fang_sqlx_profile::Error::LedgerTiming},
+        // Two defects in one row show which check comes first.
+        5=>{row.success=false;row.version=1000;fang_sqlx_profile::Error::DirtyLedger},
+        _=>{row.version=1000;row.execution_time=-2;fang_sqlx_profile::Error::LedgerMismatch},
+    }
+}
+
+#[test]
+fn budget_and_scope_refusal() {
+    assert!(Scope::from_trusted_identity("fang","role").is_ok());
+    assert!(Scope::from_trusted_identity("fang","").is_err());
+    assert!(Scope::from_trusted_identity("fang","role\0").is_err());
+    let cancelled=AtomicBool::new(true);
+    assert!(Budget::new(Duration::from_secs(0),&cancelled).is_err());
+    assert!(Budget::new(Duration::from_secs(61),&cancelled).is_err());
+    let budget=Budget::new(Duration::from_secs(60),&cancelled).unwrap();
+    assert_eq!(budget.remaining(false),Err(Error::Cancelled));
+    assert!(budget.remaining(true).is_ok());
+}

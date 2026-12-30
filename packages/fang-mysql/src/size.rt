@@ -1,0 +1,31 @@
+#![dialect(Rattle)]
+
+// Checked sizes that `wire::execute_size` adds up before it encodes a packet.
+// The contracts state the protocol limits as numbers. They do not prove which
+// bytes the encoder writes.
+use crate::wire::{MAX_PACKET, MAX_VALUE};
+
+/// Prefix and value bytes of one length-encoded value within `MAX_VALUE`.
+#[total]
+pub(crate) fn length_encoded(length: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb length 250) (Some (length + 1))
+          (cond (leb length 65535) (Some (length + 3))
+            (cond (leb length 65536) (Some (length + 4)) None))
+    }
+{
+    if length <= 250 { return Some(length + 1); }
+    if length <= 65535 { return Some(length + 3); }
+    if length <= MAX_VALUE { return Some(length + 4); }
+    None
+}
+
+/// The packet size after `added` more bytes, within `MAX_PACKET`.
+#[total]
+pub(crate) fn packet_with(used: usize, added: usize) -> Option<usize>
+    ensures { result ≡ cond (leb (used + added) 1048576) (Some (used + added)) None }
+{
+    let total = used as u128 + added as u128;
+    if total > MAX_PACKET as u128 { return None; }
+    Some(total as usize)
+}

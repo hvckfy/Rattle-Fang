@@ -1,0 +1,164 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from RattleGenerated.Prelude use None, Option, Some, length
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌
+
+-- ASCII hexadecimal digits only.
+abbrev pub decode_digit : ℕ → Option ℕ
+decode_digit byte =
+    cond (leb 48 byte && leb byte 57) (Some (byte - 48))
+        (cond (leb 97 byte && leb byte 102) (Some (byte - 97 + 10))
+            (cond (leb 65 byte && leb byte 70) (Some (byte - 65 + 10)) None))
+
+unfoldable pub lower_digit : ℕ → ℕ
+lower_digit digit = cond (ltb digit 10) (48 + digit) (87 + digit)
+
+unfoldable pub decode_pair : ℕ → ℕ → Option ℕ
+decode_pair high low =
+    elim (decode_digit high) [
+        None ↦ None
+      | Some h ↦ elim (decode_digit low) [ None ↦ None | Some l ↦ Some (16 * h + l) ]
+    ]
+
+unfoldable pub decode_octets : List ℕ → Option (List ℕ)
+decode_octets [] = Some []
+decode_octets (high ∷ low ∷ rest) =
+    elim (decode_pair high low) [
+        None ↦ None
+      | Some byte ↦ elim (decode_octets rest) [ None ↦ None | Some tail ↦ Some (byte ∷ tail) ]
+    ]
+decode_octets _ = None
+
+unfoldable pub encode_octets : List ℕ → List ℕ
+encode_octets [] = []
+encode_octets (byte ∷ rest) =
+    lower_digit (byte / 16) ∷ lower_digit (byte % 16) ∷ encode_octets rest
+
+-- Keep small semantic functions opaque to larger proofs. The following
+-- rewrite equations expose exactly their original definitions, selectively,
+-- without branching again through the ASCII class tests in every group.
+pub lower_digit_equation : (digit : ℕ) → lower_digit digit ≡ cond (ltb digit 10) (48 + digit) (87 + digit)
+unfolding lower_digit
+lower_digit_equation digit = refl
+
+pub decode_pair_equation : (high low : ℕ) → decode_pair high low ≡
+    elim (decode_digit high) [
+        None ↦ None
+      | Some h ↦ elim (decode_digit low) [ None ↦ None | Some l ↦ Some (16 * h + l) ]
+    ]
+unfolding decode_pair
+decode_pair_equation high low = refl
+
+pub decode_octets_empty : decode_octets [] ≡ Some []
+unfolding decode_octets
+decode_octets_empty = refl
+
+pub decode_octets_step : (high low : ℕ) (rest : List ℕ) →
+    decode_octets (high ∷ low ∷ rest) ≡
+        elim (decode_pair high low) [
+            None ↦ None
+          | Some byte ↦ elim (decode_octets rest) [ None ↦ None | Some tail ↦ Some (byte ∷ tail) ]
+        ]
+unfolding decode_octets
+decode_octets_step high low rest = refl
+
+pub encode_octets_empty : encode_octets [] ≡ []
+unfolding encode_octets
+encode_octets_empty = refl
+
+pub encode_octets_step : (byte : ℕ) (rest : List ℕ) →
+    encode_octets (byte ∷ rest) ≡ lower_digit (byte / 16) ∷ lower_digit (byte % 16) ∷ encode_octets rest
+unfolding encode_octets
+encode_octets_step byte rest = refl
+
+abbrev join : Option (List ℕ) → Option (List ℕ) → Option (List ℕ)
+join left right =
+    elim left [
+        None ↦ None
+      | Some front ↦ elim right [ None ↦ None | Some back ↦ Some (front ++ back) ]
+    ]
+
+-- UUID text is exactly five groups of 4, 2, 2, 2 and 6 octets.
+abbrev pub decode_uuid : List ℕ → Option (List ℕ)
+decode_uuid (digit_0 ∷ digit_1 ∷ digit_2 ∷ digit_3 ∷ digit_4 ∷ digit_5 ∷ digit_6 ∷ digit_7 ∷ separator_1 ∷ digit_8 ∷ digit_9 ∷ digit_10 ∷ digit_11 ∷ separator_2 ∷ digit_12 ∷ digit_13 ∷ digit_14 ∷ digit_15 ∷ separator_3 ∷ digit_16 ∷ digit_17 ∷ digit_18 ∷ digit_19 ∷ separator_4 ∷ digit_20 ∷ digit_21 ∷ digit_22 ∷ digit_23 ∷ digit_24 ∷ digit_25 ∷ digit_26 ∷ digit_27 ∷ digit_28 ∷ digit_29 ∷ digit_30 ∷ digit_31 ∷ []) =
+    cond (eqb separator_1 45 && eqb separator_2 45 && eqb separator_3 45 && eqb separator_4 45)
+        (join (decode_octets [ digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7 ]) (join (decode_octets [ digit_8, digit_9, digit_10, digit_11 ]) (join (decode_octets [ digit_12, digit_13, digit_14, digit_15 ]) (join (decode_octets [ digit_16, digit_17, digit_18, digit_19 ]) ((decode_octets [ digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31 ])))))) None
+decode_uuid _ = None
+
+
+-- Exactly thirty-two unwrapped hexadecimal digits.
+abbrev pub decode_compact : List ℕ → Option (List ℕ)
+decode_compact (digit_0 ∷ digit_1 ∷ digit_2 ∷ digit_3 ∷ digit_4 ∷ digit_5 ∷ digit_6 ∷ digit_7 ∷ digit_8 ∷ digit_9 ∷ digit_10 ∷ digit_11 ∷ digit_12 ∷ digit_13 ∷ digit_14 ∷ digit_15 ∷ digit_16 ∷ digit_17 ∷ digit_18 ∷ digit_19 ∷ digit_20 ∷ digit_21 ∷ digit_22 ∷ digit_23 ∷ digit_24 ∷ digit_25 ∷ digit_26 ∷ digit_27 ∷ digit_28 ∷ digit_29 ∷ digit_30 ∷ digit_31 ∷ []) =
+    (join (decode_octets [ digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7 ]) (join (decode_octets [ digit_8, digit_9, digit_10, digit_11 ]) (join (decode_octets [ digit_12, digit_13, digit_14, digit_15 ]) (join (decode_octets [ digit_16, digit_17, digit_18, digit_19 ]) (decode_octets [ digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31 ])))))
+decode_compact _ = None
+
+-- Exactly one pair of literal braces around the hyphenated spelling.
+abbrev pub decode_braced : List ℕ → Option (List ℕ)
+decode_braced (opening ∷ body_0 ∷ body_1 ∷ body_2 ∷ body_3 ∷ body_4 ∷ body_5 ∷ body_6 ∷ body_7 ∷ body_8 ∷ body_9 ∷ body_10 ∷ body_11 ∷ body_12 ∷ body_13 ∷ body_14 ∷ body_15 ∷ body_16 ∷ body_17 ∷ body_18 ∷ body_19 ∷ body_20 ∷ body_21 ∷ body_22 ∷ body_23 ∷ body_24 ∷ body_25 ∷ body_26 ∷ body_27 ∷ body_28 ∷ body_29 ∷ body_30 ∷ body_31 ∷ body_32 ∷ body_33 ∷ body_34 ∷ body_35 ∷ closing ∷ []) =
+    cond (eqb opening 123 && eqb closing 125) (decode_uuid [ body_0, body_1, body_2, body_3, body_4, body_5, body_6, body_7, body_8, body_9, body_10, body_11, body_12, body_13, body_14, body_15, body_16, body_17, body_18, body_19, body_20, body_21, body_22, body_23, body_24, body_25, body_26, body_27, body_28, body_29, body_30, body_31, body_32, body_33, body_34, body_35 ]) None
+decode_braced _ = None
+
+-- The lowercase nine-byte URN prefix is literal, not case-folded.
+abbrev pub decode_urn : List ℕ → Option (List ℕ)
+decode_urn (prefix_0 ∷ prefix_1 ∷ prefix_2 ∷ prefix_3 ∷ prefix_4 ∷ prefix_5 ∷ prefix_6 ∷ prefix_7 ∷ prefix_8 ∷ body_0 ∷ body_1 ∷ body_2 ∷ body_3 ∷ body_4 ∷ body_5 ∷ body_6 ∷ body_7 ∷ body_8 ∷ body_9 ∷ body_10 ∷ body_11 ∷ body_12 ∷ body_13 ∷ body_14 ∷ body_15 ∷ body_16 ∷ body_17 ∷ body_18 ∷ body_19 ∷ body_20 ∷ body_21 ∷ body_22 ∷ body_23 ∷ body_24 ∷ body_25 ∷ body_26 ∷ body_27 ∷ body_28 ∷ body_29 ∷ body_30 ∷ body_31 ∷ body_32 ∷ body_33 ∷ body_34 ∷ body_35 ∷ []) =
+    cond (eqb prefix_0 117 && eqb prefix_1 114 && eqb prefix_2 110 && eqb prefix_3 58 && eqb prefix_4 117 && eqb prefix_5 117 && eqb prefix_6 105 && eqb prefix_7 100 && eqb prefix_8 58)
+        (decode_uuid [ body_0, body_1, body_2, body_3, body_4, body_5, body_6, body_7, body_8, body_9, body_10, body_11, body_12, body_13, body_14, body_15, body_16, body_17, body_18, body_19, body_20, body_21, body_22, body_23, body_24, body_25, body_26, body_27, body_28, body_29, body_30, body_31, body_32, body_33, body_34, body_35 ]) None
+decode_urn _ = None
+
+abbrev pub decode_compatible : List ℕ → Option (List ℕ)
+decode_compatible input =
+    cond (eqb (length input) 32) (decode_compact input)
+        (cond (eqb (length input) 36) (decode_uuid input)
+            (cond (eqb (length input) 38) (decode_braced input)
+                (cond (eqb (length input) 45) (decode_urn input) None)))
+
+abbrev pub encode_uuid : List ℕ → List ℕ
+encode_uuid (octet_0 ∷ octet_1 ∷ octet_2 ∷ octet_3 ∷ octet_4 ∷ octet_5 ∷ octet_6 ∷ octet_7 ∷ octet_8 ∷ octet_9 ∷ octet_10 ∷ octet_11 ∷ octet_12 ∷ octet_13 ∷ octet_14 ∷ octet_15 ∷ []) =
+    encode_octets [ octet_0, octet_1, octet_2, octet_3 ] ++ [ 45 ] ++ encode_octets [ octet_4, octet_5 ] ++ [ 45 ] ++ encode_octets [ octet_6, octet_7 ] ++ [ 45 ] ++ encode_octets [ octet_8, octet_9 ] ++ [ 45 ] ++ encode_octets [ octet_10, octet_11, octet_12, octet_13, octet_14, octet_15 ]
+encode_uuid _ = []
+
+abbrev pub version_of : List ℕ → ℕ
+version_of (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ octet ∷ _) = octet / 16
+version_of _ = 0
+
+abbrev pub variant_of : List ℕ → ℕ
+variant_of (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ octet ∷ _) =
+    cond (ltb octet 128) 0 (cond (ltb octet 192) 1 (cond (ltb octet 224) 2 3))
+variant_of _ = 0
+
+-- RFC 9562 section 5.7: independent positional field model.
+-- Inputs are mathematical naturals, and checks precede any narrowing.
+abbrev pub v7_octets : ℕ → ℕ → ℕ → List ℕ
+v7_octets unix_ms rand_a rand_b =
+    [ (unix_ms / 1099511627776 % 256), (unix_ms / 4294967296 % 256), (unix_ms / 16777216 % 256), (unix_ms / 65536 % 256), (unix_ms / 256 % 256), (unix_ms / 1 % 256),
+      (112 + rand_a / 256), (rand_a % 256),
+      (128 + rand_b / 72057594037927936), (rand_b / 281474976710656 % 256), (rand_b / 1099511627776 % 256), (rand_b / 4294967296 % 256), (rand_b / 16777216 % 256), (rand_b / 65536 % 256), (rand_b / 256 % 256), (rand_b / 1 % 256) ]
+
+abbrev pub v7_layout : ℕ → ℕ → ℕ → Option (List ℕ)
+v7_layout unix_ms rand_a rand_b =
+    cond (ltb unix_ms 281474976710656 && ltb rand_a 4096 && ltb rand_b 4611686018427387904)
+        (Some (v7_octets unix_ms rand_a rand_b)) None
+
+-- Independent weighted reconstruction of the six timestamp octets.
+abbrev pub v7_timestamp : List ℕ → ℕ
+v7_timestamp (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ _) =
+    1099511627776 * a + 4294967296 * b + 16777216 * c + 65536 * d + 256 * e + f
+v7_timestamp _ = 0
+
+abbrev pub v7_random_a : List ℕ → ℕ
+v7_random_a (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ a ∷ b ∷ _) =
+    256 * (a % 16) + b
+v7_random_a _ = 0
+
+abbrev pub v7_random_b : List ℕ → ℕ
+v7_random_b (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) =
+    72057594037927936 * (a % 64) + 281474976710656 * b + 1099511627776 * c + 4294967296 * d
+        + 16777216 * e + 65536 * f + 256 * g + h
+v7_random_b _ = 0
+
+abbrev pub v7_timestamp_checked : List ℕ → Option ℕ
+v7_timestamp_checked bytes =
+    cond (eqb (length bytes) 16 && eqb (version_of bytes) 7 && eqb (variant_of bytes) 1)
+        (Some (v7_timestamp bytes)) None

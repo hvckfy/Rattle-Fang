@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+//! Optional UUIDv7 generation using the already-approved provider CSPRNG.
+//! The caller supplies the timestamp; no new clock or entropy source.
+mod entropy_fields;
+
+use fang_uuid::{Uuid, V7_MAX_UNIX_MS};
+use fang_tls_openssl::random_fill;
+use std::io;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { TimestampOutOfRange, EntropyUnavailable, Layout }
+
+/// Generate the random-field UUIDv7 profile for a caller-validated Unix
+/// millisecond timestamp. Each call obtains ten bytes from the provider
+/// and retains 74 disjoint bits. No monotonicity or uniqueness is guaranteed.
+pub fn generate_at(unix_ms: u64) -> Result<Uuid, Error> {
+    generate_with(unix_ms, random_fill)
+}
+
+// The test seam is private. Production supplies only the approved provider.
+fn generate_with(unix_ms: u64, fill: fn(&mut [u8]) -> io::Result<()>) -> Result<Uuid, Error> {
+    if unix_ms > V7_MAX_UNIX_MS { return Err(Error::TimestampOutOfRange); }
+    let mut random = [0u8; 10];
+    fill(&mut random).map_err(|_| Error::EntropyUnavailable)?;
+    let (rand_a, rand_b) = entropy_fields::unpack(random);
+    Uuid::from_v7_parts(unix_ms, rand_a, rand_b).map_err(|_| Error::Layout)
+}
+
+
+// Ten provider bytes per identifier; the existing provider accepts at most
+// 1,048,576 bytes per fill. This leaves six bytes unused at the ceiling.
+pub const MAX_BATCH_UUIDS: usize = 104_857;
+
+/// Redacted batch admission and provider errors. The single-value Error
+/// enum is unchanged, including for callers matching it exhaustively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchError { BatchTooLarge, TimestampOutOfRange, EntropyUnavailable, Layout }
+
+/// Generate one UUIDv7 per supplied timestamp, preserving caller order.
+/// Validate the whole bounded request before acquiring entropy. Empty input
+/// returns an empty vector without calling the provider. A nonempty batch
+/// makes one provider fill and either returns all UUIDs or an error.
+/// Like generate_at, this is neither monotonic nor a uniqueness guarantee.
+pub fn generate_batch_at(timestamps: &[u64]) -> Result<Vec<Uuid>, BatchError> {
+    generate_batch_with(timestamps, random_fill)
+}
+
+// The one-shot, private fill seam admits the same provider as generate_at.
+// FnOnce also lets the tests check actual call counts without global state.
+fn generate_batch_with<F: FnOnce(&mut [u8]) -> io::Result<()> + Drop>(
+    timestamps: &[u64], fill: F,
+) -> Result<Vec<Uuid>, BatchError> {
+    let count = timestamps.len();
+    if count > MAX_BATCH_UUIDS { return Err(BatchError::BatchTooLarge); }
+    if count == 0 { return Ok(Vec::new()); }
+    for i in 0..count {
+        if timestamps[i] > V7_MAX_UNIX_MS { return Err(BatchError::TimestampOutOfRange); }
+    }
+
+    // The count limit makes the exact multiplication and every ten-byte
+    // window bounded before either allocation, on 32-bit and 64-bit targets.
+    let mut random = vec![0u8; count * 10];
+    fill(random.as_mut_slice()).map_err(|_| BatchError::EntropyUnavailable)?;
+
+    let mut values = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = i * 10;
+        let mut sample = [0u8; 10];
+        sample.copy_from_slice(&random[start..start + 10]);
+        let (rand_a, rand_b) = entropy_fields::unpack(sample);
+        let value = Uuid::from_v7_parts(timestamps[i], rand_a, rand_b)
+            .map_err(|_| BatchError::Layout)?;
+        values.push(value);
+    }
+    Ok(values)
+}
+
+#[test]
+fn batch_admission_before_provider() {
+    fn never(_output: &mut [u8]) -> io::Result<()> { panic!("entropy acquired without admission"); }
+    assert!(generate_batch_with(&[], never).unwrap().is_empty());
+    let oversized = vec![0u64; MAX_BATCH_UUIDS + 1];
+    assert!(matches!(generate_batch_with(oversized.as_slice(), never), Err(BatchError::BatchTooLarge)));
+    let mut timestamps = vec![0u64; 128];
+    timestamps[127] = V7_MAX_UNIX_MS + 1;
+    assert!(matches!(generate_batch_with(timestamps.as_slice(), never), Err(BatchError::TimestampOutOfRange)));
+    timestamps[127] = u64::MAX;
+    assert!(matches!(generate_batch_with(timestamps.as_slice(), never), Err(BatchError::TimestampOutOfRange)));
+}
+
+#[test]
+fn batch_exact_projection_and_one_call() {
+    for count in [1usize, 100, 128] {
+        let mut timestamps = Vec::with_capacity(count);
+        for i in 0..count {
+            timestamps.push(if i == 0 { V7_MAX_UNIX_MS } else { (i - 1) as u64 });
+        }
+        let mut calls = 0usize;
+        let values = generate_batch_with(timestamps.as_slice(), |output: &mut [u8]| {
+            calls += 1;
+            assert_eq!(output.len(), count * 10);
+            for i in 0..count {
+                let start = i * 10;
+                output[start..start + 10].copy_from_slice(&[
+                    0xfc, i as u8, 0xd8, 0xc4, 0xdc, 0x0c, 0x0c, 0x07, 0x39, 0x8f,
+                ]);
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(values.len(), count);
+        for i in 0..count {
+            let expected = Uuid::from_v7_parts(timestamps[i], 0xc00 + i as u16, 0x18c4dc0c0c07398f).unwrap();
+            assert!(values[i] == expected);
+            assert!(values[i].version() == Some(7));
+            assert!(values[i].v7_timestamp_ms() == Some(timestamps[i]));
+        }
+    }
+}
+
+#[test]
+fn batch_provider_failure_publishes_no_values() {
+    let timestamps = vec![123u64; 128];
+    let mut calls = 0usize;
+    let result = generate_batch_with(timestamps.as_slice(), |output: &mut [u8]| {
+        calls += 1;
+        assert_eq!(output.len(), 1280);
+        output[0] = 255;
+        output[1279] = 254;
+        Err(io::ErrorKind::Other.into())
+    });
+    assert_eq!(calls, 1);
+    assert!(matches!(result, Err(BatchError::EntropyUnavailable)));
+}
+
+#[test]
+fn batch_ceiling_and_real_provider() {
+    let timestamps = vec![V7_MAX_UNIX_MS; MAX_BATCH_UUIDS];
+    let mut calls = 0usize;
+    let values = generate_batch_with(timestamps.as_slice(), |output: &mut [u8]| {
+        calls += 1;
+        assert_eq!(output.len(), 1_048_570);
+        Ok(())
+    }).unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(values.len(), MAX_BATCH_UUIDS);
+    assert!(values[0].v7_timestamp_ms() == Some(V7_MAX_UNIX_MS));
+    assert!(values[MAX_BATCH_UUIDS - 1] == values[0]);
+
+    assert!(generate_batch_at(&[]).unwrap().is_empty());
+    for count in [1usize, 100, 128] {
+        let mut timestamps = Vec::with_capacity(count);
+        for i in 0..count {
+            timestamps.push(if i == 0 { 0 } else { V7_MAX_UNIX_MS - i as u64 });
+        }
+        let values = generate_batch_at(timestamps.as_slice()).unwrap();
+        assert_eq!(values.len(), count);
+        for i in 0..count {
+            assert!(values[i].version() == Some(7));
+            assert!(values[i].v7_timestamp_ms() == Some(timestamps[i]));
+        }
+    }
+}
+
+#[test]
+fn actual_provider_smoke() {
+    // Successful provider output is not printed. The RFC field structure is
+    // checked, not a purported statistical or collision-free guarantee.
+    for unix_ms in [0, 1_645_557_742_000, V7_MAX_UNIX_MS] {
+        let value = generate_at(unix_ms).unwrap();
+        assert_eq!(value.version(), Some(7));
+        assert_eq!(value.v7_timestamp_ms(), Some(unix_ms));
+        assert!(Uuid::parse_canonical(&value.format()).unwrap() == value);
+    }
+}
+
+#[test]
+fn explicit_rejection_and_failure_propagation() {
+    fn never(_output: &mut [u8]) -> io::Result<()> { panic!("entropy acquired for invalid timestamp"); }
+    fn partial_failure(output: &mut [u8]) -> io::Result<()> {
+        output[0] = 255;
+        Err(io::ErrorKind::Other.into())
+    }
+    assert_eq!(generate_with(V7_MAX_UNIX_MS + 1, never), Err(Error::TimestampOutOfRange));
+    assert_eq!(generate_with(123, partial_failure), Err(Error::EntropyUnavailable));
+}
+
+#[test]
+fn exact_projection_without_high_bit_leakage() {
+    fn sample(output: &mut [u8]) -> io::Result<()> {
+        // Six high bits are intentionally excluded: four in byte 0 and
+        // two in byte 2. The remaining fields match the RFC A.6 fixture.
+        assert_eq!(output.len(), 10);
+        output.copy_from_slice(&[0xfc, 0xc3, 0xd8, 0xc4, 0xdc, 0x0c, 0x0c, 0x07, 0x39, 0x8f]);
+        Ok(())
+    }
+    let value = generate_with(1_645_557_742_000, sample).unwrap();
+    assert_eq!(value.format(), *b"017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+}
+
+#[test]
+fn projection_retains_each_of_the_74_bits_in_its_own_field() {
+    assert_eq!(entropy_fields::unpack([0; 10]), (0, 0));
+    assert_eq!(entropy_fields::unpack([255; 10]), (4095, 4_611_686_018_427_387_903));
+    for octet in 0..10usize {
+        for bit in 0..8usize {
+            let mut input = [0u8; 10];
+            input[octet] = 1u8 << bit;
+            let (rand_a, rand_b) = entropy_fields::unpack(input);
+            if octet == 0 && bit < 4 {
+                assert_eq!((rand_a, rand_b), (1u16 << (8 + bit), 0));
+            } else if octet == 1 {
+                assert_eq!((rand_a, rand_b), (1u16 << bit, 0));
+            } else if (octet == 2 && bit >= 6) || octet == 0 {
+                assert_eq!((rand_a, rand_b), (0, 0));
+            } else {
+                assert_eq!((rand_a, rand_b), (0, 1u64 << (8 * (9 - octet) + bit)));
+            }
+        }
+    }
+}

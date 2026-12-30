@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "8661d71d80eebe1c2ff6088993be48fb4d9e1dd8c32c9ffac71d21bef426eb90",
+  "candidate_manifest_sha256": "42e2ee31003d0b9c75040f3bdcc01ffc118aca9a077e6437d2259b3d6a045917",
+  "classification": "additive",
+  "issue": 640,
+  "reason": "Add a one-way Linux Shutdown control and an opt-in fixed HTTP/1 listener that can wait for activity, deadlines or cancellation while idle. All existing flag-based entry points retain their signatures and polling behavior.",
+  "schema_version": 1
+}
