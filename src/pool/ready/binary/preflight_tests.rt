@@ -170,15 +170,24 @@ impl BinaryStream for Fault {
 }
 
 fn exercise_errors<F: FnOnce(SocketAddr, &Gate)>(test: F) {
+    fn legacy(request: &crate::Request) -> Result<Option<Response>, crate::RequestError> {
+        if request.path() == b"/error/legacy" { return Err("private legacy failure"); }
+        Ok(None)
+    }
     let gate = Gate::new();
     let state = gate.clone();
-    let mut builder = RouterBuilder::new(&[]);
+    let mut builder = RouterBuilder::new(&[legacy]);
     builder.enable_cors(Cors::new().allow_origin(b"https://app.test").unwrap());
     builder.set_error_handlers(ErrorHandlers { not_found: None, method_not_allowed: None,
         on_error: Some(|request, class, response| {
-            assert!(matches!(class, ErrorClass::Typed(ApplicationError::BadRequest)));
             let phase = request.param(b"phase").unwrap();
-            assert!(matches!(phase, b"factory" | b"admit" | b"consume" | b"reply" | b"headers" | b"slow-policy"));
+            match phase {
+                b"legacy" => assert!(matches!(class, ErrorClass::Legacy)),
+                b"internal" => assert!(matches!(class, ErrorClass::Typed(ApplicationError::Internal))),
+                b"factory" | b"admit" | b"consume" | b"reply" | b"headers" | b"slow-policy" =>
+                    assert!(matches!(class, ErrorClass::Typed(ApplicationError::BadRequest))),
+                _ => panic!("unexpected error policy"),
+            }
             if phase == b"slow-policy" { thread::sleep(Duration::from_millis(250)); }
             response.add_header(b"X-Phase", phase).unwrap();
             Some(())
@@ -190,6 +199,7 @@ fn exercise_errors<F: FnOnce(SocketAddr, &Gate)>(test: F) {
         state.started.fetch_add(1, Ordering::AcqRel);
         *state.pending.lock().unwrap() = Some(signal.clone());
         if phase == b"factory" { return Err(ApplicationError::BadRequest); }
+        if phase == b"internal" { return Err(ApplicationError::Internal); }
         Ok(Fault { phase: phase.to_vec(), signal, gate: state.clone() })
     }, &[]).unwrap();
     run(builder, gate, test);
@@ -259,7 +269,7 @@ fn fault_request(address: SocketAddr, gate: &Gate, phase: &str, expected: &[u8])
     let head = format!("POST /error/{} HTTP/1.1\r\nHost:x\r\nOrigin: https://app.test\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", phase);
     let mut client = send(address, head.as_bytes());
     let signal = gate.pending();
-    if !matches!(phase, "factory" | "admit" | "slow-policy") {
+    if !matches!(phase, "factory" | "internal" | "admit" | "slow-policy") {
         expect_bytes(&mut client, INTERIM);
         client.write_all(b"x").unwrap();
     }
@@ -341,13 +351,19 @@ fn denial_and_saturation_are_final_before_any_body_bytes() {
         assert_eq!(gate.consumed.load(Ordering::Acquire), 0);
     });
     exercise_errors(|address, gate| {
+        // Both failures produce a redacted 500. Only the typed failure
+        // enters the binary factory. The error hook must distinguish them.
+        let legacy = b"POST /error/legacy HTTP/1.1\r\nHost:x\r\nOrigin: https://app.test\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n";
+        final_bytes(send(address, legacy), b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nX-Phase: legacy\r\nAccess-Control-Allow-Origin: https://app.test\r\nVary: Origin\r\nContent-Length: 22\r\n\r\nInternal Server Error\n");
+        assert_eq!(gate.started.load(Ordering::Acquire), 0);
+        fault_request(address, gate, "internal", b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nX-Phase: internal\r\nAccess-Control-Allow-Origin: https://app.test\r\nVary: Origin\r\nContent-Length: 22\r\n\r\nInternal Server Error\n");
         for phase in ["factory", "admit", "consume", "reply", "headers"] {
             let expected = format!("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nX-Phase: {}\r\nAccess-Control-Allow-Origin: https://app.test\r\nVary: Origin\r\nContent-Length: 12\r\n\r\nBad Request\n", phase);
             fault_request(address, gate, phase, expected.as_bytes());
         }
         // A poisoned response draft bypasses the callback error policy.
         fault_request(address, gate, "poison", b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n");
-        assert_eq!(gate.started.load(Ordering::Acquire), 6);
+        assert_eq!(gate.started.load(Ordering::Acquire), 7);
         assert_eq!(gate.consumed.load(Ordering::Acquire), 4);
     });
 }

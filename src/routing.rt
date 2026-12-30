@@ -764,29 +764,27 @@ impl Router {
     }
 
     pub(super) fn start_binary(&self, request: &mut Request, signal: BinarySignal)
-        -> Result<BinaryStart, ApplicationError> {
+        -> Result<BinaryStart, ErrorClass> {
         if self.proxies.is_some() { self.resolve_client(request); }
-        let entry = self.winner(request).ok_or(ApplicationError::Internal)?;
-        let Handler::Binary(handler, _) = &entry.handler else { return Err(ApplicationError::Internal) };
+        let entry = self.winner(request).ok_or(ErrorClass::Typed(ApplicationError::Internal))?;
+        let Handler::Binary(handler, _) = &entry.handler else { return Err(ErrorClass::Typed(ApplicationError::Internal)) };
         let mut captures = Vec::new();
         entry.matches(request.path(), Some(&mut captures));
         request.captures = captures;
         let mut values = RequestValues::new();
         let mut posts = Vec::new();
-        let typed = |error| match error {
-            ErrorClass::Legacy => ApplicationError::Internal,
-            ErrorClass::Typed(error) => error,
-        };
-        let early = match enter(&self.global, request, &mut values, &mut posts).map_err(typed)? {
-            None => enter(&entry.middleware, request, &mut values, &mut posts).map_err(typed)?,
+        let early = match enter(&self.global, request, &mut values, &mut posts)? {
+            None => enter(&entry.middleware, request, &mut values, &mut posts)?,
             response => response,
         };
         if let Some(mut response) = early {
-            while let Some(post) = posts.pop() { post(request, &mut values, &mut response)?; }
+            while let Some(post) = posts.pop() {
+                post(request, &mut values, &mut response).map_err(ErrorClass::Typed)?;
+            }
             return Ok(BinaryStart::Early(response));
         }
-        if !posts.is_empty() { return Err(ApplicationError::ServiceUnavailable); }
-        Ok(BinaryStart::Running(handler(request, &mut values, signal)?))
+        if !posts.is_empty() { return Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)); }
+        Ok(BinaryStart::Running(handler(request, &mut values, signal).map_err(ErrorClass::Typed)?))
     }
 
     pub(super) fn binary_buffered(&self, request: &Request, version: protocol::Version, response: Response,

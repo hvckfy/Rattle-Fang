@@ -243,10 +243,9 @@ impl<T: ReadyHttpTransport> Connection<T> {
     // Keep the original request, cancellation handle and phase deadline
     // through the error policy. A failed transfer never enables reuse.
     fn callback_error(&mut self, owner: &Owner, request: &Request, version: Version,
-        lease: &Lease, error: ApplicationError) -> io::Result<Wait> {
+        lease: &Lease, class: ErrorClass) -> io::Result<Wait> {
         if self.binary_stopped(owner, lease)? { return Ok(Wait::Done); }
-        let result = owner.router.binary_failure(request, version, ErrorClass::Typed(error),
-            owner.config.response_body_limit);
+        let result = owner.router.binary_failure(request, version, class, owner.config.response_body_limit);
         if self.binary_stopped(owner, lease)? { return Ok(Wait::Done); }
         match result {
             Ok(bytes) => self.send(owner, Output::Ordinary(bytes), false),
@@ -257,7 +256,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
     fn upload_error(&mut self, owner: &Owner, error: ApplicationError) -> io::Result<Wait> {
         let Phase::Upload(upload) = std::mem::replace(&mut self.phase, Phase::Shutdown)
             else { return Err(io::ErrorKind::Other.into()) };
-        self.callback_error(owner, &upload.request, upload.version, &upload.lease, error)
+        self.callback_error(owner, &upload.request, upload.version, &upload.lease, ErrorClass::Typed(error))
     }
 
     pub(super) fn start_binary(&mut self, owner: &Owner, version: Version, mut request: Request,
@@ -285,7 +284,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
                     Err(error) => self.binary_error(owner, version, is_head, error),
                 };
             }
-            Err(error) => return self.callback_error(owner, &request, version, &lease, error),
+            Err(class) => return self.callback_error(owner, &request, version, &lease, class),
         };
         let work = app.work_timeout();
         if let Some(time) = work {
@@ -462,7 +461,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
                     Err(error) => return self.binary_error(owner, version, is_head, error),
                 };
                 if let Err(error) = app.headers(&mut headers) {
-                    return self.callback_error(owner, &request, version, &lease, error);
+                    return self.callback_error(owner, &request, version, &lease, ErrorClass::Typed(error));
                 }
                 // Both the header callback and router policy spend the reply budget.
                 if self.binary_stopped(owner, &lease)? { return Ok(Wait::Done); }
@@ -479,7 +478,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
                     bytes, next: 0, end, done: is_head }));
                 Ok(Wait::Again)
             }
-            Err(error) => self.callback_error(owner, &request, version, &lease, error),
+            Err(error) => self.callback_error(owner, &request, version, &lease, ErrorClass::Typed(error)),
             Ok(BinaryReply::Pending) => Ok(Wait::Done),
         }
     }
