@@ -82,7 +82,12 @@ fn replacement_in_a_full_store_changes_one_value() {
 #[test]
 fn replacement_leaves_room_for_the_last_type() {
     let mut values = RequestValues::new();
-    for value in 0..40usize { values.insert(Extra(value)).unwrap(); }
+    // More insertions than slots, all of one type.
+    for value in 0..40usize { values.insert(A(value)).unwrap(); }
     assert_eq!(values.slots.len(), 1);
-    assert_eq!(values.get::<Extra>().unwrap().0, 39);
+    assert_eq!(values.get::<A>().unwrap().0, 39);
+    // `fill` replaces `A` once more and appends the other 31 types.
+    fill(&mut values);
+    assert_eq!(values.slots.len(), 32);
+    assert_eq!(held(&values), positions());
 }
