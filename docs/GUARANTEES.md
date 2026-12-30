@@ -31,6 +31,12 @@ The definitions are in the linked source; [specs/Lib.antt](../specs/Lib.antt), [
 
 The production callers are [protocol](../src/protocol.rt), [read_body](../src/lib.rt), [CORS](../src/cors.rt) and [HPACK](../src/hpack.rt). Their broader properties remain **tested**, not proved by these narrow contracts.
 
+### Chunk payload ranges
+
+In [#702](https://github.com/hvckfy/Rattle-Fang/pull/702) at `72024ae3119ca99e45d995672d0f80cae941c788`, [exchange attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52683136480/job/163047568894) built `//:fang` with proofs and passed `//:protocol_test` and `//tests:exchange_loopback_test`. The [payload helper](../src/protocol/chunk_data.rt) specifies the count, decoder state and framing counters for a single call. Its contract does not cover the caller's choice of available space or the contents of the destination.
+
+[`payload_prefix_stops_before_framing_at_every_split`](../src/protocol.rt) splits the count at each of the 65,537 positions in a 64 KiB payload. It checks the transition to `DataCr` and consumes the delimiters separately. The [buffered tests](../src/buffered_transport_tests.rt) check the copied bytes, vector capacity at the body limit, reservation refusal and the following request. The [streaming tests](../src/body_reader.rt) check short reads, limits and terminal errors. These finite cases leave whole-message equivalence and socket timing outside the proof.
+
 ### Chunk payload delimiter
 
 After the last payload byte, [`Chunks::push`](../src/protocol.rt) accounts for framing overhead before calling [`chunk_data::delimiter`](../src/protocol/chunk_data.rt). Its two postconditions concern the actual decoder state for every input byte: CR (13) alone changes `DataCr` to `DataLf`; LF (10) alone changes `DataLf` to `Size`. Each other byte returns false and leaves that state unchanged. The helper borrows only the state, so neither success nor failure can append a payload byte. The caller maps false to `Malformed`; an exhausted framing budget yields `TooLarge` before the helper runs.
