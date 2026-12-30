@@ -677,12 +677,12 @@ TLS_CORE = {
         "                got\n"
         "            };",
     "        let start = Instant::try_now()?;\n        let mut read_start = Some(start);\n"
-    "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)":
+    "        let mut reads = RequestReads { transport: &mut *transport, has_ended: false, failure: None };":
         "        let start = Instant::try_now()?;\n"
         "        let mut read_start = Some(start);\n"
         "        let _tls_context = crate::profile_meter::enter_tls_request(index + 1);\n"
         "        let _tls_exchange = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::Exchange, 0);\n"
-        "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)",
+        "        let mut reads = RequestReads { transport: &mut *transport, has_ended: false, failure: None };",
     "    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;":
         "    let mut offset = {\n"
         "        let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::BodyCopy, 0);\n"

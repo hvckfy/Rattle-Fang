@@ -2,6 +2,7 @@ use crate::{serve_buffered_http1, serve_buffered_http1_repeated, App, BodyLimits
     Interruption, Request, RequestValues, Response, ServerConfig, Status};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -280,7 +281,8 @@ fn buffered_transport_rejects_invalid_counts_and_upgrade() {
     let config = ServerConfig::default();
     for (read_bad, write_bad) in [(true, 0), (false, 0), (false, 1)] {
         let mut transport = InvalidCounts { read_bad, write_bad, sent: false };
-        assert!(serve_buffered_http1(&mut transport, &router, peer, &config).is_err());
+        let error = serve_buffered_http1(&mut transport, &router, peer, &config).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
     assert!(run(&router, b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", &config)
         .unwrap().starts_with(b"HTTP/1.0 400"));
@@ -306,7 +308,7 @@ fn repeated_transport_preserves_pipeline_and_closes_at_limit() {
 
 #[test]
 fn repeated_transport_does_not_dispatch_after_stop() {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::Arc;
     let stopped = Arc::new(AtomicBool::new(false));
     let flag = stopped.clone();
     let mut app = App::new();
@@ -325,6 +327,99 @@ fn repeated_transport_does_not_dispatch_after_stop() {
     assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 8\r\n\r\nstopping");
 }
 
+
+/// Delivers the input in parts, then ends or fails with an operating system error.
+struct Cut<'a> {
+    input: &'a [u8],
+    offset: usize,
+    failure: Option<i32>,
+    stops: bool,
+    stopped: &'a AtomicBool,
+    output: Vec<u8>,
+}
+
+impl BufferedHttpTransport for Cut<'_> {
+    fn read_with_timeout(&mut self, data: &mut [u8], _: Duration) -> io::Result<usize> {
+        let count = data.len().min(7).min(self.input.len() - self.offset);
+        if count == 0 {
+            if self.stops { self.stopped.store(true, Ordering::Release); }
+            return match self.failure { Some(code) => Err(io::Error::from_raw_os_error(code)), None => Ok(0) };
+        }
+        data[..count].copy_from_slice(&self.input[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(count)
+    }
+
+    fn write_with_timeout(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        self.output.extend_from_slice(data);
+        Ok(data.len())
+    }
+}
+
+#[test]
+fn repeated_transport_reports_why_a_request_is_incomplete() {
+    const CONNECTION_RESET: i32 = 104;
+    let mut app = App::new();
+    app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
+        Ok(Response::new(Status::Ok, request.body().to_vec()).unwrap())
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let serve = |input: &[u8], failure: Option<i32>, stops: bool| {
+        let stopped = AtomicBool::new(false);
+        let mut transport = Cut { input, offset: 0, failure, stops, stopped: &stopped, output: Vec::new() };
+        let result = serve_buffered_http1_repeated(&mut transport, &router, peer, &ServerConfig::default(), 2,
+            || !stopped.load(Ordering::Acquire));
+        (result, transport.output)
+    };
+    // The last input is one whole request, so its connection ends between requests.
+    for (input, is_whole) in [
+        (&b""[..], false),
+        (&b"POST /echo HT"[..], false),
+        (&b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 9\r\n\r\nabc"[..], false),
+        (&b"POST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc"[..], false),
+        (&b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc"[..], true),
+    ] {
+        let expected = if is_whole { &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"[..] } else { &b""[..] };
+        for stops in [false, true] {
+            let (result, output) = serve(input, Some(CONNECTION_RESET), stops);
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(CONNECTION_RESET));
+            assert_eq!(output.as_slice(), expected);
+        }
+        let (result, output) = serve(input, None, true);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(output.as_slice(), expected);
+        let (result, output) = serve(input, None, false);
+        if is_whole { result.unwrap(); } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        }
+        assert_eq!(output.as_slice(), expected);
+    }
+}
+
+/// Every read takes longer than the read budget of the test.
+struct Slow<'a>(Fragmented<'a>);
+
+impl BufferedHttpTransport for Slow<'_> {
+    fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        thread::sleep(Duration::from_millis(5));
+        self.0.read_with_timeout(data, timeout)
+    }
+
+    fn write_with_timeout(&mut self, _: &[u8], _: Duration) -> io::Result<usize> {
+        panic!("response to a late request")
+    }
+}
+
+#[test]
+fn repeated_transport_reports_a_used_up_read_budget() {
+    let router = App::new().into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig { read_timeout: Duration::from_millis(1), ..ServerConfig::default() };
+    let mut transport = Slow(Fragmented { input: b"GET / HTTP/1.1\r\nHost:x\r\n\r\n", offset: 0, output: Vec::new() });
+    let error = serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
 
 #[test]
 fn repeated_transport_rejects_unsupported_routes_and_pipeline() {

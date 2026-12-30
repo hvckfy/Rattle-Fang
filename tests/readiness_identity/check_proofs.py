@@ -99,6 +99,8 @@ NATIVE_NAMES = (
     "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_its_own_deadline",
     "fang::buffered_transport_tests::repeated_transport_preserves_pipeline_and_closes_at_limit",
     "fang::buffered_transport_tests::repeated_transport_rejects_unsupported_routes_and_pipeline",
+    "fang::buffered_transport_tests::repeated_transport_reports_a_used_up_read_budget",
+    "fang::buffered_transport_tests::repeated_transport_reports_why_a_request_is_incomplete",
     "fang::buffered_transport_tests::streaming_transport_handles_partial_io_and_a_terminal_producer",
     "fang::buffered_transport_tests::streaming_transport_rejects_bad_writes_and_never_terminates_a_failed_stream",
     "fang::closed_admission_after_write_preserves_response_with_kernel_tail",
