@@ -74,3 +74,47 @@ check both expected tips.
 The workloads exclude the HTTP service, database, authorization and CI.
 Comparing absolute times across the hosted Ubuntu and Debian runs would
 mix different processors, operating systems and Git versions.
+
+## Second pass
+
+An additional [4,800 calls](git-cost-2.csv) used the same frozen revision
+reader and the same control revision. The candidate combined both direct
+ref checks with object type checks, and removed the repeated preflight
+before the final ref transaction. The transaction still verifies both
+reviewed IDs for a merge.
+
+| Operation | Git execs before / after | Before | After | Delta % | Before p99 | After p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| tree | 2 / 2 | 3.93 | 3.92 | -0.94 to 0.37 | 4.54 | 4.59 |
+| log-pages | 3 / 2 | 5.64 | 4.13 | -27.47 to -26.51 | 6.97 | 5.15 |
+| diff | 5 / 3 | 12.75 | 9.06 | -29.41 to -28.83 | 15.59 | 10.55 |
+| edit | 13 / 9 | 18.68 | 13.70 | -26.84 to -26.43 | 21.33 | 16.29 |
+| ff | 14 / 4 | 19.22 | 6.78 | -64.82 to -64.16 | 32.89 | 10.31 |
+| merge | 15 / 6 | 22.29 | 10.69 | -52.09 to -51.25 | 44.52 | 25.54 |
+
+The [8,800 Forge comparison calls](git-forge-2.csv) below use the new
+single-call `diff_at`. Each arm starts two Git processes for diff. Only
+the package also reports per-file line counts and binary markers.
+The cold consumer still opens a checked repository for each read.
+See [repository reuse](git-warm.md) for a separate experiment that
+measures calls inside a long-lived consumer.
+
+| Operation | Git execs Forge / package | Forge | Package | Delta % | Forge p99 | Package p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| tree | 1 / 2 | 2.20 | 3.37 | 51.24 to 55.15 | 2.55 | 3.68 |
+| tree-pages | 1 / 2 | 2.23 | 3.36 | 49.67 to 52.48 | 2.72 | 3.81 |
+| log | 1 / 2 | 2.39 | 3.53 | 45.46 to 50.62 | 2.75 | 4.05 |
+| log-pages | 1 / 2 | 2.52 | 3.75 | 47.07 to 51.41 | 3.18 | 4.50 |
+| refs | 1 / 2 | 2.19 | 3.37 | 51.24 to 55.63 | 2.54 | 3.69 |
+| blob | 2 / 3 | 4.72 | 5.86 | 23.89 to 25.14 | 5.54 | 6.71 |
+| zip | 3 / 3 | 15.24 | 14.82 | -2.99 to -2.28 | 17.16 | 16.83 |
+| diff | 2 / 2 | 5.84 | 7.40 | 25.21 to 27.41 | 6.93 | 8.46 |
+| edit | 11 / 9 | 16.26 | 13.69 | -16.08 to -15.54 | 19.11 | 15.80 |
+| ff | 4 / 4 | 6.96 | 6.75 | -3.83 to -2.88 | 8.11 | 7.68 |
+| merge | 8 / 6 | 13.03 | 10.22 | -21.66 to -21.49 | 14.97 | 12.40 |
+
+Both comparisons passed an independent replay of CSV and JSON sample
+counts, order, inputs, process counts and summary statistics. Fast-forward
+and two-parent merge now use four and six Git commands respectively.
+Keep paired deltas within a run. Absolute times moved even for unchanged
+operations between runs.
