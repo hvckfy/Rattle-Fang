@@ -1,5 +1,7 @@
 # JSON page measurements
 
+See the [fresh borrowed page comparison](../json-page/BORROWED.md) for the later `JsonBuffer::write_array` and `JsonStringRef` measurements. The original profiles below use different inputs and builds.
+
 [Timing run 52787448966, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52787448966)
 using the [recorded checkout](runs.csv)
 on Ubuntu 24.04 x86-64, AMD EPYC 9V74. The JSON profile completed.
