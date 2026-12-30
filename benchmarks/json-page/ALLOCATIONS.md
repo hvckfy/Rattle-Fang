@@ -1,84 +1,78 @@
 # JSON page allocation diagnostic
 
 This separate [#672](https://github.com/hvckfy/Rattle-Fang/issues/672) experiment
-measures changes in the whole-process heap counters observed by Valgrind
-Memcheck. It uses the same optimized Rattle executable, page encoders and
-independent byte oracle as the timing benchmark. Its `alloc` command bypasses
-the timing loop, latency vector, warmups and control pipe. Keep the two JSONL
-files separate. Timing samples describe ordinary execution and carry no
-allocation observation.
+counts Rattle allocator requests between two markers with the existing
+[sync GDB counters](../sync/allocations.py). It requires an ordinary GitHub
+Ubuntu 24.04 x86-64 runner with GDB and its Python support, Python 3.12,
+Bazel 9.3.1 and setup-rattle sources at
+`3237c1496bb7566637d2bacf51c67d8c984d4e56`.
 
-## Reproduce on a hosted runner
+## Reproduce
 
-Use an ordinary GitHub-hosted Ubuntu 24.04 x86-64 runner with Valgrind
-installed, Python 3.12, Bazel 9.3.1 and setup-rattle sources at
-`3237c1496bb7566637d2bacf51c67d8c984d4e56`. Use the same reviewed checkout
-and build as the timing run. The diagnostic applies the source markers in
-`run.py` and also records hashes of the allocation driver, this document
-and the format test. Supply the complete checkout, including Git metadata.
+Use the same reviewed checkout and pinned toolchain as the timing run.
+In the JSON page workspace build the **diagnostic** target.
 
 ```sh
 set -eu
 cd benchmarks/json-page
 python3 -I -B test_allocations.py
 bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-  --sandbox_default_allow_network=false //:json_page_profile
+  --sandbox_default_allow_network=false //:sync_allocations
+sha256sum bazel-bin/sync_allocations
 timeout --kill-after=15s 30m python3 -I -B allocations.py > "$RUNNER_TEMP/allocations.jsonl"
 ```
 
-Reuse that exact build if the timing job already produced it. Run the jobs
-sequentially. The driver accepts no arguments. It enforces 100 seconds per
-Memcheck process and a 25-minute run budget. Keep the exit status, build and
-proof identity, runner image, commit, Valgrind version and complete artifact.
-The format test uses generated observations only.
+The counter script expects exactly `sync_allocations::snapshot`. The two
+benchmark workspaces have independent Bazel outputs. The JSON target uses
+`fuel = 0` and the proof settings of the sync diagnostic. A Bazel action
+copies the timing source, renames its entry point to `timing_main` and
+appends [counted.rt](counted.rt). The ordinary `json_page_profile` build
+still takes only `main.rt` and has no marker or debugger dependency.
+Keep the allocation JSONL separate from optimized timing observations.
 
-## Calibration
+The driver takes no arguments. It allows up to 180 seconds per debugger
+process and 25 minutes for the whole plan. The format test uses synthetic
+debugger output only. Preserve the runner, toolchain, build and proof
+identity, raw artifact, GDB version and process exit status.
 
-The fixed plan covers zero, one and 100 records. Nonempty pages have plain and
-escaped variants. Every cell runs a borrowed control, a copy control and the
-five writer arms from `run.py`, each at **1, 5 and 13** documents. Each of the
-105 processes receives the same executable path and argument widths.
-For example, `alloc e B 100 005` selects five escaped 100-record pages
-with the growing single buffer. The manifest includes the arm codes.
+## What the counters cover
 
-The fixture, a complete `nested` page and its retained copy are built once
-per process. The borrowed control compares the retained bytes with that
-reference. The copy control clones and drops a complete page on each
-operation. Each writer creates a fresh page, compares every byte with
-`nested` and drops the result. The driver checks the full argument receipt
-and retained page on stdout against the independent Python oracle.
+Each fresh process builds the fixture, a complete `nested` page and a
+retained copy before the first marker. Writers run once beforehand to
+check their output. Inside the markers one operation creates a fresh
+page, checks all bytes against `nested` and drops the result. The driver
+checks the full reference page after the markers against the independent
+Python byte oracle. The marker count must equal two.
 
-For each of allocation calls, frees and requested bytes, let `T(n)` be the
-Memcheck total at count `n`. The two slopes must agree exactly.
+The five cells cover an empty page and plain and escaped pages with one
+and 100 records. Each cell has the five writer arms and two controls,
+for 35 single-operation windows. The borrowed control must report zero
+calls. The copy control must perform exactly one ordinary allocation of the
+encoded byte length. It copies into a fresh vector, checks it and drops it
+inside the window. Controls and writers use fixed-width arguments.
 
-```text
-s = (T(5) - T(1)) / 4 = (T(13) - T(5)) / 8
-fixed = T(1) - s
-```
+Before and after the matrix a calibration process must report all six
+values in the exact order used by the shared script.
 
-All slopes and intercepts must be nonnegative integers. Each writer's
-intercept must match both controls for that cell. The borrowed slope must be
-zero on all counters. The copy slopes must be one allocation, one free and
-exactly the encoded byte length. Each writer must demonstrate balanced
-positive allocation and free counts with at least the encoded length in
-requested bytes. Differences that fail these requirements are unresolved.
-Keep the failed run for diagnostics and leave those metrics unavailable.
+| Rattle entry point | x86-64 size register | Calls | Requested bytes |
+| --- | --- | ---: | ---: |
+| `allocate` | `rdi` | 1 | 257 |
+| `allocate_zeroed` | `rdi` | 1 | 4096 |
+| `reallocate` | `rdx` | 1 | 513 |
 
-## Raw evidence and limits
+## Evidence and limits
 
-- Require one `allocation_manifest`, 105 distinct `allocation_raw` rows,
-  35 `allocation_delta` rows, a final `allocation_complete`, unchanged source
-  and executable identity, and successful process exit. A refused, interrupted
-  or incomplete run supplies no comparative result.
-- Each raw row records the fixed-width arguments, cell, document count,
-  encoded length and SHA-256, three process totals and original heap and
-  error summaries. The delta rows retain both interval differences,
-  inferred fixed overhead and per-document slopes. Recompute the differences
-  from raw rows before reporting them.
-- These are marginal counters visible to this Memcheck build. Reallocation
-  accounting follows the tool. They do not measure physical memory, peak
-  live bytes, allocator metadata, retained capacity or unobserved allocation
-  mechanisms. Three counts test consistency on this workload. They cannot
-  prove attribution to a particular call site or generalize to other
-  compilers or allocators. No service latency or throughput inference
-  should use execution under Valgrind.
+Require one `allocation_manifest`, both `allocation_calibration` rows, 35
+distinct `allocation_raw` rows, a final `allocation_complete`, unchanged
+measurement inputs and successful exit. Failed controls, missing counters,
+a debugger error or incomplete runs leave the metric unavailable. Retain
+partial records for diagnostics only.
+
+Each raw row contains the original six `requests` values in the table's
+order, the sum of call counts, the sum of requested sizes, argument codes,
+encoded length and SHA-256. A reallocation contributes its requested new
+size. These counters do not observe frees, net growth, peak live bytes,
+allocator metadata or physical memory. The explicit drops bound ownership
+inside the window. A single diagnostic operation cannot establish sampling
+variation or exact allocation behavior of the optimized binary. Never use
+debugger wall time for throughput or latency.
