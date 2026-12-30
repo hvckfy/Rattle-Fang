@@ -48,7 +48,61 @@ fn check(router: &Router, input: &[u8], expected: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn check_compiled_precedence() -> io::Result<()> {
+    let routes: &[(&[u8], &[u8], fn(&Request) -> Result<Response, RequestError>)] = &[
+        (b"GET", b"/p/static/end", root),
+        (b"GET", b"/p/:id/end", item),
+        (b"GET", b"/p/:id/other", item),
+        (b"GET", b"/p/:id/", item),
+        (b"GET", b"/p/*other", suffix),
+        (b"POST", b"/p/:id/end", item),
+        (b"GET", b"/v/static/:id", item),
+        (b"GET", b"/v/:id/end", item),
+    ];
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"GET /p/static/end", b"4\r\n\r\nroot"),
+        (b"GET /p/static/other", b"6\r\n\r\nstatic"),
+        (b"GET /p/name/end", b"4\r\n\r\nname"),
+        (b"GET /p/name/miss", b"9\r\n\r\nname/miss"),
+        (b"GET /p/name/end/more", b"13\r\n\r\nname/end/more"),
+        (b"GET /p/name/", b"4\r\n\r\nname"),
+        (b"GET /p/static", b"6\r\n\r\nstatic"),
+        (b"GET /p//end", b"4\r\n\r\n/end"),
+        (b"POST /p/static/end", b"6\r\n\r\nstatic"),
+        (b"GET /v/static/end", b"3\r\n\r\nend"),
+    ];
+    for &reverse in &[false, true] {
+        let mut builder = RouterBuilder::new(&[]);
+        for i in 0..routes.len() {
+            let (method, path, handler) = routes[if reverse { routes.len() - 1 - i } else { i }];
+            builder.add_pattern(method, path, handler, &[]).unwrap();
+        }
+        let router = builder.build().unwrap();
+        for &(prefix, body) in cases {
+            let mut input = prefix.to_vec();
+            input.extend_from_slice(b" HTTP/1.0\r\n\r\n");
+            let mut expected = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: ".to_vec();
+            expected.extend_from_slice(body);
+            check(&router, &input, &expected)?;
+        }
+        let misses: &[&[u8]] = &[b"GET /p/ HTTP/1.0\r\n\r\n", b"GET /p HTTP/1.0\r\n\r\n", b"GET /absent HTTP/1.0\r\n\r\n",
+            b"GET /v/static HTTP/1.0\r\n\r\n"];
+        for &input in misses {
+            check(&router, input,
+                b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n")?;
+        }
+        check(&router, b"POST /p/name/miss HTTP/1.0\r\n\r\n",
+            b"HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\nAllow: GET\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n")?;
+        check(&router, b"PATCH /p/static/end HTTP/1.0\r\n\r\n",
+            b"HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\nAllow: GET, POST\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n")?;
+    }
+    let empty = RouterBuilder::new(&[]).build().unwrap();
+    check(&empty, b"GET /p/static/end HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n")
+}
+
 fn main() -> io::Result<()> {
+    check_compiled_precedence()?;
     let mut builder = RouterBuilder::new(&[global]);
     let api = RouteGroup::new(b"/api", &[outer]).unwrap();
     let items = api.nested(b"/items", &[inner]).unwrap();

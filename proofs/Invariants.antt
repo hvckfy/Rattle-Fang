@@ -6,11 +6,13 @@ from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl
     html-escaping-escape-given, input_error-report-several-given, mime-lookup-last_extension-given,
     protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, text_input-values-all-given,
     text_input-values-optional-given
+from Rattle.fang.crate.given use routing-search-outranks-given
 from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
 from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.specs.Html use escaped
 from Rattle.fang.specs.InputErrors use only_rules
 from Rattle.fang.specs.Mime use last_extension
+from Rattle.fang.specs.RouteSearch use outranks
 from Rattle.fang.specs.TextInput use all, found_first, values
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from RattleGenerated.Prelude use None
@@ -83,4 +85,9 @@ hpack_context-impl-Table-evict_to = record {
       × (now.self.old.max ≡ now.args.self.old.max)
       × (now.self.old.allowed ≡ now.args.self.old.allowed);
   evict-measure = λ now. now.self.bytes;
+}
+
+abbrev pub routing-search-outranks {𝓁} : routing-search-outranks-given {𝓁, _}
+routing-search-outranks = record {
+  loop-x = λ now. outranks now.x-iterator now.other.now ≡ outranks now.a.now now.b.now;
 }

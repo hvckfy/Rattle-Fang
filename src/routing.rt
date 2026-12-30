@@ -7,6 +7,8 @@ use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, Requ
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+mod search;
+
 /// An application failure label. Fang never serializes this label.
 pub type RequestError = &'static str;
 
@@ -197,7 +199,10 @@ enum Segment {
 }
 
 impl Segment {
-    fn rank(&self) -> u8 {
+    #[total]
+    fn rank(&self) -> u8
+        ensures { result ≡ specs.route_search.rank self.now }
+    {
         match self { Self::Literal(_) => 2, Self::Param(_) => 1, Self::Wild(_) => 0 }
     }
 }
@@ -244,10 +249,7 @@ fn same_shape(a: &[Segment], b: &[Segment]) -> bool {
 // Called only for two complete matches of the same path. Equal-rank literals
 // must have matched identical bytes; equal ranks throughout imply a duplicate.
 fn outranks(a: &[Segment], b: &[Segment]) -> bool {
-    for (x, y) in a.iter().zip(b.iter()) {
-        if x.rank() != y.rank() { return x.rank() > y.rank(); }
-    }
-    false
+    search::outranks(a, b)
 }
 
 struct Entry {
@@ -887,6 +889,31 @@ fn pattern_grammar_and_conflicts() {
     builder.add_pattern(b"get", b"/api/v1/:other//", unused, &[]).unwrap();
     assert!(builder.add_pattern(b"CONNECT", b"/", unused, &[]).is_err());
     assert!(builder.add_pattern(b"M\r\nX", b"/", unused, &[]).is_err());
+}
+
+#[test]
+fn rank_comparison_stops_at_first_difference() {
+    let a = [Segment::Literal(b"a".to_vec())];
+    let p = [Segment::Param(b"p".to_vec())];
+    let w = [Segment::Wild(b"w".to_vec())];
+    let other_literal = [Segment::Literal(b"b".to_vec())];
+    let longer = [Segment::Literal(b"b".to_vec()), Segment::Param(b"p".to_vec())];
+    let early = [Segment::Literal(b"a".to_vec()), Segment::Wild(b"w".to_vec())];
+    let late = [Segment::Param(b"p".to_vec()), Segment::Literal(b"b".to_vec())];
+    assert!(outranks(&a, &p));
+    assert!(outranks(&a, &w));
+    assert!(outranks(&p, &w));
+    assert!(!outranks(&p, &a));
+    assert!(!outranks(&w, &a));
+    assert!(!outranks(&w, &p));
+    assert!(!outranks(&a, &other_literal));
+    assert!(!outranks(&other_literal, &a));
+    assert!(!outranks(&a, &longer));
+    assert!(!outranks(&longer, &a));
+    assert!(!outranks(&a, &[]));
+    assert!(!outranks(&[], &a));
+    assert!(outranks(&early, &late));
+    assert!(!outranks(&late, &early));
 }
 
 #[test]

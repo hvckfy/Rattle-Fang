@@ -4,6 +4,7 @@ pub mod Html
 pub mod InputErrors
 pub mod Mime
 pub mod RecordErrors
+pub mod RouteSearch
 pub mod TextInput
 
 pub from RattleIntegers.Integer use leb_ℤ, positive_part
@@ -23,6 +24,7 @@ pub use Rattle.fang.specs.Html as html
 pub use Rattle.fang.specs.InputErrors as input_errors
 pub use Rattle.fang.specs.Mime as mime
 pub use Rattle.fang.specs.RecordErrors as record_errors
+pub use Rattle.fang.specs.RouteSearch as route_search
 pub use Rattle.fang.specs.TextInput as text_input
 
 abbrev pub all_digits : List ℕ → Bool

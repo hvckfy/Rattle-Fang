@@ -1,0 +1,18 @@
+#![dialect(Rattle)]
+
+use super::Segment;
+
+#[total]
+pub(super) fn outranks(a: &[Segment], b: &[Segment]) -> bool
+    ensures { result ≡ specs.route_search.outranks a.now b.now }
+{
+    let mut other = b;
+    for x in a {
+        let Some((y, rest)) = other.split_first() else { return false; };
+        let xr = x.rank();
+        let yr = y.rank();
+        if xr != yr { return xr > yr; }
+        other = rest;
+    }
+    false
+}

@@ -1,0 +1,23 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, ltb
+from Rattle.fang.types use routing-Segment as Segment
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub rank : Segment → ℕ
+rank (Segment.Literal _) = 2
+rank (Segment.Param _) = 1
+rank (Segment.Wild _) = 0
+
+-- Only a first differing rank can win. Exhausting either list cannot.
+abbrev pub outranks : List Segment → List Segment → Bool
+outranks [] _ = false
+outranks (_ ∷ _) [] = false
+outranks (a ∷ ar) (b ∷ br) =
+    cond (eqb (rank a) (rank b)) (outranks ar br) (ltb (rank b) (rank a))
+
+-- Ranks agree through the shorter list, irrespective of capture names and literals.
+abbrev pub shared_ranks : List Segment → List Segment → Bool
+shared_ranks [] _ = true
+shared_ranks (_ ∷ _) [] = true
+shared_ranks (a ∷ ar) (b ∷ br) = eqb (rank a) (rank b) && shared_ranks ar br
