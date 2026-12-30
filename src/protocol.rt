@@ -475,6 +475,8 @@ pub enum Status {
     /// Send `205 Reset Content` with no payload. A non-HEAD response carries
     /// `Content-Length: 0`; a HEAD response omits the length.
     ResetContent,
+    /// Send 206 for a selected representation. Set Content-Range explicitly.
+    PartialContent,
     /// Send `304 Not Modified` without a payload or content length. Fang does not
     /// automatically evaluate conditional fields; the application can query
     /// `Request::matches_if_none_match` and decide when to send it.
@@ -964,6 +966,7 @@ impl Response {
             Status::Accepted => b"202 Accepted",
             Status::NoContent => NO_CONTENT,
             Status::ResetContent => RESET_CONTENT,
+            Status::PartialContent => b"206 Partial Content",
             Status::NotModified => NOT_MODIFIED,
             Status::BadRequest => b"400 Bad Request",
             Status::Unauthorized => b"401 Unauthorized",
@@ -2562,6 +2565,19 @@ fn application_statuses_have_exact_status_lines() {
     challenge.add_header(b"WWW-Authenticate", b"Bearer").unwrap();
     assert_eq!(handler_response(Version::V11, &challenge, b"GET", false).unwrap().as_slice(),
         b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n");
+}
+
+#[test]
+fn selected_bytes_keep_their_length_on_head() {
+    let mut r = Response::binary(Status::PartialContent, b"application/octet-stream", vec![0, 255]).unwrap();
+    r.add_header(b"Content-Range", b"bytes 2-3/7").unwrap();
+    r.add_header(b"Accept-Ranges", b"bytes").unwrap();
+    let get = handler_response(Version::V11, &r, b"GET", false).unwrap();
+    let head = handler_response(Version::V11, &r, b"HEAD", false).unwrap();
+    assert!(head.starts_with(b"HTTP/1.1 206 Partial Content\r\n"));
+    assert!(head.ends_with(b"Content-Length: 2\r\n\r\n"));
+    assert_eq!(&get[..head.len()], head.as_slice());
+    assert_eq!(&get[head.len()..], &[0, 255]);
 }
 
 #[test]

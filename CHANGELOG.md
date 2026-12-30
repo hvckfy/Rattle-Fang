@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- Applications can select `Status::PartialContent` for a 206 response with an explicit range. Exhaustive matches on `Status` need a new arm. See [#218](https://github.com/hvckfy/Rattle-Fang/issues/218).
+
 - `Request::indexed_json` preserves document errors and reports a valid JSON document over the index limit without a second parse. See [#672](https://github.com/hvckfy/Rattle-Fang/issues/672).
 
 - [`Response::stream_with`](docs/DESIGN.md#streaming-and-server-sent-events) selects an HTTP status, optional exact payload size, idle and total write deadlines and cooperative cancellation for native HTTP/1.1 and optional HTTPS. See [#691](https://github.com/hvckfy/Rattle-Fang/issues/691).
