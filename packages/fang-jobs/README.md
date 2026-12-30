@@ -100,8 +100,20 @@ Each directory is a standalone Bazel root. Use the pinned Rattle checkout with `
 | This directory | `//:jobs_test` | Model and policy bounds without storage |
 | [sqlite](sqlite) | `//:queue_test` | Admission, retention, FIFO, expiry, retry exhaustion, stale attempts, metadata rollback |
 | [examples/reports](examples/reports) | `//:reports` | Fresh file path argument, competing FIFO and Linux-only claims, slot rollback, cancellation, worker loss, restart and duplicate delivery |
-| [examples/reports](examples/reports) | `//:queue_benchmark` | Fresh file path and worker count arguments |
+| [examples/reports](examples/reports) | `//:queue_benchmark` | Fresh path, worker count, strategy and queue shape |
 
 The [benchmark](examples/reports/benchmark.rt) preloads 1,024 jobs of 64 bytes on a fresh local file. Run separately with 1, 4 and 16 workers. Each connection uses zero busy timeout, yields on a busy transaction start and stops on prolonged contention. The timed phase includes one committed claim and one committed renewal per job. It reports claims per second over that mix, nearest-rank p99 in nanoseconds for each operation including retries, and busy starts. Recovery times file reopen, install, reconciliation and commit for 1,024 forced expirations.
+
+Run the [paired Linux harness](examples/reports/paired.py) after building the binary in the reports module. Use a disposable file-backed directory on the same filesystem for all runs. Record the host, storage, Bazel flags and inputs alongside the JSON lines.
+
+```sh
+cd packages/fang-jobs/examples/reports
+bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:queue_benchmark
+python3 paired.py --revision "$(git rev-parse HEAD)" --pairs 3
+```
+
+The optional third and fourth binary arguments default to `fifo homogeneous`. Both strategies preload identical payloads and an application index. Homogeneous requests all target Windows. Mixed fixtures alternate Windows and Linux jobs, with balanced synthetic requests on every connection. FIFO ignores labels, so its mixed result measures the cost of the unfiltered operation, without any guarantee of correct placement. The eligible path includes recovery and the indexed application query. Neither path reserves an application slot or performs worker execution.
+
+The manual harness alternates pair order, allows 1–5 pairs per configuration and bounds each process with GNU timeout. It prints raw samples, errors and the median and range of within-pair differences separately for each configuration. One pair is useful only for smoke testing. GNU time measures whole-process CPU per job and peak RSS, including setup and recovery, at its reporting precision. These metrics are null when unavailable. The measurements concern a SQLite coordinator only. Compare a local executor separately. Keep noisy results and report all errors.
 
 For the pending [RattleForge comparison](https://github.com/hvckfy/RattleForge/issues/18), hold the host, filesystem, compiler, worker counts, payload size and renewal ratio fixed. Record both revisions, contention policy and application-specific work. The fixture measures this adapter only. No throughput or equivalence claim follows from it.

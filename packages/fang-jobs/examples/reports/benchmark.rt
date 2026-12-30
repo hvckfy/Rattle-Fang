@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 
 //! Single-host SQLite contention fixture. Use a fresh file for each run.
+mod eligibility;
+
 use fang_jobs::Config;
 use fang_jobs_sqlite::{claim, enqueue, install, renew, Error};
 use fang_sqlite::{Connection, Transaction};
@@ -38,11 +40,15 @@ fn transact<T, F: Fn(&mut Transaction<'_>) -> Result<T, Error>>(
     }
 }
 
-fn run(mut db: Connection, id: i64, count: usize) -> Samples {
+fn run(mut db: Connection, id: i64, count: usize, eligible: bool, mixed: bool) -> Samples {
     let mut samples = Samples { claims: Vec::new(), renewals: Vec::new(), busy: 0 };
-    for _ in 0..count {
+    for step in 0..count {
+        // Each request models a ready worker. Balance demand even with one connection.
+        let platform = if mixed && (step + id as usize) % 2 == 1 { "linux" } else { "windows" };
         let start = Instant::now();
-        let lease = transact(&mut db, &mut samples.busy, |tx| claim(tx, id)).unwrap();
+        let lease = transact(&mut db, &mut samples.busy, |tx| {
+            if eligible { eligibility::take(tx, id, platform) } else { claim(tx, id) }
+        }).unwrap();
         samples.claims.push(start.elapsed().as_nanos());
         let start = Instant::now();
         transact(&mut db, &mut samples.busy, |tx| renew(tx, lease.attempt));
@@ -61,11 +67,21 @@ fn main() {
     let path = std::env::args().nth(1).unwrap();
     let workers = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
     assert!(workers == 1 || workers == 4 || workers == 16);
+    let mode = std::env::args().nth(3).unwrap_or_else(|| String::from("fifo"));
+    let queue = std::env::args().nth(4).unwrap_or_else(|| String::from("homogeneous"));
+    assert!(mode == "fifo" || mode == "eligible");
+    assert!(queue == "homogeneous" || queue == "mixed");
+    let eligible = mode == "eligible";
+    let mixed = queue == "mixed";
     let mut db = Connection::file(&path, 0).unwrap();
     let mut tx = db.transaction().unwrap();
-    tx.execute("CREATE TABLE benchmark_run(id INTEGER PRIMARY KEY)", &[]).unwrap();
+    eligibility::create(&mut tx).unwrap();
     install(&mut tx, CONFIG).unwrap();
-    for _ in 0..JOBS { enqueue(&mut tx, &[1; 64]).unwrap(); }
+    for index in 0..JOBS {
+        let id = enqueue(&mut tx, &[1; 64]).unwrap();
+        let platform = if mixed && index % 2 == 1 { "linux" } else { "windows" };
+        eligibility::attach(&mut tx, id, platform).unwrap();
+    }
     tx.commit().unwrap();
 
     let ready = AtomicUsize::new(0);
@@ -78,7 +94,7 @@ fn main() {
             handles.push(scope.spawn(move || {
                 gate.fetch_add(1, Ordering::SeqCst);
                 while gate.load(Ordering::SeqCst) <= workers { thread::yield_now(); }
-                run(connection, index as i64 + 1, JOBS / workers)
+                run(connection, index as i64 + 1, JOBS / workers, eligible, mixed)
             }));
         }
         while ready.load(Ordering::SeqCst) < workers { thread::yield_now(); }
@@ -102,6 +118,7 @@ fn main() {
     tx.commit().unwrap();
     let recovery = start.elapsed().as_nanos();
 
+    println!("mode={} queue={} payload_bytes=64", mode, queue);
     println!("workers={} jobs={} elapsed_ns={} claims_per_second={} busy_begin={}",
         workers, JOBS, elapsed, JOBS as u128 * 1_000_000_000 / elapsed, all.busy);
     println!("claim_p99_ns={} renew_p99_ns={} recovery_ns={}",

@@ -34,7 +34,7 @@ rattle_binary(
 rattle_binary(
     name = "queue_benchmark",
     root = "benchmark.rt",
-    srcs = ["benchmark.rt"],
+    srcs = ["benchmark.rt", "eligibility.rt"],
     deps = DEPS,
     cc_deps = [],
     axioms = SQLITE_AXIOMS,
