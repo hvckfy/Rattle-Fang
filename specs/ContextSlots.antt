@@ -1,0 +1,34 @@
+-- What a scan of request slots has learned, and the identities that a store holds after some insertions.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- A predicate, given by its postcondition, answered `false` for each slot before `end`.
+abbrev pub Refuses {ℓ} : {V : Type 0} → (answers : RefValue V → Bool → Type ℓ) → List V → (end : ℕ) → Type ℓ
+Refuses {V} answers slots end =
+    (index : ℕ) (slot : V) → index < end → HasAt slots index slot → answers (record { now = slot }) false
+
+mod _ {K : Type 0} (same : K → K → Bool) where
+  abbrev pub holds : (key : K) → List K → Bool
+  holds key [] = false
+  holds key (held ∷ rest) = cond (same held key) true (holds key rest)
+
+  -- The identities after one insertion. A known one stays where it is, and a full store takes no other.
+  abbrev pub inserted : (key : K) → List K → List K
+  inserted key held = cond (holds key held) held (cond (ltb (length held) 32) (held ++ [ key ]) held)
+
+  abbrev pub after_insertions : (keys held : List K) → List K
+  after_insertions [] held = held
+  after_insertions (key ∷ later) held = after_insertions later (inserted key held)
+
+  abbrev pub is_unlike : (key : K) → List K → Bool
+  is_unlike key [] = true
+  is_unlike key (other ∷ rest) = not (same key other) && is_unlike key rest
+
+  abbrev pub are_distinct : List K → Bool
+  are_distinct [] = true
+  are_distinct (key ∷ rest) = is_unlike key rest && are_distinct rest

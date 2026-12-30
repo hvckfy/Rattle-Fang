@@ -106,6 +106,31 @@ The contracts tie the specification functions to the scanner. The theorems do no
 
 Verification requires the proof-enabled Fang build and protocol tests on the exact head. The historical jobs above predate these contracts.
 
+### Typed request values
+
+`RequestValues` keeps the typed values of one dispatch. `insert` asks [`context::slots::place`](../src/context/slots.rt) where a value goes, and [context.rt](../src/context.rt) then writes, appends or rejects. `place` makes one pass over the slots and stops at the first one that the predicate accepts. No identity is kept beside the values, so the proof adds nothing at run time.
+
+| Result of `place` | Contract, for every vector of slots and every predicate |
+| --- | --- |
+| `Held(slot)` | The predicate accepted this slot. It is lent from one index, and the vector afterwards is the earlier one with only that index changed, also when all 32 slots are taken. |
+| `Free(slots)` | The predicate refused every slot, and fewer than 32 are taken. The whole vector is lent as it was. |
+| `Full` | The predicate refused every slot, and at least 32 are taken. The vector is unchanged. |
+
+[proofs/ContextSlots.antt](../proofs/ContextSlots.antt) carries this to type identities:
+
+| Theorem | Statement |
+| --- | --- |
+| `a_store_is_bounded_and_distinct` | For any comparison of identities: after any finite sequence of insertions into an empty store, there are at most 32 identities, and the comparison tells every two apart. |
+| `replacing_keeps_every_identity`, `filling_adds_the_identity`, `a_full_store_takes_no_identity` | What the three results of `place` say, with the write or the append that `insert` then makes, is one insertion of that model. A known identity stays where it is, a new one goes to the end while there is room, and a full store takes no new one. |
+
+So distinctness says something about types only if the comparison represents type identity. That and the following are **assumptions**, not theorems. The pinned standard library gives no postcondition for `Any::downcast_ref` and `Any::downcast_mut`, so the three linking theorems take as a premise that a downcast succeeds exactly for a slot of the requested type. That a new box has the type of its value, and that an assignment through the downcast keeps it, are premises too. No theorem states the composition for `RequestValues::insert` itself. `get` and `get_mut` have no functional contract: they return the matching type because of the type of the downcast. Allocation may abort, and the drop of a replaced or rejected value is the language's. `Any` downcasts, `get`, `get_mut`, drop and isolation between requests are therefore outside the proof, and [#323](https://github.com/hvckfy/Rattle-Fang/issues/323) stays open.
+
+A dispatch starts with `RequestValues::new()` in [routing.rt](../src/routing.rt). That no value outlives its request is **tested**, not proved, and concerns request values only: a handler may share its own captures on purpose. The [context tests](../src/context/tests.rt) check 32 and 33 types, replacement of the first, a middle and the last slot at the limit, and missing types. `repeated_transport_gives_each_exchange_empty_request_values` in the [transport tests](../src/buffered_transport_tests.rt) sends three requests on one connection, and the [context consumer](../tests/consumer/context_loopback.rt) uses separate connections.
+
+[check_context_slots_proofs.py](../tests/check_context_slots_proofs.py) plants six mistakes in `place`. The theorem of the library and the theorem of the library with its tests must each refuse every one with exactly the listed messages, positions and goals. An equivalent helper and the restored one must prove and pass the native tests, through the [readiness checker](../tests/readiness_identity/check_proofs.py): it binds the verdict to its theorems, compares the published program with it byte for byte, requires an empty axiom ledger and matches the tests that ran with Bazel's list. The [context slots workflow](../.github/workflows/context-slots.yml) runs it, after it has bound the helper, its caller `context.rt` and their specification, proof and invariant files to both verdicts in Bazel's action graph.
+
+**CI-verified partial slice:** head `70203e2f80d5ff9290abe4a5cb179def6a5415cb` against base `fc496a7f169ca639ddc6504baed5336853015b64`, Rattle pin `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The [context slots job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51870486918/job/160366259487), attempt 1, built `//:fang` with proofs, passed `//:protocol_test`, and saw all six mistakes refused; the exact refusals and the native runs of the equivalent and restored helpers were added later. The [exchange job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51870487116/job/160379140585), attempt 1, passed the exchange tests. A later head needs its own checks.
+
 ### HTML text escaping and MIME lookup
 
 [`escape_html_text`](../src/html.rt) returns what [`escaping::escape`](../src/html/escaping.rt) returns for a cap of 65,536 bytes and maps `None` to `BadRequest`. [`mime_type_for_name`](../src/mime.rt) returns what [`lookup::media_type`](../src/mime/lookup.rt) returns. The contracts of these helpers apply to every input without a precondition. The historical jobs above predate them; the hosted evidence is at the end of this section.

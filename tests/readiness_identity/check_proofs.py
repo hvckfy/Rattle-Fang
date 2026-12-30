@@ -94,6 +94,7 @@ NATIVE_NAMES = (
     "fang::buffered_transport_tests::chunked_fills_preserve_the_body_and_following_request_at_the_limit",
     "fang::buffered_transport_tests::chunked_reservation_stops_before_the_first_unfunded_byte",
     "fang::buffered_transport_tests::repeated_transport_does_not_dispatch_after_stop",
+    "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_empty_request_values",
     "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_its_own_deadline",
     "fang::buffered_transport_tests::repeated_transport_preserves_pipeline_and_closes_at_limit",
     "fang::buffered_transport_tests::repeated_transport_rejects_unsupported_routes_and_pipeline",
@@ -105,6 +106,10 @@ NATIVE_NAMES = (
     "fang::closed_admission_before_followup_head_refill_leaves_head_suffix_unread",
     "fang::complete_but_late_write_is_terminal_not_incomplete",
     "fang::complete_request_leaves_only_the_next_message_in_the_connection_buffer",
+    "fang::context::tests::a_full_store_rejects_a_new_type_and_keeps_every_value",
+    "fang::context::tests::an_empty_store_has_no_value",
+    "fang::context::tests::replacement_in_a_full_store_changes_one_value",
+    "fang::context::tests::replacement_leaves_room_for_the_last_type",
     "fang::cors::builder_rejects_invalid_and_conflicting_policies",
     "fang::cors::largest_accepted_preflight_fits_response_metadata",
     "fang::cors::list_values_are_bounded_including_separators",
@@ -969,10 +974,10 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Framing.antt", "specs/HeadLines.antt",
                        "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
                        "specs/RecordErrors.antt", "specs/TextInput.antt")
-LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
+LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Framing.antt",
                      "proofs/HeadLines.antt", "proofs/Html.antt",
                      "proofs/InputErrors.antt", "proofs/Invariants.antt",
                      "proofs/Mime.antt", "proofs/TextInput.antt")
