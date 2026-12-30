@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+
+use fang_config::{parse, Error, Value};
+
+fn main() {
+    // Independent public consumer of borrowed data, with exact expectations
+    // unrelated to internal scanner or bound implementations.
+    let bytes = b"# synthetic application settings\nlabel = \"demo # 1\"\ncount = 17\nenabled = true\nempty = \"\"";
+    let config = parse(bytes).unwrap();
+    assert_eq!(config.len(), 4);
+    assert_eq!(config.entries()[0].key(), "label");
+    assert!(config.get("label") == Some(Value::Text("demo # 1")));
+    assert!(config.get("count") == Some(Value::Integer(17)));
+    assert!(config.get("enabled") == Some(Value::Boolean(true)));
+    assert!(config.get("empty") == Some(Value::Text("")));
+    assert!(config.get("missing").is_none());
+    assert_eq!(parse(b"count=17\ncount=18").err(), Some(Error::DuplicateKey));
+    assert_eq!(parse(b"count=17\n[table]\nitem=1").err(), Some(Error::InvalidKey));
+    assert_eq!(parse(b"label=\"\\n\"").err(), Some(Error::UnsupportedEscape));
+    println!("Flat configuration consumer passed");
+}

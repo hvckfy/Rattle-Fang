@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+//! Pure bounded flat TOML subset for ordinary scalar application settings.
+//! The caller supplies complete bytes; this crate reads no external state.
+mod bounds;
+#[cfg(test)]
+mod tests;
+
+pub const MAX_INPUT_BYTES: usize = 16_384;
+pub const MAX_ENTRIES: usize = 64;
+pub const MAX_KEY_BYTES: usize = 48;
+pub const MAX_TEXT_BYTES: usize = 1_024;
+
+/// Static error categories only. No submitted key, value, offset or text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    InputLimit,
+    Utf8,
+    Syntax,
+    InvalidKey,
+    KeyLimit,
+    EntryLimit,
+    DuplicateKey,
+    TextLimit,
+    UnsupportedEscape,
+    UnsupportedValue,
+    IntegerRange,
+}
+
+/// The admitted scalar values. Text borrows the original UTF-8 bytes
+/// inside a double-quoted string; this profile does not decode escapes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Value<'a> {
+    Text(&'a str),
+    Boolean(bool),
+    Integer(i64),
+}
+
+pub struct Entry<'a> {
+    key: &'a str,
+    value: Value<'a>,
+}
+
+impl<'a> Entry<'a> {
+    pub fn key(&self) -> &'a str { self.key }
+    pub fn value(&self) -> Value<'a> { self.value }
+}
+
+/// Successful complete-document result, preserving input assignment order.
+/// Neither entries nor their values implement Debug.
+pub struct Config<'a> {
+    entries: Vec<Entry<'a>>,
+}
+
+impl<'a> Config<'a> {
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn entries(&self) -> &[Entry<'a>] { &self.entries }
+
+    /// Exact case-sensitive match; no normalization or fallback.
+    pub fn get(&self, key: &str) -> Option<Value<'a>> {
+        for entry in &self.entries {
+            if entry.key == key { return Some(entry.value); }
+        }
+        None
+    }
+}
+
+fn space(line: &[u8], mut position: usize) -> usize {
+    while position < line.len() && (line[position] == b' ' || line[position] == b'\t') {
+        position += 1;
+    }
+    position
+}
+
+fn lower(byte: u8) -> bool { byte >= b'a' && byte <= b'z' }
+
+fn key_tail(byte: u8) -> bool {
+    lower(byte) || byte.is_ascii_digit() || byte == b'_'
+}
+
+// A line cannot contain a bare CR, NUL or another ASCII control, except
+// horizontal tab. Tabs are further refused inside quoted strings.
+fn line_controls(line: &[u8]) -> Result<(), Error> {
+    for &byte in line {
+        if (byte < b' ' && byte != b'\t') || byte == 0x7f {
+            return Err(Error::Syntax);
+        }
+    }
+    Ok(())
+}
+
+fn integer(token: &[u8]) -> Result<i64, Error> {
+    if token.is_empty() || (token.len() > 1 && token[0] == b'0') {
+        return Err(Error::UnsupportedValue);
+    }
+    // Reject unsupported spellings before range arithmetic.
+    for &byte in token {
+        if !byte.is_ascii_digit() { return Err(Error::UnsupportedValue); }
+    }
+    let mut value = 0i64;
+    for &byte in token {
+        let digit = (byte - b'0') as i64;
+        if value > (i64::MAX - digit) / 10 { return Err(Error::IntegerRange); }
+        value = value * 10 + digit;
+    }
+    Ok(value)
+}
+
+fn scalar<'a>(line: &'a [u8], start: usize) -> Result<(Value<'a>, usize), Error> {
+    if start == line.len() { return Err(Error::Syntax); }
+    if line[start] == b'"' {
+        let text_start = start + 1;
+        let mut end = text_start;
+        while end < line.len() && line[end] != b'"' {
+            let byte = line[end];
+            if byte == b'\\' { return Err(Error::UnsupportedEscape); }
+            if byte < b' ' || byte == 0x7f { return Err(Error::Syntax); }
+            end += 1;
+        }
+        if end == line.len() { return Err(Error::Syntax); }
+        if !bounds::text_bytes(end - text_start) { return Err(Error::TextLimit); }
+        let text = std::str::from_utf8(&line[text_start..end]).map_err(|_| Error::Utf8)?;
+        return Ok((Value::Text(text), end + 1));
+    }
+
+    let mut end = start;
+    while end < line.len()
+        && line[end] != b' ' && line[end] != b'\t' && line[end] != b'#' {
+        end += 1;
+    }
+    if end == start { return Err(Error::Syntax); }
+    let token = &line[start..end];
+    let value = match token {
+        b"true" => Value::Boolean(true),
+        b"false" => Value::Boolean(false),
+        _ => Value::Integer(integer(token)?),
+    };
+    Ok((value, end))
+}
+
+fn assignment<'a>(line: &'a [u8]) -> Result<Option<Entry<'a>>, Error> {
+    line_controls(line)?;
+    let start = space(line, 0);
+    if start == line.len() || line[start] == b'#' { return Ok(None); }
+    if !lower(line[start]) { return Err(Error::InvalidKey); }
+    let mut end = start + 1;
+    while end < line.len() && key_tail(line[end]) { end += 1; }
+    if !bounds::key_bytes(end - start) { return Err(Error::KeyLimit); }
+    let key = std::str::from_utf8(&line[start..end]).map_err(|_| Error::Utf8)?;
+    let equals = space(line, end);
+    if equals == line.len() || line[equals] != b'=' { return Err(Error::Syntax); }
+    let value_start = space(line, equals + 1);
+    let (value, value_end) = scalar(line, value_start)?;
+    let tail = space(line, value_end);
+    if tail != line.len() && line[tail] != b'#' { return Err(Error::Syntax); }
+    Ok(Some(Entry { key, value }))
+}
+
+/// Parse the complete documented flat scalar subset. No partially parsed
+/// configuration is returned on refusal. Input is borrowed, entries are
+/// bounded, and no externally supplied data appears in error categories.
+pub fn parse<'a>(input: &'a [u8]) -> Result<Config<'a>, Error> {
+    if !bounds::input_bytes(input.len()) { return Err(Error::InputLimit); }
+    let _ = std::str::from_utf8(input).map_err(|_| Error::Utf8)?;
+    let mut entries: Vec<Entry<'a>> = Vec::new();
+    let mut start = 0usize;
+    while start < input.len() {
+        let mut end = start;
+        while end < input.len() && input[end] != b'\n' { end += 1; }
+        let newline = end < input.len();
+        let mut line_end = end;
+        // Only CR immediately followed by LF is a line ending.
+        if newline && line_end > start && input[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        if let Some(entry) = assignment(&input[start..line_end])? {
+            for prior in &entries {
+                if prior.key == entry.key { return Err(Error::DuplicateKey); }
+            }
+            if !bounds::entry_slot(entries.len()) { return Err(Error::EntryLimit); }
+            entries.push(entry);
+        }
+        start = if newline { end + 1 } else { end };
+    }
+    Ok(Config { entries })
+}
