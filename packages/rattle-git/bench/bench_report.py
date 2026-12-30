@@ -63,9 +63,10 @@ def expected_stdout(algorithm, operation, first, tip, old):
     return "\n".join(rows) + "\n"
 
 
-def pair_row(index, order, values):
+def pair_row(index, order, values, *, revisions=False):
     """Preserve both raw measurements and actual execution order in one row."""
-    if len(order) != 2 or set(order) != {"forge", "package"} or set(values) != set(order):
+    expected = {"before", "after"} if revisions else {"forge", "package"}
+    if len(order) != 2 or set(order) != expected or set(values) != set(order):
         raise ValueError("incomplete paired measurement")
     samples = {}
     for side in order:
