@@ -27,6 +27,9 @@ from the first two lines of each reported job’s inputs.txt.
 | [resilience](../../packages/fang-resilience/README.md) | Policy wrapper and direct call | Healthy case with an atomic increment, one thread |
 | [transport](../../packages/fang-https-openssl/bench/README.md) | HTTP and HTTPS readiness, streams and deferred work | Same runner for base and candidate, separate fixtures |
 
+See the [ordinary request path budget](ordinary.md) for the effect of compiling
+the new streaming paths into the benchmark server.
+
 The [pair driver](pairs.py) alternates order over six repeats for PostgreSQL,
 workers and secrets. For workers, both producers retry a busy admission lock
 without resetting the original offer time. The driver reports retries
