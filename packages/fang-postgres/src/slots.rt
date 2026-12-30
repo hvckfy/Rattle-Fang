@@ -75,6 +75,17 @@ impl<T> Slots<T> {
         self.idle.len() + self.leased + self.reserved
     }
 
+    // Whether `acquire` would not wait. Only the pool tests use it.
+    #[total]
+    pub(crate) fn available(&self) -> bool
+        ensures {
+            result ≡ (ltb 0 (length self.now.idle)
+                || ltb (self.now.leased + self.now.reserved) self.now.capacity)
+        }
+    {
+        !self.idle.is_empty() || self.live() < self.capacity
+    }
+
     #[total]
     pub(crate) fn acquire(&mut self) -> Admission<T>
         ensures { self.new.capacity ≡ self.old.capacity }

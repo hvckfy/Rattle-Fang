@@ -495,13 +495,17 @@ fn check_full_slots(mut state: Slots<usize>, capacity: usize) {
 mod checkout_tests {
     use super::*;
     use crate::{AuthResponse, Authenticator};
+    use std::fs;
     use std::io;
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::mem::size_of;
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
     use std::thread;
     use std::time::Instant;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const PROBE: Duration = Duration::from_millis(10);
+    const SHORT: Duration = Duration::from_secs(1);
+    const SYS_FUTEX: &str = "202";
 
     // Hold a connector or transport destructor at a known point until a
     // competing checkout has tested the real pool. Bound both sides.
@@ -732,6 +736,93 @@ mod checkout_tests {
             assert_eq!(worker.join().unwrap(), Err(Error::Timeout));
         });
         assert!(matches!(pool.checkout(TIMEOUT), Err(Error::Io)));
+    }
+
+    fn thread_id() -> usize {
+        let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
+        stat.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    // Whether Linux reports that the thread sleeps in a futex call on the condition variable.
+    fn is_asleep(thread: &AtomicUsize, condvar: &Condvar) -> bool {
+        let path = format!("/proc/self/task/{}/syscall", thread.load(Ordering::Acquire));
+        let Ok(call) = fs::read_to_string(path) else { return false; };
+        let mut fields = call.split(' ');
+        let (Some(number), Some(word)) = (fields.next(), fields.next()) else { return false; };
+        let Ok(word) = usize::from_str_radix(word.trim_start_matches("0x"), 16) else { return false; };
+        let start = condvar as *const Condvar as usize;
+        number == SYS_FUTEX && word >= start && word < start + size_of::<Condvar>()
+    }
+
+    fn wait_until_asleep(thread: &AtomicUsize, condvar: &Condvar) {
+        let start = Instant::now();
+        while !is_asleep(thread, condvar) {
+            assert!(start.elapsed() < SHORT, "unavailable: the waiter was not seen asleep");
+            thread::yield_now();
+        }
+    }
+
+    // The only slot is taken. A, with the shorter deadline, and B both sleep in checkout.
+    // Under the lock, free the slot as a release does and send its one notice. A is seen to
+    // take it while B sleeps on. Keep the lock until the deadline of A has passed, so A times
+    // out. The present pool then leaves B asleep beside the free slot. Return what B gets.
+    // There is one attempt. If the kernel wakes B, or A is late, the test fails as
+    // unavailable, which says nothing about the pool.
+    fn expire_notified_waiter<F>(pool: &SessionPool<Peer>, free: F) -> Option<Error>
+    where F: FnOnce(&mut Slots<Session<Peer>>) {
+        let ids = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let checkout = |id: &AtomicUsize, limit| {
+            id.store(thread_id(), Ordering::Release);
+            pool.checkout(limit).err()
+        };
+        thread::scope(|scope| {
+            let started = Instant::now();
+            let a = scope.spawn(|| checkout(&ids[0], SHORT));
+            wait_until_asleep(&ids[0], &pool.room);
+            let asleep = Instant::now();
+            let b = scope.spawn(|| checkout(&ids[1], TIMEOUT));
+            wait_until_asleep(&ids[1], &pool.room);
+
+            let mut state = pool.state.lock().unwrap();
+            free(&mut *state);
+            pool.room.notify_one();
+            while is_asleep(&ids[0], &pool.room) {
+                assert!(is_asleep(&ids[1], &pool.room), "unavailable: the notice woke B");
+            }
+            assert!(started.elapsed() < SHORT, "unavailable: A may have timed out before the notice");
+            assert!(is_asleep(&ids[1], &pool.room), "unavailable: B is awake too");
+            thread::sleep(SHORT.saturating_sub(asleep.elapsed()));
+            drop(state);
+
+            assert_eq!(a.join().unwrap(), Some(Error::Timeout));
+            let state = pool.state.lock().unwrap();
+            let stranded = state.available() && is_asleep(&ids[1], &pool.room);
+            drop(state);
+            assert!(stranded, "the present behavior changed: B does not sleep beside a free slot");
+            b.join().unwrap()
+        })
+    }
+
+    // Witness of the present behavior in one observed schedule, not a requirement.
+    #[test]
+    fn witness_waiter_sleeps_beside_an_idle_session() {
+        let pool = SessionPool::with_connector(1, TIMEOUT, |_| session(false, None)).unwrap();
+        let mut lease = pool.checkout(TIMEOUT).unwrap();
+        let next = expire_notified_waiter(&pool, |state| {
+            let conn = lease.connection.take().unwrap();
+            assert!(state.recycle(&mut lease.held, conn, true, true, true).is_none());
+        });
+        assert_eq!(next, Some(Error::Timeout));
+    }
+
+    // Witness of the present behavior in one observed schedule, not a requirement.
+    #[test]
+    fn witness_waiter_sleeps_beside_a_free_slot() {
+        let pool = SessionPool::with_connector(1, TIMEOUT, |_| session(false, None)).unwrap();
+        let mut lease = pool.checkout(TIMEOUT).unwrap();
+        drop(lease.connection.take());
+        let next = expire_notified_waiter(&pool, |state| assert!(state.retire(&mut lease.held)));
+        assert_eq!(next, Some(Error::Timeout));
     }
 }
 

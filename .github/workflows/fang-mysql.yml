@@ -99,6 +99,13 @@ jobs:
           bash ci/check-verdict.sh bazel-bin/peer_test.verdict.axioms
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false --test_output=errors //:mysql_test
+      - name: Keep the native test log
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-mysql-test-log-${{ matrix.backend }}-${{ matrix.provider }}-${{ github.run_attempt }}
+          path: packages/fang-mysql/bazel-testlogs/mysql_test/test.log
+          retention-days: 30
       - name: Check packet size proof rejection on size changes or manual runs
         if: matrix.backend == 'MySQL' && matrix.provider == 'system' && github.event_name != 'push'
         env:

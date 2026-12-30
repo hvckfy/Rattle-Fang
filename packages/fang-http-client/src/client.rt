@@ -310,7 +310,8 @@ impl<T:TimedTransport> Drop for Response<'_,T>{
 struct Idle<T:TimedTransport>{connection:Connection<T>,since:Instant}
 struct State<T:TimedTransport>{slots:usize,idle:Vec<Idle<T>>}
 /// One configured origin, trust/transport connector and bounded slot count.
-/// Idle entries are evicted on later checkout; no background thread.
+/// A checkout takes the last returned connection first and closes the expired
+/// ones it reaches. An older one can stay open after its idle time; no background thread.
 pub struct Pool<C:Connector<T>,T:TimedTransport>{connector:C,origin:Origin,capacity:usize,idle_timeout:Duration,
     state:Mutex<State<T>>,available:Condvar}
 impl<C:Connector<T>,T:TimedTransport> Pool<C,T>{
@@ -598,5 +599,164 @@ fn reset_content_has_no_payload(){
         let mut c=fake(wire,1);
         let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
         assert_eq!(r.read(&mut [0;1]),Err(Error::Protocol));drop(r);assert!(!c.is_open());
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use std::fs;
+    use std::mem::size_of;
+    use std::sync::{Arc, atomic::AtomicUsize};
+    use std::thread;
+
+    // Functions, as a Duration constant needs const_eval in the rule of this crate.
+    fn timeout() -> Duration { Duration::from_secs(5) }
+    fn short() -> Duration { Duration::from_secs(1) }
+
+    const SYS_FUTEX: &str = "202";
+
+    struct Tracked { id: usize, closed: Arc<Mutex<Vec<usize>>> }
+    impl TimedTransport for Tracked {
+        fn read_with_timeout(&mut self, _: &mut [u8], _: Duration) -> Result<usize, Error> { Err(Error::Io) }
+        fn write_with_timeout(&mut self, _: &[u8], _: Duration) -> Result<usize, Error> { Err(Error::Io) }
+    }
+    impl Drop for Tracked {
+        fn drop(&mut self) { self.closed.lock().unwrap().push(self.id); }
+    }
+
+    // Numbers its transports from zero and records the order in which they close.
+    struct Tracker { next: AtomicUsize, closed: Arc<Mutex<Vec<usize>>> }
+    impl Connector<Tracked> for Tracker {
+        fn connect(&self, _: &Origin, _: Duration) -> Result<Tracked, Error> {
+            Ok(Tracked { id: self.next.fetch_add(1, Ordering::AcqRel), closed: self.closed.clone() })
+        }
+    }
+
+    fn tracked_pool(capacity: usize, idle_timeout: Duration) -> (Pool<Tracker, Tracked>, Arc<Mutex<Vec<usize>>>) {
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let connector = Tracker { next: AtomicUsize::new(0), closed: closed.clone() };
+        let origin = Origin::new("127.0.0.1:80".parse().unwrap(), "example.test").unwrap();
+        (Pool::new(connector, origin, capacity, idle_timeout).unwrap(), closed)
+    }
+
+    fn checkout_timeouts(total: Duration) -> Timeouts {
+        Timeouts { total, connect: timeout(), read: timeout(), write: timeout() }
+    }
+
+    fn transport_id(lease: &Lease<'_, Tracker, Tracked>) -> usize {
+        lease.connection.as_ref().unwrap().transport.as_ref().unwrap().id
+    }
+
+    fn thread_id() -> usize {
+        let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
+        stat.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    // Whether Linux reports that the thread sleeps in a futex call on the condition variable.
+    fn is_asleep(thread: &AtomicUsize, condvar: &Condvar) -> bool {
+        let path = format!("/proc/self/task/{}/syscall", thread.load(Ordering::Acquire));
+        let Ok(call) = fs::read_to_string(path) else { return false; };
+        let mut fields = call.split(' ');
+        let (Some(number), Some(word)) = (fields.next(), fields.next()) else { return false; };
+        let Ok(word) = usize::from_str_radix(word.trim_start_matches("0x"), 16) else { return false; };
+        let start = condvar as *const Condvar as usize;
+        number == SYS_FUTEX && word >= start && word < start + size_of::<Condvar>()
+    }
+
+    fn wait_until_asleep(thread: &AtomicUsize, condvar: &Condvar) {
+        let start = Instant::now();
+        while !is_asleep(thread, condvar) {
+            assert!(start.elapsed() < short(), "unavailable: the waiter was not seen asleep");
+            thread::yield_now();
+        }
+    }
+
+    // The only slot is taken. A, with the shorter deadline, and B both sleep in checkout.
+    // Under the lock, free the slot as a release does and send its one notice. A is seen to
+    // take it while B sleeps on. Keep the lock until the deadline of A has passed, so A times
+    // out. The present pool then leaves B asleep beside the free slot. Return what B gets.
+    // There is one attempt. If the kernel wakes B, or A is late, the test fails as
+    // unavailable, which says nothing about the pool.
+    fn expire_notified_waiter<F>(pool: &Pool<Tracker, Tracked>, free: F) -> Option<Error>
+    where F: FnOnce(&mut State<Tracked>) {
+        let ids = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let checkout = |id: &AtomicUsize, limit| {
+            id.store(thread_id(), Ordering::Release);
+            pool.checkout(checkout_timeouts(limit)).err()
+        };
+        thread::scope(|scope| {
+            let started = Instant::now();
+            let a = scope.spawn(|| checkout(&ids[0], short()));
+            wait_until_asleep(&ids[0], &pool.available);
+            let asleep = Instant::now();
+            let b = scope.spawn(|| checkout(&ids[1], timeout()));
+            wait_until_asleep(&ids[1], &pool.available);
+
+            let mut state = pool.state.lock().unwrap();
+            free(&mut *state);
+            pool.available.notify_one();
+            while is_asleep(&ids[0], &pool.available) {
+                assert!(is_asleep(&ids[1], &pool.available), "unavailable: the notice woke B");
+            }
+            assert!(started.elapsed() < short(), "unavailable: A may have timed out before the notice");
+            assert!(is_asleep(&ids[1], &pool.available), "unavailable: B is awake too");
+            thread::sleep(short().saturating_sub(asleep.elapsed()));
+            drop(state);
+
+            assert_eq!(a.join().unwrap(), Some(Error::Timeout));
+            let state = pool.state.lock().unwrap();
+            let stranded = (state.slots == 0 || !state.idle.is_empty()) && is_asleep(&ids[1], &pool.available);
+            drop(state);
+            assert!(stranded, "the present behavior changed: B does not sleep beside a free slot");
+            b.join().unwrap()
+        })
+    }
+
+    // Witness of the present behavior in one observed schedule, not a requirement.
+    #[test]
+    fn witness_waiter_sleeps_beside_an_idle_connection() {
+        let (pool, _) = tracked_pool(1, Duration::from_secs(60));
+        let mut lease = pool.checkout(checkout_timeouts(timeout())).ok().unwrap();
+        let connection = lease.connection.take().unwrap();
+        let next = expire_notified_waiter(&pool, |state| state.idle.push(Idle { connection, since: Instant::now() }));
+        assert_eq!(next, Some(Error::Timeout));
+    }
+
+    // Witness of the present behavior in one observed schedule, not a requirement.
+    #[test]
+    fn witness_waiter_sleeps_beside_a_free_slot() {
+        let (pool, _) = tracked_pool(1, Duration::from_secs(60));
+        let mut lease = pool.checkout(checkout_timeouts(timeout())).ok().unwrap();
+        drop(lease.connection.take());
+        assert_eq!(expire_notified_waiter(&pool, |state| state.slots -= 1), Some(Error::Timeout));
+    }
+
+    #[test]
+    fn expired_idle_connection_stays_open_until_a_checkout_reaches_it() {
+        let idle_timeout = Duration::from_secs(1);
+        let (pool, closed) = tracked_pool(2, idle_timeout);
+        let checkout = || pool.checkout(checkout_timeouts(timeout())).ok().unwrap();
+        let older = checkout();
+        let newer = checkout();
+        older.release().unwrap();
+        let returned = Instant::now();
+        newer.release().unwrap();
+        while returned.elapsed() < idle_timeout {
+            let lease = checkout();
+            assert_eq!(transport_id(&lease), 1);
+            lease.release().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The older one has expired, but every checkout took the newer one.
+        let newer = checkout();
+        assert_eq!(transport_id(&newer), 1);
+        assert!(closed.lock().unwrap().is_empty());
+        assert_eq!(pool.state.lock().unwrap().slots, 2);
+        // The next checkout reaches the older one, closes it and connects again.
+        let fresh = checkout();
+        assert_eq!(transport_id(&fresh), 2);
+        assert_eq!(closed.lock().unwrap().as_slice(), [0].as_slice());
+        assert_eq!(pool.state.lock().unwrap().slots, 2);
     }
 }

@@ -90,3 +90,95 @@ impl Drop for Lease<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    use std::fs;
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Instant;
+
+    // Functions, as a Duration constant needs const_eval in the rule of this crate.
+    fn timeout() -> Duration { Duration::from_secs(5) }
+    fn short() -> Duration { Duration::from_secs(1) }
+
+    const SYS_FUTEX: &str = "202";
+
+    fn thread_id() -> usize {
+        let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
+        stat.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    // Whether Linux reports that the thread sleeps in a futex call on the condition variable.
+    fn is_asleep(thread: &AtomicUsize, condvar: &Condvar) -> bool {
+        let path = format!("/proc/self/task/{}/syscall", thread.load(Ordering::Acquire));
+        let Ok(call) = fs::read_to_string(path) else { return false; };
+        let mut fields = call.split(' ');
+        let (Some(number), Some(word)) = (fields.next(), fields.next()) else { return false; };
+        let Ok(word) = usize::from_str_radix(word.trim_start_matches("0x"), 16) else { return false; };
+        let start = condvar as *const Condvar as usize;
+        number == SYS_FUTEX && word >= start && word < start + size_of::<Condvar>()
+    }
+
+    fn wait_until_asleep(thread: &AtomicUsize, condvar: &Condvar) {
+        let start = Instant::now();
+        while !is_asleep(thread, condvar) {
+            assert!(start.elapsed() < short(), "unavailable: the waiter was not seen asleep");
+            thread::yield_now();
+        }
+    }
+
+    // The only slot is taken. A, with the shorter deadline, and B both sleep in checkout.
+    // Under the lock, free the slot as a release does and send its one notice. A is seen to
+    // take it while B sleeps on. Keep the lock until the deadline of A has passed, so A times
+    // out. The present pool then leaves B asleep beside the free slot. Return what B gets.
+    // There is one attempt. If the kernel wakes B, or A is late, the test fails as
+    // unavailable, which says nothing about the pool.
+    fn expire_notified_waiter<F>(pool: &Pool, free: F) -> Option<Error>
+    where F: FnOnce(&mut State) {
+        let ids = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let checkout = |id: &AtomicUsize, limit| {
+            id.store(thread_id(), Ordering::Release);
+            pool.checkout(limit).err()
+        };
+        thread::scope(|scope| {
+            let started = Instant::now();
+            let a = scope.spawn(|| checkout(&ids[0], short()));
+            wait_until_asleep(&ids[0], &pool.available);
+            let asleep = Instant::now();
+            let b = scope.spawn(|| checkout(&ids[1], timeout()));
+            wait_until_asleep(&ids[1], &pool.available);
+
+            let mut state = pool.state.lock().unwrap();
+            free(&mut *state);
+            pool.available.notify_one();
+            while is_asleep(&ids[0], &pool.available) {
+                assert!(is_asleep(&ids[1], &pool.available), "unavailable: the notice woke B");
+            }
+            assert!(started.elapsed() < short(), "unavailable: A may have timed out before the notice");
+            assert!(is_asleep(&ids[1], &pool.available), "unavailable: B is awake too");
+            thread::sleep(short().saturating_sub(asleep.elapsed()));
+            drop(state);
+
+            assert_eq!(a.join().unwrap(), Some(Error::Timeout));
+            let state = pool.state.lock().unwrap();
+            let stranded = state.slots == 0 && is_asleep(&ids[1], &pool.available);
+            drop(state);
+            assert!(stranded, "the present behavior changed: B does not sleep beside a free slot");
+            b.join().unwrap()
+        })
+    }
+
+    // Covers the slot count only. No session is opened, authenticated or reset.
+    // Witness of the present behavior in one observed schedule, not a requirement.
+    #[test]
+    fn witness_waiter_sleeps_beside_a_free_slot() {
+        // Nothing listens on this port, so a waiter that gets the slot fails with Io, not Timeout.
+        let config = Config::new("127.0.0.1:1".parse().unwrap(), "db.test", "ca.pem", "u", "d", b"p").unwrap();
+        let pool = Pool::new(config, 1, timeout()).unwrap();
+        pool.state.lock().unwrap().slots = 1;
+        assert_eq!(expire_notified_waiter(&pool, |state| state.slots -= 1), Some(Error::Timeout));
+    }
+}
