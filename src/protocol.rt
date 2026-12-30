@@ -3317,3 +3317,84 @@ fn indexed_json_preserves_document_errors_after_index_exhaustion() {
     request.headers.push((b"content-type".to_vec(), b"application/json".to_vec()));
     assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::MediaType))));
 }
+
+#[test]
+fn indexed_json_validates_the_first_unindexed_member_and_all_its_parents() {
+    let mut request = Request::from_line(b"POST", b"/");
+    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    let limits = JsonLimits::standard();
+    // Object, array, 8,189 numbers and a final object occupy exactly 8,192
+    // nodes. Its first member is the first value that cannot be indexed.
+    let mut prefix = br#"{"rows":[0"#.to_vec();
+    for _ in 1..8189 { prefix.extend_from_slice(b",0"); }
+    prefix.extend_from_slice(br#",{"last":"#);
+    let tails: &[&[u8]] = &[
+        br#"null}]}"#,
+        br#"{"inner":[{},{"a":1,"\u0061":2}]}}],"more":true}"#,
+    ];
+    for &tail in tails {
+        request.body = prefix.clone();
+        request.body.extend_from_slice(tail);
+        assert!(request.json_with_limits(limits).is_ok());
+        assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::IndexFull)));
+    }
+
+    // The old application fallback validated the whole body a second time.
+    // Compare the public validator with the indexed path in this test only.
+    let broken: &[&[u8]] = &[
+        b"}]}", b"01}]}", br#""\uD800"}]}"#, b"false,}]}", b"null}]",
+        b"[0,]}]}", b"null}}]", br#"null}],"another" 1}"#, b"null}]} []",
+    ];
+    for &tail in broken {
+        request.body = prefix.clone();
+        request.body.extend_from_slice(tail);
+        assert!(matches!(request.json_with_limits(limits), Err(JsonError::Invalid)));
+        assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
+    }
+
+    request.body = prefix;
+    request.body.extend_from_slice(&[b'['; 30]);
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::TooDeep))));
+    // Whole-input UTF-8 validation precedes grammar, even after a deep prefix.
+    request.body.push(0xff);
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
+    let short = JsonLimits::new(request.body.len() - 1).unwrap();
+    assert!(matches!(request.indexed_json(short), Err(JsonIndexError::Document(JsonError::TooLarge))));
+    request.headers.clear();
+    assert!(matches!(request.indexed_json(short), Err(JsonIndexError::Document(JsonError::MediaType))));
+}
+
+// Model an application's canonical/legacy choice. Resolve both names before
+// converting either value, including when a present value is null.
+#[cfg(test)]
+fn upload_text(object: crate::JsonValue<'_>) -> Result<Vec<u8>, InputErrorKind> {
+    let canonical = object.optional("data").map_err(|e| e.kind())?;
+    let legacy = object.optional("raw").map_err(|e| e.kind())?;
+    match (canonical, legacy) {
+        (Some(_), Some(_)) => Err(InputErrorKind::Duplicate),
+        (None, None) => Err(InputErrorKind::Missing),
+        (Some(value), None) | (None, Some(value)) => value.string().map_err(|e| e.kind()),
+    }
+}
+
+#[test]
+fn indexed_json_keeps_alias_presence_and_duplicate_precedence() {
+    let mut request = Request::from_line(b"POST", b"/");
+    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    let cases: &[(&[u8], InputErrorKind)] = &[
+        (br#"{"data":false,"raw":null}"#, InputErrorKind::Duplicate),
+        (br#"{"raw":0,"d\u0061ta":"x"}"#, InputErrorKind::Duplicate),
+        (br#"{"data":1,"\u0064ata":2}"#, InputErrorKind::Duplicate),
+        (br#"{"raw":false,"ignore":{"data":1},"r\u0061w":"x"}"#, InputErrorKind::Duplicate),
+        (br#"{"raw":null}"#, InputErrorKind::WrongType),
+        (br#"{"other":{"data":"nested"}}"#, InputErrorKind::Missing),
+    ];
+    for &(body, kind) in cases {
+        request.body = body.to_vec();
+        let tree = request.indexed_json(JsonLimits::standard()).unwrap();
+        assert_eq!(upload_text(tree.root()), Err(kind));
+    }
+    request.body = br#"{"other":1,"other":2,"r\u0061w":""}"#.to_vec();
+    let tree = request.indexed_json(JsonLimits::standard()).unwrap();
+    assert!(upload_text(tree.root()).unwrap().is_empty());
+}
