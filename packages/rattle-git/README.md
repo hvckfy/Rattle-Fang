@@ -330,14 +330,15 @@ python3 -IB bench/compare.py /path/to/RattleForge --raw pairs.csv \
 Without `--raw`, the compact comparison runs 200 alternating pairs for
 tree, history and the one-MiB blob in each two-commit repository. It keeps
 the original compact CSV summary. With `--raw`, the extended matrix adds
-paged tree and history traversal, branches, ZIP, patch, single text edit,
+paged tree and history traversal, branches, ZIP, diff, patch, single text edit,
 fast-forward and clean two-parent merge. Its defaults remain two rounds
 of 100 pairs for both object formats. The raw CSV records zero-based
 round, pair and position with the implementation, refs and resource values.
 The extended summary includes median and population standard deviation
 of elapsed milliseconds. Paged rows compare consuming the entire listing
-in small slices with the application's single listing. The package also
-verifies IDs and computes a path summary alongside the patch. RattleForge
+in small slices with the application's single listing. The package
+verifies IDs in both comparison cases. Only `diff` computes a per-file
+summary. The `patch` case requests the patch alone. RattleForge
 checks visibility for archives. The benchmark authorizes the same fixture
 objects in advance.
 
