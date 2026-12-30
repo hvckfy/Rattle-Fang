@@ -2260,6 +2260,111 @@ if duplicate == bodyless_compact:
 for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
     reject(duplicate, mode)
 
+# Bare bounded POST arrays are supported only in the two explicit shared
+# profiles. Reuse an ordinary object-body sibling to guard its contract.
+post_arrays_fixture = (HERE / "buffered-operation-post-arrays.json").read_bytes()
+post_arrays_document = json.loads(post_arrays_fixture)
+post_arrays_server_source = accept(post_arrays_fixture, SHARED_SERVER_MODE)
+post_arrays_client_source = accept(post_arrays_fixture, SHARED_CLIENT_MODE)
+for mode, expected in ((SHARED_SERVER_MODE, post_arrays_server_source), (SHARED_CLIENT_MODE, post_arrays_client_source)):
+    if accept(post_arrays_fixture, mode) != expected or accept(encode(reverse_members(post_arrays_document)), mode) != expected:
+        raise AssertionError("bounded POST array source changed under replay/member reordering")
+    for snippet in (
+        b"pub struct PostRequest_batchWrite {\n    pub body: Vec<Model_Record>,\n}",
+        b"pub struct PostRequest_zeroWrite {\n    pub p_id: i32,\n    pub body: Vec<Model_Record>,\n}",
+        b"pub struct PostRequest_singleWrite {\n    pub body: Model_Record,\n}",
+        b"pub struct PostResponse_batchWrite {}",
+        b"pub struct PostResponse_zeroWrite {\n    pub body: Model_Record,\n}",
+    ):
+        if snippet not in expected:
+            raise AssertionError("bounded POST array public contract changed")
+    if len(post_arrays_fixture) > 65536:
+        raise AssertionError("unexpected oversized independent fixture")
+    padded = post_arrays_fixture + b" " * (65536 - len(post_arrays_fixture))
+    if accept(padded, mode) != expected:
+        raise AssertionError("exact schema input cap changed for POST arrays")
+    reject(padded + b" ", mode)
+
+def post_array_schema(doc):
+    return doc["paths"]["/batch"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+
+def changed_post_array(edit):
+    doc = copy.deepcopy(post_arrays_document)
+    edit(doc)
+    return encode(doc)
+
+# Isolated literal operation with an ordinary JSON 200, so older profiles
+# cannot reject merely because the full fixture also has templates or empty 200.
+post_array_only = copy.deepcopy(post_arrays_document)
+post_array_only["paths"] = {"/batch": post_array_only["paths"]["/batch"]}
+post_array_only["paths"]["/batch"]["post"]["responses"] = copy.deepcopy(post_arrays_document["paths"]["/single"]["post"]["responses"])
+post_array_only_fixture = encode(post_array_only)
+reject(post_array_only_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE, TEMPLATE_MODE, TEMPLATE_CLIENT_MODE):
+    reject(post_array_only_fixture, old_mode)
+
+for edit in (
+    lambda doc: post_array_schema(doc).pop("maxItems"),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", -1),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", 257),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", 2.5),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", "2"),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", True),
+    lambda doc: post_array_schema(doc).update({"minItems": 1}),
+    lambda doc: post_array_schema(doc).update({"uniqueItems": True}),
+    lambda doc: post_array_schema(doc).__setitem__("items", {"type": "string"}),
+    lambda doc: post_array_schema(doc).__setitem__("items", {"type": "array", "items": ref("Record"), "maxItems": 1}),
+    lambda doc: post_array_schema(doc).__setitem__("items", ref("Missing")),
+    lambda doc: post_array_schema(doc).__setitem__("items", {"$ref": "#/components/schemas/Record", "type": "object"}),
+    lambda doc: doc["components"]["schemas"].__setitem__("Record", {"type": "array", "items": {"type": "string"}, "maxItems": 1}),
+    lambda doc: doc["paths"]["/batch"]["post"]["requestBody"].update({"required": False}),
+    lambda doc: doc["paths"]["/batch"]["post"]["requestBody"]["content"].update({"text/plain": {"schema": {"type": "string"}}}),
+    lambda doc: doc["paths"]["/single"]["post"]["responses"]["200"]["content"]["application/json"].__setitem__("schema", {"type": "array", "items": ref("Record"), "maxItems": 1}),
+):
+    reject_shared(changed_post_array(edit))
+
+compact_post_array = encode(post_arrays_document)
+for invalid in (
+    compact_post_array.replace(b'"maxItems":2', b'"maxItems":2e0', 1),
+    compact_post_array.replace(b'"maxItems":2', b'"maxItems":2,"\\u006daxItems":2', 1),
+):
+    if invalid == compact_post_array:
+        raise AssertionError("array limit mutation did not apply")
+    reject_shared(invalid)
+
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(changed_post_array(lambda doc: post_array_schema(doc).__setitem__("maxItems", 256)), mode)
+
+# A bare array contributes its own indexed value in addition to the complete
+# object weight of every admitted child. Weight 65, count 126 ->8191;
+# 127 ->8256, over the document limit.
+def post_array_value_bound(cap):
+    doc = copy.deepcopy(post_array_only)
+    doc["components"]["schemas"]["Record"] = model({
+        "flags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 63},
+    }, ["flags"])
+    post_array_schema(doc)["maxItems"] = cap
+    return encode(doc)
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(post_array_value_bound(126), mode)
+    reject(post_array_value_bound(127), mode)
+
+# A one-element top-level array reaches the exact 8192 value cap when
+# its Record weighs 8191, using two closed child models at full bounds.
+def post_array_exact_value_bound(tail):
+    doc = copy.deepcopy(post_array_only)
+    schemas = doc["components"]["schemas"]
+    def arrays_with_last(last):
+        return {"a" + str(i): {"type": "array", "items": {"type": "boolean"}, "maxItems": 256 if i != 15 else last} for i in range(16)}
+    schemas["A"] = model(arrays_with_last(256))
+    schemas["B"] = model(arrays_with_last(tail))
+    schemas["Record"] = model({"a": ref("A"), "b": ref("B")})
+    post_array_schema(doc)["maxItems"] = 1
+    return encode(doc)
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(post_array_exact_value_bound(220), mode)
+    reject(post_array_exact_value_bound(221), mode)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -2357,5 +2462,13 @@ for mode, expected, filename in (
     actual = accept(bodyless_fixture, mode)
     if actual != expected:
         raise AssertionError("description-only operation source changed after qualification")
+    (generated / filename).write_bytes(actual)
+for mode, expected, filename in (
+    (SHARED_SERVER_MODE, post_arrays_server_source, "buffered_operation_post_array_server.rt"),
+    (SHARED_CLIENT_MODE, post_arrays_client_source, "buffered_operation_post_array_client.rt"),
+):
+    actual = accept(post_arrays_fixture, mode)
+    if actual != expected:
+        raise AssertionError("bounded POST array source changed after qualification")
     (generated / filename).write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
