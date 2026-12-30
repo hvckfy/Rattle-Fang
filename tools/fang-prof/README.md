@@ -65,6 +65,12 @@ Use [fixture.rt](fixture.rt) as the exact consumer example. The fixture selects 
 
 Handler duration includes synchronous waiting in that operation, and buffer size is supplied by the code. For [owned HTTP continuations](../../docs/ASYNC_HANDLERS.md), the handler span covers the initial application call. The isolated `deferred_callback` span separately covers the resumed callback; process totals include both. Process CPU and elapsed handler time are distinct quantities. The standalone observer cannot infer internal stages from aggregate process counters.
 
+## Fixture startup
+
+The HTTP, deferred, logical budget, WebSocket, HTTP/2 and gRPC drivers give a fixture 10 seconds to announce its port. HTTPS allows 15 seconds and keeps its separate worker check. Each driver reads the first stdout record under one monotonic deadline. It accepts `READY ` followed by one to five ASCII digits for a port from 1 to 65,535 and LF or CRLF, at most 13 bytes in total.
+
+The reader stops at the newline so later stage reports remain available. A timeout, an invalid or incomplete record, or an observed fixture exit fails startup before measurement. The driver stops any remaining fixture process and closes its pipes. Comparisons of historical revisions continue to load the driver from the selected source.
+
 ## Isolated core instrumentation
 
 For investigation of core request stages, [prepare_core.py](prepare_core.py) materializes a fresh copy from the exact Git checkout and injects fixed spans at checked source anchors. The source checkout is not modified and the ordinary Fang target does not contain these calls or counters. The generated copy requests dependency codegen interfaces for static counter initialization (`const_eval = True`) and must build with the same compiler and proofs; a missing or ambiguous anchor fails preparation rather than silently skipping a stage. Hosted CI executes root protocol and loopback tests on this copy before building the instrumented fixture.

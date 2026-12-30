@@ -60,6 +60,7 @@ TARGET_MATRICES = ("routine", "extended", "latency", "waiting-async")
 FANG_ONLY_MATRICES = ("fang-routine", "fang-extended", "fang-latency")
 MAX_FANG_REVISIONS = 5
 SERVER_TIMEOUT = 10
+MAX_READY_BYTES = 128
 CLIENT_TIMEOUT = 120
 SS_INTERVAL = 0.020
 SS_LIMIT = 512
@@ -243,16 +244,45 @@ def process_memory(pid, logs, phase, keep_maps=False, proc=Path("/proc"), attrib
 
 
 def await_port(server, stdout):
-    deadline = time.monotonic() + SERVER_TIMEOUT
-    while time.monotonic() < deadline:
+    """Wait for a complete port announcement in the server's growing log."""
+    def require_running():
         if server.poll() is not None:
             raise RuntimeError(f"server exited before readiness: {server.returncode}")
-        for line in stdout.read_text().splitlines():
-            if line.startswith("READY ") and line[6:].isascii() and line[6:].isdecimal():
-                port = int(line[6:])
-                if 1 <= port <= 65535:
-                    return port
-        time.sleep(0.05)
+
+    deadline = time.monotonic() + SERVER_TIMEOUT
+    pending = b""
+    skipping = False
+    with stdout.open("rb") as stream:
+        while time.monotonic() < deadline:
+            require_running()
+            piece = stream.readline(MAX_READY_BYTES + 1 - len(pending))
+            if not piece:
+                time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+                continue
+            # A suffix of a long diagnostic is never a new announcement.
+            if skipping:
+                skipping = not piece.endswith(b"\n")
+                continue
+            pending += piece
+            if len(pending) > MAX_READY_BYTES:
+                if pending.startswith(b"READY "):
+                    raise RuntimeError("server readiness record exceeds byte limit")
+                skipping = not pending.endswith(b"\n")
+                pending = b""
+                continue
+            if not pending.endswith(b"\n"):
+                continue
+            record, pending = pending, b""
+            if not record.startswith(b"READY "):
+                continue
+            digits = record.removeprefix(b"READY ")[:-1].removesuffix(b"\r")
+            port = int(digits) if digits.isdigit() else 0
+            if not 1 <= port <= 65535:
+                raise RuntimeError("invalid server readiness record")
+            require_running()
+            if time.monotonic() < deadline:
+                return port
+            break
     raise RuntimeError("server did not announce its loopback port")
 
 

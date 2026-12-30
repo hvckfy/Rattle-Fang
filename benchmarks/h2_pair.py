@@ -50,6 +50,8 @@ THREADS = 4
 # that are open together is another one.
 STREAMS = 32
 TIMEOUT = 5
+STARTUP_TIMEOUT = 10
+MAX_READY_BYTES = 128
 # A close case stops after this many silent connections, because each one costs the whole timeout.
 TIMEOUT_LIMIT = 5
 SATURATED = 0.85
@@ -605,12 +607,32 @@ def problem(row):
 
 
 def ready(server):
-    if not select.select([server.stdout], [], [], 10)[0]:
-        raise Failure("the server did not announce its port")
-    line = server.stdout.readline().decode()
-    if not line.startswith("READY "):
-        raise Failure(f"the server announced {line!r}")
-    return int(line[6:])
+    """Wait for one complete line, even when only a prefix makes the pipe readable."""
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    record = b""
+    while len(record) < MAX_READY_BYTES:
+        if server.poll() is not None:
+            raise Failure("the server exited before readiness")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([server.stdout], [], [], remaining)[0]:
+            raise Failure("the server did not announce its port in time")
+        piece = os.read(server.stdout.fileno(), MAX_READY_BYTES - len(record))
+        if not piece:
+            raise Failure(f"the server announced {record.decode('ascii', errors='replace')!r} before EOF")
+        record += piece
+        line, newline, _ = record.partition(b"\n")
+        if not newline:
+            continue
+        match = re.fullmatch(rb"READY ([0-9]+)[ \t]*\r?", line)
+        port = int(match[1]) if match else 0
+        if not 1 <= port <= 65535:
+            raise Failure(f"invalid server readiness record: {line!r}")
+        if server.poll() is not None:
+            raise Failure("the server exited before readiness")
+        if time.monotonic() >= deadline:
+            raise Failure("the server did not announce its port in time")
+        return port
+    raise Failure("server readiness record exceeds byte limit")
 
 
 def stop(server):
