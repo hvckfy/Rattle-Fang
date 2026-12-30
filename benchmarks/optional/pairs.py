@@ -37,11 +37,11 @@ def postgres(exe, arm, case):
 def workers(exe, arm, case):
     clients, load = case
     rows, sample = child([exe, arm, clients, load])
-    elapsed, refused = rows.pop(0)
+    elapsed, refused, contended = rows.pop(0)
     waits = [value for value, in rows]
     assert waits and len(waits) + refused == 256 * int(clients)
     assert load == "saturated" or refused == 0
-    sample.update(completed=len(waits), rejected=refused, wait_ns=waits,
+    sample.update(completed=len(waits), rejected=refused, contended=contended, wait_ns=waits,
                   ops_s=len(waits)*1e9/elapsed, elapsed_ns=elapsed,
                   p99_us=sorted(waits)[math.ceil(.99*len(waits))-1]/1000)
     return sample
