@@ -2184,6 +2184,82 @@ for edit in (
 ):
     reject_shared(changed_shared(edit))
 
+# Description-only 200 responses are admitted only by the explicit
+# shared buffered operation family, alongside ordinary JSON responses.
+bodyless_fixture = (HERE / "buffered-operation-bodyless.json").read_bytes()
+bodyless_document = json.loads(bodyless_fixture)
+bodyless_reordered = reverse_members(bodyless_document)
+
+bodyless_server_source = accept(bodyless_fixture, SHARED_SERVER_MODE)
+bodyless_client_source = accept(bodyless_fixture, SHARED_CLIENT_MODE)
+for mode, expected in ((SHARED_SERVER_MODE, bodyless_server_source), (SHARED_CLIENT_MODE, bodyless_client_source)):
+    if accept(bodyless_fixture, mode) != expected or accept(encode(bodyless_reordered), mode) != expected:
+        raise AssertionError("description-only operation source changed under replay/reordering")
+    for public in (
+        b"pub struct GetResponse_emptyRead {}",
+        b"pub struct PostResponse_emptyWrite {}",
+        b"pub struct GetResponse_jsonRead {\n    pub body: Model_Payload,\n}",
+        b"pub struct PostRequest_emptyWrite {\n    pub p_id: i32,\n    pub body: Model_Payload,\n}",
+    ):
+        if public not in expected:
+            raise AssertionError("description-only response or typed request declaration missing")
+    for name in (b"GetResponse_emptyRead", b"PostResponse_emptyWrite"):
+        impl_body = expected.split(b"impl " + name + b" {", 1)[1].split(b"\npub struct ", 1)[0]
+        if b"pub const STATUS: u16 = 200;" not in impl_body or b"pub const MEDIA_TYPE:" in impl_body:
+            raise AssertionError("description-only response must have status but no media type")
+    json_impl = expected.split(b"impl GetResponse_jsonRead {", 1)[1].split(b"\npub struct ", 1)[0]
+    if b"pub const MEDIA_TYPE: &'static str = \"application/json\";" not in json_impl:
+        raise AssertionError("JSON sibling lost media metadata")
+    padded = bodyless_fixture + b" " * (65536 - len(bodyless_fixture))
+    if accept(padded, mode) != expected:
+        raise AssertionError("description-only exact schema input cap changed")
+    reject(padded + b" ", mode)
+if b"ResponseConstruction" not in bodyless_server_source:
+    raise AssertionError("description-only server response construction error missing")
+if b"ResponseConstruction" in shared_server_source or b"check_empty_response" in shared_client_source:
+    raise AssertionError("JSON-only shared source gained description-only response helpers")
+
+# The mixed fixture also has a templated operation. Use independently
+# isolated fixed description-only GET and POST documents to ensure an
+# older profile is not merely rejecting the template shape.
+bodyless_get_only = copy.deepcopy(bodyless_document)
+bodyless_get_only["paths"] = {"/empty": bodyless_document["paths"]["/empty"]}
+bodyless_post_only = copy.deepcopy(bodyless_document)
+post = copy.deepcopy(bodyless_document["paths"]["/submit/{id}"]["post"])
+post.pop("parameters")
+bodyless_post_only["paths"] = {"/submit": {"post": post}}
+for dataset in (bodyless_fixture, encode(bodyless_get_only), encode(bodyless_post_only)):
+    reject(dataset)
+    for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE, TEMPLATE_MODE, TEMPLATE_CLIENT_MODE):
+        reject(dataset, old_mode)
+
+for edit in (
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("content", None),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("content", {}),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("headers", {}),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("description", ""),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("description", None),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("description", "x" * 257),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].pop("description"),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].update({"links": {}}),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"].update({"204": {"description": "Unexpected status"}}),
+    lambda doc: doc["paths"]["/empty"]["get"].__setitem__("responses", {"204": {"description": "Unexpected status"}}),
+    lambda doc: doc["paths"]["/submit/{id}"]["post"]["responses"]["200"].update({"content": {}}),
+    lambda doc: doc["paths"]["/submit/{id}"]["post"].pop("requestBody"),
+    lambda doc: doc["components"]["schemas"]["Payload"].update({"additionalProperties": True}),
+):
+    invalid = copy.deepcopy(bodyless_document)
+    edit(invalid)
+    for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+        reject(encode(invalid), mode)
+
+bodyless_compact = encode(bodyless_document)
+duplicate = bodyless_compact.replace(b'"description":"Completed"', b'"description":"Completed","description":"Duplicate"', 1)
+if duplicate == bodyless_compact:
+    raise AssertionError("duplicate description fixture did not apply")
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    reject(duplicate, mode)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -2273,5 +2349,13 @@ for mode, expected, filename in (
     actual = accept(shared_fixture, mode)
     if actual != expected:
         raise AssertionError("shared operation source changed after qualification")
+    (generated / filename).write_bytes(actual)
+for mode, expected, filename in (
+    (SHARED_SERVER_MODE, bodyless_server_source, "buffered_operation_bodyless_server.rt"),
+    (SHARED_CLIENT_MODE, bodyless_client_source, "buffered_operation_bodyless_client.rt"),
+):
+    actual = accept(bodyless_fixture, mode)
+    if actual != expected:
+        raise AssertionError("description-only operation source changed after qualification")
     (generated / filename).write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
