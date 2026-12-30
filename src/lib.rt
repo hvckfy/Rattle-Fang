@@ -269,11 +269,7 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
     loop {
         input.ready(stream, start, config, may_read)?;
         while input.next < input.end {
-            if !held.grow(request.body.len(), config.request_body_limit) {
-                return Some(Progress::Busy(request.method() == b"HEAD"));
-            }
             // Stop at the next reservation boundary, even in the middle of a fill.
-            // The next byte (including framing) still goes through grow first.
             let available = (input.end - input.next).min(held.room(request.body.len()));
             let count = chunks.take_payload(available);
             if count != 0 {
@@ -282,6 +278,13 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
                 }
                 request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);
                 input.next += count;
+                continue;
+            }
+            // Only payload needs room. A body that fits exactly must not ask for more to read its framing.
+            if chunks.expects_payload() {
+                if !held.grow(request.body.len(), config.request_body_limit) {
+                    return Some(Progress::Busy(request.method() == b"HEAD"));
+                }
                 continue;
             }
             let byte = input.bytes[input.next];
@@ -846,6 +849,59 @@ fn body_budget_refuses_a_body_that_does_not_fit_and_recovers() {
     assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n3");
     let (_, wire) = exchange_under(&budget, &chunked);
     assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n1025");
+    assert_eq!(budget.left(), 4096);
+}
+
+/// One chunk of `size` bytes, `digits` in hexadecimal, and the terminator.
+#[cfg(test)]
+fn chunked_request(digits: &[u8], size: usize) -> Vec<u8> {
+    let mut wire = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    wire.extend_from_slice(digits);
+    wire.extend_from_slice(b"\r\n");
+    wire.resize(wire.len() + size, b'x');
+    wire.extend_from_slice(b"\r\n0\r\n\r\n");
+    wire
+}
+
+#[test]
+fn body_budget_does_not_charge_chunk_framing() {
+    let budget = BodyBudget::new(4096);
+    let mut other = Reservation::new(Some(&budget));
+    assert!(other.hold(3072));
+    // 1,024 bytes are left. The framing after an exact fit needs no room.
+    let cases: &[(&[u8], usize, &[u8])] = &[
+        (b"1", 1, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1"),
+        (b"3ff", 1023, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n1023"),
+        (b"400", 1024, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n1024"),
+    ];
+    for &(digits, size, answer) in cases {
+        let (next, wire) = exchange_under(&budget, &chunked_request(digits, size));
+        assert!(matches!(next, Some(Next::Request)));
+        assert_eq!(wire.as_slice(), answer);
+        assert_eq!(budget.left(), 1024);
+    }
+    let (_, wire) = exchange_under(&budget, b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 1025\r\n\r\n");
+    assert!(wire.starts_with(b"HTTP/1.0 503 "));
+    let (_, wire) = exchange_under(&budget, &chunked_request(b"401", 1025));
+    assert!(wire.starts_with(b"HTTP/1.0 503 "));
+    assert_eq!(budget.left(), 1024);
+
+    // With nothing left, framing alone is still read and judged.
+    assert!(other.hold(4096));
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"0\r\n\r\n", b"HTTP/1.1 200 "),
+        (b"x\r\n", b"HTTP/1.0 400 "),
+        (b"1001\r\n", b"HTTP/1.0 413 "),
+        (b"1\r\na\r\n0\r\n\r\n", b"HTTP/1.0 503 "),
+    ];
+    for &(framing, status) in cases {
+        let mut request = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        request.extend_from_slice(framing);
+        let (_, wire) = exchange_under(&budget, &request);
+        assert!(wire.starts_with(status));
+        assert_eq!(budget.left(), 0);
+    }
+    drop(other);
     assert_eq!(budget.left(), 4096);
 }
 

@@ -80,6 +80,7 @@ NATIVE_NAMES = (
     "fang::a_full_send_buffer_does_not_change_the_response",
     "fang::body_budget::a_growing_reservation_doubles_up_to_the_body_limit",
     "fang::body_budget::reservations_share_one_budget_and_return_it_once",
+    "fang::body_budget_does_not_charge_chunk_framing",
     "fang::body_budget_is_returned_when_a_request_fails",
     "fang::body_budget_refuses_a_body_that_does_not_fit_and_recovers",
     "fang::body_reader::a_reader_reports_why_a_body_ended_early",

@@ -1313,6 +1313,9 @@ impl Chunks {
         Self { state: ChunkState::Size, line: Vec::new(), overhead: 0, overhead_limit }
     }
 
+    /// Whether the next byte belongs to the payload of a chunk, not to the framing.
+    pub(super) fn expects_payload(&self) -> bool { matches!(self.state, ChunkState::Data(_)) }
+
     // `limit` covers `body` and the chunks to come. True consumes the final LF, never a byte of the next message.
     pub(super) fn push(&mut self, b: u8, body: &mut Vec<u8>, limit: usize) -> Result<bool, ChunkError> {
         if let ChunkState::Data(left) = self.state {
