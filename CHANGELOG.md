@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- The experimental [AES-256-GCM target](packages/fang-crypto/aes_gcm/README.md) supports authenticated small records with detached fields. See [#735](https://github.com/hvckfy/Rattle-Fang/issues/735).
+
 - The experimental [file adapter](packages/fang-files/README.md) provides bounded staging, explicit publication and snapshot downloads. See [#733](https://github.com/hvckfy/Rattle-Fang/issues/733).
 
 - The optional [incremental SHA-256 target](packages/fang-crypto/sha256/README.md) accepts bounded chunks and an explicit total byte budget. See [#692](https://github.com/hvckfy/Rattle-Fang/issues/692).
