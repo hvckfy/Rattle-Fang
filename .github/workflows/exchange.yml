@@ -20,12 +20,26 @@ jobs:
     outputs:
       exchange: ${{ steps.classify.outputs.evidence_policy == 'v1' && steps.classify.outputs.exchange || 'true' }}
       consumer: ${{ steps.classify.outputs.evidence_policy == 'v1' && steps.classify.outputs.consumer || 'true' }}
+      tagged_extension: ${{ steps.tagged_extension.outputs.required || 'true' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Check whether the immutable-tag extension fixture changed
+        id: tagged_extension
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             test "$(git --no-replace-objects rev-parse HEAD)" = "$HEAD_SHA" &&
+             git --no-replace-objects diff --quiet "$BASE_SHA" "$HEAD_SHA" -- tests/consumer/extension-package .github/workflows/exchange.yml; then
+            echo "required=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "required=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Classify paths with the PR base policy
         id: classify
         env:
@@ -148,3 +162,26 @@ jobs:
         run: |
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:proxy_fixture
           timeout 180s python3 -I check-proxy.py
+      - name: Build the static extension as an independent module
+        working-directory: tests/consumer/extension-package
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_example_extension
+      - name: Verify the independent extension consumer
+        working-directory: tests/consumer/extension-package/consumer
+        run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:extension_exchange_test
+      - name: Check out the exact published Fang v0.2.0 source
+        if: needs.changes.outputs.tagged_extension != 'false'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: e3208adf799efaafacedc46cbd19f555db5da46f
+          path: .tagged-fang-v020
+          persist-credentials: false
+      - name: Verify the extension consumer against the published tag
+        if: needs.changes.outputs.tagged_extension != 'false'
+        working-directory: tests/consumer/extension-package/consumer
+        run: |
+          test "$(git -C "$GITHUB_WORKSPACE/.tagged-fang-v020" rev-parse HEAD)" = e3208adf799efaafacedc46cbd19f555db5da46f
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --override_module="fang=$GITHUB_WORKSPACE/.tagged-fang-v020" \
+            --sandbox_default_allow_network=false --test_output=errors //:extension_exchange_test

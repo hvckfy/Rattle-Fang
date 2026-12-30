@@ -1,0 +1,13 @@
+load("@rattle//tests:defs.bzl", "program_test")
+
+program_test(
+    name = "extension_exchange",
+    root = "src/main.rt",
+    srcs = ["src/main.rt"],
+    deps = [
+        "@fang//:fang",
+        "@fang_example_extension//:fang_example_extension",
+        "@rattle//library/std",
+    ],
+    interpret = False,
+)

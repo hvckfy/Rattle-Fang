@@ -18,6 +18,10 @@ These are issue-gated milestones, not calendar deadlines. `v0.1.0` and [v0.2.0](
 - **Package discovery:** submit versioned entries pointing to the release asset and its integrity digest in compatible community registries, where available. The unofficial community [Rattle Registry entry for 0.1.0](https://rattle.onle.gs/modules/fang/0.1.0/source.json) is published following [registry PR #106](https://github.com/papaonlegs/rattle-registry/pull/106) and references the canonical source archive with its integrity digest. See [installation](docs/GETTING_STARTED.md#installation); Fang's checkout-based hosted CI does not establish a registry-resolved consumer build. Registry availability is not a prerequisite for the canonical source release. Optional packages have their own module versions and must document which Fang and Rattle revisions they support.
 - **Documentation:** [GitHub Pages](https://hvckfy.github.io/Rattle-Fang/) publishes the documentation from the repository. The documentation at the tagged source commit is the record of that release's behavior; the website can describe later work separately.
 
+### Optional package and extension ecosystem
+
+**In progress:** [#392](https://github.com/hvckfy/Rattle-Fang/issues/392) documents the [static extension contract and source catalog](docs/PACKAGE_EXTENSIONS.md) and includes a separate package and consumer fixture. Exact proof-enabled checkout and tagged-release consumer evidence, package-specific publication metadata and external catalog review remain required. Registry publication remains separate under [#720](https://github.com/hvckfy/Rattle-Fang/issues/720).
+
 ### Version gates
 
 | Target tag | Release focus | Required work before candidate selection |

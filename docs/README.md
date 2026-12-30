@@ -10,6 +10,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 
 | Document | Contents |
 | --- | --- |
+| [Optional packages and static extensions](PACKAGE_EXTENSIONS.md) | Source catalog, contribution contract and an independent static extension consumer. |
 | [Getting started](GETTING_STARTED.md) | Installation channels and the checkout-based health endpoint example in hosted CI. |
 | [Middleware order in route groups](ROUTE_GROUPS.md) | Tracing middleware execution order and short-circuiting in route groups. |
 | [URL-encoded form input](FORM_INPUT.md) | Implemented URL-encoded form-body decoding, limits and failure cases. |

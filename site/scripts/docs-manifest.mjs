@@ -15,6 +15,7 @@ export const DOCS = [
   { source: 'README.md', id: 'index', fallbackTitle: 'Fang', splash: true },
   { source: 'docs/README.md', id: 'docs/index', fallbackTitle: 'Fang documentation' },
   { source: 'docs/GETTING_STARTED.md', id: 'getting-started', fallbackTitle: 'Getting started' },
+  { source: 'docs/PACKAGE_EXTENSIONS.md', id: 'package-extensions', fallbackTitle: 'Optional packages and static extensions' },
   { source: 'docs/ERROR_HANDLING.md', id: 'error-handling', fallbackTitle: 'Handle errors' },
   { source: 'docs/FORM_INPUT.md', id: 'form-input', fallbackTitle: 'Read form data' },
   { source: 'docs/ROUTE_GROUPS.md', id: 'route-groups', fallbackTitle: 'Group routes' },
@@ -83,6 +84,7 @@ export const SIDEBAR = [
   {
     label: 'Guides and evaluations',
     items: [
+      { label: 'Optional packages and static extensions', id: 'package-extensions' },
       { label: 'Handle errors', id: 'error-handling' },
       { label: 'Read form data', id: 'form-input' },
       { label: 'Group routes', id: 'route-groups' },

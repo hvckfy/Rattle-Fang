@@ -20,6 +20,8 @@ Before 1.0:
 - Adding a variant to a public enum breaks exhaustive matches, so it needs a major version unless the enum is documented as extensible. An extensible enum's documentation would say so and require a wildcard arm in every `match`; only such an enum could gain variants in a minor version. Fang has no extensible enums yet.
 - A change of the pinned Rattle revision or Bazel version that breaks a supported consumer is a breaking change as well, and needs a major version.
 
+The [static extension contract](PACKAGE_EXTENSIONS.md) defines package-specific pins, metadata, evidence and migration disclosure without promising a stable extension ABI.
+
 ## Public API
 
 Before 1.0, the rules above apply to what the root of the `fang` crate exports, with its documented behavior. The 1.0 supported surface will be selected from these:

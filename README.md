@@ -33,6 +33,8 @@ fn main() -> io::Result<()> {
 
 `run()` blocks and serves connections serially. `run_on(address)` selects a different address; `into_router()` compiles without opening a socket. The [getting-started guide](docs/GETTING_STARTED.md) covers the verified App example, bounded concurrent configuration, application testing and input helpers.
 
+For optional components, see the [source package catalog and static extension guide](docs/PACKAGE_EXTENSIONS.md). The modules are experimental and separately versioned; source presence does not establish registry availability or a supported release.
+
 ## Performance
 
 When the server is the limit, Fang serves 10% to 34% more keep-alive requests per second than Axum 0.8.9 and uses 11% to 23% less server CPU per request. Axum serves more when server and load generator have [two CPUs each](docs/benchmarks.md#where-axum-leads-two-cpus-each), and when [more handlers block](docs/benchmarks.md#handlers-that-wait-1-ms) than Fang has workers. More workers or a deferred reply remove the second difference. The [full comparison](docs/benchmarks.md#comparison-with-axum-on-a-separate-machine) has every cell, the probable reasons and the limits.
