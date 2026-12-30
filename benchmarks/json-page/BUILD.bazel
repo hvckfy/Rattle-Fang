@@ -34,3 +34,24 @@ rattle_binary(
     const_eval = True,
     fallback = False,
 )
+
+# Keep the ordinary profile's fixture, baseline encoder and timing protocol.
+genrule(
+    name = "quoted_source",
+    srcs = ["main.rt", "quoted.rt"],
+    outs = ["quoted_profile.rt"],
+    cmd = """
+        sed 's/^fn main() -> io::Result<()> {/fn timing_main() -> io::Result<()> {/' $(location main.rt) > "$@"
+        cat $(location quoted.rt) >> "$@"
+    """,
+)
+
+rattle_binary(
+    name = "json_quoted_profile",
+    root = "quoted_profile.rt",
+    srcs = ["quoted_profile.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+)
