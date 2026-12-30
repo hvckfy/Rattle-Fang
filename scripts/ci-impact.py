@@ -84,7 +84,7 @@ OWN_GATES = {
 # closed. Source-only Rattle/proof/schema changes use the pinned build
 # source globs and the conservative owner/dependent closure.
 ANCHORS = {
-    ".github/workflows/benchmarks.yml": ("100644", "89bd34b0216db1cb84935ef19b38246b7f0815e3"),
+    ".github/workflows/benchmarks.yml": ("100644", "7e8a2eee72a258a7b8af0715c62bfd89677b4308"),
     ".github/workflows/rattle-baseline.yml": ("100644", "e60d65946f9cbfc6df1e54e92622c1918dfbc228"),
     "CONTRIBUTING.md": ("100644", "212678c1bfa858604265d952f7d87c00291fb30d"),
     "AGENTS.md": ("100644", "599e7e7cdfc31f877ca09726f5fe25aeb5f659f3"),

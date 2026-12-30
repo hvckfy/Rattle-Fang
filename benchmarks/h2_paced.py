@@ -47,12 +47,15 @@ RUN = {"GITHUB_RUN_ID": "[1-9][0-9]{0,19}", "GITHUB_RUN_ATTEMPT": "[1-9][0-9]{0,
 MACHINE = {"vendor_id": "GenuineIntel|AuthenticAMD", "cpu family": "[0-9]{1,5}", "model": "[0-9]{1,5}", "stepping": "[0-9]{1,5}", "microcode": "0x[0-9a-f]{1,8}",
            "model name": r"AMD EPYC( [A-Z0-9]{4,8}( [0-9]{1,3}-Core)?|-(Rome|Milan|Genoa|Turin))( Processor)?|DO-(Regular|Premium-(AMD|Intel))"
                          r"|Intel\(R\) Xeon\(R\)( CPU)?( Platinum| Gold| Silver| Bronze)? [A-Z0-9-]{4,12}( v[0-9])?( CPU)?( @ [0-9][.][0-9]{2}GHz)?"}
-KERNEL = (r"[0-9]{1,3}([.][0-9]{1,5}){1,2}(-[0-9]{1,5}){0,2}(-(generic|azure|aws|gcp|kvm|amd64))?", r"#[0-9]{1,6}(~[0-9.]{1,12})?(-Ubuntu)? SMP( PREEMPT_DYNAMIC)? [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8} UTC [0-9]{4}")
+KERNEL = (
+    r"[0-9]{1,3}([.][0-9]{1,5}){1,2}((-[0-9]{1,5}){0,2}(-(generic|azure|aws|gcp|kvm|amd64))?|\+deb[1-9][0-9]{0,2}-amd64)",
+    r"#[0-9]{1,6}(~[0-9.]{1,12})?(-Ubuntu)? SMP( PREEMPT_DYNAMIC)? [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8} UTC [0-9]{4}",
+)
 PYTHON = "[0-9]{1,3}([.][0-9]{1,3}){2}((a|b|rc)[0-9]{1,3})?"
 CPUS = "(0|[1-9][0-9]{0,4})(-[1-9][0-9]{0,4})?(,[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?)*"
 QUOTA = "(max|[1-9][0-9]{0,17}) [1-9][0-9]{0,17}"
 CONTROLLER = "(cpuset|cpu|io|memory|hugetlb|pids|rdma|misc|dmem|perf_event|debug)"
-GROUP = {"cgroup.type": "domain( threaded| invalid)?|threaded", "cpuset.cpus.partition": "member|(root|isolated)( invalid)?", 
+GROUP = {"cgroup.type": "domain( threaded| invalid)?|threaded", "cpuset.cpus.partition": "member|(root|isolated)( invalid)?",
          # Each controller that Linux has, once. An unknown word could hide that a group may have a quota.
          "cgroup.controllers": rf"(?!(.* )?(\w+) (.* )?\2( |$))({CONTROLLER}( {CONTROLLER})*)?"}
 DECLARED = "[a-z0-9 ]{1,60}", "[A-Za-z0-9_ .:+=-]{1,200}"
@@ -532,6 +535,7 @@ def distribution(values):
 
 def rate(times):
     """Events a second between the first and the last of them, without the window's lead and tail."""
+    require(len(times) >= 2 and max(times) > min(times), "event rate needs a positive time span")
     return (len(times) - 1) * SECOND / (max(times) - min(times))
 
 
@@ -569,6 +573,11 @@ def check_streams(case, data):
 def summarize(case, data):
     totals = data["interval"]
     wall = totals["wall_ns"]
+    require(type(wall) is int and wall > 0, "sample duration must be positive")
+    # CPU metrics use the process clocks. The separate /proc tick counter
+    # can stay unchanged even when both clocks advanced.
+    require(all(type(totals[key]) is int and totals[key] > 0 for key in ("server_ns", "client_ns")),
+            "a completed workload has CPU time that no process can have")
     seconds = wall / SECOND
     expected = case.waves * case.per_wave
     completed = len(data["ends"] if case.closing else data["streams"])
@@ -826,7 +835,10 @@ def summary(rows):
             found[f"{name} P99.9 ms, four samples together"] = [percentile([stream[last] - stream[first] for row in own for stream in row["streams"]], 99.9) / 1e6 for own in copies]
         limited = ", ".join(str(sum(row["metrics"]["limited"] for row in own)) for own in copies)
         for name, values in found.items():
-            lines.append(f"| {lanes} | {placement} | {name} | {', '.join(f'{value:.3f}' for value in values)} | {100 * (max(values) / min(values) - 1):.2f}% | {limited} |")
+            # A lane may send exactly on time. Keep that zero, but no relative spread has a zero baseline.
+            smallest = min(values)
+            spread = f"{100 * (max(values) / smallest - 1):.2f}%" if smallest else "n/a"
+            lines.append(f"| {lanes} | {placement} | {name} | {', '.join(f'{value:.3f}' for value in values)} | {spread} | {limited} |")
     return "\n".join(lines) + "\n"
 
 

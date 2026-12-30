@@ -26,8 +26,13 @@ pub(super) enum Plan {
 
 pub(super) fn valid_wait(wait: Duration) -> bool { !wait.is_zero() && wait <= Duration::from_secs(MAX_WAIT_SECONDS) }
 
-fn timer(delay: Duration) -> io::Result<OwnedFd> {
+pub(super) fn timer(delay: Duration) -> io::Result<OwnedFd> {
     let descriptor = owned(linux::timerfd_create(CLOCK_MONOTONIC, CLOSE_ON_EXEC | NONBLOCKING))?;
+    arm_timer(&descriptor, delay)?;
+    Ok(descriptor)
+}
+
+pub(super) fn arm_timer(descriptor: &OwnedFd, delay: Duration) -> io::Result<()> {
     // Linux x86-64 itimerspec: interval zero, then relative value (seconds, nanoseconds).
     let seconds = delay.as_secs().to_le_bytes();
     let nanos = (delay.subsec_nanos() as u64).to_le_bytes();
@@ -41,7 +46,7 @@ fn timer(delay: Duration) -> io::Result<OwnedFd> {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     checked(linux::timerfd_settime(descriptor.as_raw_fd() as u32, 0, Some(&value), &mut old))?;
-    Ok(descriptor)
+    Ok(())
 }
 
 enum ActiveWait {

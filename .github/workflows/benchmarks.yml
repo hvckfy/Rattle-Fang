@@ -230,7 +230,10 @@ jobs:
           cache: false
       - name: Test the harness
         # One pattern for both files. A pull request branch that is older than one of them still passes.
-        run: python3 -I -m unittest discover -s benchmarks -p 'test_[cr]*.py'
+        # The RSS diagnostic accepts only the helpers of its pinned commit, so it has its own step.
+        run: python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+      - name: Test the RSS diagnostic with its pinned helpers
+        run: bash scripts/test-rss-diagnostic.sh
       - name: Test and build the Go request generator
         run: |
           log="$RUNNER_TEMP/benchmark-output/go-build.log"
@@ -332,6 +335,11 @@ jobs:
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)
+          # Keep the driver's soft limit across sudo. Do not lower larger limits.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
+          fi
           if [[ "$FANG_ONLY" == true || "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive || "$BENCHMARK_MATRIX" == rate ]]; then
             # The runner tracks loopback connections for two minutes after they close. This matrix opens
             # enough to fill that table, and the kernel then drops new connections to every server.
@@ -360,6 +368,78 @@ jobs:
           path: ${{ runner.temp }}/benchmark-output/
           retention-days: 30
           if-no-files-found: ignore
+
+      - name: Stage ordinary successful routine numeric data
+        id: routine_numeric
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/master' && env.BENCHMARK_MATRIX == 'routine' && env.FANG_ONLY != 'true' }}
+        continue-on-error: true
+        run: |
+          python3 -I -B - <<'PY'
+          import itertools
+          import json
+          import os
+          from pathlib import Path
+
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          source = temporary / "benchmark-output"
+          target = temporary / "benchmark-routine-numeric"
+          if source.is_symlink() or not source.is_dir():
+              raise ValueError("unexpected ordinary output directory")
+          target.mkdir()
+
+          def read(path, maximum):
+              if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+                  raise ValueError("unexpected ordinary data path")
+              with path.open("rb") as file:
+                  data = file.read(maximum + 1)
+              if len(data) > maximum:
+                  raise ValueError("unexpected ordinary data size")
+              return data
+
+          def unique_object(pairs):
+              result = {}
+              for name, value in pairs:
+                  if name in result:
+                      raise ValueError("duplicate ordinary measurement field")
+                  result[name] = value
+              return result
+
+          summary = read(source / "summary.md", 1 << 20)
+          lines = summary.decode("utf-8").splitlines()
+          if (lines[:3] != ["## Fang, Gin, Axum and Keratine loopback benchmark", "",
+                            f"Status: **passed** · `routine` · Fang `{os.environ['GITHUB_SHA']}`"] or
+              "### Ordinary numeric resource counters" not in lines):
+              raise ValueError("routine summary is incomplete")
+          for workload, mode, clients, repetition, framework in itertools.product(
+                  ("plaintext", "json"), ("keep-alive", "new-tcp"), (1, 16), (1, 2),
+                  ("fang", "gin", "axum", "keratine")):
+              name = f"matched-backlog-4096-{workload}-{mode}-{clients}-{repetition}-{framework}"
+              data = read(source / name / "measurement.json", 1 << 20)
+              raw = json.loads(data, object_pairs_hook=unique_object)
+              if set(raw) != {"elapsed_ns", "connections", "latency_ns", "errors"} or raw["errors"] != []:
+                  raise ValueError("unexpected ordinary measurement fields")
+              connections = 4096 if mode == "new-tcp" else 256
+              if (type(raw["elapsed_ns"]) is not int or raw["elapsed_ns"] <= 0 or
+                  type(raw["connections"]) is not int or raw["connections"] != connections or
+                  not isinstance(raw["latency_ns"], list) or len(raw["latency_ns"]) != 4096 or
+                  any(type(ns) is not int or ns <= 0 for ns in raw["latency_ns"])):
+                  raise ValueError("ordinary measurement is incomplete")
+              directory = target / name
+              directory.mkdir()
+              (directory / "measurement.json").write_bytes(data)
+          (target / "summary.md").write_bytes(summary)
+          PY
+      - name: Retain separate ordinary routine numeric data
+        if: ${{ steps.routine_numeric.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fang-routine-numeric-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/benchmark-routine-numeric/summary.md
+            ${{ runner.temp }}/benchmark-routine-numeric/*/measurement.json
+          retention-days: 30
+          if-no-files-found: error
 
   benchmark:
     name: benchmark

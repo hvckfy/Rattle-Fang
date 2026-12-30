@@ -185,6 +185,23 @@ class Schedule(unittest.TestCase):
         with self.assertRaisesRegex(p.h.Failure, "missing stream connection"):
             p.summarize(case, dict(data, connections=data["connections"][1:]))
 
+    def test_zero_lateness_has_no_relative_spread(self):
+        rows = self.open_rows()
+        with unittest.mock.patch.dict(p.PERCENTILES, {99: 20, 99.9: 20}):
+            for row in rows:
+                if row["arm"] == p.COPIES[0]:
+                    for stream in row["streams"]:
+                        stream[4] = stream[3]
+                row["metrics"] = p.summarize(row["plan"], row["data"])
+            text = p.summary(rows)
+        self.assertEqual(text.count("| late start P99.9 ms, four samples together | 0.000, 0.400, 0.600, 0.800 | n/a |"), 4)
+
+    def test_event_rate_requires_distinct_times(self):
+        for times in ([], [1], [1, 1]):
+            with self.subTest(times=times), self.assertRaisesRegex(p.Refused, "positive time span"):
+                p.rate(times)
+        self.assertEqual(p.rate([p.SECOND, 0]), 1)
+
     def test_the_far_tail(self):
         values = list(range(1, 10001))
         self.assertEqual(p.distribution(values)["p99.9"], 9990)
@@ -203,6 +220,11 @@ class Schedule(unittest.TestCase):
         data = dict(host=HOST, interval=interval, origin_ns=0, finish_ns=32 * case.period,
                     streams=[[lane, 0, 2 * i + 1, i * case.period, i * case.period + 100, i * case.period + 900]
                              for lane in range(4) for i in range(32)], connections=[[lane, 0, 0, 0, 40 * case.period] for lane in range(4)])
+        for clock in ("wall_ns", "server_ns", "client_ns"):
+            with self.subTest(clock=clock), self.assertRaises(p.Refused):
+                p.summarize(case, dict(data, interval={**interval, clock: 0}))
+        short = p.summarize(case, dict(data, interval=dict(interval, ticks=0, server_ns=1, client_ns=1)))
+        self.assertEqual(short["server_us"], 1 / 128 / 1000)
         metrics = p.summarize(case, data)
         self.assertFalse(metrics["limited"])
         self.assertEqual(metrics["latency_ns"]["scheduled"]["p50"], 900)
@@ -760,18 +782,29 @@ class Host(unittest.TestCase):
             self.assertRegex(client, f'raise Failure\\(f?"{re.escape(start)}')
 
     def test_what_a_server_announces_is_not_repeated(self):
-        for line, port in ((b"READY 4000\n", 4000), (b"panic at /home/somebody\n", None), (b"READY /home/somebody\n", None), (b"READY \n", None), (b"", None)):
+        for line, port in ((b"READY 4000\n", 4000), (b"READY 4000", None), (b"READY 65536\n", None), (b"panic at /home/somebody\n", None), (b"READY /home/somebody\n", None), (b"READY \n", None), (b"", None)):
             read, write = os.pipe()
             os.write(write, line)
             os.close(write)
             with self.subTest(line), open(read, "rb", buffering=0) as stdout:
-                server = types.SimpleNamespace(stdout=stdout)
+                server = types.SimpleNamespace(stdout=stdout, poll=lambda: None)
                 if port:
                     self.assertEqual(p.ready(server), port)
                     continue
                 with self.assertRaises(p.h.Failure) as caught:
                     p.ready(server)
                 self.assertEqual((p.said(caught.exception), caught.exception.__suppress_context__), (["Failure", "the server did not announce its port"], True))
+
+    def test_exit_before_or_during_the_announcement_is_not_ready(self):
+        for exits in ([1], [None, 0]):
+            read, write = os.pipe()
+            with self.subTest(exits=exits), open(read, "rb", buffering=0) as stdout, open(write, "wb", buffering=0) as stdin:
+                stdin.write(b"READY 4000\n")
+                server = types.SimpleNamespace(stdout=stdout, poll=unittest.mock.Mock(side_effect=exits))
+                with self.assertRaises(p.h.Failure) as caught:
+                    p.ready(server)
+                self.assertEqual(p.said(caught.exception), ["Failure", "the server did not announce its port"])
+                self.assertEqual(server.poll.call_count, len(exits))
 
     def test_the_two_clocks_are_read_together(self):
         """The closest of five readings counts, and none that is further apart than 10 ms."""
@@ -915,8 +948,16 @@ class Records(unittest.TestCase):
             p.main(["--persistent", "--provenance", str(note), *map(str, binaries), str(directory / "out")])
         return json.loads(output.getvalue().splitlines()[-1])
 
+    def test_kernel_release_formats(self):
+        for release in ("6.8.0-155-generic", "6.12.121+deb13-amd64", "6.1.0-41-amd64"):
+            self.assertEqual(p.kept(p.KERNEL[0], release), release)
+        for release in ("6.8.0-155-somebody", "6.12.121+deb13-personal", "6.12.121+deb13-amd64-extra"):
+            self.assertEqual(p.kept(p.KERNEL[0], release), p.UNAVAILABLE)
+
     def test_the_whole_command(self):
-        with tempfile.TemporaryDirectory() as name:
+        # Exercise the entire metadata writer with a known release, independently of this runner's kernel.
+        host = types.SimpleNamespace(release="6.12.121+deb13-amd64", version="#1 SMP by somebody")
+        with tempfile.TemporaryDirectory() as name, unittest.mock.patch.object(p.os, "uname", return_value=host):
             self.fake(Path(name))
             out = Path(name) / "out"
             meta = json.loads((out / "metadata.json").read_text())
@@ -925,7 +966,7 @@ class Records(unittest.TestCase):
             self.assertEqual((meta["servers_given"], set(meta["run"]), set(meta["machine"])), (1, {"GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "RUNNER_NAME", "RUNNER_ENVIRONMENT", "ImageOS", "ImageVersion"}, set(p.machine(""))))
             self.assertEqual(meta["cpu_limits"], [{"cpu.max": "400000 100000", "cpuset.cpus.effective": "absent", "cpuset.cpus.partition": "absent", "cgroup.type": "domain", "cgroup.controllers": "cpu"},
                                                   {"cpu.max": "absent", "cpuset.cpus.effective": "0-3", "cpuset.cpus.partition": "absent", "cgroup.type": "absent", "cgroup.controllers": "cpuset cpu"}])
-            self.assertEqual(meta["kernel"][0], os.uname().release)
+            self.assertEqual(meta["kernel"], [host.release, p.UNAVAILABLE])
             self.assertEqual(len((out / "samples.jsonl").read_text().splitlines()), 66)
             self.assertEqual((out / "summary.md").read_text().count("| no |"), 64)
 
@@ -1149,7 +1190,7 @@ class Records(unittest.TestCase):
                 (row(lambda found: [found[name].update(wall_ns=found[name]["wall_ns"] - 1) for name in ("before", "after")]), "ended before"),
                 *((shorter(place), "ended before") for place in ("finish", "window")), (row(lambda found: found.update(finish_ns=found["after"]["wall_ns"] + 1)), "ended before"), (longer(finish_ns=6), "measured for longer"),
                 *((lambda meta, rows, ticks=ticks: meta.update(ticks=ticks), "no kernel counts") for ticks in (0, 10 ** 9, "100", True)), (longer(after=2), "measured for longer"),
-                *((used(**new), "no process can have") for new in (dict(server_ns=-1), dict(client_ns=-1), dict(ticks=-1), dict(ticks=1.5), dict(server_ns=1.5), dict(server_ns=10 ** 12), dict(client_ns=10 ** 12), dict(server_ns=8 * 10 ** 9, client_ns=8 * 10 ** 9), dict(ticks=10 ** 6))),
+                *((used(**new), "no process can have") for new in (dict(server_ns=0), dict(client_ns=0), dict(server_ns=-1), dict(client_ns=-1), dict(ticks=-1), dict(ticks=1.5), dict(server_ns=1.5), dict(server_ns=10 ** 12), dict(client_ns=10 ** 12), dict(server_ns=8 * 10 ** 9, client_ns=8 * 10 ** 9), dict(ticks=10 ** 6))),
                 # Ticks and nanoseconds are one time, and the server cannot have more of it than its own two CPUs.
                 *((used(together=False, server_ns=10 ** 8 + more), "no process can have") for more in (6 * 10 ** 7, -6 * 10 ** 7)), *((used(ticks=ticks), "no process can have") for ticks in (16, 4)),
                 (row(lambda found: found["connections"][0].__setitem__(2, -8_000_001)), "opened before its server was seen"),
@@ -1195,9 +1236,10 @@ class Records(unittest.TestCase):
                     (lambda found: found["host"][:1], "what the host took"), (lambda found: found["host"][1]["throttled"][:1], "what the host took"), (lambda found: [found["queue"], found["queue_after"]], "another listener queue"))),
                 *((lambda meta, rows, at=at: at(meta).update(stderr="/home/somebody"), "other things about itself") for at in (lambda meta: meta, lambda meta: meta["run"], lambda meta: meta["machine"])),
                 (lambda meta, rows: meta.pop("server"), "other things about itself"),
+                (used(wall_ns=0), "sample duration must be positive"),
                 # What can't be looked at is refused as well, and not with an error of Python's.
                 *((change, "something else than a run leaves there") for change in (
-                    row(lambda found: (found["after"].update(wall_ns=found["before"]["wall_ns"]), found["interval"].update(wall_ns=0))), row(lambda found: found["before"].update(wall_ns="1")),
+                    row(lambda found: found["before"].update(wall_ns="1")),
                     update(affinity_before=1), lambda meta, rows: meta.update(processor=None))),
                 (update(host=dict(a=1, b=2)), "what the host took"), (update(host=[1, 2]), "what the host took"), (lambda meta, rows: rows.__setitem__(2, None), "other fields"),
                 (update(profile="/home/somebody"), "other fields"), (row(lambda found: found.pop("clocks")), "other fields"),

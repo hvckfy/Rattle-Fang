@@ -1,0 +1,105 @@
+// Fixed ledger shape only. Never executes catalog SQL as code. The tokens
+// are the pinned SQLx 0.9.1 SQLite default ledger's exact declarations.
+// SQLite may normalize the stored CREATE text (schematab.html); the
+// stock-owned fixture must independently observe the real catalog.
+use fang_sqlite::Value;
+
+const LEDGER: &str = "_sqlx_migrations";
+// SQLite's documented internal index naming: the single BIGINT primary-key
+// constraint is not the INTEGER PRIMARY KEY rowid alias.
+const PK_INDEX: &str = "sqlite_autoindex__sqlx_migrations_1";
+
+const DECLARATIONS: &[&str] = &[
+    "(", "version", "bigint", "primary", "key", ",",
+    "description", "text", "not", "null", ",",
+    "installed_on", "timestamp", "not", "null", "default", "current_timestamp", ",",
+    "success", "boolean", "not", "null", ",",
+    "checksum", "blob", "not", "null", ",",
+    "execution_time", "bigint", "not", "null", ")",
+];
+
+fn whitespace(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
+}
+fn word_byte(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9') || byte == b'_'
+}
+fn lower(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' { byte + (b'a' - b'A') } else { byte }
+}
+fn skip_space(bytes: &[u8], cursor: &mut usize) {
+    while *cursor < bytes.len() && whitespace(bytes[*cursor]) {
+        *cursor += 1;
+    }
+}
+
+// Fixed token matcher, not a SQL parser. On mismatch leave cursor unchanged;
+// only the known unquoted ASCII keywords/names and punctuation are admitted.
+fn take(bytes: &[u8], cursor: &mut usize, expected: &str) -> bool {
+    let mut at = *cursor;
+    skip_space(bytes, &mut at);
+    let needle = expected.as_bytes();
+    if needle.len() == 1 && (needle[0] == b'(' || needle[0] == b')'
+        || needle[0] == b',' || needle[0] == b';') {
+        if at >= bytes.len() || bytes[at] != needle[0] { return false; }
+        *cursor = at + 1;
+        return true;
+    }
+    let start = at;
+    while at < bytes.len() && word_byte(bytes[at]) { at += 1; }
+    if at - start != needle.len() { return false; }
+    for i in 0..needle.len() {
+        if lower(bytes[start + i]) != needle[i] { return false; }
+    }
+    *cursor = at;
+    true
+}
+
+pub fn stock_table_shape(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    if bytes.is_empty() || bytes.len() > 1024 { return false; }
+    let mut cursor = 0usize;
+    if !take(bytes, &mut cursor, "create") || !take(bytes, &mut cursor, "table") {
+        return false;
+    }
+    if take(bytes, &mut cursor, "if") {
+        if !take(bytes, &mut cursor, "not") || !take(bytes, &mut cursor, "exists") {
+            return false;
+        }
+    }
+    if !take(bytes, &mut cursor, LEDGER) { return false; }
+    for token in DECLARATIONS {
+        if !take(bytes, &mut cursor, *token) { return false; }
+    }
+    let _ = take(bytes, &mut cursor, ";");
+    skip_space(bytes, &mut cursor);
+    cursor == bytes.len()
+}
+
+fn is_text(cell: &Value, want: &str) -> bool {
+    match cell { Value::Text(value) => value.as_str() == want, _ => false }
+}
+
+// Rows are read from main.sqlite_schema with a NOCASE name/tbl_name match,
+// ordered by type then name, LIMIT 3. Require the exact two ledger objects,
+// including the intrinsic PK autoindex with NULL sql. No additional object.
+pub fn stock_ledger_objects(rows: &[Vec<Value>]) -> bool {
+    if rows.len() != 2 || rows[0].len() != 4 || rows[1].len() != 4 {
+        return false;
+    }
+    let index = &rows[0];
+    let table = &rows[1];
+    if !is_text(&index[0], "index") || !is_text(&index[1], PK_INDEX)
+        || !is_text(&index[2], LEDGER) || index[3] != Value::Null {
+        return false;
+    }
+    if !is_text(&table[0], "table") || !is_text(&table[1], LEDGER)
+        || !is_text(&table[2], LEDGER) {
+        return false;
+    }
+    match &table[3] {
+        Value::Text(sql) => stock_table_shape(sql.as_str()),
+        _ => false,
+    }
+}

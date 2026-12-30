@@ -1,0 +1,31 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Root summary", "version": "1"},
+  "paths": {
+    "/": {
+      "get": {
+        "operationId": "summary",
+        "responses": {
+          "200": {
+            "description": "Root summary",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Summary"}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Summary": {
+        "type": "object",
+        "properties": {"ready": {"type": "boolean"}},
+        "required": ["ready"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

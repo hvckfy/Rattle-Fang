@@ -32,6 +32,8 @@ jobs:
         env:
           EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - name: Test pure readiness record parser
+        run: python3 -I benchmarks/strike/test_readiness_record.py
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: leofilllium/strike
@@ -125,7 +127,11 @@ jobs:
           sudo install -d -o root -g root -m 755 "$sandbox/bin" "$sandbox/code"
           sudo install -d -o "$benchmark_uid" -g "$benchmark_uid" -m 700 "$sandbox/home" "$sandbox/work" "$sandbox/output"
           sudo install -o root -g root -m 555 "$RUNNER_TEMP/strike-bin/"{fang,strike,client} "$sandbox/bin/"
-          sudo install -o root -g root -m 444 "$fixture/"{smoke.py,compare.py} "$sandbox/code/"
+          sudo install -o root -g root -m 444 "$fixture/"{smoke.py,compare.py,readiness_record.py} "$sandbox/code/"
+          for script in smoke.py compare.py readiness_record.py; do
+            cmp -s "$fixture/$script" "$sandbox/code/$script"
+          done
+          sha256sum "$sandbox/code/"{smoke.py,compare.py,readiness_record.py} > "$RUNNER_TEMP/strike-artifacts/readiness-script-digests.sha256"
           sudo ip netns add strike-compare
           sudo ip -n strike-compare link set lo up
           run_locked() {
@@ -135,7 +141,7 @@ jobs:
                 --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
               env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" HOME="$sandbox/home" TMPDIR="$sandbox/work" LANG=C "$@"
           }
-          run_locked /usr/bin/python3 -I -c 'import os, pathlib, sys; uid=int(sys.argv[1]); base=pathlib.Path(sys.argv[2]); assert os.getuid()==uid and os.getgid()==uid and not os.getgroups(); s=dict(line.split(":",1) for line in pathlib.Path("/proc/self/status").read_text().splitlines() if ":" in line); assert s["NoNewPrivs"].strip()=="1"; assert all(int(s[k].strip(),16)==0 for k in ("CapEff","CapBnd","CapInh","CapAmb")); assert all(not os.access(base/p,os.W_OK) for p in ("bin/fang","bin/strike","bin/client","code/smoke.py","code/compare.py")); print("Unused UID, no supplementary groups, no capabilities, no new privileges, benchmark executables and scripts read-only")' "$benchmark_uid" "$sandbox" | tee "$RUNNER_TEMP/strike-artifacts/isolation.log"
+          run_locked /usr/bin/python3 -I -c 'import os, pathlib, sys; uid=int(sys.argv[1]); base=pathlib.Path(sys.argv[2]); assert os.getuid()==uid and os.getgid()==uid and not os.getgroups(); s=dict(line.split(":",1) for line in pathlib.Path("/proc/self/status").read_text().splitlines() if ":" in line); assert s["NoNewPrivs"].strip()=="1"; assert all(int(s[k].strip(),16)==0 for k in ("CapEff","CapBnd","CapInh","CapAmb")); assert all(not os.access(base/p,os.W_OK) for p in ("bin/fang","bin/strike","bin/client","code/smoke.py","code/compare.py","code/readiness_record.py")); print("Unused UID, no supplementary groups, no capabilities, no new privileges, benchmark executables and scripts read-only")' "$benchmark_uid" "$sandbox" | tee "$RUNNER_TEMP/strike-artifacts/isolation.log"
           run_locked /usr/bin/python3 -I "$sandbox/code/smoke.py" "$sandbox/bin/strike" > "$RUNNER_TEMP/strike-artifacts/smoke.log" 2>&1
           run_locked timeout 75m /usr/bin/python3 -I "$sandbox/code/compare.py" \
               --fang "$sandbox/bin/fang" --strike "$sandbox/bin/strike" \
