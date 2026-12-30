@@ -37,6 +37,13 @@ impl BinaryHeaders {
 
     pub(crate) fn finish(mut self, length: Option<usize>) -> Result<Response, ApplicationError> {
         if self.failed { return Err(ApplicationError::Internal); }
+        // An existing producer with no metadata retains its original status
+        // and octet-stream wire behavior. Typed metadata opts into the stricter
+        // cross-field checks below.
+        if self.response.headers.is_empty() {
+            self.response.content_type(b"application/octet-stream").map_err(|_| ApplicationError::Internal)?;
+            return Ok(self.response);
+        }
         let response = &mut self.response;
         if !response.contains(b"Content-Type") {
             response.content_type(b"application/octet-stream").map_err(|_| ApplicationError::Internal)?;

@@ -428,12 +428,17 @@ impl<T: ReadyHttpTransport> Connection<T> {
             }
             Ok(BinaryReply::Stream(status, options)) => {
                 if !options.valid() { return self.binary_error(owner, version, is_head, ApplicationError::Internal); }
-                let bytes = match owner.router.binary_head(&request, version, status, options.content_length, &mut *app) {
+                let head = owner.router.binary_head(&request, version, status, options.content_length, &mut *app);
+                // The application header callback still spends the reply budget.
+                // The upload was detached, so check the retained lease explicitly.
+                let now = Instant::try_now()?;
+                if owner.stopped() || lease.cancelled() || self.expired(now) { return Ok(Wait::Done); }
+                let bytes = match head {
                     Ok(bytes) => bytes,
                     Err(error) => return self.binary_error(owner, version, is_head, error),
                 };
                 let end = bytes.len();
-                let clock = Budget::new(Instant::try_now()?, &options, owner.config.write_timeout);
+                let clock = Budget::new(now, &options, owner.config.write_timeout);
                 self.phase = Phase::Download(Box::new(Download { lease, app, clock, left: options.content_length,
                     bytes, next: 0, end, done: is_head }));
                 Ok(Wait::Again)

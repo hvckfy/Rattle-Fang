@@ -75,11 +75,12 @@ pub(super) fn select(headers: &[(Vec<u8>, Vec<u8>)], length: u64, tag: &[u8]) ->
 mod tests {
     use super::ByteRange::{Full, Partial, Unsatisfiable};
     use super::{FIELD_BYTES, TAG_BYTES};
-    use crate::protocol::{Progress, Request, parse};
+    use crate::protocol::{Progress, Request, parse_head};
 
     fn request(method: &str, headers: &str) -> Request {
         let wire = format!("{} / HTTP/1.1\r\nHost: x\r\n{}\r\n", method, headers);
-        let Progress::Complete(_, request) = parse(wire.as_bytes()) else { panic!("invalid range fixture"); };
+        let (Progress::Complete(_, request), _) = parse_head(wire.as_bytes(), true, false)
+            else { panic!("invalid range fixture"); };
         request
     }
 
