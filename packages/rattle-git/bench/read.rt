@@ -5,11 +5,79 @@
 
 use rattle_git::Repository;
 
+// The synthetic witness runs only in the untimed traced invocation. It uses
+// the same read operation once, without changing production repository APIs.
+fn verify_zero_blob(blob: &[u8]) {
+    assert_eq!(blob.len(), 1 << 20);
+    for &byte in blob { assert_eq!(byte, 0u8); }
+    println!("{}", blob.len());
+}
+
+fn verify_fixture(source: &str, method: &str, path: &str, tip: &str) {
+    if source == "forge" {
+        match method {
+            "tree" => {
+                let rows = forge_git::tree(path, tip, "").unwrap();
+                println!("{}", rows.len());
+                for row in &rows {
+                    println!("{}\t{}\t{}\t{}", row.mode.as_str(), row.kind.as_str(),
+                        row.oid.as_str(), row.name.as_str());
+                }
+            },
+            "log" => {
+                let rows = forge_git::log(path, tip, 10).unwrap();
+                println!("{}", rows.len());
+                for row in &rows {
+                    println!("{}\t{}\t{}\t{}", row.oid.as_str(), row.author.as_str(),
+                        row.timestamp, row.subject.as_str());
+                }
+            },
+            "blob" => {
+                let blob = forge_git::blob(path, tip, "limit").unwrap();
+                verify_zero_blob(blob.as_slice());
+            },
+            _ => panic!("unknown operation"),
+        }
+    } else {
+        assert!(source == "package");
+        let repo = Repository::open(path).unwrap();
+        match method {
+            "tree" => {
+                let rows = repo.tree(tip, "").unwrap();
+                println!("{}", rows.len());
+                for row in &rows {
+                    println!("{}\t{}\t{}\t{}", row.mode.as_str(), row.kind.as_str(),
+                        row.oid.as_str(), row.name.as_str());
+                }
+            },
+            "log" => {
+                let history = repo.log(tip, 10).unwrap();
+                assert!(!history.has_more);
+                println!("{}", history.commits.len());
+                for row in &history.commits {
+                    println!("{}\t{}\t{}\t{}", row.oid.as_str(), row.author.as_str(),
+                        row.timestamp, row.subject.as_str());
+                }
+            },
+            "blob" => {
+                let blob = repo.blob(tip, "limit").unwrap();
+                verify_zero_blob(blob.as_slice());
+            },
+            _ => panic!("unknown operation"),
+        }
+    }
+}
+
 fn main() {
     let source = std::env::args().nth(1).unwrap();
     let method = std::env::args().nth(2).unwrap();
     let path = std::env::args().nth(3).unwrap();
     let tip = std::env::args().nth(4).unwrap();
+    if let Some(action) = std::env::args().nth(5) {
+        assert_eq!(action.as_str(), "verify-fixture");
+        verify_fixture(source.as_str(), method.as_str(), path.as_str(), tip.as_str());
+        return;
+    }
     let size = if source.as_str() == "forge" {
         match method.as_str() {
             "tree" => forge_git::tree(&path, &tip, "").unwrap().len(),

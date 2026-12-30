@@ -1,7 +1,8 @@
 """Cold consumer comparison. Pass a local RattleForge checkout containing REV."""
 
+import argparse
 import io
-import math
+import json
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from compatibility import PACKAGE, workspace
 from repositories import populate, repository
+from bench_report import CELL, SCOPE, expected_stdout, pair_row, summarize
 
 
 REV = "4619a1422b8c93291a7da035fead59bb277fcddf"
@@ -61,31 +63,54 @@ def measure(command):
 
 
 def compare(executable, repo, algorithm, samples):
-    _, tip, _, _ = populate(repo)
-    for operation, size in (("tree", 6), ("log", 2), ("blob", 1 << 20)):
+    first, tip, _, old = populate(repo)
+    cells = []
+    for operation in ("tree", "log", "blob"):
         commands = {side: [executable, side, operation, repo, tip] for side in ("forge", "package")}
         counts = {}
+        expected = expected_stdout(algorithm, operation, first, tip, old)
         for side, command in commands.items():
-            trace = subprocess.run(["strace", "-f", "-e", "trace=execve", *command],
+            trace = subprocess.run(["strace", "-f", "-e", "trace=execve", *command, "verify-fixture"],
                                    check=True, capture_output=True, text=True)
-            assert int(trace.stdout) == size
+            if trace.stdout != expected:
+                raise RuntimeError(f"synthetic {operation} result differs for {side}")
             counts[side] = len(re.findall(r'execve\("/(?:usr/)?bin/git".* = 0$', trace.stderr, re.M))
             if not counts[side]:
                 raise RuntimeError("no Git exec observed")
         records = {side: [] for side in commands}
+        pairs = []
         for index in range(samples):
-            for side in (list(commands) if index % 2 == 0 else list(reversed(commands))):
-                records[side].append(measure(commands[side]))
-        for side, results in records.items():
-            wall, cpu, rss = zip(*results)
+            order = list(commands) if index % 2 == 0 else list(reversed(commands))
+            values = {}
+            for side in order:
+                values[side] = measure(commands[side])
+                records[side].append(values[side])
+            pairs.append(pair_row(index + 1, order, values))
+        summary = {side: summarize(results) for side, results in records.items()}
+        for side, result in summary.items():
             print(algorithm, tip, operation, side, samples, counts[side],
-                  sum(cpu) / samples, sorted(wall)[math.ceil(samples * .99) - 1], max(rss), sep=",")
+                  result["cpu_ms_op"], result["p99_ms"], result["peak_rss_kib"], sep=",")
+        cells.append(dict(format=algorithm, oid=tip, operation=operation, cell=CELL,
+                          n=samples, fixture_parity=True, git_execs=counts, summary=summary, pairs=pairs))
+    return cells
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("forge", type=Path)
+    parser.add_argument("--raw-json", type=Path, help="write raw paired rows to a new file without replacing an existing one")
+    args = parser.parse_args()
+    if args.raw_json is not None and args.raw_json.exists():
+        parser.error("raw report already exists")
+    cells = []
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        binary = build(root, Path(sys.argv[1]).resolve())
+        binary = build(root, args.forge.resolve())
         print("format,oid,operation,implementation,n,git_execs,cpu_ms_op,p99_ms,peak_rss_kib")
         for algorithm in ("sha1", "sha256"):
-            compare(binary, repository(root, algorithm), algorithm, 200)
+            cells.extend(compare(binary, repository(root, algorithm), algorithm, 200))
+    if args.raw_json is not None:
+        with args.raw_json.open("x", encoding="utf-8") as report:
+            json.dump(dict(schema_version=1, forge_revision=REV, cell=CELL, scope=SCOPE, cells=cells),
+                      report, indent=2, allow_nan=False)
+            report.write("\n")

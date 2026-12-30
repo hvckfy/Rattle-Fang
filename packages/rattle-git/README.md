@@ -112,7 +112,34 @@ annotated tags, binary data, missing objects, exact and excessive limits,
 timeouts and live cancellation. The [comparison](bench/compare.py) runs 200
 alternating pairs per operation against each identical two-commit repository.
 It measures a fresh consumer process per operation, including the package's
-bare-format lookup. Git exec counts come from a separate traced invocation.
-CPU includes reaped children, p99 uses elapsed milliseconds and Linux peak RSS
-is the largest process high-water mark, not a simultaneous sum. Record Git and
-host versions alongside the CSV. No measurements or pass results are available.
+bare-format lookup. This is not a cold filesystem cache or a repeated-read
+session. Git exec counts come from a separate traced invocation that checks
+all six immediate tree records (mode, kind, object ID and name), both history
+records (object ID, author, timestamp and subject), and every byte of the
+one-MiB zero blob against the synthetic fixture. The package's history also
+must have no extra page. The forge adapter has no equivalent page flag.
+These finite checks do not establish parity for arbitrary repositories.
+
+The timed consumer now checks the optional fixture-mode argument in both
+arms. Compare results only within the same harness revision, not directly
+against earlier cold measurements. The original CSV summary remains unchanged.
+To retain both raw measurements
+and their alternating execution order for every pair, add an explicit new
+report path (an existing file is never replaced):
+
+```sh
+python3 bench/compare.py /path/to/RattleForge --raw-json /path/to/paired.json
+```
+
+The JSON includes the immutable tip, object format, operation, fixture
+parity, untimed Git exec counts, raw wall/CPU/RSS values and the same summary
+statistics. It is written after a completed series, not a resumable journal.
+Wall time includes fresh process startup, open/read and exit observation.
+CPU is user plus system time reported by wait4 for the consumer, including
+reaped children as accounted by Linux; peak RSS is its reported high-water,
+not a simultaneous process-tree sum. Record Git and host versions alongside
+the report. A later repeated-read cell must share one opened Repository on
+the package side, invoke the existing stateless forge API per read in the
+same fresh process, report the initial open cost separately, and never pool
+that cell with these fresh-process measurements. No measurements or pass
+results are claimed for this source update.
