@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- The optional [incremental SHA-256 target](packages/fang-crypto/sha256/README.md) accepts bounded chunks and an explicit total byte budget. See [#692](https://github.com/hvckfy/Rattle-Fang/issues/692).
+
 - [fang-secrets](packages/fang-secrets/README.md) adds an experimental owned buffer and explicit Linux startup file policy. See [#670](https://github.com/hvckfy/Rattle-Fang/issues/670).
 
 - The [UUID adapters](packages/fang-uuid/README.md#optional-uuid-adapters) add optional UUIDv4 generation, Fang JSON, PostgreSQL, MySQL and SQLite bindings. See [#464](https://github.com/hvckfy/Rattle-Fang/issues/464).
