@@ -118,6 +118,16 @@ class Scheduler(unittest.TestCase):
             self.assertLessEqual(sum(parts), t)
             self.assertLessEqual(j * 1_000_000 + t, r["elapsed_ns"])
 
+    def test_spin_uses_the_cpu_and_keeps_the_schedule(self):
+        share = {}
+        for spin in ("true", "false"):
+            r, lengths = run_client(1, 200, 100, "-rate", "1000", f"-spin={spin}")
+            self.assertEqual(lengths, {(100, True): 2})
+            self.assertEqual((r["event_loops"], len(r["wire_ns"])), (1, 200))
+            self.assertGreaterEqual(2 * r["heartbeat_expirations"] * r["heartbeat_ns"], r["elapsed_ns"])
+            share[spin] = r["cpu_ns"] / r["elapsed_ns"]
+        self.assertGreater(share["true"], 2 * share["false"])
+
     def test_fresh_connections_are_never_preopened(self):
         r, lengths = run_client(3, 4, 1, "-rate", "1000")
         self.assertEqual(lengths, {(1, True): 12})
