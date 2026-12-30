@@ -10,7 +10,7 @@ on:
       profiles:
         type: string
         description: JSON array of measurement profiles
-        default: '["json","workers","secrets","postgres","jobs","git","resilience"]'
+        default: '["json","workers","secrets","postgres","jobs","git","resilience","files"]'
 
 permissions:
   contents: read
@@ -64,6 +64,17 @@ jobs:
           } > "$OUT/inputs.txt"
           case "$PROFILE" in
             git) bash benchmarks/optional/git.sh; exit 0 ;;
+            files)
+              source .github/package-suite/common.sh
+              cd packages/fang-files/linux
+              suite_build -c opt //:benchmark //:direct
+              bash check-imports.sh bazel-bin/benchmark.verdict.axioms
+              sha256sum bazel-bin/benchmark bazel-bin/direct > "$OUT/binary.sha256"
+              df -T "$RUNNER_TEMP" >> "$OUT/inputs.txt"
+              for size in 100 5120; do
+                timeout 55m python3 -I -B tests/paired.py --revision "$GITHUB_SHA" \
+                    --directory "$RUNNER_TEMP" --pairs 3 --size-mib "$size" >> "$OUT/samples.jsonl"
+              done ;;
             resilience)
               source .github/package-suite/common.sh
               cd packages/fang-resilience
@@ -76,8 +87,8 @@ jobs:
               test -s "$OUT/summary.csv"
               (cd "$OUT" && sha256sum summary.csv > samples.sha256)
               exit 0 ;;
+            *) bash benchmarks/optional/run.sh "$PROFILE" ;;
           esac
-          bash benchmarks/optional/run.sh "$PROFILE"
           test -s "$OUT/samples.jsonl"
           (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
 

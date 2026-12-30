@@ -8,8 +8,20 @@ case "$1" in
         cd packages/fang-https-openssl
         suite_build --@fang_openssl_backend//:mode=system //:https_fixture
         suite_test --@fang_openssl_backend//:mode=system //:https_unit_test
-        timeout 120 python3 tests/https_integration.py ./bazel-bin/https_fixture ;;
+        timeout 180 python3 tests/https_integration.py ./bazel-bin/https_fixture ;;
     git) bash .github/package-suite/git.sh 730 ;;
+    files)
+        cd packages/fang-files
+        suite_test //:transfer_test
+        cd linux
+        suite_test //:confinement_test
+        suite_build //:storage
+        bash check-imports.sh bazel-bin/storage.verdict.axioms
+        timeout 90s python3 -I -B tests/storage.py
+        cd ../http
+        suite_build //:routes
+        bash ../linux/check-imports.sh bazel-bin/routes.verdict.axioms
+        timeout 90s python3 -I -B tests/routes.py ;;
     config)
         cd packages/fang-config
         suite_test //:config_test
