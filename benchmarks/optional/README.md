@@ -15,6 +15,7 @@ run IDs identify hosted runs. Keep results from different machines separate.
 | Profile | Workload | Scope |
 | --- | --- | --- |
 | [postgres](postgres.md) | Explicit transaction commands and managed transactions | Single active client, identical SQL, 1 or 100 connection leases |
+| [mysql](mysql.md) | Manual SQL and rendered plans | Standalone adapter benchmark on MySQL and MariaDB. Use the backend fixture with `--bench`. |
 | [workers](workers.md) | Local FIFO and executor | Equivalent synthetic offers with one millisecond of work, fixed 8 workers and 32 queue slots |
 | [jobs](jobs.md) | SQLite leases on fresh databases | Homogeneous and mixed queues with 1, 4 and 16 workers |
 | [secrets](secrets.md) | Local array and owned storage | Synthetic 96-byte buffers, a separate calibrated Rattle allocation observation |
