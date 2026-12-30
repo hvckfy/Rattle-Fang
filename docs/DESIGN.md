@@ -523,6 +523,16 @@ Start with `JsonBuffer::with_capacity(limits, bytes)`. Open the root with `objec
 
 The writer reserves space for every pending delimiter and checks UTF-8, the complete encoded byte limit and the 32-level depth limit. The initial reservation is a hint. Vector capacity may exceed encoded length. To reuse storage you still own, pass `JsonBuffer::reuse(limits, bytes, retain)`. This clears the length and drops storage whose capacity exceeds either the retention cap or the document limit. Clearing a vector does not erase its memory.
 
+When the row count is known, `JsonBuffer::write_array(limits, capacity, rows, append)` returns a complete root array. For zero rows it returns the two bytes `[]` without reserving the capacity hint or invoking the callback. Otherwise the callback receives the writer and each zero-based row index in order. It must append content and return the open root array with the same limit. An unfinished child, closing the root, changing the limit or returning an unchanged writer fails with `JsonError::Invalid`. The row count controls callback invocations. The application is responsible for writing one item per invocation. Use the incremental API when the final count is unknown.
+
+Choose the string operation based on when validation happens.
+
+- Use `string` when writing raw bytes directly. Fang checks plain ASCII in groups of eight bytes and validates UTF-8 before escaping other input.
+- When validating a row before writing it, call `JsonStringRef::new(bytes, limits)` and pass the result to `string_ref`. The constructor bounds the scan by the raw length plus two quotes and rejects invalid UTF-8. It borrows the original bytes. Each append checks the actual destination limit, including escape expansion, names, separators and pending delimiters. A successful constructor alone cannot guarantee that a document fits.
+- For the same value across many documents, `JsonQuoted` owns the encoded string, including all escapes. This trades an allocation and retained storage for avoiding repeated escape work.
+
+The [borrowed page example](../benchmarks/json-page/parity.rt) keeps the record policy in the caller. An application that excludes NUL can skip its NUL scan when `is_plain_ascii()` is true. This predicate accepts DEL and excludes control bytes below 32, double quotes, backslashes and non-ASCII bytes. It does not enforce a printable-only policy. The application still chooses field order, validates identifiers and numeric ranges, and maps errors to its wire protocol.
+
 For independently constructed children, `JsonWriter::with_capacity(bytes)` and `JsonArray::with_capacity(bytes)` keep the default 64 KiB document limit. See the [paired writers](../benchmarks/sync/main.rt) and [completion body rules](ASYNC_HANDLERS.md#owned-result-completion).
 
 ### Request input
