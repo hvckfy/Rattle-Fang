@@ -26,11 +26,11 @@ MAIN_ARMS = ("nested", "buffer", "fixed")
 ALL_ARMS = (*MAIN_ARMS, "buffer-grow", "fixed-grow")
 CELLS = (("page-plain", 0), ("page-plain", 1), ("page-escaped", 1),
          ("page-plain", 100), ("page-escaped", 100))
-SOURCE_BASE = "8b5a31be12d3ded35ddbd0d041b577974487dea1"
+SOURCE_BASE = "d87acfe561049ff525caa088098cf7d82917fbb0"
 # Ordinary source markers, not an independent proof or whole-tree receipt.
 SOURCE_PINS = {
     "benchmarks/sync/measure.py": "61626acb6f7e479a68a636c1df73cbe11f8f0870",
-    "src/json_record.rt": "66b7fafd0e84c063f4e25e69ce05d46f3482f322",
+    "src/json_record.rt": "2bb9a8a4d43e08ff26efe08ec3887875ba57cb6d",
     "src/json.rt": "3f5b34b281683ca460e3581ca8fb23503716c8b0",
 }
 HARNESS_FILES = (".bazelversion", "MODULE.bazel", "BUILD.bazel", "main.rt",
