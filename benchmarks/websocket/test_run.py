@@ -43,8 +43,9 @@ def make_process(cpu=0):
 def make_phase(name, expected):
     process = make_process()
     return {
-        "Name": name, "Expected": expected, "Success": expected, "WallSeconds": 1, "RPS": 2.5,
-        "P50NS": 100, "P95NS": 100, "P99NS": 100, "LatencyNS": [100] * expected or None, "Errors": None,
+        "Name": name, "Expected": expected, "Success": expected, "WallSeconds": 1, "RPS": expected,
+        "P50NS": 100 if expected else 0, "P95NS": 100 if expected else 0, "P99NS": 100 if expected else 0,
+        "LatencyNS": [100] * expected or None, "Errors": None,
         "ServerBefore": process, "ServerAfter": process, "ClientBefore": process, "ClientAfter": process,
         "ServerCPUSeconds": 0.5, "ClientCPUSeconds": 0.25, "CPUStatus": "measured",
         "ServerCPUFraction": 0.5, "ClientCPUFraction": 0.25, "ClientNearBudget": False,
@@ -58,9 +59,10 @@ def make_report(cpu=0, abrupt=0, invalid=0):
         "Sessions": SESSIONS, "ReadyServer": make_process(cpu), "ReadyClient": make_process(cpu),
         "Phases": [make_phase(*phase) for phase in run.phase_operations(SESSIONS).items()],
         "OriginStatus": 403, "MaximumEcho": True, "OversizeCloseCode": 1009, "OversizeResult": "1009",
-        "OverflowStatus": 0, "ShutdownObserved": True, "ShutdownGoingAway": SESSIONS - abrupt - invalid,
+        "OverflowStatus": 503 if SESSIONS == 1024 else 0, "ShutdownObserved": True, "ShutdownGoingAway": SESSIONS - abrupt - invalid,
         "ShutdownAbrupt": abrupt, "ShutdownInvalid": invalid, "ShutdownSeconds": 0.1,
-        "SlowReaderFrames": 1, "SlowReaderOutcome": "client_write_timeout", "SlowReaderHTTPNS": 5,
+        "SlowReaderFrames": 1 if SESSIONS == 64 else 0, "SlowReaderOutcome": "client_write_timeout" if SESSIONS == 64 else "",
+        "SlowReaderHTTPNS": 5 if SESSIONS == 64 else 0,
     }
 
 
@@ -117,17 +119,42 @@ class ReportTest(SmallPhases):
         cases = {
             "passed": make_report(), "disconnects": make_report(abrupt=4), "failed shutdown": make_report(invalid=4),
             "before the first phase": stopped_report(0),
-            "some upgrades failed": with_phase(stopped_report(1), 0, Success=62, LatencyNS=[1] * 62, Errors=[refused] * 2),
-            "all upgrades failed": with_phase(stopped_report(1), 0, Success=0, LatencyNS=[], Errors=[refused] * SESSIONS),
+            "some upgrades failed": with_phase(stopped_report(1), 0, Success=62, RPS=62, LatencyNS=[100] * 62, Errors=[refused] * 2),
+            "all upgrades failed": with_phase(stopped_report(1), 0, Success=0, RPS=0, P50NS=0, P95NS=0, P99NS=0, LatencyNS=[], Errors=[refused] * SESSIONS),
             "overflow not refused": stopped_report(1),
-            "process not readable before the phase": with_phase(stopped_report(3), 2, Success=0, LatencyNS=None),
+            "process not readable before the phase": with_phase(stopped_report(3), 2, Success=0, RPS=0, P50NS=0, P95NS=0, P99NS=0, LatencyNS=None),
             "process not readable after the phase": stopped_report(3),
-            "one session stopped early": with_phase(stopped_report(4), 3, Success=0, LatencyNS=[], Errors=[refused]),
+            "one session stopped early": with_phase(stopped_report(4), 3, Success=0, RPS=0, P50NS=0, P95NS=0, P99NS=0, LatencyNS=[], Errors=[refused]),
             "slow reader blocked HTTP": stopped_report(6),
         }
         for name, report in cases.items():
             with self.subTest(name):
                 self.assertEqual(run.parse_report(json.dumps(report).encode(), SESSIONS), report)
+
+    def test_recomputes_nearest_ranks_and_rate(self):
+        values = list(range(SESSIONS, 0, -1))
+        report = with_phase(make_report(), 0, LatencyNS=values, P50NS=32, P95NS=61, P99NS=64,
+                            WallSeconds=0.25, RPS=256)
+        run.check_report(report, SESSIONS)
+        for key in ("P50NS", "P95NS", "P99NS", "RPS", "WallSeconds"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                run.check_report(with_phase(report, 0, **{key: 0}), SESSIONS)
+        run.check_report(with_phase(stopped_report(1), 0, CPUStatus="", RPS=0, P50NS=0, P95NS=0, P99NS=0),
+                         SESSIONS)
+
+    def test_mandatory_probe_results(self):
+        report = make_report()
+        run.check_report({**report, "OversizeResult": "abrupt", "OversizeCloseCode": 0}, SESSIONS)
+        for patch_fields in ({"OriginStatus": 200}, {"MaximumEcho": False}, {"OversizeCloseCode": 0},
+                             {"OversizeResult": "abrupt"}, {"OverflowStatus": 503}, {"SlowReaderOutcome": ""},
+                             {"SlowReaderFrames": 64}, {"SlowReaderHTTPNS": 0}):
+            with self.subTest(fields=patch_fields), self.assertRaises(ValueError):
+                run.check_report({**report, **patch_fields}, SESSIONS)
+        with patch(f"{__name__}.SESSIONS", 1024):
+            full = make_report()
+            run.check_report(full, 1024)
+            with self.assertRaisesRegex(ValueError, "extra session"):
+                run.check_report({**full, "OverflowStatus": 0}, 1024)
 
     def test_rejects_any_other_report(self):
         valid = make_report()
@@ -468,6 +495,47 @@ class SeriesTest(SmallPhases):
                 self.interrupt_before_index("second")
                 (self.output / "second" / "sample.json").write_bytes(run.encode(row))
                 self.assert_refused("second: .*" + message)
+
+    def test_mismatch_keeps_index_tail_and_every_duplicate_report(self):
+        for orphan in (False, True):
+            with self.subTest(orphan=orphan):
+                self.output = self.root / str(orphan)
+                if orphan:
+                    self.interrupt_before_index("second")
+                else:
+                    self.interrupt("third")
+                first = self.output / "first" / "report.json"
+                first.write_bytes(run.encode(self.rows["first"]["Metrics"]))
+                index = self.output / run.INDEX
+                lines = index.read_bytes().splitlines(keepends=True)
+                bad = self.output / "second" / "sample.json"
+                sample = json.loads(bad.read_bytes())
+                sample["Metrics"]["Phases"][0]["P99NS"] += 1
+                bad.write_bytes(run.encode(sample))
+                if not orphan:
+                    # Even a correct digest cannot make inconsistent evidence admissible.
+                    lines[-1] = run.encode(run.index_entry("second", bad.read_bytes())) + b"\n"
+                index.write_bytes(b"".join(lines) + b'{"partial":')
+                self.assert_refused("second: .*P99")
+                self.assertEqual(first.read_bytes(), run.encode(self.rows["first"]["Metrics"]))
+
+    def test_resume_retries_interrupted_index_repair_before_cleanup(self):
+        self.interrupt_before_index("second")
+        first = self.output / "first" / "report.json"
+        first.write_bytes(run.encode(self.rows["first"]["Metrics"]))
+        index = self.output / run.INDEX
+        before = index.read_bytes()
+        with patch.object(Path, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            run.resume_series(self.output, METADATA, self.schedule)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertTrue(first.exists())
+        self.assert_resumes(2)
+
+    def test_resume_refuses_a_gap(self):
+        self.interrupt("second")
+        (self.output / "third").mkdir()
+        self.assert_refused("unexpected sample")
+        self.assertTrue((self.output / "second" / "report.json").exists())
 
     def test_resume_keeps_a_report_that_differs_from_the_saved_one(self):
         self.interrupt_before_index("second")

@@ -53,8 +53,8 @@ A sample is finished in this order: the runner writes `sample.json` under a temp
 To continue, repeat the command with `--resume`:
 
 - The metadata must be equal: commit, CPU model, CPU placement, clock ticks, listener queue, kernel, runner image, tool versions, dependency locks and binary digests. This detects a changed setup, but it does not prove that the host is the same machine or has the same load. Resume only on the same host.
-- Each indexed file must match its size and SHA-256. A sample that was saved but not indexed has no recorded digest. Both kinds must be the scheduled sample, have a report that the client can produce, and have an outcome that follows from it. The summary uses these files, not the index.
-- A `report.json` that is still beside its saved copy is removed if both are equal.
+- Each indexed file must match its size and SHA-256. A sample that was saved but not indexed has no recorded digest. Both kinds must match the schedule and their recorded outcome. The runner checks the opening probes, the extra session at 1,024 connections and the slow reader at 64 sessions when the client reaches those checkpoints. It recomputes P50, P95 and P99 from raw latencies and throughput from the success count and elapsed time. A failed last phase can lack aggregates if process observation stopped early. The checks cannot reconstruct the original network traffic.
+- The runner validates all indexed samples, the next saved sample and matching duplicate reports before it changes files. It repairs an interrupted index by replacing it in one rename, then removes verified duplicate reports. An interrupted cleanup can be retried.
 - The sample that was not saved is discarded and runs again. Any other mismatch stops the command and changes no result.
 - `metadata.replayed_samples` and the summary show how many samples were not run by the last command.
 
