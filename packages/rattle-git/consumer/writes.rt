@@ -72,7 +72,13 @@ fn merges(repo: &Repository<'_>, first: &str) -> String {
     assert_eq!(repo.merge(main, stale, MergeMode::FastForward, &meta), Err(WriteError::Stale));
     assert_eq!(repo.merge(main, topic, MergeMode::FastForward, &meta).unwrap(), second);
     assert_eq!(repo.blob(&second, "nested/binary").unwrap().as_slice(), b"\xff\0\n");
+    let equal = Tip { branch: "main", oid: &second };
+    assert_eq!(repo.merge(equal, topic, MergeMode::FastForward, &meta), Err(WriteError::Conflict));
     let a = repo.edit("main", Some(&second), &[Edit::Create { path: "left", data: b"a" }], &meta).unwrap();
+    let ahead = Tip { branch: "main", oid: &a };
+    assert_eq!(repo.merge(ahead, topic, MergeMode::FastForward, &meta), Err(WriteError::Conflict));
+    assert_eq!(repo.resolve("main").unwrap(), a);
+    assert_eq!(repo.resolve("topic").unwrap(), second);
     let b = repo.edit("topic", Some(&second), &[Edit::Create { path: "right", data: b"b" }], &meta).unwrap();
     let left = Tip { branch: "main", oid: &a };
     let right = Tip { branch: "topic", oid: &b };
@@ -122,11 +128,34 @@ pub fn initialize(path: &str, algorithm: &str) {
     println!("{}", tip);
 }
 
+fn reviewed_refs(repo: &Repository<'_>, before: &str, old: &str) {
+    let meta = info();
+    let target = Tip { branch: "z-destination", oid: before };
+    let source = Tip { branch: "a-source", oid: old };
+    let invalid = WriteError::Failure(Error::InvalidInput);
+    for branch in ["alias", "dangling", "symlink"] {
+        let alias = Tip { branch, oid: old };
+        assert_eq!(repo.delete_ref(Target::Branch(branch), old, meta.committer), Err(invalid));
+        assert_eq!(repo.merge(target, alias, MergeMode::FastForward, &meta), Err(invalid));
+        assert_eq!(repo.merge(alias, source, MergeMode::FastForward, &meta), Err(invalid));
+    }
+    assert_eq!(repo.create_ref(Target::Branch("dangling"), old, meta.committer), Err(invalid));
+    // Error precedence follows the caller's order, even when the source
+    // sorts first and is a symbolic alias.
+    let stale = Tip { branch: "z-destination", oid: old };
+    let alias = Tip { branch: "alias", oid: old };
+    assert_eq!(repo.merge(stale, alias, MergeMode::FastForward, &meta), Err(WriteError::Stale));
+    let prefix = Tip { branch: "partial", oid: old };
+    assert_eq!(repo.merge(target, prefix, MergeMode::FastForward, &meta), Err(WriteError::Stale));
+    assert_eq!(repo.delete_ref(Target::Branch("partial"), old, meta.committer), Err(WriteError::Stale));
+    assert_eq!(repo.resolve("z-destination").unwrap().as_str(), before);
+    assert_eq!(repo.merge(target, source, MergeMode::FastForward, &meta).unwrap().as_str(), old);
+}
+
 pub fn publication(repo: &Repository<'_>, mode: &str, old: &str) {
     let meta = info();
     if mode == "alias" {
-        assert_eq!(repo.delete_ref(Target::Branch("alias"), old, meta.committer),
-            Err(WriteError::Failure(Error::InvalidInput)));
+        reviewed_refs(repo, &std::env::args().nth(4).unwrap(), old);
         return;
     }
     let payload = std::env::args().nth(4).unwrap();
@@ -135,6 +164,12 @@ pub fn publication(repo: &Repository<'_>, mode: &str, old: &str) {
     if mode == "locked" {
         assert_eq!(result, Err(WriteError::Failure(Error::Git)));
         assert_eq!(repo.resolve("main").unwrap().as_str(), old);
+        let before = std::env::args().nth(5).unwrap();
+        let target = Tip { branch: "z-locked", oid: &before };
+        let source = Tip { branch: "main", oid: old };
+        assert_eq!(repo.merge(target, source, MergeMode::FastForward, &meta),
+            Err(WriteError::Failure(Error::Git)));
+        assert_eq!(repo.resolve("z-locked").unwrap(), before);
         return;
     }
     match result {

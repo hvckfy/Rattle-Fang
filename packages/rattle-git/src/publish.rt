@@ -9,6 +9,55 @@ use std::sync::atomic::AtomicBool;
 const MAX_SIGNATURE_BYTES: usize = 256;
 const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_REF_RECORD: usize = 2048;
+// Preserve the original record budget plus a NUL and Git's flag text.
+const MAX_FLAGGED_RECORD: usize = MAX_REF_RECORD + 16;
+const DIRECT_REF: &str = "--format=%(refname)%00%(objectname)%00%(flag)";
+
+// A ref pattern can also select descendants. Accept only the complete
+// requested name and a direct loose or packed record. In particular,
+// %(objectname) alone would silently follow a symbolic ref.
+fn direct<'a>(line: &'a str, full: &str, width: usize) -> Option<&'a str> {
+    let (name, rest) = line.split_once("\0")?;
+    let (oid, flags) = rest.split_once("\0")?;
+    if name != full || !matches!(flags, "" | "packed") || !validate::oid(oid, width) { return None; }
+    Some(oid)
+}
+
+fn direct_pair(data: &[u8], target: &str, old: &str, source: &str, tip: &str) -> Option<bool> {
+    let rows = std::str::from_utf8(data).ok()?;
+    let (first, rest) = rows.split_once("\n")?;
+    let (second, tail) = rest.split_once("\n")?;
+    if !tail.is_empty() || target == source { return None; }
+    let (left, right) = if target < source { (first, second) } else { (second, first) };
+    let actual = direct(left, target, old.len())?;
+    let other = direct(right, source, tip.len())?;
+    Some(actual.as_bytes().eq_ignore_ascii_case(old.as_bytes())
+        && other.as_bytes().eq_ignore_ascii_case(tip.as_bytes()))
+}
+
+#[test]
+fn direct_pairs_require_two_complete_exact_names_and_direct_flags() {
+    let a = "refs/heads/a";
+    let z = "refs/heads/z";
+    let left = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let right = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let rows = format!("{}\0{}\0packed\n{}\0{}\0\n", a, left, z, right);
+    assert_eq!(direct_pair(rows.as_bytes(), a, left, z, right), Some(true));
+    assert_eq!(direct_pair(rows.as_bytes(), z, right, a, left), Some(true));
+    assert_eq!(direct_pair(rows.as_bytes(), z, left, a, left), Some(false));
+    assert_eq!(direct_pair(rows.as_bytes(), z, right, a, right), Some(false));
+    for bad in [
+        format!("{}\0{}\0packed\n", a, left),
+        format!("{}\0{}\0symref\n{}\0{}\0\n", a, left, z, right),
+        format!("{}\0{}\0\n{}\0{}\0symref,packed\n", a, left, z, right),
+        format!("{}\0{}\0\n{}/child\0{}\0\n", a, left, z, right),
+        format!("{}\0{}\0\n{}\0{}\0", a, left, z, right),
+        format!("{}\0{}\0\n{}\0{}\0unknown\n", a, left, z, right),
+        format!("{}\n", rows),
+    ] {
+        assert_eq!(direct_pair(bad.as_bytes(), a, left, z, right), None);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WriteError {
@@ -122,9 +171,9 @@ impl<'a> Repository<'a> {
         result
     }
 
-    /// Reject symbolic names, including dangling aliases, before preparing a
-    /// write. The later no-deref transaction performs the actual comparison.
-    pub(crate) fn expect_ref(&self, full: &str, expected: Option<&str>) -> Result<(), WriteError> {
+    // Keep the symbolic-ref probe for absence, dangling aliases and any
+    // ambiguous listing. Do not infer directness from an absent row.
+    fn probe_ref(&self, full: &str, expected: Option<&str>) -> Result<(), WriteError> {
         let args = ["symbolic-ref", "--quiet", "--no-recurse", full];
         match process::outcome(self.path, self.stop, &args, MAX_REF_RECORD)?.0 {
             ExitStatus::Exited(0) => return Err(Error::InvalidInput.into()),
@@ -145,6 +194,46 @@ impl<'a> Repository<'a> {
         Ok(())
     }
 
+    pub(crate) fn expect_ref(&self, full: &str, expected: Option<&str>) -> Result<(), WriteError> {
+        if let Some(old) = expected {
+            let data = self.git(&["for-each-ref", "--count=1", "--sort=refname", DIRECT_REF, full],
+                MAX_FLAGGED_RECORD)?;
+            if let Some(actual) = decode::line(&data).ok().and_then(|line| direct(line, full, self.width)) {
+                if !actual.as_bytes().eq_ignore_ascii_case(old.as_bytes()) { return Err(WriteError::Stale); }
+                return Ok(());
+            }
+        }
+        self.probe_ref(full, expected)
+    }
+
+    // A successful batch with two exact direct records is sufficient for
+    // preflight. Otherwise preserve target-before-source error precedence.
+    // Process failures propagate. The final no-deref transaction still
+    // verifies both IDs under Git's locks.
+    pub(crate) fn expect_pair(&self, target: &str, old: &str, source: &str, tip: &str)
+        -> Result<(), WriteError> {
+        let data = self.git(&["for-each-ref", "--count=2", "--sort=refname", DIRECT_REF, target, source],
+            2 * MAX_FLAGGED_RECORD)?;
+        match direct_pair(&data, target, old, source, tip) {
+            Some(true) => Ok(()),
+            Some(false) => Err(WriteError::Stale),
+            None => {
+                self.probe_ref(target, Some(old))?;
+                self.probe_ref(source, Some(tip))
+            }
+        }
+    }
+
+    fn expect_review(&self, target: &str, old: Option<&str>, source: Option<(&str, &str)>)
+        -> Result<(), WriteError> {
+        if let (Some(prior), Some((name, tip))) = (old, source) {
+            return self.expect_pair(target, prior, name, tip);
+        }
+        self.expect_ref(target, old)?;
+        if let Some((name, tip)) = source { self.expect_ref(name, Some(tip))?; }
+        Ok(())
+    }
+
     /// Create a branch or lightweight tag only when absent.
     pub fn create_ref(&self, target: Target<'_>, at: &str, who: Signature<'_>) -> Result<(), WriteError> {
         let name = target.full()?;
@@ -162,10 +251,9 @@ impl<'a> Repository<'a> {
     pub(crate) fn publish(&self, target: &str, old: Option<&str>, new: Option<&str>,
         source: Option<(&str, &str)>, who: Signature<'_>) -> Result<(), WriteError> {
         who.check()?;
-        self.expect_ref(target, old)?;
+        self.expect_review(target, old, source)?;
         let mut input = String::from("start\0");
         if let Some((name, tip)) = source {
-            self.expect_ref(name, Some(tip))?;
             input.push_str(&format!("verify {}\0{}\0", name, tip));
         }
         let change = match (old, new) {
@@ -188,8 +276,7 @@ impl<'a> Repository<'a> {
             Ok((ExitStatus::Exited(_), bytes)) if bytes.is_empty() || bytes.as_slice() == b"start: ok\n" => {
                 // Refuse to call lock contention or a storage fault a stale
                 // tip without observing that a reviewed value changed.
-                self.expect_ref(target, old)?;
-                if let Some((name, tip)) = source { self.expect_ref(name, Some(tip))?; }
+                self.expect_review(target, old, source)?;
                 Err(Error::Git.into())
             }
             Ok(_) => Err(WriteError::Unconfirmed(Error::Git)),

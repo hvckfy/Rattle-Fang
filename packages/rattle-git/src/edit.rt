@@ -152,9 +152,7 @@ impl Repository<'_> {
         let mut root = String::new();
         if let Some(tip) = expected {
             if edits.is_empty() { return Err(Error::InvalidInput.into()); }
-            let verified = self.verify_commit(tip)?;
-            let spec = format!("{}^{{tree}}", verified);
-            root = self.object_id(&self.git(&["rev-parse", "--verify", &spec], self.width + 1)?)?;
+            root = self.verified_tree(tip)?;
         }
         self.expect_ref(&target, expected)?;
         let mut tree = root.clone();
@@ -180,17 +178,15 @@ impl Repository<'_> {
         let destination = Target::Branch(target.branch).full()?;
         let origin = Target::Branch(source.branch).full()?;
         if destination == origin { return Err(Error::InvalidInput.into()); }
-        let left = self.verify_commit(target.oid)?;
-        let right = self.verify_commit(source.oid)?;
-        self.expect_ref(&destination, Some(&left))?;
-        self.expect_ref(&origin, Some(&right))?;
-        if self.ancestor_pair(&right, &left)? { return Err(WriteError::Conflict); }
+        let (left, right) = self.verify_pair(target.oid, source.oid)?;
+        self.expect_pair(&destination, &left, &origin, &right)?;
         let next = match mode {
             MergeMode::FastForward => {
-                if !self.ancestor_pair(&left, &right)? { return Err(WriteError::Conflict); }
+                if left == right || !self.ancestor_pair(&left, &right)? { return Err(WriteError::Conflict); }
                 right.clone()
             }
             MergeMode::MergeCommit => {
+                if self.ancestor_pair(&right, &left)? { return Err(WriteError::Conflict); }
                 let args = ["merge-tree", "--write-tree", "--no-messages", left.as_str(), right.as_str()];
                 let (status, data) = process::outcome(self.path, self.stop, &args, MAX_LIST_BYTES)?;
                 match status {
