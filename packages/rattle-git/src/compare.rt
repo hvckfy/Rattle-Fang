@@ -3,6 +3,8 @@
 use crate::{Error, MAX_LIST_BYTES, Repository, decode, process, validate};
 use rattle_process::ExitStatus;
 
+pub const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
     Binary,
@@ -28,6 +30,13 @@ pub struct Diff {
 }
 
 impl Repository<'_> {
+    /// ZIP of a caller-authorized commit. No extraction or host path lookup.
+    pub fn archive_zip(&self, commit: &str) -> Result<Vec<u8>, Error> {
+        let id = self.verify_commit(commit)?;
+        let prefix = format!("--prefix=source-{}/", &id[..8]);
+        self.git(&["archive", "--format=zip", &prefix, &id], MAX_ARCHIVE_BYTES)
+    }
+
     /// Require the commit itself. Refuse an annotated tag ID even if it peels.
     pub fn verify_commit(&self, oid: &str) -> Result<String, Error> {
         if !validate::oid(oid, self.width) { return Err(Error::InvalidInput); }

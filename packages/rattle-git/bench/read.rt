@@ -3,28 +3,89 @@
 //! Both paths run in the same image, including a fresh repository open for
 //! each sample on the package side.
 
-use rattle_git::Repository;
+use rattle_git::{CommitInfo, Edit, MAX_LIST_BYTES, MergeMode, Patch, Repository, Signature, Tip};
+
+fn forge(path: &str, method: &str, tip: &str, base: &str) -> usize {
+    match method {
+        "tree" | "tree-pages" => forge_git::tree(path, tip, "").unwrap().len(),
+        "log" | "log-pages" => forge_git::log(path, tip, 10).unwrap().len(),
+        "refs" => forge_git::branches(path).unwrap().len(),
+        "blob" => forge_git::blob(path, tip, "limit").unwrap().len(),
+        "zip" => forge_git::archive(path, tip, "zip").unwrap().len(),
+        "diff" => forge_git::diff(path, base, tip).unwrap().len(),
+        "edit" => {
+            let edit = forge_git::prepare_edit(path, "bench", base, "payload", "updated\n",
+                "Edit payload", "example").unwrap();
+            edit.publish().unwrap();
+            1
+        }
+        "ff" => {
+            forge_git::merge(path, "bench", base, "source", tip).unwrap();
+            1
+        }
+        "merge" => {
+            forge_git::merge_as(path, "bench", base, "source", tip, "merge", "Merge source").unwrap();
+            1
+        }
+        _ => panic!("unknown operation"),
+    }
+}
+
+fn package(path: &str, method: &str, tip: &str, base: &str) -> usize {
+    let repo = Repository::open(path).unwrap();
+    let signer = Signature { name: "example", email: "example@users.rattleforge.invalid", unix_seconds: 1700000000 };
+    match method {
+        "tree" => repo.tree(tip, "").unwrap().len(),
+        "log" => repo.log(tip, 10).unwrap().commits.len(),
+        "tree-pages" => {
+            let mut rows = repo.tree_pages(tip, "").unwrap();
+            let mut size = 0;
+            while rows.remaining() > 0 { size += rows.next_page(3).unwrap().len(); }
+            size
+        }
+        "log-pages" => {
+            let mut rows = repo.log_pages(tip).unwrap();
+            let mut size = 0;
+            while rows.remaining() > 0 { size += rows.next_page(1).unwrap().len(); }
+            size
+        }
+        "refs" => {
+            let mut rows = repo.branch_pages().unwrap();
+            let mut size = 0;
+            while rows.remaining() > 0 { size += rows.next_page(2).unwrap().len(); }
+            size
+        }
+        "blob" => repo.blob(tip, "limit").unwrap().len(),
+        "zip" => repo.archive_zip(tip).unwrap().len(),
+        "diff" => match repo.diff(base, tip, MAX_LIST_BYTES).unwrap().patch {
+            Patch::Complete(data) => data.len(),
+            Patch::Truncated => panic!("unexpected truncated patch"),
+        },
+        "edit" => {
+            let meta = CommitInfo { author: signer, committer: signer, message: "Edit payload" };
+            repo.edit("bench", Some(base), &[Edit::Replace { path: "payload", data: b"updated\n" }], &meta).unwrap();
+            1
+        }
+        "ff" | "merge" => {
+            let meta = CommitInfo { author: signer, committer: signer, message: "Merge source" };
+            let mode = if method == "ff" { MergeMode::FastForward } else { MergeMode::MergeCommit };
+            repo.merge(Tip { branch: "bench", oid: base }, Tip { branch: "source", oid: tip }, mode, &meta).unwrap();
+            1
+        }
+        _ => panic!("unknown operation"),
+    }
+}
 
 fn main() {
     let source = std::env::args().nth(1).unwrap();
     let method = std::env::args().nth(2).unwrap();
     let path = std::env::args().nth(3).unwrap();
     let tip = std::env::args().nth(4).unwrap();
+    let base = std::env::args().nth(5).unwrap();
     let size = if source.as_str() == "forge" {
-        match method.as_str() {
-            "tree" => forge_git::tree(&path, &tip, "").unwrap().len(),
-            "log" => forge_git::log(&path, &tip, 10).unwrap().len(),
-            "blob" => forge_git::blob(&path, &tip, "limit").unwrap().len(),
-            _ => panic!("unknown operation"),
-        }
+        forge(&path, &method, &tip, &base)
     } else {
-        let repo = Repository::open(&path).unwrap();
-        match method.as_str() {
-            "tree" => repo.tree(&tip, "").unwrap().len(),
-            "log" => repo.log(&tip, 10).unwrap().commits.len(),
-            "blob" => repo.blob(&tip, "limit").unwrap().len(),
-            _ => panic!("unknown operation"),
-        }
+        package(&path, &method, &tip, &base)
     };
     println!("{}", size);
 }
