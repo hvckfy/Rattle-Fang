@@ -128,18 +128,26 @@ class Frames(unittest.TestCase):
         listing = disassembly((0x1000, "work", [(4, instruction) for instruction in instructions]))
         return diagnostic.parse_code(listing, observed)["work"]["frame"]
 
-    def test_what_an_instruction_reserves(self):
-        for text, reserved in (
+    def test_what_an_instruction_reserves_or_releases(self):
+        for text, change in (
                 ("push   %rbp", 8), ("sub    $0x58,%rsp", 0x58), ("subq   $0x58,%rsp", 0x58), ("lea    -0x58(%rsp),%rsp", 0x58),
                 ("add    $0xffffffffffffff80,%rsp", 128), ("and    $0xffffffffffffffc0,%rsp", 56), ("and    $0xfffffffffffffff0,%rsp", 8),
-                ("add    $0x58,%rsp", 0), ("sub    $0xffffffffffffff80,%rsp", 0), ("lea    0x58(%rsp),%rsp", 0),
+                ("add    $0x58,%rsp", -0x58), ("sub    $0xffffffffffffff80,%rsp", -128), ("lea    0x58(%rsp),%rsp", -0x58),
                 ("cmp    %r15,%rsp", 0), ("cmpq   %r15,%rsp", 0), ("mov    %rsp,%rax", 0), ("lea    -0x58(%rsp),%rax", 0),
                 ("mov    %rax,(%rsp)", 0), ("sub    %rax,%rcx", 0), ("ret", 0),
                 ("sub    %rax,%rsp", None), ("cmp    %r11,%rsp", None), ("mov    0xf8(%rsp),%rsp", None), ("mov    %rbp,%rsp", None),
                 ("lea    -0x28(%rbp),%rsp", None), ("and    %rax,%rsp", None), ("and    $0xffffffffffffffc8,%rsp", None),
                 ("and    $0x40,%rsp", None), ("xchg   %rax,%rsp", None), ("pop    %rsp", None), ("enter  $0x10,$0x0", None), ("(bad)", None)):
             with self.subTest(text):
-                self.assertEqual(diagnostic.reservation(text), reserved)
+                self.assertEqual(diagnostic.adjustment(text), change)
+
+    def test_an_exchange_or_a_partial_write_cannot_hide_a_stack_change(self):
+        for text in ("xchg   %rsp,%rax", "xadd   %rsp,(%rdi)", "mov    %eax,%esp", "dec    %sp",
+                     "inc    %spl", "pushf", "leave"):
+            with self.subTest(text):
+                self.assertIsNone(self.frame(text))
+                self.assertEqual(self.frame("nop", text, ran=[0]), 8)
+        self.assertEqual(self.frame("mov    %esp,%eax", "mov    %eax,(%rsp)"), 8)
 
     def test_the_check_of_the_stack_limit_does_not_hide_the_frame(self):
         self.assertEqual(self.frame("sub    $0x58,%rsp", "cmp    %r15,%rsp", "jl     2000 <over>", "ret"), 96)
@@ -169,6 +177,14 @@ class Frames(unittest.TestCase):
         # The same frame again after a release, and a larger one.
         self.assertEqual(self.frame("sub    $0x58,%rsp", "call   1000 <work>", "add    $0x58,%rsp", "sub    $0x58,%rsp"), 96)
         self.assertIsNone(self.frame("sub    $0x58,%rsp", "call   1000 <work>", "add    $0x58,%rsp", "sub    $0x60,%rsp"))
+
+    def test_a_second_reservation_without_a_sufficient_release_has_no_estimate(self):
+        prefix = ("sub    $0x20,%rsp", "call   2000 <other>")
+        self.assertIsNone(self.frame(*prefix, "sub    $0x20,%rsp"))
+        self.assertIsNone(self.frame(*prefix, "add    $0x10,%rsp", "sub    $0x20,%rsp"))
+        self.assertIsNone(self.frame(*prefix, "add    $0x20,%rsp", "sub    $0x20,%rsp", ran=[0, 1, 3]))
+        self.assertEqual(self.frame(*prefix, "add    $0x10,%rsp", "sub    $0x10,%rsp"), 40)
+        self.assertEqual(self.frame(*prefix, "ret", "lea    -0x20(%rsp),%rsp"), 40)
 
     def test_the_report_names_the_functions_without_a_frame(self):
         code = {**CODE, "work": {**CODE["work"], "frame": None}}

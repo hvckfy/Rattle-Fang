@@ -30,26 +30,32 @@ PROFILES = tuple(f"{name}-{count}-{index}.callgrind"
                  for index in range(hot_path.REPETITIONS))
 
 
-def reservation(text):
-    """The stack bytes that one instruction reserves, at most. None if its listing does not show them."""
+def adjustment(text):
+    """Bytes reserved (positive) or released (negative), or None for unknown stack changes."""
     operation, operands = (*text.split(None, 1), "")[:2]
     operation = operation.removesuffix("q")
     if operation == "push":
         return 8
-    if operation in ("(bad)", ".byte", "enter"):
+    if operation in ("(bad)", ".byte", "enter", "leave") or operation.startswith("push"):
         return None
-    written = re.fullmatch(r"(?:(.*),)?\s*%rsp", operands.partition("#")[0].strip())
+    operands = operands.partition("#")[0].strip()
+    # Writes to part of the stack pointer also change it. Exchanges write both operands.
+    if re.search(r"(?:^|,\s*)%(?:esp|sp|spl)$", operands):
+        return None
+    if operation.startswith(("xchg", "xadd")) and re.match(r"%(?:rsp|esp|sp|spl),", operands):
+        return None
+    written = re.fullmatch(r"(?:(.*),)?\s*%rsp", operands)
     # A function compares the stack pointer with the limit in %r15. Another comparison can end a loop that reserves.
     if not written or operation == "cmp" and written[1] == "%r15":
         return 0
     source = written[1] or ""
     if operation == "lea" and (offset := re.fullmatch(r"(-?)0x([0-9a-f]+)\(%rsp\)", source)):
-        return int(offset[2], 16) if offset[1] else 0
+        return int(offset[2], 16) if offset[1] else -int(offset[2], 16)
     if constant := re.fullmatch(r"\$0x([0-9a-f]+)", source):
         value = int(constant[1], 16)
         value -= (value >> 63) << 64
         if operation in ("add", "sub"):
-            return max(0, value if operation == "sub" else -value)
+            return value if operation == "sub" else -value
         # An alignment to a power of two moves a pointer that is a multiple of 8 by at most the rest.
         if operation == "and" and value <= -8 and -value & (-value - 1) == 0:
             return -value - 8
@@ -74,6 +80,7 @@ def parse_code(text, observed=None):
             sizes[first] = 0
             frames[first], fixed[first] = hot_path.RETURN_ADDRESS, 0
             prologue = hot_path.PROLOGUE
+            in_use = 0
             # The V1 parser keys its output by symbol name. Give it unique local keys.
             # Leave call operands as printed so its static call counts still use the real names.
             listing.append(f"{first:x} <{first:x}>:")
@@ -92,10 +99,17 @@ def parse_code(text, observed=None):
             listing.append(f"{code[1]}:\t{code[3]}")
             if code[3].startswith("call"):
                 prologue = 0
-            reserved = reservation(code[3])
-            if reserved is None and first in aligned and RESTORE.fullmatch(code[3]):
-                reserved = 0
+            change = adjustment(code[3])
+            if change is None and first in aligned and RESTORE.fullmatch(code[3]):
+                change = 0
+            reserved = None if change is None else max(0, change)
             ran = current not in observed or pc in observed[current]
+            # Do not mistake a second allocation in the same straight-line fragment for reuse.
+            # Out-of-line blocks after unconditional transfers can have independent frames.
+            if code[3].startswith(("jmp", "ret")):
+                in_use = 0
+            elif ran and change is not None and not code[3].startswith("push"):
+                in_use = max(0, in_use + change)
             if reserved is None:
                 if ran:
                     uncertain.add(first)
@@ -107,7 +121,7 @@ def parse_code(text, observed=None):
                     aligned.add(first)
             # Later code can release the frame and reserve it again. A larger reservation has no estimate if it ran.
             # Data after a function can look like a `push`, so a late one is no evidence.
-            elif ran and reserved > fixed[first] and not code[3].startswith("push"):
+            elif ran and in_use > fixed[first]:
                 uncertain.add(first)
             prologue = max(0, prologue - 1)
     if not any(sizes.values()):
