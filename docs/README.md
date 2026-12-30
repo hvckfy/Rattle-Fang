@@ -60,7 +60,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
-| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed queries, [audited write leases](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes), exchange timing and optional TLS with SCRAM. |
+| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed queries, [audited write leases](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes), exchange timing, optional TLS with SCRAM and [opt-in readiness](../packages/fang-postgres-secure/README.md#check-database-readiness-before-serving). |
 | [MySQL / MariaDB](../packages/fang-mysql/README.md) | Experimental native prepared statements, typed values, transactions and bounded pool over mandatory verified TLS. |
 | [Generate SQLite result-row models](../packages/fang-sqlite/tools/row-codegen/README.md) | Write an ordered result snapshot and generate a typed, strict row decoder without opening a database. |
 | [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions, [positional result-row decoding](../packages/fang-sqlite/README.md#decode-a-typed-result-row) and explicit synchronous storage limits; conditional foreign contracts. |
@@ -78,6 +78,9 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool, cooperative cancellation and pure bounded query-pair encoding; separate HTTPS/HTTP/2 work remains open. |
 | [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoint registration, circuit and bulkhead admission, deadlines, retry budget and health metrics. |
 | [Bounded metric reducer](../packages/fang-metrics/README.md) | Pure pre-registered numerical series, checked counts and integer duration histograms; no runtime observer or exporter. Source candidate pending hosted qualification. |
+| [Bounded configuration](../packages/fang-config/README.md) | Flat TOML parsing, typed defaults, file, environment and explicit overrides with an opt-in caller-supplied secret reader. |
+| [Git Smart HTTP](../packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. Hosted transport evidence pending. |
+| [Process response streams](../packages/fang-process-stream/README.md) | Optional synchronous adapter for prepared child stdout with admission ownership, a deadline and total byte limits. HTTP and HTTPS qualification pending. |
 | [Application job queue](../packages/fang-workers/README.md) | Owned bounded FIFO admission, logical queued-cost accounting, ownership-preserving refusal and closing/draining; separate single-owner running-accounting candidate. |
 | [Static endpoint selection](../packages/fang-discovery/README.md) | Optional numerical endpoint validation, bounded unique static membership and Ready-only round robin; no DNS, identity verification or network operation. Candidate pending exact hosted checks. |
 | [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |

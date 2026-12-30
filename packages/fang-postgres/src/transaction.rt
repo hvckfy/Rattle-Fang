@@ -1,0 +1,219 @@
+//! Single-use lease orchestration. The callback has no session, pool,
+//! transaction boundary, release or reconnect capability.
+
+use crate::connection::Deadline;
+use crate::{DmlPolicy, Error, Parameter, QueryResult, SessionLease, SessionStats,
+    TransactionStatus, Transport, pool, protocol, wire};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Includes one charge per execution within each batch.
+pub const MAX_TRANSACTION_STATEMENTS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionMode {
+    ReadCommittedWrite,
+    ReadCommittedReadOnly,
+    RepeatableReadOnly,
+    SerializableWrite,
+    ScopedReadCommittedWrite,
+}
+
+impl TransactionMode {
+    fn begin(self) -> &'static str {
+        match self {
+            Self::ReadCommittedWrite | Self::ScopedReadCommittedWrite => pool::SCOPED_BEGIN,
+            Self::ReadCommittedReadOnly => "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY",
+            Self::RepeatableReadOnly => "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            Self::SerializableWrite => "BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+        }
+    }
+
+    fn read_only(self) -> bool {
+        matches!(self, Self::ReadCommittedReadOnly | Self::RepeatableReadOnly)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatementError {
+    Cancelled,
+    Driver(Error),
+}
+
+/// The caller must explicitly agree to commit the work.
+pub enum Decision<V, R> {
+    Commit(V),
+    Refuse(R),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TransactionOutcome<V, R> {
+    Committed(V),
+    Refused(R),
+    Cancelled,
+    Failed(Error),
+    CommitUnknown(Error),
+}
+
+/// A release failure never changes the acknowledged database outcome.
+pub struct TransactionReport<V, R> {
+    pub outcome: TransactionOutcome<V, R>,
+    pub release: Result<(), Error>,
+    pub stats: Option<SessionStats>,
+}
+
+pub struct Transaction<'a, 'pool, T: Transport + Send + 'static> {
+    lease: &'a mut SessionLease<'pool, T>,
+    stop: &'a AtomicBool,
+    deadline: &'a Deadline,
+    operation: Duration,
+    read_only: bool,
+    remaining: usize,
+    failure: Option<StatementError>,
+}
+
+impl<'a, 'pool, T: Transport + Send + 'static> Transaction<'a, 'pool, T> {
+    fn admit(&mut self, count: usize) -> Result<Duration, StatementError> {
+        if self.stop.load(Ordering::Acquire) { return Err(StatementError::Cancelled); }
+        if self.lease.transaction_status() != Some(TransactionStatus::InTransaction) {
+            return Err(StatementError::Driver(Error::TransactionState));
+        }
+        if count == 0 || count > self.remaining { return Err(StatementError::Driver(Error::Limit)); }
+        self.remaining -= count;
+        let left = self.deadline.remaining().map_err(StatementError::Driver)?;
+        Ok(left.min(self.operation))
+    }
+
+    // Remember the first failure even if application code handles it and
+    // returns Commit. No later operation may use this transaction.
+    fn send<V, F>(&mut self, count: usize, work: F) -> Result<V, StatementError>
+    where F: FnOnce(&mut SessionLease<'pool, T>, Duration) -> Result<V, Error> {
+        if let Some(error) = self.failure { return Err(error); }
+        let result = match self.admit(count) {
+            Err(error) => Err(error),
+            Ok(timeout) => match work(self.lease, timeout) {
+                Err(error) => Err(StatementError::Driver(error)),
+                Ok(value) if self.lease.transaction_status() == Some(TransactionStatus::InTransaction) => Ok(value),
+                Ok(_) => Err(StatementError::Driver(Error::TransactionState)),
+            },
+        };
+        if let Err(error) = &result { self.failure = Some(*error); }
+        result
+    }
+
+    pub fn select(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, StatementError> {
+        self.send(1, |lease, timeout| {
+            wire::validate(sql, parameters)?;
+            if !sql.starts_with("SELECT ") || sql.as_bytes().contains(&b';') { return Err(Error::InvalidInput); }
+            lease.query_with_timeout(sql, parameters, timeout)
+        })
+    }
+
+    pub fn execute(&mut self, sql: &str, parameters: &[Parameter<'_>], policy: DmlPolicy)
+        -> Result<u64, StatementError> {
+        let read_only = self.read_only;
+        self.send(1, |lease, timeout| {
+            wire::validate(sql, parameters)?;
+            let prefix = match policy {
+                DmlPolicy::InsertOne => "INSERT ",
+                DmlPolicy::Delete { .. } => "DELETE ",
+            };
+            if read_only || !sql.starts_with(prefix) || sql.as_bytes().contains(&b';') {
+                return Err(Error::InvalidInput);
+            }
+            let answer = lease.query_dml_with_timeout(sql, parameters, policy,
+                TransactionStatus::InTransaction, timeout)?;
+            Ok(answer.affected_rows)
+        })
+    }
+
+    pub fn execute_many(&mut self, sql: &str, rows: &[&[Parameter<'_>]]) -> Result<Vec<u64>, StatementError> {
+        let read_only = self.read_only;
+        self.send(rows.len(), |lease, timeout| {
+            if read_only { return Err(Error::InvalidInput); }
+            lease.execute_many_in_transaction(sql, rows, timeout)
+        })
+    }
+}
+
+impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
+    fn finish_transaction<V, R>(mut self, outcome: TransactionOutcome<V, R>, rollback: Option<Duration>)
+        -> TransactionReport<V, R> {
+        if let Some(timeout) = rollback {
+            if let Some(status) = self.transaction_status() {
+                if protocol::needs_rollback(status) {
+                    let result = self.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK",
+                        TransactionStatus::Idle, timeout);
+                    if let Err(error) = result {
+                        // Drop retires an unconfirmed rollback, even on Idle.
+                        return TransactionReport { outcome, release: Err(error), stats: self.stats() };
+                    }
+                }
+            }
+        }
+        let (release, stats) = self.settle();
+        TransactionReport { outcome, release, stats }
+    }
+
+    /// Consume the lease. Work, including BEGIN and COMMIT, shares one
+    /// deadline. Rollback and reset get separate pool operation budgets.
+    pub fn transaction<V, R, F>(mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool, body: F)
+        -> TransactionReport<V, R>
+    where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Decision<V, R>, StatementError> {
+        let operation = match self.prepare_transaction(mode == TransactionMode::ScopedReadCommittedWrite) {
+            Ok(limit) => limit,
+            Err(error) => return self.finish_transaction(TransactionOutcome::Failed(error), None),
+        };
+        let deadline = match Deadline::new(timeout) {
+            Ok(value) => value,
+            Err(error) => return self.finish_transaction(TransactionOutcome::Failed(error), None),
+        };
+        if stop.load(Ordering::Acquire) {
+            return self.finish_transaction(TransactionOutcome::Cancelled, None);
+        }
+        let begin_time = match deadline.remaining() {
+            Ok(left) => left.min(operation),
+            Err(error) => return self.finish_transaction(TransactionOutcome::Failed(error), None),
+        };
+        if let Err(error) = self.query_command_with_timeout(mode.begin(), &[], b"BEGIN",
+            TransactionStatus::InTransaction, begin_time) {
+            return self.finish_transaction(TransactionOutcome::Failed(error), Some(operation));
+        }
+        let decision = if stop.load(Ordering::Acquire) {
+            Err(StatementError::Cancelled)
+        } else if let Err(error) = deadline.remaining() {
+            Err(StatementError::Driver(error))
+        } else {
+            let mut tx = Transaction {
+                lease: &mut self, stop, deadline: &deadline, operation, read_only: mode.read_only(),
+                remaining: MAX_TRANSACTION_STATEMENTS, failure: None,
+            };
+            let result = body(&mut tx);
+            match tx.failure { Some(error) => Err(error), None => result }
+        };
+        let active = self.transaction_status() == Some(TransactionStatus::InTransaction);
+        let left = deadline.remaining();
+        let stopped = stop.load(Ordering::Acquire);
+        let admitted = protocol::commit_admitted(matches!(&decision, Ok(Decision::Commit(_))),
+            active, stopped, left.is_ok());
+        let outcome = match decision {
+            Err(StatementError::Driver(error)) => TransactionOutcome::Failed(error),
+            Err(StatementError::Cancelled) => TransactionOutcome::Cancelled,
+            Ok(Decision::Refuse(reason)) => TransactionOutcome::Refused(reason),
+            Ok(Decision::Commit(value)) if admitted => {
+                let timeout = left.unwrap().min(operation);
+                let result = self.query_command_with_timeout("COMMIT", &[], b"COMMIT",
+                    TransactionStatus::Idle, timeout);
+                let outcome = match result {
+                    Ok(_) => TransactionOutcome::Committed(value),
+                    Err(error) => TransactionOutcome::CommitUnknown(error),
+                };
+                // A failed declared COMMIT already retired the transport.
+                return self.finish_transaction(outcome, None);
+            }
+            Ok(Decision::Commit(_)) if stopped => TransactionOutcome::Cancelled,
+            Ok(Decision::Commit(_)) => TransactionOutcome::Failed(left.err().unwrap_or(Error::TransactionState)),
+        };
+        self.finish_transaction(outcome, Some(operation))
+    }
+}

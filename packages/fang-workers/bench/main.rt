@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+//! Fixed-work comparison against a count-only application FIFO matching
+//! Fang-Atuin's admission and wakeup pattern, with a finite drain.
+
+use fang_workers::{Executor, ExecutorConfig};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const WORKERS: usize = 8;
+const CAPACITY: usize = 32;
+const OFFERS: usize = 256;
+
+struct Job {
+    start: Instant,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    latency: Arc<Mutex<Vec<u64>>>,
+}
+
+fn perform(job: Job) {
+    let elapsed = job.start.elapsed().as_nanos() as u64;
+    thread::sleep(Duration::from_millis(1));
+    job.latency.lock().unwrap().push(elapsed);
+    *job.done.0.lock().unwrap() = true;
+    job.done.1.notify_one();
+}
+
+struct Local {
+    queue: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+    closed: AtomicBool,
+}
+
+impl Local {
+    fn offer(&self, job: Job) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.len() >= CAPACITY { return false; }
+        queue.push_back(job);
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
+    fn work(&self) {
+        loop {
+            let mut queue = self.queue.lock().unwrap();
+            while queue.is_empty() {
+                if self.closed.load(Ordering::Acquire) { return; }
+                queue = self.ready.wait(queue).unwrap();
+            }
+            let job = queue.pop_front().unwrap();
+            drop(queue);
+            perform(job);
+        }
+    }
+
+    fn close(&self) {
+        let guard = self.queue.lock().unwrap();
+        self.closed.store(true, Ordering::Release);
+        drop(guard);
+        self.ready.notify_all();
+    }
+}
+
+fn produce<F>(clients: usize, flood: bool, latency: Arc<Mutex<Vec<u64>>>, offer: F) -> (Instant, usize)
+where F: Fn(Job) -> bool + Sync {
+    let refused = AtomicUsize::new(0);
+    let at_gate = AtomicUsize::new(0);
+    let open = AtomicBool::new(false);
+    let start = thread::scope(|scope| {
+        for _ in 0..clients {
+            scope.spawn(|| {
+                let done = Arc::new((Mutex::new(false), Condvar::new()));
+                at_gate.fetch_add(1, Ordering::Release);
+                while !open.load(Ordering::Acquire) { thread::sleep(Duration::from_micros(100)); }
+                for _ in 0..OFFERS {
+                    let job = Job { start: Instant::now(), done: done.clone(), latency: latency.clone() };
+                    if !offer(job) {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                    } else if !flood {
+                        let mut ready = done.0.lock().unwrap();
+                        while !*ready { ready = done.1.wait(ready).unwrap(); }
+                        *ready = false;
+                    }
+                }
+            });
+        }
+        while at_gate.load(Ordering::Acquire) < clients { thread::sleep(Duration::from_micros(100)); }
+        let start = Instant::now();
+        open.store(true, Ordering::Release);
+        start
+    });
+    (start, refused.load(Ordering::Relaxed))
+}
+
+fn main() {
+    let local = std::env::args().nth(1).unwrap() == "local";
+    let clients = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
+    let flood = std::env::args().nth(3).unwrap() == "saturated";
+    assert!(matches!(clients, 1 | 4 | 16));
+    let samples = Arc::new(Mutex::new(Vec::with_capacity(clients * OFFERS)));
+    let (start, refused) = if local {
+        let fifo = Local {
+            queue: Mutex::new(VecDeque::new()), ready: Condvar::new(), closed: AtomicBool::new(false),
+        };
+        thread::scope(|scope| {
+            for _ in 0..WORKERS { scope.spawn(|| fifo.work()); }
+            let result = produce(clients, flood, samples.clone(), |job| fifo.offer(job));
+            fifo.close();
+            result
+        })
+    } else {
+        let owner = Executor::new(ExecutorConfig { workers: WORKERS, max_queued: CAPACITY, max_cost: 40 },
+            |job, _| perform(job)).unwrap();
+        let producer = owner.submitter();
+        let result = produce(clients, flood, samples.clone(), |job| {
+            producer.try_submit(job, 1, Duration::from_secs(30)).is_ok()
+        });
+        let stats = owner.drain();
+        assert_eq!(stats.skipped, 0);
+        result
+    };
+    let elapsed = start.elapsed().as_nanos();
+    let waits = samples.lock().unwrap();
+    assert_eq!(waits.len() + refused, clients * OFFERS);
+    println!("{} {}", elapsed, refused);
+    for wait in waits.iter() { println!("{}", wait); }
+}

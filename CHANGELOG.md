@@ -6,7 +6,19 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [Secure PostgreSQL readiness](packages/fang-postgres-secure/README.md#check-database-readiness-before-serving) adds an explicit single-session catalogue probe with bounded expected identities, optional dedicated-login restrictions, TLS observation, sanitized refusals and a shared timeout with cooperative cancellation. It retires the checked-out lease on every exit and adds no query to ordinary paths. See [#674](https://github.com/hvckfy/Rattle-Fang/issues/674).
+
 - `Request::matches_if_none_match` offers an explicit application query for selected-representation GET/HEAD conditions, with bounded weak entity-tag list and wildcard comparison. Applications still choose the response status and metadata; ordinary unopted requests, other preconditions, Range and filesystem behavior are unchanged. See [conditional response selection](docs/DESIGN.md#conditional-response-selection) and [#108](https://github.com/hvckfy/Rattle-Fang/issues/108).
+
+- The experimental [AES-256-GCM target](packages/fang-crypto/aes_gcm/README.md) supports authenticated small records with detached fields. See [#735](https://github.com/hvckfy/Rattle-Fang/issues/735).
+
+- The experimental [file adapter](packages/fang-files/README.md) provides bounded staging, explicit publication and snapshot downloads. See [#733](https://github.com/hvckfy/Rattle-Fang/issues/733).
+
+- The optional [incremental SHA-256 target](packages/fang-crypto/sha256/README.md) accepts bounded chunks and an explicit total byte budget. See [#692](https://github.com/hvckfy/Rattle-Fang/issues/692).
+
+- [fang-secrets](packages/fang-secrets/README.md) adds an experimental owned buffer and explicit Linux startup file policy. See [#670](https://github.com/hvckfy/Rattle-Fang/issues/670).
+
+- The [UUID adapters](packages/fang-uuid/README.md#optional-uuid-adapters) add optional UUIDv4 generation, Fang JSON, PostgreSQL, MySQL and SQLite bindings. See [#464](https://github.com/hvckfy/Rattle-Fang/issues/464).
 
 - The optional [UUIDv7 generator](packages/fang-uuid-random/README.md#bounded-batches) adds `generate_batch_at` for an explicitly bounded slice of caller-owned Unix millisecond timestamps. A nonempty accepted batch uses one existing provider fill, preserves input order and returns all identifiers or a redacted error; empty input requires no entropy. No new default dependency, clock or monotonicity guarantee. See [#673](https://github.com/hvckfy/Rattle-Fang/issues/673).
 
@@ -49,6 +61,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Fixed
 
+- An error for a JSON member with an empty name now has the path `[""]` instead of an empty path, and a value below it has a path such as `[""].x` instead of `x`. `InputError::response()` therefore reports the field instead of omitting it. All other paths are unchanged. See [nested JSON](docs/DESIGN.md#nested-json) and [#591](https://github.com/hvckfy/Rattle-Fang/issues/591).
 - [`fang-password`](packages/fang-password/README.md#memory-between-operations) returns the 19 MiB Argon2 work area to the kernel after each operation when it runs with glibc. Before, every thread that hashed or verified a password could keep one work area resident. The package now sets the `malloc` mapping and trim thresholds of the process. See [#662](https://github.com/hvckfy/Rattle-Fang/issues/662).
 
 - Reader routes on a caller-owned HTTP/1 streaming transport now check the total body deadline when a receive completes with valid progress. Late completion follows the existing latched `BodyError::Interrupted` outcome. Native sockets and the public API are unchanged. See [#574](https://github.com/hvckfy/Rattle-Fang/issues/574).
@@ -58,6 +71,12 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - `Http2Server` now avoids resetting a connection that it ends while bytes from the client are unread, for example a PING that follows the client's GOAWAY, when those bytes fit its limits. It ends its write side and then discards up to 64 KiB for about 100 ms, as the HTTP/1 servers do. It can still close with unread bytes, and so reset, when the byte or time limit is used up, a new connection takes the slot or the server's drain ends. The server compares the time limit at times it samples, so 100 ms is not a hard wall-clock bound. See [the listener's design](docs/DESIGN.md#experimental-cleartext-http2-listener) and [#497](https://github.com/hvckfy/Rattle-Fang/issues/497).
 
 ### Optional packages and tools
+
+- [`fang_config` 0.1.0](packages/fang-config/README.md#resolve-deployment-settings) adds a closed scalar schema, fixed precedence for supplied defaults, file, environment and explicit values, configurable environment naming and an opt-in secret reader callback. See [#465](https://github.com/hvckfy/Rattle-Fang/issues/465).
+
+- The experimental [`fang_git_http` 0.1.0](packages/fang-git-http/README.md) adds opt-in Git Smart HTTP discovery, fetch and push routes. Applications supply repository mapping, authorization and best-effort push reporting. See [#732](https://github.com/hvckfy/Rattle-Fang/issues/732).
+
+- The experimental [`fang_process_stream` 0.1.0](packages/fang-process-stream/README.md) adapts an owned child and transfer permit to a synchronous response stream, with bounded preflight reads, byte limits and cancellation. The process dependency stays opt-in. See [#731](https://github.com/hvckfy/Rattle-Fang/issues/731).
 
 - `fang_https_openssl` 0.1.0 now returns `Outcome::Cancelled` whenever `HttpsServer::serve_one_with_stop` observes a stop as the TLS handshake ends. Before, a handshake that completed just after its deadline returned `Outcome::HandshakeRejected` despite the stop. A session that completes after the deadline now also gets the bounded close_notify attempt, up to 100 ms, instead of a bare close. See [the result table](packages/fang-https-openssl/README.md#result-when-the-handshake-ends) and [#584](https://github.com/hvckfy/Rattle-Fang/issues/584).
 

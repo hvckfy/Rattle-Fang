@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+use rattle_git::{Error, MAX_BLOB_BYTES, MAX_COMMITS, MAX_ENTRIES, MAX_REFS, Repository};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn snapshot(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
+    let heads = repo.branches().unwrap();
+    assert_eq!(heads.len(), 2);
+    assert_eq!(heads[0].name.as_str(), "backup/source");
+    assert_eq!(heads[0].oid.as_str(), first);
+    assert_eq!(heads[1].name.as_str(), "main");
+    assert_eq!(heads[1].oid.as_str(), tip);
+    assert_eq!(repo.resolve("main").unwrap().as_str(), tip);
+    let tags = repo.tags().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].oid.as_str(), tag);
+    assert_eq!(repo.resolve_tag("main").unwrap().as_str(), first);
+    let page = repo.log(tip, 1).unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.commits.len(), 1);
+    let history = repo.log(tip, MAX_COMMITS).unwrap();
+    assert!(!history.has_more);
+    assert_eq!(history.commits.len(), 2);
+    assert_eq!(history.commits[0].author.as_str(), "Archivist");
+    assert_eq!(history.commits[0].subject.as_str(), "Next");
+    assert_eq!(history.commits[0].timestamp, 1700000000);
+    assert_eq!(history.commits[1].oid.as_str(), first);
+    assert_eq!(repo.blob(first, "payload").unwrap().as_slice(), b"old");
+    assert_eq!(repo.blob(tip, "payload").unwrap().as_slice(), b"\0\xff\n");
+    assert_eq!(repo.blob(tip, "empty").unwrap().len(), 0);
+    assert_eq!(repo.blob(tip, "limit").unwrap().len(), MAX_BLOB_BYTES);
+    assert_eq!(repo.blob(tip, "overflow"), Err(Error::Limit));
+    assert_eq!(repo.blob(tip, "link").unwrap().as_slice(), b"../target");
+    let nested = repo.tree(tip, "folder").unwrap();
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0].name.as_str(), "-a\tb\nф");
+    assert_eq!(nested[0].kind.as_str(), "blob");
+    assert_eq!(nested[0].mode.as_str(), "100755");
+    assert_eq!(repo.blob(tip, "folder/-a\tb\nф").unwrap().as_slice(), b"old");
+    assert_eq!(repo.blob(tip, "missing"), Err(Error::Git));
+    let missing = "a".repeat(tip.len());
+    assert_eq!(repo.tree(&missing, ""), Err(Error::Git));
+    assert_eq!(repo.log(&missing, 1), Err(Error::Git));
+    for name in ["", "HEAD", "--all", "a..b", "one/.two", "x.lock", "a@{0}", "a~1", "x^{}", "x:yz", "a\\b"] {
+        assert_eq!(repo.resolve(name), Err(Error::InvalidInput));
+    }
+    for path in ["", ".", "..", "a/..", "/a", "foo/", "a//b", "a\0b"] {
+        assert_eq!(repo.blob(tip, path), Err(Error::InvalidInput));
+    }
+    let wrong = if tip.len() == 64 { 40 } else { 64 };
+    assert_eq!(repo.log(&"b".repeat(wrong), 1), Err(Error::InvalidInput));
+    assert_eq!(repo.log(tip, MAX_COMMITS + 1), Err(Error::Limit));
+    assert_eq!(repo.log(tip, 0), Err(Error::InvalidInput));
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap();
+    let path = std::env::args().nth(2).unwrap();
+    let id = std::env::args().nth(3).unwrap_or_default();
+    if mode.as_str() == "symlink" {
+        assert!(matches!(Repository::open(&path), Err(Error::InvalidInput)));
+        return;
+    }
+    if mode.as_str() == "worktree" {
+        assert!(matches!(Repository::open(&path), Err(Error::NotBare)));
+        return;
+    }
+    if mode.as_str() == "timeout" {
+        assert!(matches!(Repository::open(&path), Err(Error::Timeout)));
+        return;
+    }
+    let stop = AtomicBool::new(false);
+    if mode.as_str() == "cancel" {
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                while std::fs::symlink_metadata(&id).is_err() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            assert!(matches!(Repository::open_with_stop(&path, Some(&stop)), Err(Error::Cancelled)));
+            waiter.join().unwrap();
+        });
+        return;
+    }
+    let repo = Repository::open_with_stop(&path, Some(&stop)).unwrap();
+    match mode.as_str() {
+        "empty" => {
+            assert!(repo.branches().unwrap().is_empty());
+            assert!(repo.tags().unwrap().is_empty());
+            assert_eq!(repo.resolve("main"), Err(Error::Git));
+            stop.store(true, Ordering::Release);
+            assert_eq!(repo.branches(), Err(Error::Cancelled));
+        }
+        "snapshot" => snapshot(&repo, &id, &std::env::args().nth(4).unwrap(), &std::env::args().nth(5).unwrap()),
+        "moved" => {
+            assert_eq!(repo.resolve("main").unwrap(), std::env::args().nth(4).unwrap());
+            assert_eq!(repo.blob(&id, "payload").unwrap().as_slice(), b"\0\xff\n");
+        }
+        "exact" => {
+            assert_eq!(repo.tree(&id, "").unwrap().len(), MAX_ENTRIES);
+            assert_eq!(repo.branches().unwrap().len(), MAX_REFS);
+        }
+        "over" => {
+            assert_eq!(repo.tree(&id, ""), Err(Error::Limit));
+            assert_eq!(repo.branches(), Err(Error::Limit));
+        }
+        "truncated" => assert_eq!(repo.log(&id, 1), Err(Error::Truncated)),
+        "encoding" => assert_eq!(repo.tree(&id, ""), Err(Error::InvalidData)),
+        _ => panic!("unknown mode"),
+    }
+}

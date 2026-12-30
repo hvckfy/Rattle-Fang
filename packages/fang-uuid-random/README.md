@@ -1,10 +1,22 @@
-# Optional random UUIDv7 adapter
+# Optional UUIDv4 and UUIDv7 generation
 
 This optional module is a follow-up to the pure `fang_uuid` value
 package. It depends only on that package, the already-available
 `fang_tls_openssl` public `random_fill` API, and its existing
 canonical OpenSSL backend/toolchain selection. It adds no production FFI or new
 provider. Do not select it in default Fang builds.
+
+## Generate UUIDv4
+
+Call `fang_uuid_random::generate_v4()` for a random identifier with no
+clock input. One successful provider fill supplies 16 octets. The layout
+sets version 4 and the RFC variant while preserving 122 random bits.
+Failure returns `Error::EntropyUnavailable` without a partial value or a
+fallback. Enforce uniqueness at the storage boundary where necessary.
+UUIDs carry no access rights. This candidate needs independent verification.
+The existing evidence for UUIDv7 covers a separate code path.
+
+## UUIDv7
 
 The reusable pure UUID value codec is merged via [#474](https://github.com/hvckfy/Rattle-Fang/pull/474)
 at `e2577c1e10220dd829b68f4d5c889ea4f6fe5eea`.
@@ -23,7 +35,7 @@ pinned Rust toolchain, including the existing nightly-channel build
 setting. Consumers select `isolated` (the established default provider
 selection) or `system` explicitly as a consuming-root build setting,
 never both. There is no implicit provider dependency in the pure value
-module and no v4 generation here.
+module.
 
 Use the separate `fang_uuid_random` 0.1.0 module only where generation is
 needed. It is an unreleased checkout-based package, not a bundled Fang
