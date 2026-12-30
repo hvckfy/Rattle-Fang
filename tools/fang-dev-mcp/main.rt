@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 //! A loopback-only catalogue of public project information.
-use fang::{App, Request};
+use fang::{App, Request, RequestValues};
 use fang_mcp::{Application, Budget, Entry, Kind, Server};
 use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
@@ -31,8 +31,14 @@ impl Application for PublicDocs {
         match entry.key {
             "fang_example" => {
                 let example = match input {
-                    Some("app") => r#"let mut app = fang::App::new(); app.get(b"/", |_, _| fang::Response::text("hello"))?;"#,
-                    Some("json") => r#"let tree = request.json_tree()?; let id = tree.root().field("id")?.integer()?;"#,
+                    Some("app") => r#"let mut app = fang::App::new();
+app.get(b"/", |_: &fang::Request, _: &mut fang::RequestValues| fang::Response::text("hello"))?;"#,
+                    Some("json") => r#"app.post(b"/id", |request: &fang::Request, _: &mut fang::RequestValues| {
+    let tree = request.json_tree().map_err(|_| fang::ApplicationError::BadRequest)?;
+    let id = tree.root().field("id").and_then(|value| value.integer())
+        .map_err(|_| fang::ApplicationError::BadRequest)?;
+    fang::Response::text(&id.to_string())
+})?;"#,
                     Some("middleware") => "Use App::route_in with a RouteGroup. RequestValues carries per-request identity.",
                     _ => return Err(()),
                 };
@@ -52,9 +58,9 @@ fn main() -> io::Result<()> {
     let mcp = Server::new(PublicDocs, ENTRIES, "", 4, Duration::from_secs(2)).unwrap();
     let mut app = App::new();
     let cancel = AtomicBool::new(false);
-    app.post(b"/mcp", move |req, _| mcp.post(req, &cancel))?;
+    app.post(b"/mcp", move |req: &Request, _: &mut RequestValues| mcp.post(req, &cancel))?;
     let bound = app.bind("127.0.0.1:0")?;
-    println!("{}", bound.local_addr()?);
+    println!("127.0.0.1:{}", bound.local_addr()?.port());
     io::stdout().flush()?;
     bound.run(&AtomicBool::new(false))
 }

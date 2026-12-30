@@ -39,10 +39,15 @@ data over loopback and accepts no credentials.
   negotiated version on subsequent calls. No persistent sessions.
 - Ping, tool, resource and prompt listing, tool calls, text resource reads
   and prompt retrieval return a single JSON response. Acknowledged legacy
-  initialization notifications have an empty 202 response. No streaming,
+  initialization notifications have an empty 202 response. Their optional
+  params and metadata must be objects and cannot select a modern version.
+  Malformed notification parameters receive an empty 400. No streaming,
   batch, subscription, sampling, extension or arbitrary schema support.
 - Up to 16 static entries. Plain portable ASCII names or ASCII resource
   URIs, fixed text results and at most one required string named `input`.
+  Resource keys require a scheme, `://` and a nonempty suffix with complete
+  percent escapes. The server compares keys literally. It does not resolve
+  URIs or validate scheme-specific rules.
   Unused arguments never reach callbacks. Inputs are capped at 4,096 UTF-8
   bytes and outputs at 8,192 before JSON escaping. The application must
   bound work and allocation while producing the result. The request and

@@ -22,7 +22,9 @@ def send(method, values=None, *, status=200, modern=True, extra=None, notify=Fal
                            "io.modelcontextprotocol/clientInfo": INFO,
                            "io.modelcontextprotocol/clientCapabilities": {}}
         if method in ("tools/call", "prompts/get", "resources/read"):
-            headers["Mcp-Name"] = params.get("name", params.get("uri"))
+            key = params.get("uri" if method == "resources/read" else "name")
+            if isinstance(key, str):
+                headers["Mcp-Name"] = key
     elif method != "initialize":
         headers["MCP-Protocol-Version"] = LEGACY
     headers.update(extra or {})
@@ -113,6 +115,8 @@ def refusal_cases():
     rejected = send("tools/call", {"name": "fang_example", "arguments": {"input": "private-marker"}})
     assert rejected["result"]["isError"] is True and "private-marker" not in str(rejected)
     assert send("tools/call", {"name": "fang_evidence", "arguments": []})["error"]["code"] == -32602
+    for action in ("tools/call", "prompts/get", "resources/read"):
+        assert send(action, {})["error"]["code"] == -32602
     assert send("ping")["result"] == {}
 
 
@@ -134,7 +138,10 @@ with subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE, text=True) as serve
         for group in ("tools", "resources", "prompts"):
             assert send(group + "/list")["result"][group]
         call = {"name": "fang_example", "arguments": {"input": "json"}}
-        assert "json_tree" in send("tools/call", call)["result"]["content"][0]["text"]
+        example = send("tools/call", call)["result"]["content"][0]["text"]
+        assert "json_tree" in example and "ApplicationError::BadRequest" in example
+        setup = send("tools/call", {"name": "fang_example", "arguments": {"input": "app"}})
+        assert "RequestValues" in setup["result"]["content"][0]["text"]
         res = send("resources/read", {"uri": "fang://docs/index"})["result"]
         assert "GUARANTEES" in res["contents"][0]["text"]
         strange = 'a☃\r\n"\\'
