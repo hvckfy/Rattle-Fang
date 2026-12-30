@@ -48,6 +48,27 @@ python3 -I report.py counts.jsonl 1
 
 Read the absolute medians alongside the paired changes. A ratio of medians can differ from the median of six ratios. A range spanning zero means that the direction changed between rounds. The allocation pass has one observation per arm. Neither table estimates a confidence interval.
 
+## Attribute sync RSS across phases
+
+[Issue #645](https://github.com/hvckfy/Rattle-Fang/issues/645) tracks the additional process peak RSS seen in the historical standalone sync comparison. The [existing sync profile workflow](../../.github/workflows/sync-profile.yml) also rebuilds the exact historical production roots `1238583eeed30c2ae093c7732e5d2ca69d7aca5f` (reference) and `805eed14464667bfd80762b658ee3e4714a4aab6` (candidate), using the original ordinary timing sources from the candidate. It repeats JSON at 1, 100 and 1,000 records, batch at 1, 10 and 100 inserts, and one prepared SELECT, in all six three-arm orders of 512 operations. This is a new matched runner, not a byte-identical copy of the previous Debian executables. The existing ordinary current-pair timings and GDB allocation pass remain separate and unchanged.
+
+The phase-aware O3 targets `sync_rss_combined`, `sync_rss_json` and `sync_rss_postgres` mirror those bounded workloads. The combined target retains the HTTP, JSON and database routes; the isolated controls link only the JSON application's Fang package or only the PostgreSQL package, respectively. Their program sources and call graph differ from the original timing executable, so compare link profiles and phases **within the diagnostic matrix**, not their absolute RSS with the old timing build. The reference diagnostic substitutes each legacy API implementation for its optimized counterpart, as in the original harness.
+
+The diagnostic driver runs the seven workloads in all six three-arm orders of 512 operations; combined and isolated runs alternate first position inside each arm. The 252 diagnostic samples and 126 historical ordinary samples are serial; each uses a fresh process. Four separate pipe rendezvous delimit:
+
+- **Startup:** the executable has parsed its arguments but has not constructed the workload, connected to the database or allocated the latency vector.
+- **Warm:** workload initialization and 16 warmup operations have completed; the latency vector capacity is reserved but has not been filled.
+- **Steady:** the 512 measured operations have finished and their latency entries are still retained, before printing and teardown.
+- **Released:** the workload call returned, the latency vector was printed and the workload-owned values left scope. This is not a forced allocator trim.
+
+The parent confirms each expected marker, stops the child with SIGSTOP, waits for the stopped state and reads its procfs data before resuming the child and advancing the rendezvous. Phase stops and reads occur outside the recorded operation interval. The executable device and inode must match the selected binary. The driver requires all expected procfs fields, all four phases, positive operation timings and a successful child exit. Each raw observation records its position in the exact arm/layout order; the report refuses a reordered or incomplete matrix. Binary digests are rechecked after the matrix. Missing fields are invalid, not zero.
+
+The raw snapshot stores process `VmHWM`, `VmRSS`, `RssAnon`, `RssFile` and `RssShmem` from status (the Linux RSS counters are approximate), the sum of mapping RSS, PSS, anonymous, private and swap KiB from smaps, and the RSS and anonymous portion of mappings matching the executable's device and inode. Executable-mapping RSS can include COW anonymous pages; subtracting that portion describes the nonanonymous part of those mappings, not all process file-backed memory. Do not equate status RSS and the smaps sum. Neither process snapshot includes PostgreSQL or the Python driver.
+
+Report the explicitly tracked vector capacities in bytes: the reserved latency entries and the reference JSON document or batch-row argument vector where applicable. These are logical capacities, not page counts. The prepared case has no such tracked workload vector; private connection, statement-cache, runtime and allocator capacities are not exposed by this diagnostic. Anonymous growth during work and pages remaining after workload scope exit can guide a retention investigation, but do not by themselves establish which allocator or live buffer caused a difference. Further allocation or lifetime evidence is needed before changing production memory management.
+
+The artifact retains `rss-inputs.txt` (historical roots, source and binary digests, compiler and executable sizes), `rss-historical-timing.jsonl`, `rss-historical-timing.md`, `rss-phases.jsonl` and `rss-phases.md`. The latter reports per-phase medians and ranges, paired KiB changes, combined-versus-isolated comparisons, tracked capacities, CPU per operation, P99 and throughput. An unresolved CPU interval is unavailable, not zero. No new RSS result is claimed until the complete hosted artifact is inspected.
+
 ## Check ordinary HTTP traffic
 
 Use `traffic.py` to check whether changes to shared code affect existing applications. Build `//:fang_server` in each checkout's `benchmarks` module and the Go client from [client/main.go](../client/main.go). Pass the executables and a fresh output directory.
