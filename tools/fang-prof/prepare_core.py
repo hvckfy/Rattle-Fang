@@ -1095,6 +1095,10 @@ LOGICAL_COUNTERS = {
         ("    let mut chunks = protocol::Chunks::new(config.request_body_limit);",
          "    let mut chunks = protocol::Chunks::new(config.request_body_limit);\n"
          "    let mut logical_growth = crate::profile_meter::ChunkGrowth::new();"),
+        ("                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);",
+         "                let before = request.body.len();\n"
+         "                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);\n"
+         "                logical_growth.observe(before, request.body.len());"),
         ("            match chunks.push(byte, &mut request.body, config.request_body_limit) {",
          "            let before = request.body.len();\n"
          "            let decision = chunks.push(byte, &mut request.body, config.request_body_limit);\n"

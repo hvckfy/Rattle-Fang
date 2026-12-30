@@ -81,6 +81,28 @@ class ProfileTests(unittest.TestCase):
         append = prepare_core.LOGICAL_COUNTERS["src/protocol.rt"][1][1]
         self.assertLess(append.index("wire.extend_from_slice(body)"), append.index("LOGICAL_SERIALIZED_BODY_COPY.record"))
         self.assertLess(append.index("LOGICAL_SERIALIZED_BODY_COPY.record"), append.index("LOGICAL_SERIALIZED_OUTPUT.record"))
+        for operation in ("request.body.extend_from_bytes(", "chunks.push("):
+            anchor, = [new for old, new in prepare_core.LOGICAL_COUNTERS["src/lib.rt"] if operation in old]
+            self.assertLess(anchor.index("let before = request.body.len()"), anchor.index(operation))
+            self.assertLess(anchor.index(operation), anchor.index("logical_growth.observe(before, request.body.len())"))
+
+    def test_logical_chunk_growth_across_input_splits(self):
+        size = exercise_logical.CHUNK
+        counters = {name: {"complete": False} for name in exercise.LOGICAL_NAMES}
+        target = {"complete": False, "counters": counters}
+        observed = {"probes": 1, "wire_bytes": 100, "response_body_bytes": 16}
+        for offsets in ((0, 1024, 2048), (0, 900, 1024, 1924, 2048, 2948), range(size)):
+            counters["chunk_growth"] = {"complete": True, "calls": len(offsets), "logical_bytes": size,
+                                        "before_bytes_sum": sum(offsets), "after_bytes_sum": sum(offsets) + size}
+            checks, _ = exercise_logical.check_observed(observed, target)
+            self.assertEqual(checks["validated_complete_counters"], ["chunk_growth"])
+        for calls, before, after, total in ((0, 0, 0, 0), (2, 1024, 4024, size), (size + 1, 0, size, size),
+                                            (3, 3072, 6071, size), (3, 3072, 6072, size - 1),
+                                            (4, 3072, 6072, size), (4, 6072, 9072, size)):
+            counters["chunk_growth"] = {"complete": True, "calls": calls, "logical_bytes": total,
+                                        "before_bytes_sum": before, "after_bytes_sum": after}
+            with self.assertRaises(RuntimeError):
+                exercise_logical.check_observed(observed, target)
 
     def test_logical_target_checks_complete_rows_even_with_other_loss(self):
         counters = {name: {"complete": False} for name in exercise.LOGICAL_NAMES}
