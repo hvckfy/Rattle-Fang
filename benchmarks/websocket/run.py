@@ -18,6 +18,7 @@ FRAMEWORKS = ("fang", "gin", "axum")
 CLIENTS = (64, 256, 1024)
 REPETITIONS = 3
 SERVER_TIMEOUT = 15
+MAX_READY_BYTES = 128
 SAMPLE_TIMEOUT = 150
 HTTP_PROBES = 4096
 PHASE_MESSAGES = 65536
@@ -231,15 +232,27 @@ def parse_sample(raw, identity):
 
 def wait_ready(process, stdout):
     end = time.monotonic() + SERVER_TIMEOUT
-    while time.monotonic() < end:
-        if process.poll() is not None:
-            raise RuntimeError(f"server exited before ready: {process.returncode}")
-        text = stdout.read_text()
-        match = re.fullmatch(r"READY (\d+)\s*", text)
-        if match and 1 <= int(match.group(1)) <= 65535:
-            return int(match.group(1))
-        time.sleep(0.02)
-    raise RuntimeError("no valid server readiness line")
+    record = b""
+    with stdout.open("rb") as stream:
+        while time.monotonic() < end:
+            if process.poll() is not None:
+                raise RuntimeError(f"server exited before ready: {process.returncode}")
+            record += stream.read(MAX_READY_BYTES + 1 - len(record))
+            if len(record) > MAX_READY_BYTES or (len(record) == MAX_READY_BYTES and b"\n" not in record):
+                raise RuntimeError("server readiness record exceeds byte limit")
+            if b"\n" not in record:
+                time.sleep(max(0, min(0.02, end - time.monotonic())))
+                continue
+            match = re.fullmatch(rb"READY ([0-9]+)[ \t]*\r?\n[ \t\r\n]*", record)
+            port = int(match[1]) if match else 0
+            if not 1 <= port <= 65535:
+                raise RuntimeError("invalid server readiness record")
+            if process.poll() is not None:
+                raise RuntimeError(f"server exited before ready: {process.returncode}")
+            if time.monotonic() < end:
+                return port
+            break
+    raise RuntimeError("server readiness timed out")
 
 
 def affinity_string(cpus):

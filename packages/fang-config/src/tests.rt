@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn refused(input: &[u8], expected: Error) {
+    assert_eq!(parse(input).err(), Some(expected));
+}
+
+#[test]
+fn flat_scalar_values_order_and_comments() {
+    let source = b"# comment\r\n\r\nmode = \"light # = \xc3\xa9\" # after\r\nactive=true\ncount = 0\nmax_count = 9223372036854775807\nempty = \"\"\nquiet = false";
+    let config = parse(source).unwrap();
+    assert_eq!(config.len(), 6);
+    assert!(!config.is_empty());
+    assert_eq!(config.entries()[0].key(), "mode");
+    assert_eq!(config.entries()[5].key(), "quiet");
+    assert!(config.entries()[0].value() == Value::Text("light # = é"));
+    assert!(config.get("active") == Some(Value::Boolean(true)));
+    assert!(config.get("quiet") == Some(Value::Boolean(false)));
+    assert!(config.get("count") == Some(Value::Integer(0)));
+    assert!(config.get("max_count") == Some(Value::Integer(i64::MAX)));
+    assert!(config.get("empty") == Some(Value::Text("")));
+    assert!(config.get("MODE").is_none());
+    assert!(config.get("missing").is_none());
+    assert!(parse(b"").unwrap().is_empty());
+    assert!(parse(b"  \t\r\n# only comment\n").unwrap().is_empty());
+}
+
+#[test]
+fn duplicate_and_outside_flat_key_grammar_refuse() {
+    refused(b"x = 1\nx = 2", Error::DuplicateKey);
+    refused(b"x=1\r\n\t x = true # duplicate", Error::DuplicateKey);
+    refused(b"good=1\n[table]\nx=2", Error::InvalidKey);
+    refused(b"x=1\nx.y=2", Error::Syntax);
+    refused(b"\"quoted\"=1", Error::InvalidKey);
+    refused(b"Upper=1", Error::InvalidKey);
+    refused(b"9key=1", Error::InvalidKey);
+    refused(b"x-y=1", Error::Syntax);
+}
+
+#[test]
+fn unsupported_values_and_malformed_statements_refuse() {
+    for bytes in [b"a=-1".as_slice(), b"a=+1", b"a=01", b"a=1_000",
+        b"a=0x1", b"a=1.5", b"a=1e2", b"a=1970-01-01", b"a=inf",
+        b"a=TRUE", b"a=null", b"a=[1]", b"a={x=1}", b"a='text'"] {
+        refused(bytes, Error::UnsupportedValue);
+    }
+    for bytes in [b"a".as_slice(), b"a=", b"a=# absent", b"a=1 b=2",
+        b"a=\"unterminated", b"a=\"x\"extra", b"a=\"\"\"long\"\"\""] {
+        refused(bytes, Error::Syntax);
+    }
+    refused(b"a=9223372036854775808", Error::IntegerRange);
+    refused(b"a=99999999999999999999999999", Error::IntegerRange);
+}
+
+#[test]
+fn utf8_controls_line_endings_and_escape_rejections() {
+    refused(b"a=\"\xff\"", Error::Utf8);
+    refused(b"# invalid \xff", Error::Utf8);
+    refused(b"a=1\rb=2", Error::Syntax);
+    refused(b"a=1\r", Error::Syntax);
+    refused(b"a=1\r\r\n", Error::Syntax);
+    refused(b"a=1\n# bad\0", Error::Syntax);
+    refused(b"a=\"x\t\"", Error::Syntax);
+    refused(b"a=\"x\x7f\"", Error::Syntax);
+    refused(b"a=\"\\n\"", Error::UnsupportedEscape);
+    refused(b"a=\"\\\\\"", Error::UnsupportedEscape);
+    refused(b"a=\"\\\"\"", Error::UnsupportedEscape);
+    refused(b"a=\"\\u0061\"", Error::UnsupportedEscape);
+    assert!(parse(b"a=1\r\nb=2\n").unwrap().len() == 2);
+    assert!(parse(b"a=\"#not_comment\"# comment").unwrap().get("a")
+        == Some(Value::Text("#not_comment")));
+}
+
+#[test]
+fn exact_document_entry_key_and_text_bounds() {
+    let mut bytes = vec![b' '; MAX_INPUT_BYTES];
+    assert!(parse(&bytes).unwrap().is_empty());
+    bytes.push(b' ');
+    refused(&bytes, Error::InputLimit);
+
+    let mut roster = Vec::new();
+    for i in 0..MAX_ENTRIES {
+        roster.extend_from_slice(format!("k{} = true\n", i).as_bytes());
+    }
+    {
+        let config = parse(&roster).unwrap();
+        assert_eq!(config.len(), MAX_ENTRIES);
+        assert!(config.get("k63") == Some(Value::Boolean(true)));
+    }
+    let complete = roster.len();
+    roster.extend_from_slice(b"k0=false\n");
+    refused(&roster, Error::DuplicateKey);
+    roster.truncate(complete);
+    roster.extend_from_slice(b"new_entry=1\n");
+    refused(&roster, Error::EntryLimit);
+
+    let mut key = vec![b'a'; MAX_KEY_BYTES];
+    key.extend_from_slice(b"=1");
+    assert_eq!(parse(&key).unwrap().entries()[0].key().len(), MAX_KEY_BYTES);
+    let mut too_long = vec![b'a'; MAX_KEY_BYTES + 1];
+    too_long.extend_from_slice(b"=1");
+    refused(&too_long, Error::KeyLimit);
+
+    let mut text = b"a=\"".to_vec();
+    for _ in 0..256 { text.extend_from_slice(b"\xf0\x9f\x98\x80"); }
+    text.push(b'"');
+    {
+        let parsed = parse(&text).unwrap();
+        match parsed.get("a") {
+            Some(Value::Text(s)) => assert_eq!(s.len(), MAX_TEXT_BYTES),
+            _ => panic!("missing bounded text"),
+        }
+    }
+    text.pop();
+    text.extend_from_slice(b"a\"");
+    refused(&text, Error::TextLimit);
+}

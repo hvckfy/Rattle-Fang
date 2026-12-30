@@ -1,0 +1,362 @@
+#![dialect(Rust)]
+
+// Private, output-only synthetic benchmark. No HTTP, database, or application data.
+use fang::{quote_json_string_with_limits, JsonArray, JsonBuffer, JsonError, JsonLimits, JsonWriter};
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+const MAX_DOCUMENT_BYTES: usize = 1048576;
+const ROW_HINT_BYTES: usize = 1024;
+const DATA_BYTES: usize = 750;
+const MODES: &[&[u8]] = &[b"nested", b"buffer", b"fixed", b"buffer-grow", b"fixed-grow"];
+
+struct Fixture {
+    data: Vec<Vec<u8>>,
+    escaped: bool,
+}
+
+impl Fixture {
+    fn new(escaped: bool, rows: usize) -> Self {
+        assert!(matches!(rows, 0 | 1 | 100));
+        let pattern = if escaped { b"ab\"\\\n\t\x01\xc3\xa9z" } else { b"0123456789" };
+        let mut pages = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut data = Vec::with_capacity(DATA_BYTES);
+            for _ in 0..75 { data.extend_from_slice(pattern); }
+            assert_eq!(data.len(), DATA_BYTES);
+            // Vary the two leading ASCII bytes without changing size or UTF-8 class.
+            data[0] = b'0' + (row / 10) as u8;
+            data[1] = b'0' + (row % 10) as u8;
+            pages.push(data);
+        }
+        Self { data: pages, escaped }
+    }
+
+    fn fields(&self, row: usize) -> [&[u8]; 7] {
+        let tag = if self.escaped { b"edge\"\\\n\t\x01\x7f\xc3\xa9".as_slice() } else { b"history".as_slice() };
+        [b"synthetic-id", b"synthetic-host", b"", b"v1", tag, self.data[row].as_slice(), b"synthetic-label"]
+    }
+}
+
+fn index(row: usize) -> i64 {
+    match row % 5 {
+        0 => 0,
+        1 => 1,
+        2 => -1,
+        3 => i64::MIN,
+        _ => i64::MAX,
+    }
+}
+
+fn index_text(row: usize) -> &'static [u8] {
+    match row % 5 {
+        0 => b"0",
+        1 => b"1",
+        2 => b"-1",
+        3 => b"-9223372036854775808",
+        _ => b"9223372036854775807",
+    }
+}
+
+fn reserve(rows: usize, grow: bool) -> usize {
+    if grow { 2 } else { 2 + rows * ROW_HINT_BYTES }
+}
+
+fn nested(fixture: &Fixture, rows: usize, limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
+    let mut out = JsonArray::with_limits(limits);
+    for row in 0..rows {
+        let fields = fixture.fields(row);
+        let host = JsonWriter::with_limits(limits).string("id", fields[1])?
+            .string("name", fields[2])?;
+        let data = JsonWriter::with_limits(limits).string("data", fields[5])?
+            .string("content_encryption_key", fields[6])?;
+        let value = JsonWriter::with_limits(limits).string("id", fields[0])?
+            .integer("idx", index(row))?.object("host", host)?
+            .integer("timestamp", i64::MAX)?.string("version", fields[3])?
+            .string("tag", fields[4])?.object("data", data)?;
+        out = out.object(value)?;
+    }
+    Ok(out.finish())
+}
+
+fn buffer(fixture: &Fixture, rows: usize, limits: JsonLimits, grow: bool) -> Result<Vec<u8>, JsonError> {
+    let mut out = JsonBuffer::with_capacity(limits, reserve(rows, grow)).array(None)?;
+    for row in 0..rows {
+        let fields = fixture.fields(row);
+        out = out.object(None)?.string(Some("id"), fields[0])?
+            .integer(Some("idx"), index(row))?.object(Some("host"))?
+            .string(Some("id"), fields[1])?.string(Some("name"), fields[2])?.end()?
+            .integer(Some("timestamp"), i64::MAX)?.string(Some("version"), fields[3])?
+            .string(Some("tag"), fields[4])?.object(Some("data"))?
+            .string(Some("data"), fields[5])?.string(Some("content_encryption_key"), fields[6])?
+            .end()?.end()?;
+    }
+    out.end()?.finish()
+}
+
+// The classifier is private and evaluates the actual bytes on every call.
+// Printable unescaped ASCII needs no second UTF-8 scan; other text is validated.
+fn classify(value: &[u8]) -> Result<bool, JsonError> {
+    let mut other = false;
+    for &byte in value {
+        other |= byte < 32 || byte > 126 || byte == b'"' || byte == b'\\';
+    }
+    if other { std::str::from_utf8(value).map_err(|_| JsonError::Invalid)?; }
+    Ok(!other)
+}
+
+fn decimal(n: i64) -> Result<([u8; 20], usize), JsonError> {
+    let mut digits = [0u8; 20];
+    let mut dest = &mut digits[..];
+    write!(dest, "{}", n).map_err(|_| JsonError::Invalid)?;
+    let used = 20 - dest.len();
+    Ok((digits, used))
+}
+
+// Not a public JSON API. The only literal fragments are fixed schema punctuation
+// and names. Text always goes through this writer's own classifier or Fang quoting;
+// there is no flag or raw fragment supplied by a caller.
+struct FixedPage {
+    out: Vec<u8>,
+    limits: JsonLimits,
+}
+
+impl FixedPage {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), JsonError> {
+        let limit = self.limits.max_bytes();
+        if self.out.len() > limit || bytes.len() > limit - self.out.len() {
+            return Err(JsonError::TooLarge);
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn text(&mut self, bytes: &[u8]) -> Result<(), JsonError> {
+        if classify(bytes)? {
+            self.put(b"\"")?;
+            self.put(bytes)?;
+            self.put(b"\"")
+        } else {
+            let quoted = quote_json_string_with_limits(bytes, self.limits)?;
+            self.put(&quoted)
+        }
+    }
+
+    fn integer(&mut self, n: i64) -> Result<(), JsonError> {
+        let (digits, used) = decimal(n)?;
+        self.put(&digits[..used])
+    }
+}
+
+fn fixed(fixture: &Fixture, rows: usize, limits: JsonLimits, grow: bool) -> Result<Vec<u8>, JsonError> {
+    let mut page = FixedPage {
+        out: Vec::with_capacity(reserve(rows, grow).min(limits.max_bytes())),
+        limits,
+    };
+    page.put(b"[")?;
+    for row in 0..rows {
+        let fields = fixture.fields(row);
+        if row != 0 { page.put(b",")?; }
+        page.put(b"{\"id\":")?;
+        page.text(fields[0])?;
+        page.put(b",\"idx\":")?;
+        page.integer(index(row))?;
+        page.put(b",\"host\":{\"id\":")?;
+        page.text(fields[1])?;
+        page.put(b",\"name\":")?;
+        page.text(fields[2])?;
+        page.put(b"},\"timestamp\":")?;
+        page.integer(i64::MAX)?;
+        page.put(b",\"version\":")?;
+        page.text(fields[3])?;
+        page.put(b",\"tag\":")?;
+        page.text(fields[4])?;
+        page.put(b",\"data\":{\"data\":")?;
+        page.text(fields[5])?;
+        page.put(b",\"content_encryption_key\":")?;
+        page.text(fields[6])?;
+        page.put(b"}}")?;
+    }
+    page.put(b"]")?;
+    Ok(page.out)
+}
+
+fn encode(fixture: &Fixture, rows: usize, limits: JsonLimits, mode: &[u8]) -> Result<Vec<u8>, JsonError> {
+    assert!(matches!(rows, 0 | 1 | 100));
+    if mode == b"nested" { nested(fixture, rows, limits) }
+    else if mode == b"buffer" { buffer(fixture, rows, limits, false) }
+    else if mode == b"fixed" { fixed(fixture, rows, limits, false) }
+    else if mode == b"buffer-grow" { buffer(fixture, rows, limits, true) }
+    else { assert_eq!(mode, b"fixed-grow"); fixed(fixture, rows, limits, true) }
+}
+
+fn classified(fixture: &Fixture, rows: usize) -> usize {
+    let mut plain_count = 0;
+    for row in 0..rows {
+        for value in fixture.fields(row) {
+            if classify(value).unwrap() { plain_count += 1; }
+        }
+    }
+    plain_count
+}
+
+fn checked_quotes(fixture: &Fixture, rows: usize, limits: JsonLimits, expected: &[Vec<Vec<u8>>]) -> usize {
+    let mut bytes = 0;
+    for row in 0..rows {
+        for (i, value) in fixture.fields(row).iter().enumerate() {
+            let quoted = quote_json_string_with_limits(value, limits).unwrap();
+            assert_eq!(quoted, expected[row][i]);
+            bytes += quoted.len();
+        }
+    }
+    bytes
+}
+
+fn checked_decimals(rows: usize) -> usize {
+    let mut bytes = 0;
+    for row in 0..rows {
+        let (first, n) = decimal(index(row)).unwrap();
+        let (second, m) = decimal(i64::MAX).unwrap();
+        assert_eq!(&first[..n], index_text(row));
+        assert_eq!(&second[..m], b"9223372036854775807");
+        bytes += n + m;
+    }
+    bytes
+}
+
+fn check() {
+    let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    for escaped in [false, true] {
+        for rows in [0, 1, 100] {
+            let fixture = Fixture::new(escaped, rows);
+            let expected = nested(&fixture, rows, limits).unwrap();
+            let exact = JsonLimits::new(expected.len()).unwrap();
+            for mode in MODES {
+                assert_eq!(encode(&fixture, rows, limits, mode).unwrap(), expected);
+                assert_eq!(encode(&fixture, rows, exact, mode).unwrap(), expected);
+                if let Some(short) = JsonLimits::new(expected.len() - 1) {
+                    assert!(matches!(encode(&fixture, rows, short, mode), Err(JsonError::TooLarge)));
+                } else {
+                    assert_eq!(rows, 0);
+                    assert_eq!(expected.as_slice(), b"[]");
+                }
+            }
+            assert_eq!(classified(&fixture, rows), rows * if escaped { 5 } else { 7 });
+        }
+    }
+    assert!(classify(b"").unwrap());
+    assert!(!classify(b"\0").unwrap());
+    assert!(matches!(classify(b"\xff"), Err(JsonError::Invalid)));
+    let invalid = Fixture { data: vec![vec![0xffu8]], escaped: false };
+    let nul = Fixture { data: vec![vec![0u8]], escaped: false };
+    let expected = nested(&nul, 1, limits).unwrap();
+    assert_eq!(quote_json_string_with_limits(b"\0", limits).unwrap().as_slice(), b"\"\\u0000\"");
+    for mode in MODES {
+        assert!(matches!(encode(&invalid, 1, limits, mode), Err(JsonError::Invalid)));
+        assert_eq!(encode(&nul, 1, limits, mode).unwrap(), expected);
+    }
+    assert!(matches!(JsonBuffer::with_capacity(limits, 2).array(None).unwrap().finish(), Err(JsonError::Invalid)));
+    assert!(checked_decimals(100) > 0);
+}
+
+#[test]
+fn page_output_bounds() { check(); }
+
+fn control(expected: u8) {
+    let mut input = [0u8; 1];
+    assert_eq!(io::stdin().read(&mut input).unwrap(), 1);
+    assert_eq!(input[0], expected);
+}
+
+// Compatible with the non-HTTP timing branch of benchmarks/sync/measure.py.
+// No debugger markers or allocation measurement are claimed by this binary.
+fn measure<F: FnMut() -> usize>(count: usize, mut operation: F) {
+    let expected = operation();
+    for _ in 0..15 { assert_eq!(operation(), expected); }
+    let mut samples = Vec::with_capacity(count);
+    println!("READY");
+    control(b'G');
+    let start = Instant::now();
+    for _ in 0..count {
+        let tick = Instant::now();
+        assert_eq!(operation(), expected);
+        samples.push(tick.elapsed().as_nanos());
+    }
+    let elapsed = start.elapsed().as_nanos();
+    println!("DONE {}", elapsed);
+    control(b'S');
+    for ns in samples { println!("{}", ns); }
+}
+
+fn parse_size(value: &[u8]) -> usize {
+    let n = std::str::from_utf8(value).unwrap().parse::<usize>().unwrap();
+    assert!(matches!(n, 0 | 1 | 100));
+    n
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let kind = args.next_bytes().unwrap();
+    if kind == b"verify" {
+        assert!(args.next_bytes().is_none());
+        check();
+        println!("VERIFIED");
+        return Ok(());
+    }
+    let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    if kind == b"emit" {
+        let profile = args.next_bytes().unwrap();
+        assert!(profile == b"page-plain" || profile == b"page-escaped");
+        let mode = args.next_bytes().unwrap();
+        let rows = parse_size(&args.next_bytes().unwrap());
+        assert!(args.next_bytes().is_none());
+        let fixture = Fixture::new(profile == b"page-escaped", rows);
+        let bytes = encode(&fixture, rows, limits, &mode).unwrap();
+        println!("{}", std::str::from_utf8(&bytes).unwrap());
+        println!("{} {}", bytes.len(), bytes.capacity());
+        return Ok(());
+    }
+    let mode = args.next_bytes().unwrap();
+    let rows = parse_size(&args.next_bytes().unwrap());
+    let repeats = args.next_bytes().unwrap();
+    let count = std::str::from_utf8(&repeats).unwrap().parse::<usize>().unwrap();
+    assert!(count == 512);
+    assert!(args.next_bytes().is_none());
+    let escaped = kind == b"page-escaped" || kind == b"classify-escaped" || kind == b"quote-escaped";
+    let fixture = Fixture::new(escaped, rows);
+    if kind == b"page-plain" || kind == b"page-escaped" {
+        let expected = nested(&fixture, rows, limits).unwrap();
+        assert_eq!(encode(&fixture, rows, limits, &mode).unwrap(), expected);
+        measure(count, || {
+            let bytes = encode(&fixture, rows, limits, &mode).unwrap();
+            assert_eq!(bytes, expected);
+            bytes.len()
+        });
+    } else {
+        assert_eq!(mode, b"component");
+        assert!(rows > 0);
+        if kind == b"classify-plain" || kind == b"classify-escaped" {
+            let expected = rows * if escaped { 5 } else { 7 };
+            measure(count, || {
+                let plain = classified(&fixture, rows);
+                assert_eq!(plain, expected);
+                plain
+            });
+        } else if kind == b"quote-plain" || kind == b"quote-escaped" {
+            let mut quoted = Vec::new();
+            for row in 0..rows {
+                let mut values = Vec::new();
+                for value in fixture.fields(row) {
+                    values.push(quote_json_string_with_limits(value, limits).unwrap());
+                }
+                quoted.push(values);
+            }
+            measure(count, || checked_quotes(&fixture, rows, limits, quoted.as_slice()));
+        } else {
+            assert_eq!(kind, b"decimal");
+            measure(count, || checked_decimals(rows));
+        }
+    }
+    Ok(())
+}

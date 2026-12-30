@@ -20,6 +20,7 @@ A pull request report also shows the functions that changed since the latest res
 
 ## Limits
 
+- Each emulated server has 60 seconds to announce its loopback port on stdout. The first line must contain `READY` and an ASCII decimal port from 1 to 65535, separated by spaces or tabs. The 128-byte limit includes LF or CRLF. Partial writes do not extend the deadline. Early exit, EOF, invalid output or timeout stops the measurement before any requests. Failure diagnostics include at most the last 4,096 bytes of the Callgrind log.
 - A result inside the budget does not prove equal speed, and a larger one does not prove a slower server. The [controlled comparison](../../docs/benchmarks.md#controlled-comparison) decides about CPU per request, throughput and P99.
 - The emulation does not show the kernel, waiting, lock contention, heap memory or the caches of a real processor.
 - Request bodies, HTTP/2, TLS, WebSocket, deferred and streamed responses, and the code of an application are not measured.

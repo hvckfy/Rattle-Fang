@@ -5,7 +5,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import selectors
 import socket
 import subprocess
 import time
@@ -99,6 +98,21 @@ def await_budget(port, expected, observation):
     raise RuntimeError("expected actual budget publication not observed")
 
 
+def check_chunk_growth(row):
+    # One chunk starts at zero and must stop at both reservation boundaries.
+    # Each extra input split adds a distinct intermediate length to both sums.
+    required = (0, 1024, 2048)
+    extra = row["calls"] - len(required)
+    if row["logical_bytes"] != CHUNK or not len(required) <= row["calls"] <= CHUNK:
+        raise RuntimeError("unexpected complete logical operation: chunk_growth")
+    optional = [offset for offset in range(1, CHUNK) if offset not in required]
+    minimum = sum(required) + sum(optional[:extra])
+    maximum = sum(required) + sum(optional[len(optional) - extra:])
+    before = row["before_bytes_sum"]
+    if not minimum <= before <= maximum or row["after_bytes_sum"] != before + CHUNK:
+        raise RuntimeError("incorrect actual chunk vector lengths")
+
+
 def check_observed(observed, target):
     counters = target["counters"]
     validated = []
@@ -137,10 +151,8 @@ def check_observed(observed, target):
         growth = counters["body_grow_resize"]
         if growth["before_bytes_sum"] != 65536 or growth["after_bytes_sum"] != FIXED:
             raise RuntimeError("incorrect actual fixed-body resize lengths")
-    if exact("chunk_growth", CHUNK, CHUNK):
-        chunk = counters["chunk_growth"]
-        if chunk["before_bytes_sum"] != CHUNK * (CHUNK - 1) // 2 or chunk["after_bytes_sum"] != CHUNK * (CHUNK + 1) // 2:
-            raise RuntimeError("incorrect actual chunk vector lengths")
+    if eligible("chunk_growth"):
+        check_chunk_growth(counters["chunk_growth"])
     if eligible("body_buffer_copy"):
         copied = counters["body_buffer_copy"]
         # May legitimately be zero if TCP splits the header and body, but is
@@ -171,14 +183,7 @@ def target_once(binary, placement):
             with exercise.affinity(placement["server"]):
                 server = subprocess.Popen([str(binary), "--logical-budget"], stdin=subprocess.PIPE,
                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            with selectors.DefaultSelector() as selector:
-                selector.register(server.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=10):
-                    raise RuntimeError("logical target fixture failed to announce readiness")
-                ready = server.stdout.readline().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid target readiness")
-            port = int(ready[1])
+            port = exercise.read_ready_port(server)
             observed["server_affinity_first"] = exercise.verify_server_affinity(server.pid, placement["server"])
             # Fixed body forces a real 65536 -> 98304 logical resize. Reuse
             # this same connection for the canonical chunked growth path.
@@ -231,9 +236,7 @@ def target_once(binary, placement):
         finally:
             if held is not None:
                 held.close()
-            if server is not None and server.poll() is None:
-                server.kill()
-                server.wait()
+            exercise.close_fixture(server)
     target = exercise.parse_logical(stdout)
     if target is None:
         raise RuntimeError("logical target counters unavailable")

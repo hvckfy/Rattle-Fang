@@ -16,6 +16,8 @@ The application write timeout is five seconds. Fang has separate 30-second idle 
 
 ## Hosted matrix and interpretation
 
+The runner allows 15 seconds for the server to write a complete `READY <port>` line to its stdout log. The port uses ASCII decimal digits in the range 1–65535. The 128-byte startup limit includes optional trailing whitespace and the required LF or CRLF. Partial writes do not extend the deadline. Early exit, invalid output or timeout fails the sample before the load client starts.
+
 Run the independent [WebSocket comparison workflow](../../.github/workflows/websocket-comparison.yml) on the standard four-vCPU GitHub-hosted Ubuntu runner. Each budget runs 64, 256 and 1,024 sessions with three repetitions per framework and rotated process order. Shared uses all four CPUs for both processes; split uses two disjoint CPUs each (server CPU 0/1 of the permitted set, client CPU 2/3). The standalone harness verifies effective process affinity and the listener Send-Q, without modifying the separate HTTP affinity benchmark.
 
 For each fresh process pair, measure parallel upgrades at 16 concurrent dials; allow one quiet second after sessions are open; perform 4,096 new-TCP HTTP health probes across 16 client workers with the upgraded sessions idle; then send 65,536 round-trip messages per phase across all sessions (1,024/256/64 sequential messages per session at 64/256/1,024 sessions), separately for 64-byte text, 64-byte binary and 16-byte ping/pong. The overload and frame-boundary challenges are outside the timed phases. Latencies are nearest-rank per sample, and raw latency counts and outcomes are retained as JSON. The summary gives medians of the three repeated samples. There is no throughput threshold.
