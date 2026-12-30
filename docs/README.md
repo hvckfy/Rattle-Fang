@@ -52,7 +52,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Experimental cleartext HTTP/2 and unary gRPC pilots, stream ownership, resource limits and remaining gates. |
 | [Response compression evaluation](COMPRESSION_EVALUATION.md) | Evaluated codec/proxy choices, HTTP negotiation, security and resource gates; no native implementation. |
 | [OpenAPI description evaluation](OPENAPI_EVALUATION.md) | External route descriptions versus co-located metadata, independent consumer checks and explicit unsupported scope. |
-| [OpenAPI generator](../tools/fang-openapi-codegen/README.md) | Generate model types and, optionally, the request and response declarations for one to eight literal GET or POST operations in separate profiles from bounded OpenAPI 3.2.0 JSON. |
+| [OpenAPI generator](../tools/fang-openapi-codegen/README.md) | Generate model types, literal GET/POST declarations, closed-model JSON codecs, combined declarations/codecs, optional typed conversions at the ordinary buffered server boundary including bounded scalar GET query fields, and outbound request draft (including bounded scalar GET queries)/completed fixed response conversions from bounded OpenAPI 3.2.0 JSON. |
 | [Build-time static asset evaluation](STATIC_ASSETS_EVALUATION.md) | Optional generated-source consumer, bounded manifest and hosted proof/size comparison; no runtime filesystem serving. |
 
 ### Store and query data
@@ -75,7 +75,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 
 | Document | Contents |
 | --- | --- |
-| [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool and cooperative cancellation; separate HTTPS/HTTP/2 work remains open. |
+| [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool, cooperative cancellation and pure bounded query-pair encoding; separate HTTPS/HTTP/2 work remains open. |
 | [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoint registration, circuit and bulkhead admission, deadlines, retry budget and health metrics. |
 | [Application job queue](../packages/fang-workers/README.md) | Owned bounded FIFO admission, logical queued-cost accounting, ownership-preserving refusal and closing/draining; separate single-owner running-accounting candidate. |
 | [Static endpoint selection](../packages/fang-discovery/README.md) | Optional numerical endpoint validation, bounded unique static membership and Ready-only round robin; no DNS, identity verification or network operation. Candidate pending exact hosted checks. |

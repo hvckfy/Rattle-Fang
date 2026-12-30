@@ -562,6 +562,1320 @@ for old, new in (
         raise AssertionError("malformed POST replacement did not apply")
     reject_post(earlier + invalid)
 
+# The mixed mode admits both methods on one literal path. Existing flags
+# retain their separate profiles and cannot silently omit the other method.
+MIXED_MODE = "--literal-operations"
+mixed_fixture = (HERE / "literal-operations.json").read_bytes()
+mixed_expected = (HERE / "literal-operations.expected.rt.txt").read_bytes()
+mixed_document = json.loads(mixed_fixture)
+
+
+def accept_mixed(data):
+    return accept(data, MIXED_MODE)
+
+
+def reject_mixed(data):
+    reject(data, MIXED_MODE)
+
+
+if accept_mixed(mixed_fixture) != mixed_expected or accept_mixed(mixed_fixture) != mixed_expected:
+    raise AssertionError("fixed mixed operation source mismatch")
+if accept_mixed(encode(reverse_members(mixed_document))) != mixed_expected:
+    raise AssertionError("path or method member order changed mixed source")
+reject(mixed_fixture)
+reject_get(mixed_fixture)
+reject_post(mixed_fixture)
+reject_mixed(FIXTURE)
+reject(mixed_fixture, MIXED_MODE, GET_MODE)
+reject(mixed_fixture, MIXED_MODE, POST_MODE)
+reject(mixed_fixture, MIXED_MODE, MIXED_MODE)
+reject(mixed_fixture, GET_MODE, MIXED_MODE)
+reject(mixed_fixture, POST_MODE, MIXED_MODE)
+
+# Homogeneous inputs retain the same declarations, with only the header
+# changed when the caller selects the mixed mode instead of a method flag.
+for fixture, expected, header in (
+    (get_fixture, get_expected, b"literal GET contract."),
+    (root_get_fixture, root_get_expected, b"literal GET contract."),
+    (multi_get_fixture, multi_get_expected, b"literal GET contract."),
+    (post_fixture, post_expected, b"literal POST contract."),
+):
+    mixed_homogeneous_expected = expected.replace(header, b"literal operation contracts.", 1)
+    if accept_mixed(fixture) != mixed_homogeneous_expected:
+        raise AssertionError("mixed homogeneous declarations differ")
+if accept_mixed(mixed_fixture + b" " * (65536 - len(mixed_fixture))) != mixed_expected:
+    raise AssertionError("exact mixed input cap did not retain the same source")
+reject_mixed(mixed_fixture + b" " * (65537 - len(mixed_fixture)))
+
+
+# Four shared paths produce eight operations, not four. The extra GET
+# uses a fifth path without reaching any path-count limit.
+def mixed_paths(shared_count, extra_get):
+    doc = copy.deepcopy(mixed_document)
+    doc["paths"] = {}
+    if extra_get:
+        get = copy.deepcopy(mixed_document["paths"]["/unit"]["get"])
+        get["operationId"] = "ReadExtra"
+        doc["paths"]["/extra"] = {"get": get}
+    for i in reversed(range(shared_count)):
+        item = copy.deepcopy(mixed_document["paths"]["/unit"])
+        item["post"]["operationId"] = "Write" + str(i)
+        item["get"]["operationId"] = "Read" + str(i)
+        doc["paths"]["/p" + str(i)] = item
+    return encode(doc)
+
+
+mixed_eight = accept_mixed(mixed_paths(4, False))
+offset = -1
+for i in range(4):
+    get_request = f"pub struct GetRequest_Read{i} {{}}\n".encode()
+    get_response = f"pub struct GetResponse_Read{i} {{\n    pub body: Model_Snapshot,\n}}\n".encode()
+    post_request = f"pub struct PostRequest_Write{i} {{\n    pub body: Model_Change,\n}}\n".encode()
+    post_response_type = f"pub struct PostResponse_Write{i} {{\n    pub body: Model_UpdateResult,\n}}\n".encode()
+    path = f'    pub const PATH: &\'static str = "/p{i}";\n'.encode()
+    for declaration in (get_request, get_response, post_request, post_response_type):
+        if mixed_eight.count(declaration) != 1:
+            raise AssertionError("bounded mixed set missing or duplicating declaration")
+    if mixed_eight.count(path) != 2:
+        raise AssertionError("both operations must retain the shared path")
+    get_offset = mixed_eight.index(get_request)
+    get_end = mixed_eight.index(get_response)
+    post_offset = mixed_eight.index(post_request)
+    post_end = mixed_eight.index(post_response_type)
+    if not offset < get_offset < get_end < post_offset < post_end:
+        raise AssertionError("mixed operation order did not follow path then method")
+    if path not in mixed_eight[get_offset:get_end] or path not in mixed_eight[post_offset:post_end]:
+        raise AssertionError("mixed operation path declaration mismatch")
+    offset = post_end
+reject_mixed(mixed_paths(4, True))
+reject_mixed(counted_paths(9))
+
+# Exercise validation after a valid GET on the same path or after both
+# operations on the preceding path. No earlier partial output is accepted.
+for change in (
+    lambda doc: doc["paths"].__setitem__("/unit/history", {}),
+    lambda doc: doc["paths"]["/unit"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/unit"].update({"summary": "extra"}),
+    lambda doc: doc["paths"]["/unit"].update({"delete": {}}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"requestBody": {}}),
+    lambda doc: doc["paths"]["/unit"]["post"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/unit"]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"]["/unit"]["post"]).__setitem__("required", False),
+    lambda doc: request_media(doc["paths"]["/unit"]["post"]).__setitem__("schema", ref("Missing")),
+    lambda doc: post_response_media(doc["paths"]["/unit"]["post"]).__setitem__("schema", ref("Missing")),
+    lambda doc: post_response_media(doc["paths"]["/unit/history"]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"]["/unit"]["post"].__setitem__("operationId", "read"),
+    lambda doc: doc["paths"]["/unit/history"]["get"].__setitem__("operationId", "update"),
+    lambda doc: doc["paths"]["/unit/history"]["get"].__setitem__("operationId", "read"),
+):
+    invalid = copy.deepcopy(mixed_document)
+    change(invalid)
+    reject_mixed(encode(invalid))
+
+# Case-distinct IDs remain distinct across methods as well as within a
+# method. Rename only the POST; its same-path GET keeps the lower-case ID.
+distinct = copy.deepcopy(mixed_document)
+distinct["paths"]["/unit"]["post"]["operationId"] = "Read"
+distinct_source = accept_mixed(encode(distinct))
+if b"pub struct GetRequest_read {}\n" not in distinct_source or b"pub struct PostRequest_Read {\n" not in distinct_source:
+    raise AssertionError("case-distinct mixed IDs changed")
+
+mixed_compact = encode(mixed_document)
+for old, new in (
+    (b'"/unit/history":', b'"/unit/history":{},"/unit/history":'),
+    (b'"/unit/history":', b'"/unit/\\u0068istory":{},"/unit/history":'),
+    (b'"/unit":', b'"/\\u0075nit":'),
+    (b'"post":', b'"post":{},"post":'),
+    (b'"post":', b'"\\u0070ost":'),
+    (b'"get":{"operationId":"history"', b'"get":{},"get":{"operationId":"history"'),
+    (b'"get":{"operationId":"read"', b'"\\u0067et":{"operationId":"read"'),
+    (b'"operationId":"update"', b'"operationId":"update","operationId":"update"'),
+    (b'"requestBody":', b'"requestBody":{},"requestBody":'),
+    (b'"requestBody":', b'"\\u0072equestBody":'),
+):
+    invalid = mixed_compact.replace(old, new, 1)
+    if invalid == mixed_compact:
+        raise AssertionError("malformed mixed replacement did not apply")
+    reject_mixed(invalid)
+
+# Closed scalar codecs are explicitly selected. Other modes retain
+# their previous representations, even for the same scalar schema.
+CODEC_MODE = "--json-codecs"
+codec_fixture = (HERE / "scalar-codecs.json").read_bytes()
+codec_expected = (HERE / "scalar-codecs.expected.rt.txt").read_bytes()
+codec_document = json.loads(codec_fixture)
+
+
+def accept_codecs(data):
+    return accept(data, CODEC_MODE)
+
+
+def reject_codecs(data):
+    reject(data, CODEC_MODE)
+
+
+if accept_codecs(codec_fixture) != codec_expected or accept_codecs(codec_fixture) != codec_expected:
+    raise AssertionError("fixed closed scalar codec source mismatch")
+if accept_codecs(encode(reverse_members(codec_document))) != codec_expected:
+    raise AssertionError("member order changed closed scalar codec source")
+model_only = b"""#![dialect(Rust)]
+
+// Generated by fang-openapi-codegen; schema types only.
+
+pub struct Model_Empty {
+}
+
+pub struct Model_Optional {
+    pub f_flag: Option<bool>,
+    pub f_n32: Option<i32>,
+    pub f_n64: Option<i64>,
+    pub f_text: Option<String>,
+}
+
+pub struct Model_Required {
+    pub f_flag: bool,
+    pub f_n32: i32,
+    pub f_n64: i64,
+    pub f_text: String,
+}
+
+pub struct Model_Text {
+    pub f_x: String,
+}
+
+"""
+if accept(codec_fixture) != model_only:
+    raise AssertionError("default mode changed or emitted implicit codecs")
+for mode in (GET_MODE, POST_MODE, MIXED_MODE):
+    reject(codec_fixture, mode)
+    reject(codec_fixture, CODEC_MODE, mode)
+    reject(codec_fixture, mode, CODEC_MODE)
+reject(codec_fixture, CODEC_MODE, CODEC_MODE)
+for other in (FIXTURE, get_fixture, root_get_fixture, multi_get_fixture, post_fixture, mixed_fixture):
+    reject_codecs(other)
+
+padded_codec = codec_fixture + b" " * (65536 - len(codec_fixture))
+if accept_codecs(padded_codec) != codec_expected:
+    raise AssertionError("exact codec input cap did not retain the same source")
+reject_codecs(padded_codec + b" ")
+
+# The same finite schema fits model-only output but exceeds the separate
+# codec source cap. Reject rather than returning a truncated declaration.
+wide_codec = encode(document({
+    "Model" + str(i): model({
+        "f" + "x" * 60 + str(j): {"type": "boolean"} for j in range(16)
+    })
+    for i in range(16)
+}))
+if len(wide_codec) >= 65536:
+    raise AssertionError("codec output-bound fixture exceeded input cap")
+accept(wide_codec)
+reject_codecs(wide_codec)
+for properties in (
+    {"value": arrays(1)},
+    {"value": arrays(4)},
+    {"value": ref("Missing")},
+    {"value": {"type": "string", "format": "email"}},
+    {"value": {"type": "string", "default": "value"}},
+    {"value": {"type": "integer", "format": "int32", "minimum": 0}},
+    {"value": {"type": ["boolean", "null"]}},
+    {"value": {"type": "string", "enum": ["value"]}},
+    {"value": {"type": "object", "properties": {}, "additionalProperties": False}},
+):
+    schema = document({"Sample": model(properties), "Target": model({})})
+    reject_codecs(encode(schema))
+    schema["components"]["schemas"]["Sample"]["required"] = list(properties)
+    reject_codecs(encode(schema))
+for change in (
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["components"]["schemas"]["Empty"].pop("additionalProperties"),
+    lambda doc: doc["components"]["schemas"]["Required"].update({"additionalProperties": True}),
+    lambda doc: doc["components"]["schemas"]["Optional"]["properties"].update({"n32": {"type": "number"}}),
+):
+    invalid = copy.deepcopy(codec_document)
+    change(invalid)
+    reject_codecs(encode(invalid))
+
+# Bounded scalar arrays extend only the explicit codec mode. Existing
+# scalar-only golden above is byte-identical; no other mode strips maxItems.
+array_fixture = (HERE / "array-codecs.json").read_bytes()
+array_expected = (HERE / "array-codecs.expected.rt.txt").read_bytes()
+array_document = json.loads(array_fixture)
+
+if accept_codecs(array_fixture) != array_expected or accept_codecs(array_fixture) != array_expected:
+    raise AssertionError("fixed bounded array codec source mismatch")
+if accept_codecs(encode(reverse_members(array_document))) != array_expected:
+    raise AssertionError("schema member order changed bounded array source")
+reject(array_fixture)
+
+combined = accept_codecs(encode(document({"Combined": model({
+    "flag": {"type": "boolean"},
+    "labels": {"type": "array", "items": {"type": "string"}, "maxItems": 1},
+}, ["flag"])})))
+if b"    pub f_flag: bool,\n" not in combined or b"    pub f_labels: Option<Vec<String>>,\n" not in combined:
+    raise AssertionError("scalar/array combination changed type layout")
+if b"decode_array_string(&value, 1)" not in combined or b'decode_bool(&root.field("flag")' not in combined:
+    raise AssertionError("scalar/array combination lost typed decoding")
+for fixture, mode in ((get_fixture, GET_MODE), (post_fixture, POST_MODE), (mixed_fixture, MIXED_MODE)):
+    with_array_model = json.loads(fixture)
+    with_array_model["components"]["schemas"]["Bounded"] = model({
+        "values": {"type": "array", "items": {"type": "boolean"}, "maxItems": 1},
+    })
+    reject(encode(with_array_model), mode)
+    reject_codecs(encode(with_array_model))
+
+for limit in (-1, 257, 1.0, False, None, "1", [], {}):
+    reject_codecs(prop({"type": "array", "items": {"type": "boolean"}, "maxItems": limit}))
+for bad_schema in (
+    {"type": "array", "items": {"type": "boolean"}},
+    {"type": "array", "maxItems": 1},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1, "minItems": 1},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1, "uniqueItems": True},
+    {"type": "array", "items": {"type": "string", "format": "email"}, "maxItems": 1},
+    {"type": "array", "items": {"type": "integer"}, "maxItems": 1},
+    {"type": "array", "items": {"type": "integer", "format": "int32", "minimum": 0}, "maxItems": 1},
+    {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "maxItems": 1}, "maxItems": 1},
+    {"type": "array", "items": ref("Missing"), "maxItems": 1},
+    {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": False}, "maxItems": 1},
+    {"type": "array", "items": {"type": ["boolean", "null"]}, "maxItems": 1},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1, "$ref": "#/components/schemas/Target"},
+    {"type": "string", "maxItems": 1},
+):
+    invalid = document({"Sample": model({"value": bad_schema}), "Target": model({})})
+    reject_codecs(encode(invalid))
+
+array_compact = encode(array_document)
+for old, new in (
+    (b'"maxItems":2', b'"maxItems":2e0'),
+    (b'"maxItems":2', b'"maxItems":2,"maxItems":2'),
+    (b'"maxItems":2', b'"\\u006daxItems":2'),
+    (b'"items":', b'"items":{},"items":'),
+):
+    invalid = array_compact.replace(old, new, 1)
+    if invalid == array_compact:
+        raise AssertionError("invalid bounded array replacement did not apply")
+    reject_codecs(invalid)
+padded_array = array_fixture + b" " * (65536 - len(array_fixture))
+if accept_codecs(padded_array) != array_expected:
+    raise AssertionError("exact bounded array schema cap did not retain the same source")
+reject_codecs(padded_array + b" ")
+
+# The profile allows 16 fields with 256 scalar elements each. The model
+# has no recursive/array-of-array expansion. Canonical code generation
+# still separately enforces the finite source output limit.
+max_fields = document({"Bounded": model({
+    "a" + str(i): {"type": "array", "items": {"type": "boolean"}, "maxItems": 256}
+    for i in range(16)
+})})
+accept_codecs(encode(max_fields))
+max_fields["components"]["schemas"]["Bounded"]["properties"]["a16"] = {
+    "type": "array", "items": {"type": "boolean"}, "maxItems": 256,
+}
+reject_codecs(encode(max_fields))
+
+# Closed model references compose codecs through the same bounded input
+# tree and output builder. Scalar/array-only goldens above remain exact.
+reference_fixture = (HERE / "reference-codecs.json").read_bytes()
+reference_expected = (HERE / "reference-codecs.expected.rt.txt").read_bytes()
+reference_document = json.loads(reference_fixture)
+
+if accept_codecs(reference_fixture) != reference_expected or accept_codecs(reference_fixture) != reference_expected:
+    raise AssertionError("fixed reference codec source mismatch")
+if accept_codecs(encode(reverse_members(reference_document))) != reference_expected:
+    raise AssertionError("schema member order changed reference codec source")
+# The fixture also contains maxItems, which other modes may not strip.
+reject(reference_fixture)
+for mode in (GET_MODE, POST_MODE, MIXED_MODE):
+    reject(reference_fixture, mode)
+padded_reference = reference_fixture + b" " * (65536 - len(reference_fixture))
+if accept_codecs(padded_reference) != reference_expected:
+    raise AssertionError("exact reference codec input cap did not retain the same source")
+reject_codecs(padded_reference + b" ")
+
+# Local required/optional refs to an existing empty named model are now
+# supported without changing the model-only mode's declaration layout.
+known_ref = encode(document({
+    "Sample": model({"value": ref("Target"), "required": ref("Target")}, ["required"]),
+    "Target": model({}),
+}))
+known_source = accept_codecs(known_ref)
+if b"    pub f_value: Option<Model_Target>,\n" not in known_source:
+    raise AssertionError("known optional reference changed layout")
+if b"    pub f_required: Model_Target,\n" not in known_source:
+    raise AssertionError("known required reference changed layout")
+if b"Model_Target::decode_value(&value)?" not in known_source:
+    raise AssertionError("known reference did not compose nested decoding")
+accept(known_ref)
+accept_codecs(chain(8))
+reject_codecs(chain(9))
+
+# The total value budget is static and includes every optional field.
+# One array contributes its own node plus maxItems, and a referenced
+# object contributes its complete indexed-value bound. An empty object
+# contributes one. Here: A=4113, B=4078, Root=8192; next step is 8193.
+def bounded_reference_values(tail):
+    def arrays_with_last_cap(last):
+        return {
+            "a" + str(i): {
+                "type": "array", "items": {"type": "boolean"},
+                "maxItems": 256 if i != 15 else last,
+            }
+            for i in range(16)
+        }
+
+    return encode(document({
+        "A": model(arrays_with_last_cap(256)),
+        "B": model(arrays_with_last_cap(tail)),
+        "Root": model({"a": ref("A"), "b": ref("B")}),
+    }))
+
+
+accept_codecs(bounded_reference_values(221))
+reject_codecs(bounded_reference_values(222))
+
+# A shared schema target still contributes its complete weight each time
+# a field refers to it, even when both references are optional.
+repeated_bound = json.loads(bounded_reference_values(221))
+repeated_bound["components"]["schemas"]["Root"]["properties"]["b"] = ref("A")
+reject_codecs(encode(repeated_bound))
+
+for schemas in (
+    {"Self": model({"next": ref("Self")})},
+    {"A": model({"next": ref("B")}), "B": model({"back": ref("A")})},
+    {"A": model({"next": ref("Missing")})},
+    {"A": model({"next": {"$ref": "#/components/schemas/B", "type": "object"}}), "B": model({})},
+    {"A": model({"next": {"$ref": "https://example.invalid/Other"}})},
+    {"A": model({"next": {"$ref": "#/components/schemas/B/extra"}}), "B": model({})},
+    {"A": model({"next": {"type": "array", "items": ref("Missing"), "maxItems": 1}}), "B": model({})},
+):
+    reject_codecs(encode(document(schemas)))
+
+reference_compact = encode(reference_document)
+for old, new in (
+    (b'"$ref":', b'"$ref":"#/components/schemas/Body","$ref":'),
+    (b'"$ref":', b'"\\u0024ref":'),
+    (b'"#/components/schemas/Body"', b'"#/components/schemas/\\u0042ody"'),
+):
+    invalid = reference_compact.replace(old, new, 1)
+    if invalid == reference_compact:
+        raise AssertionError("malformed reference replacement did not apply")
+    reject_codecs(invalid)
+
+# Bounded arrays of local model references retain the same nested object
+# checks. All previous scalar, scalar-array and direct-ref goldens above
+# remain byte-identical.
+reference_array_fixture = (HERE / "reference-array-codecs.json").read_bytes()
+reference_array_expected = (HERE / "reference-array-codecs.expected.rt.txt").read_bytes()
+reference_array_document = json.loads(reference_array_fixture)
+
+if accept_codecs(reference_array_fixture) != reference_array_expected or accept_codecs(reference_array_fixture) != reference_array_expected:
+    raise AssertionError("fixed reference-array codec source mismatch")
+if accept_codecs(encode(reverse_members(reference_array_document))) != reference_array_expected:
+    raise AssertionError("schema member order changed reference-array codec source")
+reject(reference_array_fixture)
+for mode in (GET_MODE, POST_MODE, MIXED_MODE):
+    reject(reference_array_fixture, mode)
+padded_reference_array = reference_array_fixture + b" " * (65536 - len(reference_array_fixture))
+if accept_codecs(padded_reference_array) != reference_array_expected:
+    raise AssertionError("exact reference-array schema cap did not retain the same source")
+reject_codecs(padded_reference_array + b" ")
+
+
+def ref_array(target, cap):
+    return {"type": "array", "items": ref(target), "maxItems": cap}
+
+
+# Each Target contributes 65 JSON values: the root object, an array and
+# 63 scalars. Root with cap126 contributes 1+1+126*65 = 8192 values.
+# cap127 produces 8257. All optional fields are conservatively present.
+def target_65():
+    return model({"bits": {"type": "array", "items": {"type": "boolean"}, "maxItems": 63}})
+
+
+def reference_array_bound(cap):
+    return {
+        "Target": target_65(),
+        "Root": model({"items": ref_array("Target", cap)}),
+    }
+
+
+accept_codecs(encode(document(reference_array_bound(126))))
+reject_codecs(encode(document(reference_array_bound(127))))
+
+# Repeated array fields each charge their own array node even when they
+# refer to the same target. 62+63 targets fit; 63+63 exceed the ceiling.
+repeated = {
+    "Target": target_65(),
+    "Root": model({"first": ref_array("Target", 62), "second": ref_array("Target", 63)}),
+}
+accept_codecs(encode(document(repeated)))
+repeated["Root"]["properties"]["first"]["maxItems"] = 63
+reject_codecs(encode(document(repeated)))
+
+# A zero-cap array contributes only its own container, but it does not
+# bypass reference lookup, cycle detection or schema-depth checks.
+zero = {
+    "Heavy": model({
+        "a" + str(i): {"type": "array", "items": {"type": "boolean"}, "maxItems": 256}
+        for i in range(16)
+    }),
+    "Root": model({"empty": ref_array("Heavy", 0), "value": ref_array("Heavy", 1)}),
+}
+zero_source = accept_codecs(encode(document(zero)))
+if b"Model_Heavy::decode_array(&value, 0)" not in zero_source or b"pub f_empty: Option<Vec<Model_Heavy>>" not in zero_source:
+    raise AssertionError("zero-cap reference array lost its declared type")
+
+
+def array_reference_chain(count, cap):
+    schemas = {}
+    for i in range(count):
+        fields = {
+            "next": ref_array("M" + str(i + 1), cap),
+        } if i + 1 < count else {
+            "bits": {"type": "array", "items": {"type": "boolean"}, "maxItems": 1},
+        }
+        schemas["M" + str(i)] = model(fields)
+    return encode(document(schemas))
+
+
+for cap in (0, 1):
+    accept_codecs(array_reference_chain(8, cap))
+    reject_codecs(array_reference_chain(9, cap))
+    for schemas in (
+        {"A": model({"value": ref_array("Missing", cap)})},
+        {"A": model({"value": ref_array("A", cap)})},
+        {"A": model({"value": ref_array("B", cap)}), "B": model({"back": ref("A")})},
+        {"A": model({"value": ref_array("B", cap)}), "B": model({"back": ref_array("A", cap)})},
+    ):
+        reject_codecs(encode(document(schemas)))
+
+for schema in (
+    {"type": "array", "items": ref("Target")},
+    ref_array("Target", -1),
+    ref_array("Target", 257),
+    ref_array("Target", False),
+    ref_array("Target", 1.0),
+    {"type": "array", "items": {"$ref": "https://example.invalid/Target"}, "maxItems": 1},
+    {"type": "array", "items": {"$ref": "#/components/schemas/Target/extra"}, "maxItems": 1},
+    {"type": "array", "items": {"$ref": "#/components/schemas/Target", "description": "extra"}, "maxItems": 1},
+    {"type": "array", "items": ref("Target"), "maxItems": 1, "uniqueItems": True},
+    {"type": "array", "items": ref_array("Target", 1), "maxItems": 1},
+    {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": False}, "maxItems": 1},
+):
+    reject_codecs(encode(document({"Sample": model({"value": schema}), "Target": model({})})))
+
+reference_array_compact = encode(reference_array_document)
+for old, new in (
+    (b'"items":{"$ref":', b'"items":{"$ref":"#/components/schemas/Entry","$ref":'),
+    (b'"items":{"$ref":', b'"items":{"\\u0024ref":'),
+    (b'"items":{"$ref":"#/components/schemas/Entry"}', b'"items":{"$ref":"#/components/schemas/\\u0045ntry"}'),
+    (b'"maxItems":256', b'"maxItems":256,"maxItems":256'),
+    (b'"maxItems":256', b'"maxItems":256e0'),
+):
+    invalid = reference_array_compact.replace(old, new, 1)
+    if invalid == reference_array_compact:
+        raise AssertionError("malformed reference-array replacement did not apply")
+    reject_codecs(invalid)
+
+# The combined flag changes neither operation nor codec grammar; it
+# requires both to be admitted. Existing standalone golden outputs above
+# remain byte-identical.
+COMBINED_MODE = "--literal-json-codecs"
+combined_fixture = (HERE / "literal-json-codecs.json").read_bytes()
+combined_expected = (HERE / "literal-json-codecs.expected.rt.txt").read_bytes()
+combined_document = json.loads(combined_fixture)
+
+
+def accept_combined(data):
+    return accept(data, COMBINED_MODE)
+
+
+def reject_combined(data):
+    reject(data, COMBINED_MODE)
+
+
+if accept_combined(combined_fixture) != combined_expected or accept_combined(combined_fixture) != combined_expected:
+    raise AssertionError("fixed combined codec and operation source mismatch")
+if accept_combined(encode(reverse_members(combined_document))) != combined_expected:
+    raise AssertionError("schema, path or method member order changed combined source")
+
+reject(combined_fixture)
+for mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE):
+    reject(combined_fixture, mode)
+    reject(combined_fixture, COMBINED_MODE, mode)
+    reject(combined_fixture, mode, COMBINED_MODE)
+reject(combined_fixture, COMBINED_MODE, COMBINED_MODE)
+for standalone_codec in (codec_fixture, array_fixture, reference_fixture, reference_array_fixture):
+    reject_combined(standalone_codec)
+for operation_fixture, operation_expected in (
+    (get_fixture, get_expected),
+    (root_get_fixture, root_get_expected),
+    (multi_get_fixture, multi_get_expected),
+    (post_fixture, post_expected),
+    (mixed_fixture, mixed_expected),
+):
+    # The original GET sample contains only closed scalar models or
+    # supported direct references; all operation fixtures here are valid
+    # in the combined profile with their same operation declarations.
+    old_prefix = operation_expected.find(b"\npub struct GetRequest_")
+    if old_prefix == -1:
+        old_prefix = operation_expected.find(b"\npub struct PostRequest_")
+    if old_prefix == -1:
+        raise AssertionError("operation suffix missing from standalone fixture")
+    source = accept_combined(operation_fixture)
+    if not source.endswith(operation_expected[old_prefix:]):
+        raise AssertionError("combined operation declarations changed")
+    if b"pub fn from_json(bytes: &[u8])" not in source or b"pub fn to_json(&self)" not in source:
+        raise AssertionError("combined homogeneous input missing codecs")
+
+# The actual combined fixed golden contains the same complete reference
+# array codecs as that isolated schema fixture, not a reduced model set.
+old_codec_header = b"closed model reference-array JSON codecs."
+combined_header = b"literal operation contracts and JSON codecs."
+if not combined_expected.startswith(reference_array_expected.replace(old_codec_header, combined_header, 1)):
+    raise AssertionError("combined fixture does not retain standalone codec methods")
+
+padded_combined = combined_fixture + b" " * (65536 - len(combined_fixture))
+if accept_combined(padded_combined) != combined_expected:
+    raise AssertionError("exact combined input cap did not retain the same source")
+reject_combined(padded_combined + b" ")
+
+
+def counted_combined(shared, extra):
+    doc = copy.deepcopy(combined_document)
+    doc["paths"] = {}
+    if extra:
+        get = copy.deepcopy(combined_document["paths"]["/batch/history"]["get"])
+        get["operationId"] = "ReadExtra"
+        doc["paths"]["/extra"] = {"get": get}
+    for i in reversed(range(shared)):
+        item = copy.deepcopy(combined_document["paths"]["/batch"])
+        item["get"]["operationId"] = "Read" + str(i)
+        item["post"]["operationId"] = "Write" + str(i)
+        doc["paths"]["/p" + str(i)] = item
+    return encode(doc)
+
+
+combined_eight = accept_combined(counted_combined(4, False))
+offset = -1
+for i in range(4):
+    get = f"pub struct GetRequest_Read{i} {{}}\n".encode()
+    post = f"pub struct PostRequest_Write{i} {{\n    pub body: Model_Batch,\n}}\n".encode()
+    if combined_eight.count(get) != 1 or combined_eight.count(post) != 1:
+        raise AssertionError("combined operation cap lost or duplicated declaration")
+    if not offset < combined_eight.index(get) < combined_eight.index(post):
+        raise AssertionError("combined operations out of path/method order")
+    offset = combined_eight.index(post)
+reject_combined(counted_combined(4, True))
+
+# The combined profile must not waive the already checked codec source
+# bound even though the same large model set fits declaration-only output.
+wide_combined = json.loads(wide_codec)
+wide_get = copy.deepcopy(combined_document["paths"]["/batch/history"]["get"])
+post_response_media(wide_get)["schema"] = ref("Model0")
+wide_combined["paths"] = {"/wide": {"get": wide_get}}
+accept_mixed(encode(wide_combined))
+reject_combined(encode(wide_combined))
+
+# An unused codec model at the exact static value limit remains valid;
+# the corresponding over-limit schema is refused below.
+bounded_combined = copy.deepcopy(combined_document)
+bounded_combined["components"]["schemas"].update(reference_array_bound(126))
+accept_combined(encode(bounded_combined))
+
+# Preserve earlier valid operations while corrupting a later operation or
+# an otherwise unused component. No partial source may survive a refusal.
+for change in (
+    lambda doc: doc["paths"].clear(),
+    lambda doc: doc["paths"]["/batch/history"]["get"].__setitem__("operationId", "writeBatch"),
+    lambda doc: doc["paths"]["/batch"]["post"].__setitem__("operationId", "readBatch"),
+    lambda doc: doc["paths"]["/batch/history"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/batch/history"].update({"delete": {}}),
+    lambda doc: doc["paths"]["/batch"]["get"].update({"requestBody": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"]).__setitem__("required", False),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"]).update({"description": "extra"}),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"])["content"].update({"text/plain": {}}),
+    lambda doc: request_media(doc["paths"]["/batch"]["post"]).__setitem__("schema", ref("Missing")),
+    lambda doc: post_response_media(doc["paths"]["/batch/history"]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: post_response_media(doc["paths"]["/batch/history"]["get"]).update({"example": {}}),
+    lambda doc: doc["paths"]["/batch/history"]["get"]["responses"].update({"204": {}}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["paths"]["/batch"]["post"].update({"security": []}),
+    lambda doc: doc["components"]["schemas"]["Batch"]["properties"]["rows"].pop("maxItems"),
+    lambda doc: doc["components"]["schemas"]["Batch"]["properties"]["rows"].__setitem__("items", ref_array("Entry", 1)),
+    lambda doc: doc["components"]["schemas"]["Entry"]["properties"].update({"cycle": ref("Batch")}),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"missing": ref("Missing")})}),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"values": arrays(1)})}),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"value": ref_array("Unused", 0)})}),
+    lambda doc: doc["components"]["schemas"].update(reference_array_bound(127)),
+):
+    invalid = copy.deepcopy(combined_document)
+    change(invalid)
+    reject_combined(encode(invalid))
+
+combined_compact = encode(combined_document)
+for old, new in (
+    (b'"operationId":"historyBatch"', b'"operationId":"historyBatch","operationId":"historyBatch"'),
+    (b'"/batch/history":', b'"/batch/\\u0068istory":'),
+    (b'"maxItems":256', b'"maxItems":256,"maxItems":256'),
+    (b'"items":{"$ref":', b'"items":{"\\u0024ref":'),
+):
+    invalid = combined_compact.replace(old, new, 1)
+    if invalid == combined_compact:
+        raise AssertionError("malformed combined fixture replacement did not apply")
+    reject_combined(invalid)
+
+# Buffered adapters are explicit and use the exact combined profile.
+# Both reference-array and scalar-only model decoder branches produce
+# independently fixed expected source and are compiled by the consumer.
+BUFFERED_MODE = "--literal-buffered-adapters"
+buffered_expected = (HERE / "literal-buffered-adapters.expected.rt.txt").read_bytes()
+buffered_scalar_expected = (HERE / "literal-buffered-scalar.expected.rt.txt").read_bytes()
+
+
+def accept_buffered(data):
+    return accept(data, BUFFERED_MODE)
+
+
+def reject_buffered(data):
+    reject(data, BUFFERED_MODE)
+
+
+for fixture, expected in (
+    (combined_fixture, buffered_expected),
+    (mixed_fixture, buffered_scalar_expected),
+):
+    if accept_buffered(fixture) != expected or accept_buffered(fixture) != expected:
+        raise AssertionError("fixed buffered adapter source mismatch")
+    if accept_buffered(encode(reverse_members(json.loads(fixture)))) != expected:
+        raise AssertionError("buffered adapter source changed under member reordering")
+
+for standalone in (FIXTURE, codec_fixture, array_fixture, reference_fixture, reference_array_fixture):
+    reject_buffered(standalone)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE):
+    reject(combined_fixture, old_mode, BUFFERED_MODE)
+    reject(combined_fixture, BUFFERED_MODE, old_mode)
+reject(combined_fixture, BUFFERED_MODE, BUFFERED_MODE)
+if b"pub fn from_request(" in accept_combined(combined_fixture):
+    raise AssertionError("prior combined profile emitted implicit adapters")
+if b"pub fn to_response(" in accept_combined(combined_fixture):
+    raise AssertionError("prior combined profile emitted implicit responses")
+if b"fn decode_value(root: &JsonValue<'_>)" not in buffered_scalar_expected:
+    raise AssertionError("scalar-only adapter source lacks shared nested decoder")
+
+padded_buffered = combined_fixture + b" " * (65536 - len(combined_fixture))
+if accept_buffered(padded_buffered) != buffered_expected:
+    raise AssertionError("exact adapter input cap did not retain the same source")
+reject_buffered(padded_buffered + b" ")
+eight_adapters = accept_buffered(counted_combined(4, False))
+if eight_adapters.count(b"pub fn from_request(") != 8 or eight_adapters.count(b"pub fn to_response(") != 8:
+    raise AssertionError("adapter operation limit lost or duplicated declarations")
+reject_buffered(counted_combined(4, True))
+reject_buffered(encode(wide_combined))
+accept_buffered(encode(bounded_combined))
+
+# Unsupported constraints or an invalid later operation/unused schema
+# remain whole-document failures; adapters cannot silently omit them.
+for change in (
+    lambda doc: doc["paths"].clear(),
+    lambda doc: doc["paths"]["/batch/history"]["get"].__setitem__("operationId", "writeBatch"),
+    lambda doc: doc["paths"]["/batch/history"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/batch"]["get"].update({"requestBody": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"]).__setitem__("required", False),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"])["content"].update({"text/plain": {}}),
+    lambda doc: post_response_media(doc["paths"]["/batch/history"]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"]["/batch/history"]["get"]["responses"].update({"204": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].update({"security": []}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["components"]["schemas"]["Batch"]["properties"]["rows"].pop("maxItems"),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"missing": ref("Missing")})}),
+    lambda doc: doc["components"]["schemas"].update(reference_array_bound(127)),
+):
+    invalid = copy.deepcopy(combined_document)
+    change(invalid)
+    reject_buffered(encode(invalid))
+
+# The outbound buffered profile is also explicit. The same combined
+# models and literal operation grammar are required, with no change to
+# the prior model, combined or inbound adapter profiles.
+BUFFERED_CLIENT_MODE = "--literal-buffered-client-adapters"
+buffered_client_expected = (HERE / "literal-buffered-client-adapters.expected.rt.txt").read_bytes()
+buffered_client_scalar_expected = (HERE / "literal-buffered-client-scalar.expected.rt.txt").read_bytes()
+
+
+def accept_buffered_client(data):
+    return accept(data, BUFFERED_CLIENT_MODE)
+
+
+def reject_buffered_client(data):
+    reject(data, BUFFERED_CLIENT_MODE)
+
+
+for fixture, expected in (
+    (combined_fixture, buffered_client_expected),
+    (mixed_fixture, buffered_client_scalar_expected),
+):
+    if accept_buffered_client(fixture) != expected or accept_buffered_client(fixture) != expected:
+        raise AssertionError("fixed buffered outbound adapter source mismatch")
+    if accept_buffered_client(encode(reverse_members(json.loads(fixture)))) != expected:
+        raise AssertionError("buffered outbound source changed under member reordering")
+
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE):
+    reject(combined_fixture, old_mode, BUFFERED_CLIENT_MODE)
+    reject(combined_fixture, BUFFERED_CLIENT_MODE, old_mode)
+reject(combined_fixture, BUFFERED_CLIENT_MODE, BUFFERED_CLIENT_MODE)
+for standalone in (FIXTURE, codec_fixture, array_fixture, reference_fixture, reference_array_fixture):
+    reject_buffered_client(standalone)
+padded_client = combined_fixture + b" " * (65536 - len(combined_fixture))
+if accept_buffered_client(padded_client) != buffered_client_expected:
+    raise AssertionError("exact buffered outbound input cap did not retain the same source")
+reject_buffered_client(padded_client + b" ")
+
+eight_client = accept_buffered_client(counted_combined(4, False))
+if eight_client.count(b"pub fn to_request(") != 8 or eight_client.count(b"pub fn from_response<") != 8:
+    raise AssertionError("buffered outbound limit lost or duplicated declarations")
+reject_buffered_client(counted_combined(4, True))
+reject_buffered_client(encode(wide_combined))
+accept_buffered_client(encode(bounded_combined))
+
+for change in (
+    lambda doc: doc["paths"].clear(),
+    lambda doc: doc["paths"]["/batch/history"]["get"].__setitem__("operationId", "writeBatch"),
+    lambda doc: doc["paths"]["/batch/history"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/batch/history"].update({"delete": {}}),
+    lambda doc: doc["paths"]["/batch"]["get"].update({"requestBody": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"]).__setitem__("required", False),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"])["content"].update({"text/plain": {}}),
+    lambda doc: post_response_media(doc["paths"]["/batch/history"]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"]["/batch/history"]["get"]["responses"].update({"204": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].update({"security": []}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["components"]["schemas"]["Batch"]["properties"]["rows"].pop("maxItems"),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"missing": ref("Missing")})}),
+    lambda doc: doc["components"]["schemas"].update(reference_array_bound(127)),
+):
+    invalid = copy.deepcopy(combined_document)
+    change(invalid)
+    reject_buffered_client(encode(invalid))
+
+# Query binding is a separate explicit buffered inbound mode. Existing
+# literal operation/codec/adapter profiles refuse parameter declarations.
+QUERY_MODE = "--literal-buffered-query-adapters"
+query_fixture = (HERE / "literal-buffered-query-adapters.json").read_bytes()
+query_expected = (HERE / "literal-buffered-query-adapters.expected.rt.txt").read_bytes()
+query_document = json.loads(query_fixture)
+
+
+def accept_query(data):
+    return accept(data, QUERY_MODE)
+
+
+def reject_query(data):
+    reject(data, QUERY_MODE)
+
+
+if accept_query(query_fixture) != query_expected or accept_query(query_fixture) != query_expected:
+    raise AssertionError("fixed buffered query source mismatch")
+reversed_query = reverse_members(query_document)
+for item in reversed_query["paths"].values():
+    if "get" in item and "parameters" in item["get"]:
+        item["get"]["parameters"].reverse()
+if accept_query(encode(reversed_query)) != query_expected:
+    raise AssertionError("query parameter or member order changed source")
+reject(query_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE):
+    reject(query_fixture, old_mode)
+    reject(query_fixture, old_mode, QUERY_MODE)
+    reject(query_fixture, QUERY_MODE, old_mode)
+reject(query_fixture, QUERY_MODE, QUERY_MODE)
+for no_query_fixture in (get_fixture, post_fixture, mixed_fixture, combined_fixture, codec_fixture):
+    reject_query(no_query_fixture)
+
+padded_query = query_fixture + b" " * (65536 - len(query_fixture))
+if accept_query(padded_query) != query_expected:
+    raise AssertionError("exact query profile input cap did not retain the same source")
+reject_query(padded_query + b" ")
+
+
+def query_parameters(doc):
+    return doc["paths"]["/unit"]["get"]["parameters"]
+
+
+def selected_parameter(doc, name):
+    return next(parameter for parameter in query_parameters(doc) if parameter["name"] == name)
+
+
+def changed_query(edit):
+    doc = copy.deepcopy(query_document)
+    edit(doc)
+    return encode(doc)
+
+
+def query_param(name, schema, required=False):
+    return {"name": name, "in": "query", "required": required, "schema": schema}
+
+
+def counted_query_params(count):
+    doc = copy.deepcopy(query_document)
+    doc["paths"]["/optional"]["get"]["parameters"] = [
+        query_param("p" + str(i), {"type": "boolean"}) for i in reversed(range(count))
+    ]
+    return encode(doc)
+
+
+eight_query_params = accept_query(counted_query_params(8))
+offset = -1
+for i in range(8):
+    declaration = f"    pub q_p{i}: Option<bool>,\n".encode()
+    if eight_query_params.count(declaration) != 1 or eight_query_params.index(declaration) <= offset:
+        raise AssertionError("query parameter cap lost or reordered declaration")
+    offset = eight_query_params.index(declaration)
+reject_query(counted_query_params(9))
+reject_query(counted_query_params(0))
+
+# Count operations, not paths or parameters: four paths each holding
+# GET and POST consume all eight positions. One more path must fail.
+def counted_query_operations(shared, extra):
+    doc = copy.deepcopy(query_document)
+    doc["paths"] = {}
+    if extra:
+        get = copy.deepcopy(query_document["paths"]["/optional"]["get"])
+        get["operationId"] = "ReadExtra"
+        doc["paths"]["/extra"] = {"get": get}
+    for i in reversed(range(shared)):
+        item = copy.deepcopy(query_document["paths"]["/unit"])
+        item["get"]["operationId"] = "Read" + str(i)
+        item["post"]["operationId"] = "Write" + str(i)
+        doc["paths"]["/p" + str(i)] = item
+    return encode(doc)
+
+
+eight_query_operations = accept_query(counted_query_operations(4, False))
+if eight_query_operations.count(b"pub fn from_request(") != 8:
+    raise AssertionError("query operation cap lost or duplicated declaration")
+reject_query(counted_query_operations(4, True))
+
+# The query profile retains the complete generated-source and model-value
+# ceilings even when the new query declaration is valid.
+wide_query = copy.deepcopy(wide_combined)
+wide_query["paths"]["/wide"]["get"]["parameters"] = [query_param("limit", {"type": "integer", "format": "int32", "minimum": 0})]
+reject_query(encode(wide_query))
+bounded_query = copy.deepcopy(bounded_combined)
+bounded_query["paths"]["/batch"]["get"]["parameters"] = [query_param("limit", {"type": "integer", "format": "int32", "minimum": 0})]
+accept_query(encode(bounded_query))
+bounded_query["components"]["schemas"].update(reference_array_bound(127))
+reject_query(encode(bounded_query))
+
+# Case-distinct ASCII identifiers remain distinct, including names with
+# generated keywords after the q_ prefix.
+distinct_query = changed_query(lambda doc: query_parameters(doc).extend([
+    query_param("Limit", {"type": "boolean"}), query_param("type", {"type": "string", "minLength": 1}),
+]))
+source = accept_query(distinct_query)
+if b"pub q_Limit: Option<bool>" not in source or b"pub q_limit: i32" not in source or b"pub q_type: Option<String>" not in source:
+    raise AssertionError("case-distinct or keyword query parameter changed")
+
+for edit in (
+    lambda doc: doc["paths"]["/unit"]["post"].update({"parameters": query_parameters(doc)}),
+    lambda doc: doc["paths"]["/unit"].update({"parameters": query_parameters(doc)}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"parameters": {}}),
+    lambda doc: query_parameters(doc).append(copy.deepcopy(selected_parameter(doc, "limit"))),
+    lambda doc: selected_parameter(doc, "limit").pop("required"),
+    lambda doc: selected_parameter(doc, "limit").pop("name"),
+    lambda doc: selected_parameter(doc, "limit").pop("in"),
+    lambda doc: selected_parameter(doc, "limit").pop("schema"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("required", 1),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("required", "true"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("in", "path"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "a" * 65),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "bad-name"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "9name"),
+    lambda doc: selected_parameter(doc, "limit").update({"style": "form"}),
+    lambda doc: selected_parameter(doc, "cursor").update({"explode": True}),
+    lambda doc: selected_parameter(doc, "enabled").update({"allowEmptyValue": False}),
+    lambda doc: selected_parameter(doc, "enabled").update({"description": "extra"}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"security": []}),
+    lambda doc: doc["paths"]["/optional"]["get"].__setitem__("operationId", "update"),
+    lambda doc: doc["paths"]["/unit"]["get"]["responses"]["200"]["content"]["application/json"].__setitem__("schema", ref("Missing")),
+):
+    reject_query(changed_query(edit))
+
+for bad in (
+    {"type": "string"}, {"type": "string", "minLength": 0}, {"type": "string", "minLength": 2},
+    {"type": "string", "minLength": True}, {"type": "string", "minLength": 1, "maxLength": 20},
+    {"type": "string", "minLength": 1, "default": "x"},
+    {"type": "boolean", "default": True}, {"type": "boolean", "enum": [True]},
+    {"type": "integer", "format": "int32"},
+    {"type": "integer", "format": "int32", "minimum": -1},
+    {"type": "integer", "format": "int32", "minimum": 1.0},
+    {"type": "integer", "format": "int32", "minimum": True},
+    {"type": "integer", "format": "int32", "minimum": 7, "maximum": 6},
+    {"type": "integer", "format": "int32", "minimum": 2147483648},
+    {"type": "integer", "format": "int32", "minimum": 1, "maximum": 2147483648},
+    {"type": "integer", "format": "int64", "minimum": 0, "maximum": 9223372036854775808},
+    {"type": "integer", "format": "int64", "minimum": 0, "maximum": "10"},
+    {"type": "integer", "format": "int32", "minimum": 0, "maximum": -1},
+    {"type": "integer", "minimum": 1}, {"type": "integer", "format": "uint32", "minimum": 1},
+    {"type": "integer", "format": "int32", "minimum": 0, "exclusiveMaximum": 100},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1},
+    {"type": "object", "properties": {}, "additionalProperties": False},
+    ref("Snapshot"),
+):
+    reject_query(changed_query(lambda doc: selected_parameter(doc, "limit").__setitem__("schema", bad)))
+
+query_compact = encode(query_document)
+for old, new in (
+    (b'"name":"limit"', b'"name":"limit","name":"limit"'),
+    (b'"name":"limit"', b'"name":"\\u006cimit"'),
+    (b'"minimum":1', b'"minimum":1e0'),
+    (b'"maximum":100', b'"maximum":100.0'),
+    (b'"minLength":1', b'"minLength":1e0'),
+    (b'"in":"query"', b'"in":"\\u0071uery"'),
+):
+    invalid = query_compact.replace(old, new, 1)
+    if invalid == query_compact:
+        raise AssertionError("malformed query fixture replacement did not apply")
+    reject_query(invalid)
+
+# The outbound query profile interprets exactly the same declared scalar
+# query parameters as the inbound profile; only the adapter direction
+# differs. All prior expected outputs above remain unchanged.
+QUERY_CLIENT_MODE = "--literal-buffered-query-client-adapters"
+query_client_expected = (HERE / "literal-buffered-query-client-adapters.expected.rt.txt").read_bytes()
+
+
+def accept_query_client(data):
+    return accept(data, QUERY_CLIENT_MODE)
+
+
+def reject_query_client(data):
+    reject(data, QUERY_CLIENT_MODE)
+
+
+if accept_query_client(query_fixture) != query_client_expected or accept_query_client(query_fixture) != query_client_expected:
+    raise AssertionError("fixed outbound query source mismatch")
+if accept_query_client(encode(reversed_query)) != query_client_expected:
+    raise AssertionError("outbound query source changed under reordered parameter or member lists")
+if accept_query(query_fixture) != query_expected:
+    raise AssertionError("existing inbound query adapter source changed")
+reject(query_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE):
+    reject(query_fixture, old_mode, QUERY_CLIENT_MODE)
+    reject(query_fixture, QUERY_CLIENT_MODE, old_mode)
+reject(query_fixture, QUERY_CLIENT_MODE, QUERY_CLIENT_MODE)
+for no_query_fixture in (get_fixture, post_fixture, mixed_fixture, combined_fixture, codec_fixture):
+    reject_query_client(no_query_fixture)
+
+padded_query_client = query_fixture + b" " * (65536 - len(query_fixture))
+if accept_query_client(padded_query_client) != query_client_expected:
+    raise AssertionError("exact outbound query input cap did not retain the same source")
+reject_query_client(padded_query_client + b" ")
+
+eight_client_query_params = accept_query_client(counted_query_params(8))
+offset = -1
+for i in range(8):
+    declaration = f"    pub q_p{i}: Option<bool>,\n".encode()
+    if eight_client_query_params.count(declaration) != 1 or eight_client_query_params.index(declaration) <= offset:
+        raise AssertionError("outbound query parameter cap lost or reordered declaration")
+    offset = eight_client_query_params.index(declaration)
+reject_query_client(counted_query_params(9))
+reject_query_client(counted_query_params(0))
+
+eight_client_query_operations = accept_query_client(counted_query_operations(4, False))
+if eight_client_query_operations.count(b"pub fn to_request(") != 8 or eight_client_query_operations.count(b"pub fn from_response<") != 8:
+    raise AssertionError("outbound query operation cap lost or duplicated declaration")
+reject_query_client(counted_query_operations(4, True))
+
+# The outbound query adapter preserves the same generated-source and model
+# expansion limits as the inbound combined codec/query profile.
+reject_query_client(encode(wide_query))
+reject_query_client(encode(bounded_query))
+bounded_query_client = copy.deepcopy(bounded_combined)
+bounded_query_client["paths"]["/batch"]["get"]["parameters"] = [query_param("limit", {"type": "integer", "format": "int32", "minimum": 0})]
+accept_query_client(encode(bounded_query_client))
+
+for edit in (
+    lambda doc: doc["paths"]["/unit"]["post"].update({"parameters": query_parameters(doc)}),
+    lambda doc: doc["paths"]["/unit"].update({"parameters": query_parameters(doc)}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"parameters": {}}),
+    lambda doc: query_parameters(doc).append(copy.deepcopy(selected_parameter(doc, "limit"))),
+    lambda doc: selected_parameter(doc, "limit").pop("required"),
+    lambda doc: selected_parameter(doc, "limit").pop("name"),
+    lambda doc: selected_parameter(doc, "limit").pop("in"),
+    lambda doc: selected_parameter(doc, "limit").pop("schema"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("required", 1),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("in", "path"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "a" * 65),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("name", "bad-name"),
+    lambda doc: selected_parameter(doc, "limit").update({"style": "form"}),
+    lambda doc: selected_parameter(doc, "cursor").update({"explode": True}),
+    lambda doc: selected_parameter(doc, "enabled").update({"allowEmptyValue": False}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["paths"]["/unit"]["get"].update({"security": []}),
+    lambda doc: doc["paths"]["/optional"]["get"].__setitem__("operationId", "update"),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "string"}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "string", "minLength": 2}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "boolean", "default": True}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "integer", "format": "int32"}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "integer", "format": "int32", "minimum": -1}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "integer", "format": "int32", "minimum": 7, "maximum": 6}),
+    lambda doc: selected_parameter(doc, "limit").__setitem__("schema", {"type": "integer", "format": "int32", "minimum": 1, "maximum": 2147483648}),
+    lambda doc: selected_parameter(doc, "offset").__setitem__("schema", {"type": "integer", "format": "int64", "minimum": 0, "maximum": 9223372036854775808}),
+    lambda doc: selected_parameter(doc, "cursor").__setitem__("schema", {"type": "array", "items": {"type": "string"}, "maxItems": 1}),
+    lambda doc: selected_parameter(doc, "cursor").__setitem__("schema", ref("Snapshot")),
+):
+    reject_query_client(changed_query(edit))
+
+for old, new in (
+    (b'"name":"limit"', b'"name":"limit","name":"limit"'),
+    (b'"name":"limit"', b'"name":"\\u006cimit"'),
+    (b'"minimum":1', b'"minimum":1e0'),
+    (b'"maximum":100', b'"maximum":100.0'),
+    (b'"minLength":1', b'"minLength":1e0'),
+):
+    invalid = query_compact.replace(old, new, 1)
+    if invalid == query_compact:
+        raise AssertionError("malformed outbound query replacement did not apply")
+    reject_query_client(invalid)
+
+# Compile the other required/optional scalar query branches from the same
+# schema by changing only the explicit required flags on /unit GET.
+required_query_client = copy.deepcopy(query_document)
+for parameter in required_query_client["paths"]["/unit"]["get"]["parameters"]:
+    parameter["required"] = parameter["name"] != "limit"
+required_query_client_fixture = encode(required_query_client)
+required_query_client_expected = (HERE / "literal-buffered-query-client-required.expected.rt.txt").read_bytes()
+if accept_query_client(required_query_client_fixture) != required_query_client_expected or accept_query_client(required_query_client_fixture) != required_query_client_expected:
+    raise AssertionError("fixed required query scalar source mismatch")
+required_query_client_reversed = reverse_members(required_query_client)
+for item in required_query_client_reversed["paths"].values():
+    if "get" in item and "parameters" in item["get"]:
+        item["get"]["parameters"].reverse()
+if accept_query_client(encode(required_query_client_reversed)) != required_query_client_expected:
+    raise AssertionError("required query scalar source changed under reordering")
+
+# Templated buffered server adapters accept only explicitly declared
+# whole path segments. Fixed literal operations may coexist, but two
+# intersecting templated path shapes are deliberately refused.
+TEMPLATE_MODE = "--templated-buffered-adapters"
+template_fixture = (HERE / "templated-buffered-adapters.json").read_bytes()
+template_document = json.loads(template_fixture)
+template_path = "/unit/{slug}/{enabled}/{limit}/{offset}"
+
+
+def accept_template(data):
+    return accept(data, TEMPLATE_MODE)
+
+
+def reject_template(data):
+    reject(data, TEMPLATE_MODE)
+
+
+# Independent public declaration oracle: private helper layout is not
+# specified here. Compile the exact actual source after deterministic
+# replay/reordering and qualification of these fixed public declarations.
+template_source = accept_template(template_fixture)
+if accept_template(template_fixture) != template_source:
+    raise AssertionError("templated source changed between generations")
+template_reordered = reverse_members(template_document)
+for item in template_reordered["paths"].values():
+    for operation in item.values():
+        if isinstance(operation, dict) and "parameters" in operation:
+            operation["parameters"].reverse()
+if accept_template(encode(template_reordered)) != template_source:
+    raise AssertionError("templated source changed under reordered members/parameters")
+
+for public in (
+    b"pub struct GetRequest_readPath {\n    pub p_slug: String,\n    pub p_enabled: bool,\n    pub p_limit: i32,\n    pub p_offset: i64,\n}",
+    b"pub struct PostRequest_writePath {\n    pub p_slug: String,\n    pub p_enabled: bool,\n    pub p_limit: i32,\n    pub p_offset: i64,\n    pub body: Model_Change,\n}",
+    b"pub const PATH: &'static str = \"/unit/{slug}/{enabled}/{limit}/{offset}\";",
+    b"pub const ROUTE: &'static str = \"/unit/:slug/:enabled/:limit/:offset\";",
+    b"pub struct GetResponse_readPath {\n    pub body: Model_Snapshot,\n}",
+    b"pub struct PostResponse_writePath {\n    pub body: Model_UpdateResult,\n}",
+    b"pub struct GetRequest_fixedPrecedence {}",
+    b"pub struct GetRequest_read {}",
+    b"pub struct PostRequest_update {\n    pub body: Model_Change,\n}",
+    b"pub fn from_request(request: &Request) -> Result<Self, OpenApiBufferedAdapterError>",
+    b"pub fn to_response(&self) -> Result<Response, OpenApiBufferedAdapterError>",
+):
+    if public not in template_source:
+        raise AssertionError("templated public declaration missing or changed")
+
+reject(template_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE):
+    reject(template_fixture, old_mode)
+    reject(template_fixture, old_mode, TEMPLATE_MODE)
+    reject(template_fixture, TEMPLATE_MODE, old_mode)
+reject(template_fixture, TEMPLATE_MODE, TEMPLATE_MODE)
+for no_template in (get_fixture, post_fixture, mixed_fixture, combined_fixture, query_fixture, codec_fixture):
+    reject_template(no_template)
+
+padded_template = template_fixture + b" " * (65536 - len(template_fixture))
+if accept_template(padded_template) != template_source:
+    raise AssertionError("exact templated input cap did not retain the same source")
+reject_template(padded_template + b" ")
+
+
+def template_parameters(doc, method="get"):
+    return doc["paths"][template_path][method]["parameters"]
+
+
+def template_parameter(doc, name):
+    return next(parameter for parameter in template_parameters(doc) if parameter["name"] == name)
+
+
+def changed_template(edit):
+    doc = copy.deepcopy(template_document)
+    edit(doc)
+    return encode(doc)
+
+
+def template_param(name, schema=None):
+    if schema is None:
+        schema = {"type": "string", "minLength": 1}
+    return {"name": name, "in": "path", "required": True, "schema": schema}
+
+
+def template_get(name, parameters):
+    return {
+        "get": {
+            "operationId": name, "parameters": parameters,
+            "responses": copy.deepcopy(template_document["paths"][template_path]["get"]["responses"]),
+        },
+    }
+
+
+def with_template_paths(paths):
+    doc = copy.deepcopy(template_document)
+    doc["paths"] = paths
+    return encode(doc)
+
+
+for count in (1, 8):
+    names = ["p" + str(i) for i in range(count)]
+    path = "/p/" + "/".join("{" + name + "}" for name in names)
+    admitted = accept_template(with_template_paths({
+        path: template_get("many", [template_param(name) for name in reversed(names)]),
+    }))
+    offset = -1
+    for name in names:
+        declaration = f"    pub p_{name}: String,\n".encode()
+        if admitted.count(declaration) != 1 or admitted.index(declaration) <= offset:
+            raise AssertionError("placeholder field order changed")
+        offset = admitted.index(declaration)
+names = ["p" + str(i) for i in range(9)]
+reject_template(with_template_paths({
+    "/p/" + "/".join("{" + name + "}" for name in names):
+        template_get("many", [template_param(name) for name in names]),
+}))
+for length in (58, 59):
+    path = "/" + "x" * length + "/{id}"
+    data = with_template_paths({path: template_get("wide", [template_param("id")])})
+    if length == 58:
+        accept_template(data)
+    else:
+        reject_template(data)
+
+# Intersections are rejected even with distinct capture names and distinct
+# fixed positions. Conflicting fixed bytes make the shapes disjoint.
+for first, second in (
+    ("/a/{x}", "/a/{y}"),
+    ("/a/{x}", "/{y}/b"),
+):
+    reject_template(with_template_paths({
+        first: template_get("first", [template_param("x")]),
+        second: template_get("second", [template_param("y")]),
+    }))
+accept_template(with_template_paths({
+    "/a/{x}": template_get("first", [template_param("x")]),
+    "/b/{y}": template_get("second", [template_param("y")]),
+    "/a/b": copy.deepcopy(template_document["paths"]["/unit/literal/true/7/0"]),
+}))
+
+
+def counted_templates(shared, extra):
+    doc = copy.deepcopy(template_document)
+    doc["paths"] = {}
+    if extra:
+        doc["paths"]["/extra/{id}"] = template_get("extra", [template_param("id")])
+    for i in reversed(range(shared)):
+        item = copy.deepcopy(template_document["paths"][template_path])
+        item["get"]["operationId"] = "Read" + str(i)
+        item["post"]["operationId"] = "Write" + str(i)
+        doc["paths"]["/p" + str(i) + "/{slug}/{enabled}/{limit}/{offset}"] = item
+    return encode(doc)
+
+
+eight_templates = accept_template(counted_templates(4, False))
+if eight_templates.count(b"pub fn from_request(") != 8:
+    raise AssertionError("templated operation count changed")
+reject_template(counted_templates(4, True))
+
+for bad in (
+    "/a/{id}/", "/a//{id}", "/a/prefix{id}", "/a/{id}suffix", "/a/{id}/{id}",
+    "/a/{}", "/a/{9id}", "/a/{bad-name}", "/a/{id}/.", "/a/{id}/..",
+    "/a/{id}/*tail", "/a/{id}/:other", "/a/{id}/a.b",
+    "/a/{id}/%20", "/a/{id}?query", "/a/{id}/\u00e9",
+):
+    reject_template(with_template_paths({bad: template_get("bad", [template_param("id")])}))
+
+for edit in (
+    lambda doc: doc["paths"][template_path].update({"parameters": template_parameters(doc)}),
+    lambda doc: doc["paths"][template_path]["get"].pop("parameters"),
+    lambda doc: doc["paths"][template_path]["post"].pop("parameters"),
+    lambda doc: doc["paths"][template_path]["get"].__setitem__("parameters", {}),
+    lambda doc: template_parameters(doc).pop(),
+    lambda doc: template_parameters(doc).append(template_param("extra")),
+    lambda doc: template_parameters(doc).append(copy.deepcopy(template_parameter(doc, "slug"))),
+    lambda doc: template_parameter(doc, "slug").__setitem__("name", "other"),
+    lambda doc: template_parameter(doc, "slug").__setitem__("required", False),
+    lambda doc: template_parameter(doc, "slug").__setitem__("required", 1),
+    lambda doc: template_parameter(doc, "slug").pop("required"),
+    lambda doc: template_parameter(doc, "slug").__setitem__("in", "query"),
+    lambda doc: template_parameter(doc, "slug").update({"style": "simple"}),
+    lambda doc: template_parameter(doc, "slug").update({"explode": False}),
+    lambda doc: template_parameter(doc, "slug").update({"description": "extra"}),
+    lambda doc: doc["paths"][template_path]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"][template_path]["post"]).__setitem__("required", False),
+    lambda doc: post_response_media(doc["paths"][template_path]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"][template_path]["post"].update({"security": []}),
+    lambda doc: doc["paths"][template_path]["post"].__setitem__("operationId", "readPath"),
+    lambda doc: doc.update({"security": []}),
+):
+    reject_template(changed_template(edit))
+
+for bad_schema in (
+    {"type": "string"}, {"type": "string", "minLength": 0}, {"type": "string", "minLength": 2},
+    {"type": "string", "minLength": 1, "default": "value"},
+    {"type": "boolean", "default": False},
+    {"type": "integer", "format": "int32"},
+    {"type": "integer", "format": "int32", "minimum": -1},
+    {"type": "integer", "format": "int32", "minimum": 1, "maximum": 0},
+    {"type": "integer", "format": "int32", "minimum": 0, "maximum": 2147483648},
+    {"type": "integer", "format": "int64", "minimum": 0, "maximum": 9223372036854775808},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1}, ref("Snapshot"),
+):
+    reject_template(changed_template(lambda doc: template_parameter(doc, "limit").__setitem__("schema", bad_schema)))
+
+template_compact = encode(template_document)
+for old, new in (
+    (b'"name":"slug"', b'"name":"slug","name":"slug"'),
+    (b'"name":"slug"', b'"name":"\\u0073lug"'),
+    (b'"in":"path"', b'"in":"\\u0070ath"'),
+    (b'"minimum":1', b'"minimum":1e0'),
+    (b'"/unit/{slug}', b'"/unit/{\\u0073lug}'),
+):
+    invalid = template_compact.replace(old, new, 1)
+    if invalid == template_compact:
+        raise AssertionError("malformed templated fixture replacement did not apply")
+    reject_template(invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -584,4 +1898,60 @@ actual = accept_post(post_fixture)
 if actual != post_expected:
     raise AssertionError("literal POST source changed after qualification")
 (generated / "literal_post.rt").write_bytes(actual)
+actual = accept_mixed(mixed_fixture)
+if actual != mixed_expected:
+    raise AssertionError("mixed operation source changed after qualification")
+(generated / "literal_operations.rt").write_bytes(actual)
+actual = accept_codecs(codec_fixture)
+if actual != codec_expected:
+    raise AssertionError("closed scalar codec source changed after qualification")
+(generated / "scalar_codecs.rt").write_bytes(actual)
+actual = accept_codecs(array_fixture)
+if actual != array_expected:
+    raise AssertionError("bounded array codec source changed after qualification")
+(generated / "array_codecs.rt").write_bytes(actual)
+actual = accept_codecs(reference_fixture)
+if actual != reference_expected:
+    raise AssertionError("reference codec source changed after qualification")
+(generated / "reference_codecs.rt").write_bytes(actual)
+actual = accept_codecs(reference_array_fixture)
+if actual != reference_array_expected:
+    raise AssertionError("reference-array codec source changed after qualification")
+(generated / "reference_array_codecs.rt").write_bytes(actual)
+actual = accept_combined(combined_fixture)
+if actual != combined_expected:
+    raise AssertionError("combined literal codec source changed after qualification")
+(generated / "literal_json_codecs.rt").write_bytes(actual)
+actual = accept_buffered(combined_fixture)
+if actual != buffered_expected:
+    raise AssertionError("buffered source changed after qualification")
+(generated / "literal_buffered_adapters.rt").write_bytes(actual)
+actual = accept_buffered(mixed_fixture)
+if actual != buffered_scalar_expected:
+    raise AssertionError("buffered scalar source changed after qualification")
+(generated / "literal_buffered_scalar.rt").write_bytes(actual)
+actual = accept_buffered_client(combined_fixture)
+if actual != buffered_client_expected:
+    raise AssertionError("buffered outbound source changed after qualification")
+(generated / "literal_buffered_client_adapters.rt").write_bytes(actual)
+actual = accept_buffered_client(mixed_fixture)
+if actual != buffered_client_scalar_expected:
+    raise AssertionError("buffered outbound scalar source changed after qualification")
+(generated / "literal_buffered_client_scalar.rt").write_bytes(actual)
+actual = accept_query(query_fixture)
+if actual != query_expected:
+    raise AssertionError("buffered query source changed after qualification")
+(generated / "literal_buffered_query_adapters.rt").write_bytes(actual)
+actual = accept_query_client(query_fixture)
+if actual != query_client_expected:
+    raise AssertionError("buffered outbound query source changed after qualification")
+(generated / "literal_buffered_query_client_adapters.rt").write_bytes(actual)
+actual = accept_query_client(required_query_client_fixture)
+if actual != required_query_client_expected:
+    raise AssertionError("required outbound query source changed after qualification")
+(generated / "literal_buffered_query_client_required.rt").write_bytes(actual)
+actual = accept_template(template_fixture)
+if actual != template_source:
+    raise AssertionError("templated adapter source changed after qualification")
+(generated / "templated_buffered_adapters.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
