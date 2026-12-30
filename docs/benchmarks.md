@@ -966,7 +966,7 @@ gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matri
 
 The `single` placement of the [fixed-rate matrix](#fixed-rate-matrix) also has one server CPU, but there the client uses the other thread of the server's core. The harness keeps itself, the server and the client off the idle thread. Other processes of the runner can still use it, so each sample records how long it was busy.
 
-**Load.** 16, 64, 256 and 1,024 clients send `GET /plaintext` at a share of the unpaced throughput of the slower server. The schedule is that of the fixed-rate matrix. Six repetitions run Fang, a second copy of the same Fang binary and Axum in each of the six orders once.
+**Load.** 16, 64, 256 and 1,024 clients send `GET /plaintext` at a share of the unpaced throughput of the slower server. The schedule is that of the fixed-rate matrix. Twelve repetitions run Fang, a second copy of the same Fang binary and Axum in each of the six orders twice. A pause of the virtual machine can multiply P99 of a single sample, so each runner counts with the median of its paired changes. The summary then gives the mean over the runners with a 95% interval.
 
 **What it measures.** With `-arrivals`, the client asks the kernel for the receive time of each response (`SO_TIMESTAMPNS`). Over loopback, the kernel takes this time when the send of the server reaches the device, just before it puts the response into the socket of the client. Each sample has three latencies:
 
@@ -987,7 +987,7 @@ The summary has one table for each number of server CPUs and states whether thes
 | Check | Limit |
 | --- | --- |
 | The client is not the limit | At most 5% of the samples of a cell fail, miss the rate or have a client that uses at least 90% of its CPUs. P99 of the late sends does not differ between Fang and Axum by more than 10% with an interval that excludes zero. |
-| Two copies of one binary do not differ | The mean change of P99 of the server time over all cells is at most 5%. In each cell, the half-width of its interval is at most 10 percentage points. |
+| Two copies of one binary do not differ | The change of P99 of the server time is at most 5% as the mean over all cells. In each cell, the half-width of its interval is at most 10 percentage points. |
 | The result repeats | 8 to 16 runners with at least two CPU models. Where the interval of Fang against Axum excludes zero, at least three quarters of the runners agree on the direction. |
 | A known loss is visible | The [control server](../benchmarks/slow_server.rt) loses 10 µs on each request, or 200 µs on every 50th. The first must raise P50 by 9 to 13 µs. The second must put P99 195 to 240 µs above the P50 without a loss. |
 | The receive times do not change the load | With and without them, P50 of the whole latency differs by at most 5% and P99 by at most 10%. |

@@ -72,14 +72,14 @@ class PlacementTest(unittest.TestCase):
 
 
 class CasesTest(unittest.TestCase):
-    def test_every_order_occurs_once_in_each_cell(self):
+    def test_every_order_occurs_equally_often_in_each_cell(self):
         rows = list(apart.cases(PLACES, CAPACITIES))
         orders = {}
         for arm, clients, repetition, options in rows:
             orders.setdefault((options["kind"], options["server_cpus"], clients, options["offered_share"], repetition), []).append(arm)
         for kind, cell in [("compared", cell) for cells in apart.CELLS.values() for cell in cells] + [("control", apart.CONTROL_CELL)]:
-            found = {tuple(orders[(kind, *cell, repetition)]) for repetition in range(1, apart.REPETITIONS + 1)}
-            self.assertEqual(len(found), 6)
+            found = Counter(tuple(orders[(kind, *cell, repetition)]) for repetition in range(1, apart.REPETITIONS + 1))
+            self.assertEqual(list(found.values()), [apart.REPETITIONS // 6] * 6)
         logs = Counter((options["variant"], clients, repetition, arm) for arm, clients, repetition, options in rows)
         self.assertEqual(max(logs.values()), 1)
 
@@ -183,10 +183,11 @@ class ChecksTest(unittest.TestCase):
     def test_a_busy_client_is_rejected(self):
         reports = self.reports()
         rows = apart.cell_rows(reports, (1, 64, 80))
-        for row in rows[:7]:
+        allowed = int(apart.LIMITED_SAMPLES * len(rows))
+        for row in rows[:allowed]:
             row["client_limits"] = ["client-cpu"]
         self.assertEqual(failed(reports), [])
-        rows[7]["rate_met"] = False
+        rows[allowed]["rate_met"] = False
         self.assertEqual(failed(reports), [(self.CLIENT, 1)])
 
     def test_different_late_sends_are_rejected(self):
@@ -211,6 +212,12 @@ class ChecksTest(unittest.TestCase):
         reports = self.reports()
         self.scale(reports, "server_p99_us", lambda runner: 0.8 if runner % 2 else 1.25, arm="fang-copy", cell=[1, 1024, 80])
         self.assertEqual(failed(reports), [(self.COPIES, 1)])
+
+    def test_one_paused_sample_does_not_decide_a_runner(self):
+        reports = self.reports()
+        self.scale(reports[:1], "server_p99_us", 60.0, arm="fang-copy", cell=[1, 256, 50], repetition=2)
+        self.assertEqual(failed(reports), [])
+        self.assertLess(abs(apart.compared(reports, (1, 256, 50), "server_p99_us", "fang-copy")["percent"]), 0.5)
 
     def test_a_hidden_loss_is_rejected(self):
         for arm, metric, factor, name in (("slow-all", "server_p50_us", 0.8, "10 µs on each request"),

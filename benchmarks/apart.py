@@ -26,7 +26,7 @@ CLIENTS = (16, 64, 256, 1024)
 SHARES = {1: (50, 65, 80), 2: (50, 65)}  # By the number of server CPUs, in percent of the capacity.
 CELLS = {server_cpus: [(server_cpus, clients, share) for clients in CLIENTS for share in shares]
          for server_cpus, shares in SHARES.items()}
-REPETITIONS = 6  # Each order of the three servers once.
+REPETITIONS = 12  # Each order of the three servers twice.
 CALIBRATIONS = 3
 MAX_REQUESTS_PER_CLIENT = 4096
 REQUESTS = 131072
@@ -185,16 +185,17 @@ def values(report, kind, cell, arm, metric):
 
 
 def change(reports, cell, first, second, metric):
-    """The mean change of the first arm against the second in percent, with a 95% interval over the runners.
+    """The change of the first arm against the second in percent, with a 95% interval over the runners.
 
-    An arm is its kind and its name. Only repetitions in which both passed count.
+    An arm is its kind and its name. Only repetitions in which both passed count. A pause of the virtual machine can
+    multiply P99 of one sample, so each runner counts with the median of its repetitions.
     """
     runners = []
     for report in reports:
         one, other = values(report, first[0], cell, first[1], metric), values(report, second[0], cell, second[1], metric)
         ratios = [math.log(one[repetition] / other[repetition]) for repetition in one.keys() & other.keys()]
         if ratios:
-            runners.append(statistics.mean(ratios))
+            runners.append(statistics.median(ratios))
     if not runners:
         return None
     mean = statistics.mean(runners)
@@ -325,8 +326,8 @@ def summary(reports):
         f"Fang `{first['fang_commit']}` · Axum {first['axum_version']} · `/plaintext`, up to {run.RATE_BATCH} requests per connection", "",
         "**Server time** counts from the send of a request until the kernel receives its response for the client. "
         "**Scheduled** counts from the due time, for a client without any delay of its own. **Whole** also has the delays of "
-        "the client. Values are medians over the runners, written as Fang / Axum. Changes are means of paired log ratios of Fang "
-        "against Axum, with 95% intervals over the runners.",
+        "the client. Values are medians over the runners, written as Fang / Axum. A change is the mean over the runners of the "
+        "median paired log ratio of Fang against Axum, with its 95% interval.",
     ]
     found = checks(reports)
     for server_cpus, cells in CELLS.items():
