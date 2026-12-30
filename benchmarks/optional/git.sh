@@ -31,7 +31,13 @@ if [[ $1 == git-cost ]]; then
     test -s "$OUT/pairs.csv"
     test -s "$OUT/summary.csv"
     test -s "$OUT/paired.json"
-    (cd "$OUT" && sha256sum pairs.csv paired.json summary.csv > samples.sha256)
+    python3 -IB packages/rattle-git/bench/test_warm.py
+    timeout --kill-after=15s 30m python3 -IB packages/rattle-git/bench/warm.py "$ref" \
+        --raw "$OUT/warm.csv" --raw-json "$OUT/warm.json" > "$OUT/warm-summary.csv"
+    test -s "$OUT/warm.csv"
+    test -s "$OUT/warm.json"
+    test -s "$OUT/warm-summary.csv"
+    (cd "$OUT" && sha256sum pairs.csv paired.json summary.csv warm.csv warm.json warm-summary.csv > samples.sha256)
     exit 0
 fi
 timeout 70m python3 -I -B packages/rattle-git/bench/compare.py "$ref" \
