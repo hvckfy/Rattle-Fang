@@ -124,16 +124,33 @@ def check_writes(base, algorithm, fixture):
         ["git", "-C", repo, "show", "release:nested/binary"], env=ENV, timeout=10,
     ) == b"\xff\0\n"
 
+    before = git(repo, "rev-parse", tip + "^")
+    for branch, oid in (("z-destination", before), ("z-locked", before), ("a-source", tip),
+                        ("partial/nested", tip)):
+        git(repo, "update-ref", "refs/heads/" + branch, oid)
+    git(repo, "pack-refs", "--all", "--prune")
     git(repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
-    subprocess.run([fixture, "alias", repo, tip], env=ENV, check=True, timeout=20)
+    git(repo, "symbolic-ref", "refs/heads/dangling", "refs/heads/absent")
+    # Git's legacy symlink spelling stores a full ref relative to the Git
+    # directory, even when the target is packed and has no loose file.
+    (repo / "refs/heads/symlink").symlink_to("refs/heads/main")
+    subprocess.run([fixture, "alias", repo, tip, before], env=ENV, check=True, timeout=30)
     assert git(repo, "symbolic-ref", "refs/heads/alias") == "refs/heads/main"
+    assert git(repo, "symbolic-ref", "refs/heads/symlink") == "refs/heads/main"
+    assert git(repo, "symbolic-ref", "--no-recurse", "refs/heads/dangling") == "refs/heads/absent"
+    assert git(repo, "rev-parse", "refs/heads/z-destination") == tip
+    assert git(repo, "rev-parse", "refs/heads/a-source") == tip
+    assert git(repo, "rev-parse", "refs/heads/partial/nested") == tip
+    (repo / "refs/heads/dangling").unlink()
+    (repo / "refs/heads/symlink").unlink()
 
     # Ref lock contention with unchanged tips must be a Git failure. The
     # adapter must not clean up a file owned by another writer.
     lock = repo / "refs/heads/main.lock"
     lock.write_bytes(b"held")
-    subprocess.run([fixture, "locked", repo, tip, "blocked"], env=ENV, check=True, timeout=30)
+    subprocess.run([fixture, "locked", repo, tip, "blocked", before], env=ENV, check=True, timeout=30)
     assert git(repo, "rev-parse", "HEAD") == tip
+    assert git(repo, "rev-parse", "refs/heads/z-locked") == before
     assert lock.read_bytes() == b"held"
     lock.unlink()
 
