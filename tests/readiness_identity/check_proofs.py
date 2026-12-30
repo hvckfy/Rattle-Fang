@@ -200,6 +200,8 @@ NATIVE_NAMES = (
     "fang::http2_state::pending_headers_after_local_abort_discard_without_second_reset",
     "fang::http2_state::refundable_stream_bytes_count_towards_both_overflow_checks",
     "fang::http2_state::reserved_control_positions_cannot_be_consumed_by_normal_work",
+    "fang::http2_state::scalar_admission_and_control_boundaries_keep_existing_owner_decisions",
+    "fang::http2_state::scalar_bucket_clamps_refill_and_preserves_partial_token_and_backward_clock",
     "fang::http2_state::send_window_negative_zero_terminal_and_fair_stream_progress",
     "fang::http2_state::settings_ack_requires_a_completed_local_write",
     "fang::http2_state::settings_reduction_refunds_unstarted_data_before_any_write",

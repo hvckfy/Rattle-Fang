@@ -2115,6 +2115,7 @@ FANG_SOURCE_PATHS = [
     "src/http2_server/closing.rt",
     "src/http2_session.rt",
     "src/http2_state.rt",
+    "src/http2_state/admission.rt",
     "src/input_error.rt",
     "src/input_error/report.rt",
     "src/json.rt",
