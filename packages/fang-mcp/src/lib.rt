@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+//! Stateless JSON-only MCP over HTTP. The application owns all grants.
+mod wire;
+
+use fang::{ApplicationError, Request, Response, Status};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind { Tool, Resource, Prompt }
+
+/// Resource keys are ASCII URIs. Tool and prompt names use the portable
+/// ASCII subset. Interactive entries may ask for one string called "input".
+pub struct Entry {
+    pub kind: Kind,
+    pub key: &'static str,
+    pub description: &'static str,
+    pub input: bool,
+}
+
+impl Entry {
+    fn valid(&self) -> bool {
+        let name = self.key.as_bytes();
+        let limit = if self.kind == Kind::Resource { 256 } else { 128 };
+        if name.is_empty() || name.len() > limit || self.description.len() > 256 { return false; }
+        if self.kind == Kind::Resource {
+            return !self.input && self.key.contains("://") &&
+                name.iter().all(|c| c.is_ascii_graphic() && *c != b'"' && *c != b'\\');
+        }
+        name.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'-' | b'.'))
+    }
+}
+
+pub struct Budget<'a> {
+    started: Instant,
+    timeout: Duration,
+    cancelled: &'a AtomicBool,
+}
+
+impl<'a> Budget<'a> {
+    pub fn stopped(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.started.elapsed() >= self.timeout
+    }
+}
+
+/// A principal is an opaque stable application ID. Check both the current
+/// credential and per-entry grant again before releasing a result.
+pub trait Application {
+    fn principal(&self, request: &Request) -> Option<u64>;
+    fn allows(&self, principal: u64, entry: &Entry) -> bool;
+    fn invoke(&self, principal: u64, entry: &Entry, input: Option<&str>,
+        budget: &Budget<'_>) -> Result<String, ()>;
+}
+
+pub struct Server<A> {
+    app: A,
+    entries: &'static [Entry],
+    origin: &'static str,
+    limit: usize,
+    active: AtomicUsize,
+    timeout: Duration,
+}
+
+struct Permit<'a>(&'a AtomicUsize);
+impl Drop for Permit<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
+}
+
+impl<A: Application> Server<A> {
+    /// An empty origin permits requests with no Origin header only.
+    pub fn new(app: A, entries: &'static [Entry], origin: &'static str,
+        concurrency: usize, timeout: Duration) -> Option<Self> {
+        if entries.len() > 16 || concurrency == 0 || concurrency > 256 ||
+            timeout.is_zero() || timeout > Duration::from_secs(60) { return None; }
+        if !origin.is_empty() && (!origin.starts_with("https://") || origin.len() > 512 ||
+            !origin.as_bytes().iter().all(|c| c.is_ascii_graphic())) { return None; }
+        for (i, entry) in entries.iter().enumerate() {
+            if !entry.valid() || entries[..i].iter().any(|e| e.kind == entry.kind && e.key == entry.key) {
+                return None;
+            }
+        }
+        Some(Self { app, entries, origin, limit: concurrency, active: AtomicUsize::new(0), timeout })
+    }
+
+    pub fn post(&self, req: &Request, cancelled: &AtomicBool) -> Result<Response, ApplicationError> {
+        let origins = req.header_values(b"Origin");
+        if !origins.is_empty() && (origins.len() != 1 || self.origin.is_empty() ||
+            origins[0] != self.origin.as_bytes()) { return Err(ApplicationError::Forbidden); }
+        if req.method() != b"POST" || req.raw_query().is_some() ||
+            req.header_values(b"Authorization").len() > 1 { return Err(ApplicationError::BadRequest); }
+        let mut count = self.active.load(Ordering::Acquire);
+        loop {
+            if count >= self.limit { return wire::empty(Status::TooManyRequests); }
+            match self.active.compare_exchange(count, count+1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => count = now,
+            }
+        }
+        let _permit = Permit(&self.active);
+        let budget = Budget { started: Instant::now(), timeout: self.timeout, cancelled };
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        let Some(principal) = self.app.principal(req) else { return wire::challenge(); };
+        let response = self.dispatch(req, principal, &budget)?;
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        if self.app.principal(req) != Some(principal) { return wire::challenge(); }
+        Ok(response)
+    }
+}
