@@ -10,6 +10,18 @@ case "$1" in
         suite_test --@fang_openssl_backend//:mode=system //:https_unit_test
         timeout 180 python3 tests/https_integration.py ./bazel-bin/https_fixture ;;
     git) bash .github/package-suite/git.sh 730 ;;
+    process-stream) bash .github/package-suite/git.sh 731 ;;
+    git-http) bash .github/package-suite/git.sh 732 ;;
+    jobs) bash .github/package-suite/services.sh 734 ;;
+    workers) bash .github/package-suite/libraries.sh 669 ;;
+    secrets) bash .github/package-suite/libraries.sh 670 ;;
+    postgres) bash .github/package-suite/database.sh 668 ;;
+    resilience)
+        cd packages/fang-resilience
+        suite_test //:policy_test
+        cd example
+        suite_build //:resilience_example
+        timeout 50s python3 -I -B ../tests/peer.py ./bazel-bin/resilience_example ;;
     files)
         cd packages/fang-files
         suite_test //:transfer_test

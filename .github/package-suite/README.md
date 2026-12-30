@@ -4,7 +4,7 @@
 
 Use the [integration workflow](../workflows/next-packages.yml) for the
 newer package changes. Select the checkout and keep the default profiles
-for all nine checks. A smaller JSON array such as `["core","mcp"]` selects
+for all 16 checks. A smaller JSON array such as `["core","mcp"]` selects
 individual checks. Each invocation also compares the root API with the
 merge base and runs documentation checks. This candidate inventory does
 not replace the trusted PR review. [The runner](next.sh) lists the targets.
@@ -20,6 +20,13 @@ not replace the trusted PR review. [The runner](next.sh) lists the targets.
 | mcp | Catalog, notifications and a separate loopback client |
 | mysql | SQL plans with MySQL and MariaDB, including parameterized controls |
 | files | Linux descriptor ownership, staging, uploads and HTTP ranges |
+| jobs | SQLite leases, eligible worker selection and restart recovery |
+| resilience | Circuit policy, timeout, outage and recovery against a loopback peer |
+| workers | Bounded queue and completion consumer |
+| secrets | Buffers, private files and import ledger |
+| postgres | Transaction driver, protocol peer and PostgreSQL sessions |
+| process-stream | Child process streaming over HTTP and HTTPS |
+| git-http | Git Smart HTTP and HTTPS with real clients |
 
 Use the separate [measurement workflow](../../benchmarks/optional/README.md)
 for the paired profiles, including SQLite leases and resilience policies.
