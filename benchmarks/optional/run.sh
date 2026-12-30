@@ -6,12 +6,14 @@ export LC_ALL=C
 case "$1" in
     allocations)
         cd benchmarks/json-page
-        sudo apt-get -qq update
-        sudo apt-get -qq install --no-install-recommends valgrind
-        valgrind --version >> "$OUT/inputs.txt"
+        if ! command -v gdb; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install --no-install-recommends gdb
+        fi
+        gdb --version >> "$OUT/inputs.txt"
         python3 -I -B test_allocations.py
-        suite_build //:json_page_profile
-        sha256sum bazel-bin/json_page_profile > "$OUT/binary.sha256"
+        suite_build //:sync_allocations
+        sha256sum bazel-bin/sync_allocations > "$OUT/binary.sha256"
         timeout --kill-after=15s 30m python3 -I -B allocations.py > "$OUT/samples.jsonl"
         exit 0 ;;
     json)
