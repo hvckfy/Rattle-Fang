@@ -1167,7 +1167,230 @@ fn literal_buffered_client_scalar_contracts() {
     );
 }
 
+// Application-owned synthetic mapping of adapter failures to wire categories.
+fn query_fixture_error(error: fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError) -> Response {
+    let label = match error {
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::Method => "method".to_string(),
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::Target => "target".to_string(),
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::UnexpectedBody => "body".to_string(),
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::QueryTooLarge => "query-large".to_string(),
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::QueryDocument => "query-document".to_string(),
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::UnknownQueryParameter => "unknown".to_string(),
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::QueryInput(input) => {
+            let category = match input.kind() {
+                fang::InputErrorKind::Document => "document",
+                fang::InputErrorKind::Missing => "missing",
+                fang::InputErrorKind::Duplicate => "duplicate",
+                fang::InputErrorKind::WrongType => "wrong-type",
+                fang::InputErrorKind::OutOfRange => "range",
+                fang::InputErrorKind::Invalid => "invalid",
+            };
+            format!("{}:{}", category, std::str::from_utf8(input.path()).unwrap())
+        },
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::RequestDocument(_) => "document".to_string(),
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::ResponseDocument(_) => "response".to_string(),
+        fang_literal_buffered_query_adapters::OpenApiBufferedAdapterError::Codec(_) => "codec".to_string(),
+    };
+    Response::new(Status::BadRequest, label.into_bytes()).unwrap()
+}
+
+fn query_fixture_read(request: &Request) -> Result<Response, RequestError> {
+    let query = match fang_literal_buffered_query_adapters::GetRequest_read::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(query_fixture_error(error)),
+    };
+    // These are fixed synthetic scenarios. Assert the typed fields before
+    // choosing the application-owned revision for the generated response.
+    if request.target() == b"/unit?offset=0&limit=007&enabled=true&cursor=%C3%A9+z" {
+        assert_eq!(query.q_cursor.as_ref().unwrap().as_bytes(), b"\xc3\xa9 z");
+        assert_eq!(query.q_enabled, Some(true));
+        assert_eq!(query.q_limit, 7);
+        assert_eq!(query.q_offset, Some(0));
+    }
+    if request.target() == b"/unit?limit=100&offset=9223372036854775807&enabled=false" {
+        assert!(query.q_cursor.is_none());
+        assert_eq!(query.q_enabled, Some(false));
+        assert_eq!(query.q_limit, 100);
+        assert_eq!(query.q_offset, Some(i64::MAX));
+    }
+    if request.target() == b"/unit?cursor=+%2B%2520&limit=1" {
+        assert_eq!(query.q_cursor.as_ref().unwrap().as_bytes(), b" +%20");
+    }
+    if request.target() == b"/unit?&&limit=1&&" {
+        assert!(query.q_cursor.is_none());
+        assert!(query.q_enabled.is_none());
+        assert!(query.q_offset.is_none());
+        assert_eq!(query.q_limit, 1);
+    }
+    let body = fang_literal_buffered_query_adapters::Model_Snapshot {
+        f_revision: query.q_offset.unwrap_or(query.q_limit as i64),
+    };
+    let result = fang_literal_buffered_query_adapters::GetResponse_read { body };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => query_fixture_error(error),
+    })
+}
+
+fn query_fixture_optional(request: &Request) -> Result<Response, RequestError> {
+    let query = match fang_literal_buffered_query_adapters::GetRequest_optional::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(query_fixture_error(error)),
+    };
+    let revision = match query.q_cursor {
+        None => 0,
+        Some(cursor) => cursor.len() as i64,
+    };
+    let result = fang_literal_buffered_query_adapters::GetResponse_optional {
+        body: fang_literal_buffered_query_adapters::Model_Snapshot { f_revision: revision },
+    };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => query_fixture_error(error),
+    })
+}
+
+fn query_fixture_history(request: &Request) -> Result<Response, RequestError> {
+    if let Err(error) = fang_literal_buffered_query_adapters::GetRequest_history::from_request(request) {
+        return Ok(query_fixture_error(error));
+    }
+    let result = fang_literal_buffered_query_adapters::GetResponse_history {
+        body: fang_literal_buffered_query_adapters::Model_UpdateResult { f_accepted: true },
+    };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => query_fixture_error(error),
+    })
+}
+
+fn query_fixture_update(request: &Request) -> Result<Response, RequestError> {
+    let body = match fang_literal_buffered_query_adapters::PostRequest_update::from_request(request) {
+        Ok(value) => value.body,
+        Err(error) => return Ok(query_fixture_error(error)),
+    };
+    let result = fang_literal_buffered_query_adapters::PostResponse_update {
+        body: fang_literal_buffered_query_adapters::Model_UpdateResult { f_accepted: body.f_label.as_str() == "ok" },
+    };
+    Ok(match result.to_response() {
+        Ok(response) => response,
+        Err(error) => query_fixture_error(error),
+    })
+}
+
+fn expect_query_revision(router: &fang::Router, wire: &[u8], revision: i64) {
+    let body = format!("{{\"revision\":{}}}", revision);
+    let mut expected = format!("HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    expected.extend_from_slice(body.as_bytes());
+    assert_eq!(fang::testing::exchange(router, wire).unwrap().as_slice(), expected.as_slice());
+}
+
+fn literal_buffered_query_adapter_contracts() {
+    // All registrations are in a synthetic router, never in generated code
+    // or a listener. Alias paths/methods reach the generated guards.
+    let mut routes = RouterBuilder::new(&[]);
+    routes.add_pattern(b"GET", b"/unit", query_fixture_read, &[]).unwrap();
+    routes.add_pattern(b"PUT", b"/unit", query_fixture_read, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/other", query_fixture_read, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/unit/history", query_fixture_history, &[]).unwrap();
+    routes.add_pattern(b"POST", b"/unit", query_fixture_update, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/optional", query_fixture_optional, &[]).unwrap();
+    let router = routes.build().unwrap();
+
+    expect_query_revision(&router, b"GET /unit?offset=0&limit=007&enabled=true&cursor=%C3%A9+z HTTP/1.0\r\n\r\n", 0);
+    expect_query_revision(&router, b"GET /unit?limit=100&offset=9223372036854775807&enabled=false HTTP/1.0\r\n\r\n", i64::MAX);
+    expect_query_revision(&router, b"GET /unit?&&limit=1&& HTTP/1.0\r\n\r\n", 1);
+    expect_query_revision(&router, b"GET /unit?%6cimit=9 HTTP/1.0\r\n\r\n", 9);
+    expect_query_revision(&router, b"GET /unit?cursor=+%2B%2520&limit=1 HTTP/1.0\r\n\r\n", 1);
+    expect_query_revision(&router, b"GET /optional HTTP/1.0\r\n\r\n", 0);
+    expect_query_revision(&router, b"GET /optional? HTTP/1.0\r\n\r\n", 0);
+    expect_query_revision(&router, b"GET /optional?&& HTTP/1.0\r\n\r\n", 0);
+    expect_query_revision(&router, b"GET /optional?cursor=%C3%A9+z HTTP/1.0\r\n\r\n", 4);
+
+    let invalid_queries: &[(&[u8], &str)] = &[
+        (b"GET /unit HTTP/1.0\r\n\r\n", "missing:limit"),
+        (b"GET /unit? HTTP/1.0\r\n\r\n", "missing:limit"),
+        (b"GET /unit?cursor=x HTTP/1.0\r\n\r\n", "missing:limit"),
+        (b"GET /unit?limit HTTP/1.0\r\n\r\n", "wrong-type:limit"),
+        (b"GET /unit?limit= HTTP/1.0\r\n\r\n", "wrong-type:limit"),
+        (b"GET /unit?limit=0 HTTP/1.0\r\n\r\n", "range:limit"),
+        (b"GET /unit?limit=101 HTTP/1.0\r\n\r\n", "range:limit"),
+        (b"GET /unit?limit=2147483648 HTTP/1.0\r\n\r\n", "range:limit"),
+        (b"GET /unit?limit=-1 HTTP/1.0\r\n\r\n", "wrong-type:limit"),
+        (b"GET /unit?limit=%2B1 HTTP/1.0\r\n\r\n", "wrong-type:limit"),
+        (b"GET /unit?limit=+1 HTTP/1.0\r\n\r\n", "wrong-type:limit"),
+        (b"GET /unit?limit=1.0 HTTP/1.0\r\n\r\n", "wrong-type:limit"),
+        (b"GET /unit?limit=1&offset=9223372036854775808 HTTP/1.0\r\n\r\n", "range:offset"),
+        (b"GET /unit?limit=1&offset=18446744073709551616 HTTP/1.0\r\n\r\n", "range:offset"),
+        (b"GET /unit?limit=1&offset=-1 HTTP/1.0\r\n\r\n", "wrong-type:offset"),
+        (b"GET /unit?limit=1&enabled=True HTTP/1.0\r\n\r\n", "wrong-type:enabled"),
+        (b"GET /unit?limit=1&enabled=0 HTTP/1.0\r\n\r\n", "wrong-type:enabled"),
+        (b"GET /unit?limit=1&enabled HTTP/1.0\r\n\r\n", "wrong-type:enabled"),
+        (b"GET /unit?limit=1&cursor= HTTP/1.0\r\n\r\n", "invalid:cursor"),
+        (b"GET /unit?limit=1&cursor HTTP/1.0\r\n\r\n", "invalid:cursor"),
+        (b"GET /unit?limit=1&cursor=%FF HTTP/1.0\r\n\r\n", "wrong-type:cursor"),
+        (b"GET /unit?limit=1&cursor=%00 HTTP/1.0\r\n\r\n", "query-document"),
+        (b"GET /unit?limit=1&cursor=%7F HTTP/1.0\r\n\r\n", "query-document"),
+        (b"GET /unit?limit=1&=x HTTP/1.0\r\n\r\n", "query-document"),
+        (b"GET /unit?Limit=1 HTTP/1.0\r\n\r\n", "unknown"),
+        (b"GET /unit?limit=1&unused=x HTTP/1.0\r\n\r\n", "unknown"),
+        (b"GET /unit?limit=1&%6Cimit=1 HTTP/1.0\r\n\r\n", "duplicate:limit"),
+        (b"GET /unit?limit=1&enabled=true&enabled=false HTTP/1.0\r\n\r\n", "duplicate:enabled"),
+        (b"GET /optional?cursor=x&%63ursor=y HTTP/1.0\r\n\r\n", "duplicate:cursor"),
+        (b"GET /optional?cursor HTTP/1.0\r\n\r\n", "invalid:cursor"),
+        (b"GET /unit?limit=1 HTTP/1.0\r\nContent-Length: 1\r\n\r\nx", "body"),
+        (b"PUT /unit?limit=1 HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "method"),
+        (b"GET /other?limit=1 HTTP/1.0\r\n\r\n", "target"),
+        (b"GET /unit/history?limit=1 HTTP/1.0\r\n\r\n", "target"),
+        (b"POST /unit?limit=1 HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "target"),
+    ];
+    for &(request, category) in invalid_queries {
+        expect_buffered_fixture_error(&router, request, category);
+    }
+
+    assert_eq!(
+        fang::testing::exchange(&router, b"GET /unit/history HTTP/1.0\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+    );
+    assert_eq!(
+        fang::testing::exchange(&router, b"POST /unit HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"label\":\"ok\"}").unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+    );
+
+    // Fang decodes at most 32 nonempty pairs before the generated binder.
+    let mut excess_pairs = b"GET /unit?limit=1".to_vec();
+    for _ in 0..32 { excess_pairs.extend_from_slice(b"&limit=1"); }
+    excess_pairs.extend_from_slice(b" HTTP/1.0\r\n\r\n");
+    expect_buffered_fixture_error(&router, &excess_pairs, "query-document");
+
+    // The existing parser admits at most 2,048 bytes for the *entire*
+    // request line including CRLF. Its bound is stricter than the
+    // generated adapter's defensive raw-query bound.
+    let prefix = b"GET /optional?cursor=";
+    let suffix = b" HTTP/1.0\r\n";
+    let payload_len = 2_048 - prefix.len() - suffix.len();
+    let mut exact_line = prefix.to_vec();
+    exact_line.extend_from_slice(&vec![b'x'; payload_len]);
+    exact_line.extend_from_slice(suffix);
+    assert_eq!(exact_line.len(), 2_048);
+    exact_line.extend_from_slice(b"\r\n");
+    expect_query_revision(&router, &exact_line, payload_len as i64);
+
+    let parser_rejection = b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n";
+    assert_eq!(
+        fang::testing::exchange(&router, b"GET /optional?cursor=%GG HTTP/1.0\r\n\r\n").unwrap().as_slice(),
+        parser_rejection,
+    );
+    for count in [payload_len + 1, 2_048 - b"cursor=".len(), 2_049 - b"cursor=".len()] {
+        let mut too_long = prefix.to_vec();
+        too_long.extend_from_slice(&vec![b'x'; count]);
+        too_long.extend_from_slice(suffix);
+        too_long.extend_from_slice(b"\r\n");
+        assert_eq!(fang::testing::exchange(&router, &too_long).unwrap().as_slice(), parser_rejection);
+    }
+}
+
 fn main() {
+    literal_buffered_query_adapter_contracts();
     literal_buffered_client_adapter_contracts();
     literal_buffered_client_scalar_contracts();
     literal_buffered_scalar_contracts();

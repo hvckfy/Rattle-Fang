@@ -10,6 +10,7 @@ const MAX_INPUT: usize = 65_536;
 const MAX_OUTPUT: usize = 65_536;
 const MAX_MODELS: usize = 16;
 const MAX_OPERATIONS: usize = 8;
+const MAX_QUERY_PARAMETERS: usize = 8;
 const MAX_FIELDS: usize = 16;
 const MAX_NAME: usize = 64;
 const MAX_INFO_TEXT: usize = 256;
@@ -300,19 +301,29 @@ fn model(name: String, value: &JsonValue<'_>, codecs: bool) -> Answer<Model> {
     Ok(Model { name, fields })
 }
 
-enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs, LiteralJsonCodecs, LiteralBufferedAdapters, LiteralBufferedClientAdapters }
+enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs, LiteralJsonCodecs, LiteralBufferedAdapters, LiteralBufferedClientAdapters, LiteralBufferedQueryAdapters }
 
 fn uses_codecs(profile: &Profile) -> bool {
-    matches!(profile, Profile::JsonCodecs | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters)
+    matches!(profile, Profile::JsonCodecs | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryAdapters)
 }
 
 enum LiteralMethod { Get, Post }
+
+#[derive(Clone, Copy)]
+enum QueryKind { String, Bool, I32(u64, u64), I64(u64, u64) }
+
+struct QueryParameter {
+    name: String,
+    kind: QueryKind,
+    required: bool,
+}
 
 struct LiteralOperation {
     path: String,
     id: String,
     request_target: Option<String>,
     response_target: String,
+    query: Vec<QueryParameter>,
 }
 
 // There is no URI resolution or parameter substitution in this profile. Use
@@ -366,10 +377,84 @@ fn response_model(operation: &JsonValue<'_>) -> Answer<String> {
     json_model_reference(&ok)
 }
 
-fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMethod) -> Answer<LiteralOperation> {
+// Admit only scalar default-form query declarations with explicit required
+// presence and representable nonnegative integer bounds. The generated
+// binder uses Fang's public decoded pairs and text conversions, not a URL parser.
+fn query_kind(schema: &JsonValue<'_>) -> Answer<QueryKind> {
+    let kind = literal(&field(schema, "type")?)?;
+    match kind.as_str() {
+        "boolean" => {
+            allowed(schema, &["type"])?;
+            Ok(QueryKind::Bool)
+        },
+        "string" => {
+            allowed(schema, &["type", "minLength"])?;
+            if field(schema, "minLength")?.integer().map_err(|_| "query minLength must be an integer")? != 1 {
+                return fail("query strings require minLength one");
+            }
+            Ok(QueryKind::String)
+        },
+        "integer" => {
+            allowed(schema, &["type", "format", "minimum", "maximum"])?;
+            let width = literal(&field(schema, "format")?)?;
+            let width_max = match width.as_str() {
+                "int32" => i32::MAX as i64,
+                "int64" => i64::MAX,
+                _ => return fail("only int32 and int64 query formats are supported"),
+            };
+            let minimum = field(schema, "minimum")?.integer().map_err(|_| "query minimum must be an integer")?;
+            let maximum = match optional(schema, "maximum")? {
+                Some(value) => value.integer().map_err(|_| "query maximum must be an integer")?,
+                None => width_max,
+            };
+            if minimum < 0 || maximum < minimum || maximum > width_max { return fail("unsupported query integer bounds"); }
+            if width.as_str() == "int32" {
+                Ok(QueryKind::I32(minimum as u64, maximum as u64))
+            } else {
+                Ok(QueryKind::I64(minimum as u64, maximum as u64))
+            }
+        },
+        _ => fail("unsupported query scalar schema"),
+    }
+}
+
+fn query_parameters(value: &JsonValue<'_>) -> Answer<Vec<QueryParameter>> {
+    let items = value.items().map_err(|_| "query parameters must be an array")?;
+    if items.is_empty() || items.len() > MAX_QUERY_PARAMETERS { return fail("invalid query parameter count"); }
+    let mut names: Vec<String> = Vec::new();
+    let mut parameters: Vec<QueryParameter> = Vec::new();
+    for item in &items {
+        allowed(item, &["name", "in", "required", "schema"])?;
+        let name = literal(&field(item, "name")?)?;
+        if !identifier(&name) { return fail("invalid query parameter name"); }
+        if names.iter().any(|other| other.as_str() == name.as_str()) { return fail("duplicate query parameter name"); }
+        if literal(&field(item, "in")?)? != "query" { return fail("only query parameters are supported"); }
+        let required = field(item, "required")?.boolean().map_err(|_| "query required must be boolean")?;
+        let kind = query_kind(&field(item, "schema")?)?;
+        names.push(name.clone());
+        parameters.push(QueryParameter { name, kind, required });
+    }
+    let mut result = Vec::new();
+    for name in ordered(names)? {
+        let Some(index) = parameters.iter().position(|parameter| parameter.name.as_str() == name.as_str()) else {
+            return fail("invalid query parameter ordering");
+        };
+        let parameter = &parameters[index];
+        result.push(QueryParameter { name, kind: parameter.kind, required: parameter.required });
+    }
+    Ok(result)
+}
+
+fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMethod, query_adapters: bool) -> Answer<LiteralOperation> {
+    let mut query = Vec::new();
     let request_target = match method {
         LiteralMethod::Get => {
-            allowed(operation, &["operationId", "responses"])?;
+            if query_adapters {
+                allowed(operation, &["operationId", "responses", "parameters"])?;
+                if let Some(value) = optional(operation, "parameters")? { query = query_parameters(&value)?; }
+            } else {
+                allowed(operation, &["operationId", "responses"])?;
+            }
             None
         },
         LiteralMethod::Post => {
@@ -380,7 +465,7 @@ fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMe
     let id = literal(&field(operation, "operationId")?)?;
     if !identifier(&id) { return fail("invalid operation identifier"); }
     let response_target = response_model(operation)?;
-    Ok(LiteralOperation { path, id, request_target, response_target })
+    Ok(LiteralOperation { path, id, request_target, response_target, query })
 }
 
 fn push_operation(operations: &mut Vec<LiteralOperation>, operation: LiteralOperation) -> Answer<()> {
@@ -412,7 +497,7 @@ fn literal_operations(paths: &JsonValue<'_>, method: LiteralMethod) -> Answer<Ve
         if !literal_path(&path) { return fail("invalid literal path"); }
         allowed(&item, &[method_name])?;
         let value = field(&item, method_name)?;
-        let operation = literal_operation(path, &value, &method)?;
+        let operation = literal_operation(path, &value, &method, false)?;
         push_operation(&mut operations, operation)?;
     }
     Ok(operations)
@@ -421,7 +506,7 @@ fn literal_operations(paths: &JsonValue<'_>, method: LiteralMethod) -> Answer<Ve
 // Reuse the same operation parser and renderer. object_names checks literal
 // spelling and duplicate keys, and orders the path and method maps so GET
 // precedes POST at an identical path.
-fn mixed_literal_operations(paths: &JsonValue<'_>) -> Answer<Vec<LiteralOperation>> {
+fn mixed_literal_operations(paths: &JsonValue<'_>, query_adapters: bool) -> Answer<Vec<LiteralOperation>> {
     let names = object_names(paths, MAX_OPERATIONS)?;
     if names.is_empty() { return fail("at least one literal operation path is required"); }
     let mut operations: Vec<LiteralOperation> = Vec::new();
@@ -437,9 +522,12 @@ fn mixed_literal_operations(paths: &JsonValue<'_>) -> Answer<Vec<LiteralOperatio
                 _ => return fail("unsupported path item member"),
             };
             let value = field(&item, &name)?;
-            let operation = literal_operation(path.clone(), &value, &method)?;
+            let operation = literal_operation(path.clone(), &value, &method, query_adapters)?;
             push_operation(&mut operations, operation)?;
         }
+    }
+    if query_adapters && !operations.iter().any(|operation| !operation.query.is_empty()) {
+        return fail("at least one GET with query parameters is required");
     }
     Ok(operations)
 }
@@ -459,7 +547,8 @@ fn parse(bytes: &[u8], profile: &Profile) -> Answer<(Vec<Model>, Vec<LiteralOper
         Profile::Models | Profile::JsonCodecs => { object_names(&paths, 0)?; Vec::new() },
         Profile::LiteralGet => literal_operations(&paths, LiteralMethod::Get)?,
         Profile::LiteralPost => literal_operations(&paths, LiteralMethod::Post)?,
-        Profile::LiteralOperations | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters => mixed_literal_operations(&paths)?,
+        Profile::LiteralOperations | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters => mixed_literal_operations(&paths, false)?,
+        Profile::LiteralBufferedQueryAdapters => mixed_literal_operations(&paths, true)?,
     };
     let components = field(&root, "components")?;
     allowed(&components, &["schemas"])?;
@@ -900,11 +989,20 @@ fn append_model_codec(out: &mut String, model: &Model, references: bool, array_t
 
 // These conversions borrow an already buffered request; they neither choose
 // a route nor run application code. The receiver chooses how to handle each error.
-fn append_buffered_adapter_support(out: &mut String) -> Answer<()> {
+fn append_buffered_adapter_support(out: &mut String, query_adapters: bool) -> Answer<()> {
     append(out, "#[derive(Debug)]\n")?;
     append(out, "pub enum OpenApiBufferedAdapterError {\n")?;
     append(out, "    Method,\n    Target,\n    UnexpectedBody,\n")?;
-    append(out, "    RequestDocument(InputError),\n    Codec(OpenApiCodecError),\n    ResponseDocument(JsonError),\n}\n\n")
+    append(out, "    RequestDocument(InputError),\n    Codec(OpenApiCodecError),\n    ResponseDocument(JsonError),\n")?;
+    if query_adapters {
+        append(out, "    QueryTooLarge,\n    QueryDocument,\n    UnknownQueryParameter,\n    QueryInput(InputError),\n")?;
+    }
+    append(out, "}\n\n")?;
+    if query_adapters {
+        append(out, "fn query_input_error(kind: InputErrorKind, name: &[u8]) -> OpenApiBufferedAdapterError {\n")?;
+        append(out, "    OpenApiBufferedAdapterError::QueryInput(InputError::new(kind, name.to_vec()))\n}\n\n")?;
+    }
+    Ok(())
 }
 
 fn append_buffered_request(out: &mut String, model: Option<&str>) -> Answer<()> {
@@ -984,12 +1082,85 @@ fn append_buffered_client_response(out: &mut String, target: &str) -> Answer<()>
     append(out, "    }\n")
 }
 
+fn query_type(kind: QueryKind) -> &'static str {
+    match kind { QueryKind::String => "String", QueryKind::Bool => "bool", QueryKind::I32(_, _) => "i32", QueryKind::I64(_, _) => "i64" }
+}
+
+fn append_query_integer(out: &mut String, parameter: &QueryParameter, minimum: u64, maximum: u64) -> Answer<()> {
+    append(out, "                    let number = value.unsigned().map_err(|error| OpenApiBufferedAdapterError::QueryInput(error))?;\n")?;
+    let range = if minimum == 0 { format!("number > {}u64", maximum) }
+        else { format!("number < {}u64 || number > {}u64", minimum, maximum) };
+    append(out, &format!("                    if {} {{ return Err(query_input_error(InputErrorKind::OutOfRange, b\"{}\")); }}\n",
+        range, parameter.name))?;
+    append(out, &format!("                    q_{} = Some(number as {});\n", parameter.name, query_type(parameter.kind)))
+}
+
+fn append_query_request(out: &mut String, parameters: &[QueryParameter]) -> Answer<()> {
+    append(out, "\n    /// Convert a fully buffered request using the declared query parameters.\n")?;
+    append(out, "    pub fn from_request(request: &Request) -> Result<Self, OpenApiBufferedAdapterError> {\n")?;
+    append(out, "        if request.method() != Self::METHOD.as_bytes() { return Err(OpenApiBufferedAdapterError::Method); }\n")?;
+    append(out, "        if request.path() != Self::PATH.as_bytes() { return Err(OpenApiBufferedAdapterError::Target); }\n")?;
+    append(out, "        if !request.body().is_empty() { return Err(OpenApiBufferedAdapterError::UnexpectedBody); }\n")?;
+    append(out, "        if request.raw_query().is_some_and(|query| query.len() > 2_048) { return Err(OpenApiBufferedAdapterError::QueryTooLarge); }\n")?;
+    append(out, "        let pairs = request.query_pairs().map_err(|_| OpenApiBufferedAdapterError::QueryDocument)?;\n")?;
+    for parameter in parameters {
+        append(out, &format!("        let mut q_{}: Option<{}> = None;\n", parameter.name, query_type(parameter.kind)))?;
+    }
+    append(out, "        for (name, bytes) in pairs {\n            match name.as_slice() {\n")?;
+    for parameter in parameters {
+        append(out, &format!("                b\"{}\" => {{\n", parameter.name))?;
+        append(out, &format!("                    if q_{}.is_some() {{ return Err(query_input_error(InputErrorKind::Duplicate, b\"{}\")); }}\n",
+            parameter.name, parameter.name))?;
+        append(out, &format!("                    let value = TextValue::new(\"{}\", &bytes);\n", parameter.name))?;
+        match parameter.kind {
+            QueryKind::String => {
+                append(out, "                    let text = value.string().map_err(|error| OpenApiBufferedAdapterError::QueryInput(error))?;\n")?;
+                append(out, &format!("                    if text.is_empty() {{ return Err(query_input_error(InputErrorKind::Invalid, b\"{}\")); }}\n", parameter.name))?;
+                append(out, &format!("                    q_{} = Some(String::from_utf8(text).map_err(|_| OpenApiBufferedAdapterError::QueryInput(value.invalid()))?);\n", parameter.name))?;
+            },
+            QueryKind::Bool => {
+                append(out, &format!("                    q_{} = Some(value.boolean().map_err(|error| OpenApiBufferedAdapterError::QueryInput(error))?);\n", parameter.name))?;
+            },
+            QueryKind::I32(minimum, maximum) => { append_query_integer(out, parameter, minimum, maximum)?; },
+            QueryKind::I64(minimum, maximum) => { append_query_integer(out, parameter, minimum, maximum)?; },
+        }
+        append(out, "                },\n")?;
+    }
+    append(out, "                _ => return Err(OpenApiBufferedAdapterError::UnknownQueryParameter),\n            }\n        }\n")?;
+    for parameter in parameters {
+        if parameter.required {
+            append(out, &format!("        let Some(q_{}) = q_{} else {{ return Err(query_input_error(InputErrorKind::Missing, b\"{}\")); }};\n",
+                parameter.name, parameter.name, parameter.name))?;
+        }
+    }
+    append(out, "        Ok(Self {\n")?;
+    for parameter in parameters { append(out, &format!("            q_{},\n", parameter.name))?; }
+    append(out, "        })\n    }\n")
+}
+
 fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters: bool, buffered_client_adapters: bool) -> Answer<()> {
-    append(out, &format!("pub struct GetRequest_{} {{}}\n\n", operation.id))?;
+    if operation.query.is_empty() {
+        append(out, &format!("pub struct GetRequest_{} {{}}\n\n", operation.id))?;
+    } else {
+        append(out, &format!("pub struct GetRequest_{} {{\n", operation.id))?;
+        for parameter in &operation.query {
+            let base = query_type(parameter.kind);
+            let name = &parameter.name;
+            if parameter.required {
+                append(out, &format!("    pub q_{}: {},\n", name, base))?;
+            } else {
+                append(out, &format!("    pub q_{}: Option<{}>,\n", name, base))?;
+            }
+        }
+        append(out, "}\n\n")?;
+    }
     append(out, &format!("impl GetRequest_{} {{\n", operation.id))?;
     append(out, "    pub const METHOD: &'static str = \"GET\";\n")?;
     append(out, &format!("    pub const PATH: &'static str = \"{}\";\n", operation.path))?;
-    if buffered_adapters { append_buffered_request(out, None)?; }
+    if buffered_adapters {
+        if operation.query.is_empty() { append_buffered_request(out, None)?; }
+        else { append_query_request(out, &operation.query)?; }
+    }
     if buffered_client_adapters { append_buffered_client_request(out, false)?; }
     append(out, "}\n\n")?;
     append(out, &format!("pub struct GetResponse_{} {{\n", operation.id))?;
@@ -1026,7 +1197,8 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     let (models, operations) = parse(bytes, &profile)?;
     validate(&models)?;
     let codecs = uses_codecs(&profile);
-    let buffered_adapters = matches!(&profile, Profile::LiteralBufferedAdapters);
+    let query_adapters = matches!(&profile, Profile::LiteralBufferedQueryAdapters);
+    let buffered_adapters = matches!(&profile, Profile::LiteralBufferedAdapters | Profile::LiteralBufferedQueryAdapters);
     let buffered_client_adapters = matches!(&profile, Profile::LiteralBufferedClientAdapters);
     if codecs {
         validate_codec_fields(&models)?;
@@ -1051,6 +1223,7 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         Profile::LiteralJsonCodecs => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal operation contracts and JSON codecs.\n\n".to_string(),
         Profile::LiteralBufferedAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered request and response adapters.\n\n".to_string(),
         Profile::LiteralBufferedClientAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered outbound request and response adapters.\n\n".to_string(),
+        Profile::LiteralBufferedQueryAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered query request and response adapters.\n\n".to_string(),
         Profile::JsonCodecs => {
             if has_codec_reference_arrays(&models) {
                 "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; closed model reference-array JSON codecs.\n\n".to_string()
@@ -1063,12 +1236,13 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
             }
         },
     };
+    if query_adapters { append(&mut out, "use fang::TextValue;\n")?; }
     if buffered_adapters { append(&mut out, "use fang::{Request, Response, Status};\n")?; }
     if buffered_client_adapters {
         append(&mut out, "use fang_http_client::{BodyKind, Error as HttpClientError, Header, Method, Request as OutboundRequest, Response as OutboundResponse, TimedTransport};\n")?;
     }
     if codecs { append_codec_support(&mut out, &models)?; }
-    if buffered_adapters { append_buffered_adapter_support(&mut out)?; }
+    if buffered_adapters { append_buffered_adapter_support(&mut out, query_adapters)?; }
     if buffered_client_adapters { append_buffered_client_support(&mut out)?; }
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
@@ -1119,8 +1293,9 @@ fn main() {
         Some(flag) if flag == b"--literal-json-codecs" && args.next_bytes().is_none() => Profile::LiteralJsonCodecs,
         Some(flag) if flag == b"--literal-buffered-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedAdapters,
         Some(flag) if flag == b"--literal-buffered-client-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedClientAdapters,
+        Some(flag) if flag == b"--literal-buffered-query-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedQueryAdapters,
         _ => {
-            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs | --literal-json-codecs | --literal-buffered-adapters | --literal-buffered-client-adapters]");
+            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs | --literal-json-codecs | --literal-buffered-adapters | --literal-buffered-client-adapters | --literal-buffered-query-adapters]");
             std::process::exit(1);
         },
     };
