@@ -102,6 +102,7 @@ The independent experimental modules below are available from the default-branch
 | --- | --- |
 | [Redis / Valkey](packages/fang-redis/README.md) and [TLS](packages/fang-redis/tls/README.md) | Bounded RESP2 commands, authentication, pipeline, connection pool; optional authenticated TLS. |
 | [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Binary UUID, owned or borrowed rows, counted DML, transaction-scoped insert batches, audited typed writes, exchange timing, TLS buffering and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256. |
+| [MySQL statement plans](packages/fang-sql/mysql/README.md) | Typed binding for the supported common SQL builder operations on MySQL and MariaDB. |
 | [MySQL / MariaDB](packages/fang-mysql/README.md) | Bounded server-prepared binary values/NULLs, transactions and pool; verified TLS required, caching_sha2_password only (MariaDB compatibility plugin opt-in). |
 | [SQLite row model generator](packages/fang-sqlite/tools/row-codegen/README.md) | Offline model and positional decoder generation from a versioned result-column snapshot; no queries or live schema access. |
 | [SQLite](packages/fang-sqlite/README.md) | Bounded synchronous parameter binding, transactions and [typed result-row decoding](packages/fang-sqlite/README.md#decode-a-typed-result-row) over a pinned optional SQLite C engine; conditional FFI, no core dependency. |
@@ -110,12 +111,17 @@ The independent experimental modules below are available from the default-branch
 
 | Module | Scope |
 | --- | --- |
+| [HTTP authentication](packages/fang-auth/README.md) | Basic and Bearer parsing, challenges and roles. Applications verify credentials and choose access policy. |
+| [MCP](packages/fang-mcp/README.md) and [developer catalog](tools/fang-dev-mcp/README.md) | Stateless JSON over HTTP with a fixed set of tools, resources and prompts. The public loopback example exposes read-only metadata. |
+| [Linux storage](packages/fang-files/linux/README.md) and [HTTP file routes](packages/fang-files/http/README.md) | Optional native adapter with strict directory ownership, numerical IDs, explicit publication, GET, HEAD and single byte ranges. |
+| [Repository operations](packages/rattle-git/README.md) | Bounded Git CLI pagination, diffs, conditional writes and merges. Applications own authorization and branch policy. |
+| [SQLite job leases](packages/fang-jobs/README.md) | Conditional claim by ID and expected attempt in the caller's transaction. |
 | [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, bounded concurrency and idempotent retry admission. The application owns the transport, cancellation and backoff. |
-| [Bounded configuration](packages/fang-config/README.md) | Flat TOML parsing, typed defaults, file, environment and explicit overrides with an opt-in caller-supplied secret reader. |
+| [Bounded configuration](packages/fang-config/README.md) | Flat and [structured TOML](packages/fang-config/STRUCTURED.md) parsing, typed defaults, file, environment and explicit overrides with an opt-in caller-supplied secret reader. |
 | [Git Smart HTTP](packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. [HTTP and HTTPS checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934802). |
 | [Process response streams](packages/fang-process-stream/README.md) | Optional synchronous adapter for prepared child stdout with admission ownership, a deadline and total byte limits. [HTTP and HTTPS checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934639). |
 | [Application job queue](packages/fang-workers/README.md) | Optional owned FIFO admission by count and declared cost; returns refused jobs and supports closing/draining. A separate local running-budget candidate retains charges until caller-owned permits are released; no worker execution. |
-| [Static endpoint selection](packages/fang-discovery/README.md) | Optional bounded trusted numerical configuration and explicit-health round robin candidate; no resolver, transport, SSRF policy or default runtime integration. Hosted verification required. |
+| [Static endpoint selection](packages/fang-discovery/README.md) | Optional bounded trusted numerical configuration and explicit-health round robin and separate [weighted selection](packages/fang-discovery/weighted/README.md); no resolver, transport, SSRF policy or default runtime integration. Hosted verification required. |
 | [NATS / JetStream](packages/fang-nats/README.md) and [TLS-first](packages/fang-nats/tls/README.md) | Synchronous publish/subscribe, request/reply, bounded subscriptions, durable pull ACK/NAK and redelivery; optional authenticated TLS-first, not exactly-once. |
 | [RabbitMQ](packages/fang-rabbitmq/README.md) and [TLS](packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, publisher confirms and mandatory returns, manual ACK/NACK, prefetch=1; verified TLS is a separate module. No exactly-once claim. |
 | [Outbound HTTP client](packages/fang-http-client/README.md) | Independent experimental native HTTP/1.1 request/response streaming, bounded per-origin pool, synchronous deadlines and an opt-in pure bounded query-pair encoder; HTTPS and HTTP/2 outbound stages remain planned. |

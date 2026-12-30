@@ -1,0 +1,40 @@
+# Reproduce optional-package measurements
+
+Use [Optional package measurements](../../.github/workflows/package-measurements.yml)
+on a disposable GitHub-hosted Ubuntu 24.04 runner. Supply a JSON array
+of distinct profile names such as `["workers","secrets"]`. Each job has
+a two-hour deadline. It records the checkout, compiler and VM in
+`inputs.txt`. A successful profile produces one artifact named
+`measurements-<profile>-<run>-<attempt>` with a 30-day lifetime.
+Check the job result and completion record before using any samples.
+Failed and interrupted runs can contain partial observations.
+
+| Profile | Workload | Scope |
+| --- | --- | --- |
+| [postgres](postgres.md) | Explicit transaction commands and managed transactions | Single active client, identical SQL, 1 or 100 connection leases |
+| [workers](../../packages/fang-workers/README.md) | Local FIFO and executor | Equivalent synthetic offers with one millisecond of work, fixed 8 workers and 32 queue slots |
+| [jobs](../../packages/fang-jobs/README.md) | SQLite leases on fresh databases | Homogeneous and mixed queues with 1, 4 and 16 workers |
+| [secrets](../../packages/fang-secrets/bench/main.rt) | Local array and owned storage | Synthetic 96-byte buffers, a separate Memcheck allocation observation |
+| [json](../json-page/README.md) | Nested writer, bounded buffer and fixed-layout writer | Output-only, independent canonical byte oracle |
+| [git](../../packages/rattle-git/bench/compare.py) | Git reads, edits and merges | Matched repositories, two object formats, cold consumer processes |
+| [git-http](../../packages/fang-git-http/bench/README.md) | ZIP, throttled ZIP and Git RPC | Loopback with direct and CGI paths, no production data |
+| [files](../../packages/fang-files/linux/README.md) | Memory and disk-backed staging and reads | Same native shim, warmed page cache, 100 MiB and 5 GiB |
+| [resilience](../../packages/fang-resilience/README.md) | Policy wrapper and direct call | Healthy case with an atomic increment, one thread |
+| [transport](../../packages/fang-https-openssl/bench/README.md) | HTTP and HTTPS readiness, streams and deferred work | Same runner for base and candidate, separate fixtures |
+
+The [pair driver](pairs.py) alternates order over six repeats for PostgreSQL,
+workers and secrets. For workers, both producers retry a busy admission lock
+without resetting the original offer time. The driver reports retries
+separately from queue refusals. Steady clients have one outstanding job each.
+Saturated clients do not wait for completion. Compare completed work and
+refused work together. CPU per operation includes process setup and shutdown.
+A high rejection rate changes the mix of work.
+
+For secrets, each timed child processes one million synthetic inputs.
+The allocation estimate uses the difference between 21,000 and 11,000
+iterations of the same executable under Valgrind. The CPU timing and memory
+instrumentation run separately. No production secret is loaded.
+
+Each profile specifies its own comparison. Shared hosted hardware introduces
+noise. These observations cannot establish application parity, production
+latency or a general advantage across workloads.

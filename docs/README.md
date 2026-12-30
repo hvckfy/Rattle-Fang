@@ -22,6 +22,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 
 | Document | Contents |
 | --- | --- |
+| [Optional package measurements](../benchmarks/optional/README.md) | Reproduce matched package comparisons and inspect the available paired observations. |
 | [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
 | [Built with Fang](BUILT_WITH_FANG.md) | Matched application workloads for RattleForge and Fang-Atuin, with exact inputs and measurement limits. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |

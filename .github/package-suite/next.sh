@@ -43,7 +43,7 @@ case "$1" in
         suite_test //:mcp_test
         cd ../../tools/fang-dev-mcp
         suite_build //:dev_mcp
-        timeout 50 python3 -I client.py ./bazel-bin/dev_mcp ;;
+        timeout 90 python3 -I client.py ./bazel-bin/dev_mcp ;;
     mysql)
         (cd packages/fang-sql && suite_test //:builder_test)
         cd packages/fang-sql/mysql

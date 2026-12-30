@@ -30,8 +30,8 @@ SOURCE_BASE = "836bf97f6da49b5ce0d194f046859406c8d29f1d"
 # Ordinary source markers, not an independent proof or whole-tree receipt.
 SOURCE_PINS = {
     "benchmarks/sync/measure.py": "61626acb6f7e479a68a636c1df73cbe11f8f0870",
-    "src/json_record.rt": "07ef8742ced3815422b4fcb206cbc0daccdbce05",
-    "src/json.rt": "17e657c32993dccf383562d6f4295b6ea7ba2a95",
+    "src/json_record.rt": "5e9098cfd70ae339c28a02fbb1e02f0574c50711",
+    "src/json.rt": "5ead5d236acd30c2892ffbd59267fd1d7b2a5765",
 }
 HARNESS_FILES = (".bazelversion", "MODULE.bazel", "BUILD.bazel", "main.rt",
                  "run.py", "test_run.py", "README.md")
