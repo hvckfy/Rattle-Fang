@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+cc_library(
+    name = "private_file",
+    srcs = ["private_file.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+)
+
+cc_test(
+    name = "private_file_test",
+    srcs = ["private_file_test.c"],
+    deps = [":private_file"],
+)
+
+rattle_library(
+    name = "fang_secrets",
+    deps = ["@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [":private_file"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "secrets_test",
+    crate = ":fang_secrets",
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*", "fang_secrets::ffi::fang_secret_read_private"],
+    foreign_stack = 524288,
+    fallback = False,
+)
