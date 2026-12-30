@@ -3,7 +3,15 @@ set -euo pipefail
 source .github/package-suite/common.sh
 case "$1" in
     core)
-        suite_test //:protocol_test //tests:exchange_loopback_test ;;
+        suite_test //:protocol_test //tests:exchange_loopback_test
+        cd tests/completion-atuin
+        suite_build //:completion_atuin
+        archive="$RUNNER_TEMP/atuin-18.29.0-x86_64-unknown-linux-gnu.tar.gz"
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --max-time 120 --max-filesize 67108864 --output "$archive" \
+            https://github.com/atuinsh/atuin/releases/download/v18.29.0/atuin-x86_64-unknown-linux-gnu.tar.gz
+        # The oracle checks the archive digest before extracting its one ELF member.
+        timeout --kill-after=5s 120s python3 -I oracle.py ./bazel-bin/completion_atuin --client-archive "$archive" ;;
     https)
         cd packages/fang-https-openssl
         suite_build --@fang_openssl_backend//:mode=system //:https_fixture

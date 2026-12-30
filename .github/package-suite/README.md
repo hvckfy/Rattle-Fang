@@ -11,7 +11,7 @@ not replace the trusted PR review. [The runner](next.sh) lists the targets.
 
 | Profile | Coverage |
 | --- | --- |
-| core | Native protocol and loopback exchange |
+| core | Native protocol, loopback exchange and [Atuin 18.29.0 status on deferred HTTP responses](../../tests/completion-atuin/README.md) |
 | https | System OpenSSL, native tests and independent TLS connections |
 | git | Local bare repositories and both process revisions |
 | config | Flat and structured settings, including a Python TOML oracle |
