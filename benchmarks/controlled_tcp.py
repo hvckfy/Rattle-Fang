@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import resource
 import statistics
 import stat
 import sys
@@ -481,7 +482,24 @@ def check_capacity(metadata):
                 "restrictive CPU quota; use a separately calibrated profile")
 
 
+def valid_nofile(limit):
+    # Linux reports RLIM_INFINITY as -1, including when replaying on another OS.
+    return type(limit) is int and (limit in (-1, resource.RLIM_INFINITY) or limit >= run.HIGH_CONCURRENCY_NOFILE)
+
+
+def check_descriptor_budget(row, metadata):
+    if row["clients"] < 1024:
+        return
+    budget = row.get("descriptor_budget")
+    require(isinstance(budget, dict) and type(budget.get("minimum")) is int
+            and budget["minimum"] == run.HIGH_CONCURRENCY_NOFILE
+            and valid_nofile(budget.get("driver_soft")) and valid_nofile(budget.get("server_soft"))
+            and budget["driver_soft"] == metadata["open_file_limit"],
+            "invalid descriptor budget or driver limit differs from host metadata")
+
+
 def check_metadata(metadata):
+    require(valid_nofile(metadata.get("open_file_limit")), "invalid host open file limit")
     check_calibration(metadata["send_q_calibration"])
     cpus = metadata["cpu_affinity"]
     require(isinstance(cpus, list) and cpus and all(type(cpu) is int and cpu >= 0 for cpu in cpus)
@@ -564,6 +582,7 @@ def recompute(report, output):
     derived = {"metrics", "order", "raw_evidence", "tcp_delta"}
     for saved in report["samples"]:
         row = {name: value for name, value in saved.items() if name not in derived}
+        check_descriptor_budget(row, metadata)
         validate_sample(row, output, metadata["send_q_calibration"], len(metadata["cpu_affinity"]), metadata["binaries"])
         rows.append(row)
     coverage, comparison = complete(rows)
@@ -796,6 +815,7 @@ def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, r
             report["samples"].append(row)
             if row["status"] == "passed":
                 try:
+                    check_descriptor_budget(row, report["metadata"])
                     validate_sample(row, output, calibration, len(cpus), report["metadata"]["binaries"])
                 except (KeyError, TypeError, ArithmeticError, OSError, ValueError) as error:
                     row.update(status="failed", reason=f"invalid raw sample: {error}")
