@@ -7,7 +7,8 @@ from Rattle.fang.crate.given use content_length-decode-given, context-slots-plac
     cors-lists-member_length-given, hpack_context-impl-Table-evict_to-given,
     html-escaping-escape-given, input_error-report-several-given, mime-lookup-last_extension-given,
     protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
-    text_input-values-all-given, text_input-values-optional-given
+    text_input-values-all-given, text_input-values-optional-given, trusted_proxies-policy-last_entry-given,
+    trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
 from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
 from Rattle.fang.specs.ContextSlots use Refuses
 from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
@@ -16,9 +17,11 @@ from Rattle.fang.specs.Html use escaped
 from Rattle.fang.specs.InputErrors use only_rules
 from Rattle.fang.specs.Mime use last_extension
 from Rattle.fang.specs.TextInput use all, found_first, values
+from Rattle.fang.specs.TrustedProxies use Ip, Selects, commaless, hops, trusts, unread
 from Rattle.fang.specs.Whitespace use trim_end, trim_start, trimmed
 from Rattle.fang.types use MAX_STREAM_LIMIT
-from RattleGenerated.Prelude use None
+from Rattle.std.specs.System.NetRanges use canonical
+from RattleGenerated.Prelude use None, Option
 from native.List use drop, length, take
 from std.Bool use cond, false, true
 from std.List use ◌++◌
@@ -131,4 +134,26 @@ cors-field_list-impl-FieldList-contains_members = record {
       permits now.self.now.fold_case now.self.now.items (members now.field.now)
       ≡ permits now.self.now.fold_case now.self.now.items (members now.args.field.now);
   requested-measure = λ now. length now.field;
+}
+
+abbrev pub trusted_proxies-policy-last_entry {𝓁} : trusted_proxies-policy-last_entry-given {𝓁, _}
+trusted_proxies-policy-last_entry = record {
+  loop-start = λ now. now.start ≤ length now.text.now × commaless (drop now.start now.text.now) ≡ true;
+  loop-start-measure = λ now. now.start;
+}
+
+abbrev pub trusted_proxies-policy-impl-Networks-contains {𝓁} :
+    trusted_proxies-policy-impl-Networks-contains-given {𝓁, _}
+trusted_proxies-policy-impl-Networks-contains = record {
+  loop-network = λ now. trusts now.network-iterator now.address ≡ trusts now.self.now.entries now.address;
+}
+
+-- Whatever the walk selects from here, it selects from the peer.
+abbrev pub trusted_proxies-policy-impl-Networks-client_ip {𝓁} :
+    trusted_proxies-policy-impl-Networks-client_ip-given {𝓁, _}
+trusted_proxies-policy-impl-Networks-client_ip = record {
+  walk = λ now.
+      (result : Option Ip)
+      → Selects now.self.now.entries now.nearest (unread now.hops) result
+      → Selects now.self.now.entries (canonical now.peer) (hops now.fields.now) result;
 }

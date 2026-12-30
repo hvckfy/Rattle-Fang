@@ -7,6 +7,7 @@ pub mod InputErrors
 pub mod Mime
 pub mod RecordErrors
 pub mod TextInput
+pub mod TrustedProxies
 pub mod Whitespace
 
 pub from RattleIntegers.Integer use leb_ℤ, positive_part
@@ -29,6 +30,7 @@ pub use Rattle.fang.specs.InputErrors as input_errors
 pub use Rattle.fang.specs.Mime as mime
 pub use Rattle.fang.specs.RecordErrors as record_errors
 pub use Rattle.fang.specs.TextInput as text_input
+pub use Rattle.fang.specs.TrustedProxies as trusted_proxies
 pub use Rattle.fang.specs.Whitespace as whitespace
 
 abbrev pub all_digits : List ℕ → Bool

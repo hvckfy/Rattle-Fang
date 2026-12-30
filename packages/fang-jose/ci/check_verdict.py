@@ -2149,6 +2149,7 @@ FANG_SOURCE_PATHS = [
     "src/text_input.rt",
     "src/text_input/values.rt",
     "src/trusted_proxies.rt",
+    "src/trusted_proxies/policy.rt",
     "src/websocket.rt",
     "src/worker_policy.rt"
 ]
@@ -3043,11 +3044,11 @@ def verify(value, provider, target, ledger, head):
         fang_specs = tuple(fang_root + "specs/" + name for name in
                            ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
                             "InputErrors.antt", "Lib.antt", "Mime.antt", "RecordErrors.antt", "TextInput.antt",
-                            "Whitespace.antt"))
+                            "TrustedProxies.antt", "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
                             ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
                              "InputErrors.antt", "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt",
-                             "Whitespace.antt"))
+                             "TrustedProxies.antt", "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",
@@ -3806,6 +3807,12 @@ def controls(value, provider, target, ledger, head):
                             ("fang.theorem","proofs/Invariants.antt"),
                             ("fang.rti","src/protocol/head_lines.rt"),
                             ("fang.rti","src/pool/identity.rt"),
+                            ("fang.contracts","specs/TrustedProxies.antt"),
+                            ("fang.contracts","specs/Whitespace.antt"),
+                            ("fang.theorem","proofs/TrustedProxies.antt"),
+                            ("fang.theorem","proofs/Whitespace.antt"),
+                            ("fang.rti","src/trusted_proxies/policy.rt"),
+                            ("fang.rti","src/protocol/whitespace.rt"),
                             ("fang_jose.rti","src/policy.rt")):
             drop_source(name,suffix)
         # Bind every added extra-permit source to the same actual source

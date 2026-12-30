@@ -9,6 +9,7 @@ pub mod Html
 pub mod InputErrors
 pub mod Mime
 pub mod TextInput
+pub mod TrustedProxies
 pub mod Whitespace
 
 use Rattle.fang.crate.needs as needs
@@ -19,6 +20,8 @@ from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from native.Bits use two-pow-pos
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.ContextSlots use refuses_one_more, same_answer
 from Rattle.fang.crate.proofs.Cors use any_appended, distinct_appended, first_field, first_member, joined_appended,
@@ -26,11 +29,15 @@ from Rattle.fang.crate.proofs.Cors use any_appended, distinct_appended, first_fi
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.crate.proofs.Html use escaped_is_no_shorter
 from Rattle.fang.crate.proofs.Mime use last_dot, no_dot_before, same_but_case_is_tested
+from Rattle.fang.crate.proofs.TrustedProxies use difference_shows_prefix, entry_after_comma_is_nearest, goes_on,
+    last_field_ends_the_list, nothing_has_a_comma, one_more_without_comma, only_entry_is_nearest, stops_at_malformed,
+    stops_at_untrusted
 from Rattle.fang.crate.proofs.Whitespace use first_goes, first_stays, last_goes, last_stays, nothing_to_trim
+from Rattle.fang.specs.TrustedProxies use Spells
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
-from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.core.specs.Lemmas.Auto use with_lists, with_powers
 from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
@@ -202,3 +209,20 @@ cors-lists-has-returns known = any_passes known.any.ensures.value (items known.i
 pub cors-lists-has_name-returns {𝓁} : needs.cors-lists-has_name-returns-goal {𝓁}
 cors-lists-has_name-returns known =
     any_passes known.any.ensures.value (items known.iter.ensures.value) (grind same_but_case)
+
+pub ruleset trusted_proxies-policy-default_tactic = (with_powers, difference_shows_prefix)
+pub ruleset trusted_proxies-policy-last_entry-default_tactic = (auto, nothing_has_a_comma, one_more_without_comma)
+pub ruleset trusted_proxies-policy-impl-Hops-default_tactic =
+    (auto, append-nil, entry_after_comma_is_nearest, last_field_ends_the_list, only_entry_is_nearest)
+pub ruleset trusted_proxies-policy-impl-Networks-client_ip-default_tactic =
+    (auto, append-nil, goes_on, stops_at_malformed, stops_at_untrusted)
+
+pub trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits {𝓁} :
+    needs.trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits-goal {𝓁}
+trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits known =
+    grind (one_shifted (32 - known.args.prefix) 32, two-pow-pos (32 - known.args.prefix))
+
+-- The standard library's contracts say what a text spells.
+pub trusted_proxies-policy-address {𝓁} : needs.trusted_proxies-policy-address-needs {𝓁}
+unfolding Spells
+trusted_proxies-policy-address = grind

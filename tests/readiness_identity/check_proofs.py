@@ -406,7 +406,9 @@ NATIVE_NAMES = (
     "fang::text_input::lookup_counts_exact_names_in_order",
     "fang::text_input::repeated_names_are_refused_without_their_values",
     "fang::text_input::text_conversions_name_the_field",
+    "fang::trusted_proxies::a_network_matches_exactly_its_leading_bits",
     "fang::trusted_proxies::client_is_the_nearest_untrusted_hop",
+    "fang::trusted_proxies::every_short_field_list_follows_the_walk",
     "fang::trusted_proxies::invalid_networks_are_rejected",
     "fang::trusted_proxies::networks_match_whole_prefixes",
     "fang::websocket::close_payloads",
@@ -978,16 +980,19 @@ CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
 CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt",
                        "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
-                       "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/Whitespace.antt")
+                       "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
+                       "specs/Whitespace.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
                      "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
-                     "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt", "proofs/Whitespace.antt")
+                     "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
+                     "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt", "src/pool/completion.rt",
                      "src/routing.rt", "src/cors.rt", "src/server.rt",
-                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt")
+                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt",
+                     "src/protocol/whitespace.rt", "src/trusted_proxies.rt", "src/trusted_proxies/policy.rt")
 
 
 def local_antt_sources(name):
