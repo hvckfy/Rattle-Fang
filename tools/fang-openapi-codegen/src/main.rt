@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! Generate model types, literal operation declarations, bounded JSON codecs and buffered adapters. No transport or dispatch.
+//! Generate model types, literal operations, bounded JSON codecs and buffered adapters. No transport or dispatch.
 use fang::{JsonTree, JsonValue};
 use std::io;
 
@@ -300,10 +300,10 @@ fn model(name: String, value: &JsonValue<'_>, codecs: bool) -> Answer<Model> {
     Ok(Model { name, fields })
 }
 
-enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs, LiteralJsonCodecs, LiteralBufferedAdapters }
+enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations, JsonCodecs, LiteralJsonCodecs, LiteralBufferedAdapters, LiteralBufferedClientAdapters }
 
 fn uses_codecs(profile: &Profile) -> bool {
-    matches!(profile, Profile::JsonCodecs | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters)
+    matches!(profile, Profile::JsonCodecs | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters)
 }
 
 enum LiteralMethod { Get, Post }
@@ -459,7 +459,7 @@ fn parse(bytes: &[u8], profile: &Profile) -> Answer<(Vec<Model>, Vec<LiteralOper
         Profile::Models | Profile::JsonCodecs => { object_names(&paths, 0)?; Vec::new() },
         Profile::LiteralGet => literal_operations(&paths, LiteralMethod::Get)?,
         Profile::LiteralPost => literal_operations(&paths, LiteralMethod::Post)?,
-        Profile::LiteralOperations | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters => mixed_literal_operations(&paths)?,
+        Profile::LiteralOperations | Profile::LiteralJsonCodecs | Profile::LiteralBufferedAdapters | Profile::LiteralBufferedClientAdapters => mixed_literal_operations(&paths)?,
     };
     let components = field(&root, "components")?;
     allowed(&components, &["schemas"])?;
@@ -932,12 +932,65 @@ fn append_buffered_response(out: &mut String) -> Answer<()> {
     append(out, "    }\n")
 }
 
-fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters: bool) -> Answer<()> {
+// Outbound conversions only create an unbound draft and a bounded body, or
+// inspect a completed fixed-length response supplied by the caller.
+fn append_buffered_client_support(out: &mut String) -> Answer<()> {
+    append(out, "#[derive(Debug)]\n")?;
+    append(out, "pub enum OpenApiBufferedClientAdapterError {\n")?;
+    append(out, "    Request(HttpClientError),\n    IncompleteResponse,\n    Status,\n    Framing,\n    Length,\n    BodyTooLarge,\n    MediaType,\n    ContentEncoding,\n    Codec(OpenApiCodecError),\n}\n\n")?;
+    append(out, "fn check_buffered_response<T: TimedTransport>(response: &OutboundResponse<'_, T>, bytes: &[u8]) -> Result<(), OpenApiBufferedClientAdapterError> {\n")?;
+    append(out, "    if !response.complete_message() { return Err(OpenApiBufferedClientAdapterError::IncompleteResponse); }\n")?;
+    append(out, "    let head = response.head();\n")?;
+    append(out, "    if head.status() != 200 { return Err(OpenApiBufferedClientAdapterError::Status); }\n")?;
+    append(out, "    let BodyKind::Fixed(length) = head.body_kind() else { return Err(OpenApiBufferedClientAdapterError::Framing); };\n")?;
+    append(out, "    if length != bytes.len() { return Err(OpenApiBufferedClientAdapterError::Length); }\n")?;
+    append(out, "    if bytes.len() > 65_536 { return Err(OpenApiBufferedClientAdapterError::BodyTooLarge); }\n")?;
+    append(out, "    let mut found = false;\n")?;
+    append(out, "    for field in head.fields() {\n")?;
+    append(out, "        if field.name().eq_ignore_ascii_case(b\"content-encoding\") { return Err(OpenApiBufferedClientAdapterError::ContentEncoding); }\n")?;
+    append(out, "        if !field.name().eq_ignore_ascii_case(b\"content-type\") { continue; }\n")?;
+    append(out, "        let value = field.value();\n")?;
+    append(out, "        let suffix = b\"; charset=utf-8\";\n")?;
+    append(out, "        let media = if value.ends_with(suffix) { &value[..value.len() - suffix.len()] } else { value };\n")?;
+    append(out, "        if found || !media.eq_ignore_ascii_case(b\"application/json\") { return Err(OpenApiBufferedClientAdapterError::MediaType); }\n")?;
+    append(out, "        found = true;\n")?;
+    append(out, "    }\n")?;
+    append(out, "    if !found { return Err(OpenApiBufferedClientAdapterError::MediaType); }\n")?;
+    append(out, "    Ok(())\n}\n\n")
+}
+
+fn append_buffered_client_request(out: &mut String, post: bool) -> Answer<()> {
+    append(out, "\n    /// Prepare a fixed request and body; the caller owns transport.\n")?;
+    append(out, "    pub fn to_request(&self) -> Result<(OutboundRequest, Vec<u8>), OpenApiBufferedClientAdapterError> {\n")?;
+    if post {
+        append(out, "        let body = self.body.to_json().map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n")?;
+        append(out, "        let mut request = OutboundRequest::new(Method::Post, Self::PATH.as_bytes()).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
+        append(out, "        let field = Header::new(b\"Content-Type\", Self::MEDIA_TYPE.as_bytes()).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
+        append(out, "        request.add_header(field).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
+        append(out, "        Ok((request, body))\n")?;
+    } else {
+        append(out, "        let request = OutboundRequest::new(Method::Get, Self::PATH.as_bytes()).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
+        append(out, "        Ok((request, Vec::new()))\n")?;
+    }
+    append(out, "    }\n")
+}
+
+fn append_buffered_client_response(out: &mut String, target: &str) -> Answer<()> {
+    append(out, "\n    /// Decode only the complete bytes read by the caller from this same response.\n")?;
+    append(out, "    pub fn from_response<T: TimedTransport>(response: &OutboundResponse<'_, T>, bytes: &[u8]) -> Result<Self, OpenApiBufferedClientAdapterError> {\n")?;
+    append(out, "        check_buffered_response(response, bytes)?;\n")?;
+    append(out, &format!("        let body = Model_{}::from_json(bytes).map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n", target))?;
+    append(out, "        Ok(Self { body })\n")?;
+    append(out, "    }\n")
+}
+
+fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters: bool, buffered_client_adapters: bool) -> Answer<()> {
     append(out, &format!("pub struct GetRequest_{} {{}}\n\n", operation.id))?;
     append(out, &format!("impl GetRequest_{} {{\n", operation.id))?;
     append(out, "    pub const METHOD: &'static str = \"GET\";\n")?;
     append(out, &format!("    pub const PATH: &'static str = \"{}\";\n", operation.path))?;
     if buffered_adapters { append_buffered_request(out, None)?; }
+    if buffered_client_adapters { append_buffered_client_request(out, false)?; }
     append(out, "}\n\n")?;
     append(out, &format!("pub struct GetResponse_{} {{\n", operation.id))?;
     append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.response_target))?;
@@ -945,10 +998,11 @@ fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters:
     append(out, "    pub const STATUS: u16 = 200;\n")?;
     append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n")?;
     if buffered_adapters { append_buffered_response(out)?; }
+    if buffered_client_adapters { append_buffered_client_response(out, &operation.response_target)?; }
     append(out, "}\n")
 }
 
-fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &str, buffered_adapters: bool) -> Answer<()> {
+fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &str, buffered_adapters: bool, buffered_client_adapters: bool) -> Answer<()> {
     append(out, &format!("pub struct PostRequest_{} {{\n", operation.id))?;
     append(out, &format!("    pub body: Model_{},\n}}\n\n", request_target))?;
     append(out, &format!("impl PostRequest_{} {{\n", operation.id))?;
@@ -956,6 +1010,7 @@ fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &
     append(out, &format!("    pub const PATH: &'static str = \"{}\";\n", operation.path))?;
     append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n")?;
     if buffered_adapters { append_buffered_request(out, Some(request_target))?; }
+    if buffered_client_adapters { append_buffered_client_request(out, true)?; }
     append(out, "}\n\n")?;
     append(out, &format!("pub struct PostResponse_{} {{\n", operation.id))?;
     append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.response_target))?;
@@ -963,6 +1018,7 @@ fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &
     append(out, "    pub const STATUS: u16 = 200;\n")?;
     append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n")?;
     if buffered_adapters { append_buffered_response(out)?; }
+    if buffered_client_adapters { append_buffered_client_response(out, &operation.response_target)?; }
     append(out, "}\n")
 }
 
@@ -971,6 +1027,7 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     validate(&models)?;
     let codecs = uses_codecs(&profile);
     let buffered_adapters = matches!(&profile, Profile::LiteralBufferedAdapters);
+    let buffered_client_adapters = matches!(&profile, Profile::LiteralBufferedClientAdapters);
     if codecs {
         validate_codec_fields(&models)?;
         validate_codec_values(&models)?;
@@ -993,6 +1050,7 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         Profile::LiteralOperations => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal operation contracts.\n\n".to_string(),
         Profile::LiteralJsonCodecs => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal operation contracts and JSON codecs.\n\n".to_string(),
         Profile::LiteralBufferedAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered request and response adapters.\n\n".to_string(),
+        Profile::LiteralBufferedClientAdapters => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal buffered outbound request and response adapters.\n\n".to_string(),
         Profile::JsonCodecs => {
             if has_codec_reference_arrays(&models) {
                 "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; closed model reference-array JSON codecs.\n\n".to_string()
@@ -1006,8 +1064,12 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         },
     };
     if buffered_adapters { append(&mut out, "use fang::{Request, Response, Status};\n")?; }
+    if buffered_client_adapters {
+        append(&mut out, "use fang_http_client::{BodyKind, Error as HttpClientError, Header, Method, Request as OutboundRequest, Response as OutboundResponse, TimedTransport};\n")?;
+    }
     if codecs { append_codec_support(&mut out, &models)?; }
     if buffered_adapters { append_buffered_adapter_support(&mut out)?; }
+    if buffered_client_adapters { append_buffered_client_support(&mut out)?; }
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
         for field in &model.fields {
@@ -1023,8 +1085,8 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     for (i, operation) in operations.iter().enumerate() {
         if i != 0 { append(&mut out, "\n")?; }
         match &operation.request_target {
-            Some(target) => append_post(&mut out, operation, target, buffered_adapters)?,
-            None => append_get(&mut out, operation, buffered_adapters)?,
+            Some(target) => append_post(&mut out, operation, target, buffered_adapters, buffered_client_adapters)?,
+            None => append_get(&mut out, operation, buffered_adapters, buffered_client_adapters)?,
         }
     }
     Ok(out)
@@ -1056,8 +1118,9 @@ fn main() {
         Some(flag) if flag == b"--json-codecs" && args.next_bytes().is_none() => Profile::JsonCodecs,
         Some(flag) if flag == b"--literal-json-codecs" && args.next_bytes().is_none() => Profile::LiteralJsonCodecs,
         Some(flag) if flag == b"--literal-buffered-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedAdapters,
+        Some(flag) if flag == b"--literal-buffered-client-adapters" && args.next_bytes().is_none() => Profile::LiteralBufferedClientAdapters,
         _ => {
-            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs | --literal-json-codecs | --literal-buffered-adapters]");
+            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations | --json-codecs | --literal-json-codecs | --literal-buffered-adapters | --literal-buffered-client-adapters]");
             std::process::exit(1);
         },
     };

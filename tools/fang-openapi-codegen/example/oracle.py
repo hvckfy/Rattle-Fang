@@ -1297,6 +1297,70 @@ for change in (
     change(invalid)
     reject_buffered(encode(invalid))
 
+# The outbound buffered profile is also explicit. The same combined
+# models and literal operation grammar are required, with no change to
+# the prior model, combined or inbound adapter profiles.
+BUFFERED_CLIENT_MODE = "--literal-buffered-client-adapters"
+buffered_client_expected = (HERE / "literal-buffered-client-adapters.expected.rt.txt").read_bytes()
+buffered_client_scalar_expected = (HERE / "literal-buffered-client-scalar.expected.rt.txt").read_bytes()
+
+
+def accept_buffered_client(data):
+    return accept(data, BUFFERED_CLIENT_MODE)
+
+
+def reject_buffered_client(data):
+    reject(data, BUFFERED_CLIENT_MODE)
+
+
+for fixture, expected in (
+    (combined_fixture, buffered_client_expected),
+    (mixed_fixture, buffered_client_scalar_expected),
+):
+    if accept_buffered_client(fixture) != expected or accept_buffered_client(fixture) != expected:
+        raise AssertionError("fixed buffered outbound adapter source mismatch")
+    if accept_buffered_client(encode(reverse_members(json.loads(fixture)))) != expected:
+        raise AssertionError("buffered outbound source changed under member reordering")
+
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE):
+    reject(combined_fixture, old_mode, BUFFERED_CLIENT_MODE)
+    reject(combined_fixture, BUFFERED_CLIENT_MODE, old_mode)
+reject(combined_fixture, BUFFERED_CLIENT_MODE, BUFFERED_CLIENT_MODE)
+for standalone in (FIXTURE, codec_fixture, array_fixture, reference_fixture, reference_array_fixture):
+    reject_buffered_client(standalone)
+padded_client = combined_fixture + b" " * (65536 - len(combined_fixture))
+if accept_buffered_client(padded_client) != buffered_client_expected:
+    raise AssertionError("exact buffered outbound input cap did not retain the same source")
+reject_buffered_client(padded_client + b" ")
+
+eight_client = accept_buffered_client(counted_combined(4, False))
+if eight_client.count(b"pub fn to_request(") != 8 or eight_client.count(b"pub fn from_response<") != 8:
+    raise AssertionError("buffered outbound limit lost or duplicated declarations")
+reject_buffered_client(counted_combined(4, True))
+reject_buffered_client(encode(wide_combined))
+accept_buffered_client(encode(bounded_combined))
+
+for change in (
+    lambda doc: doc["paths"].clear(),
+    lambda doc: doc["paths"]["/batch/history"]["get"].__setitem__("operationId", "writeBatch"),
+    lambda doc: doc["paths"]["/batch/history"].update({"parameters": []}),
+    lambda doc: doc["paths"]["/batch/history"].update({"delete": {}}),
+    lambda doc: doc["paths"]["/batch"]["get"].update({"requestBody": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"]).__setitem__("required", False),
+    lambda doc: request_body(doc["paths"]["/batch"]["post"])["content"].update({"text/plain": {}}),
+    lambda doc: post_response_media(doc["paths"]["/batch/history"]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"]["/batch/history"]["get"]["responses"].update({"204": {}}),
+    lambda doc: doc["paths"]["/batch"]["post"].update({"security": []}),
+    lambda doc: doc.update({"security": []}),
+    lambda doc: doc["components"]["schemas"]["Batch"]["properties"]["rows"].pop("maxItems"),
+    lambda doc: doc["components"]["schemas"].update({"Unused": model({"missing": ref("Missing")})}),
+    lambda doc: doc["components"]["schemas"].update(reference_array_bound(127)),
+):
+    invalid = copy.deepcopy(combined_document)
+    change(invalid)
+    reject_buffered_client(encode(invalid))
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -1351,4 +1415,12 @@ actual = accept_buffered(mixed_fixture)
 if actual != buffered_scalar_expected:
     raise AssertionError("buffered scalar source changed after qualification")
 (generated / "literal_buffered_scalar.rt").write_bytes(actual)
+actual = accept_buffered_client(combined_fixture)
+if actual != buffered_client_expected:
+    raise AssertionError("buffered outbound source changed after qualification")
+(generated / "literal_buffered_client_adapters.rt").write_bytes(actual)
+actual = accept_buffered_client(mixed_fixture)
+if actual != buffered_client_scalar_expected:
+    raise AssertionError("buffered outbound scalar source changed after qualification")
+(generated / "literal_buffered_client_scalar.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
