@@ -685,7 +685,11 @@ Three unpaced samples per server determine capacity for each case. The slowest s
 - `client-cpu`: the client uses at least 90% of the CPU time of its CPUs.
 - `late-sends`: the late sends of the client make up at least 50% of the latency of the slowest 1%.
 
+The slowest 1% are `ceil(count / 100)` requests. If latencies are equal, the earlier request in the client's output comes first. Each result names this rule in `slowest_percent_rule`. Results without this field rounded down and preferred the later request, so do not pool their `slowest_percent_share` or `late-sends` marks with newer ones. The latency percentiles did not change.
+
 A sample below 99% of the offered rate counts as missed.
+
+**Request accounting.** In every matrix, a client stops at its first error. A result is rejected if it has more than one error per client, if requests are missing without an error, or if its connections do not fit its requests. A possible result with errors stays in the report as failed, with its counts. A sample passes only if all requests succeed over exactly the expected connections.
 
 #### Fixed-rate results
 

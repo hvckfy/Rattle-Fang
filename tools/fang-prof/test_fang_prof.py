@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 import struct
-from unittest.mock import patch, Mock
+from unittest.mock import MagicMock, Mock, patch
 from pathlib import Path
 import tempfile
 
@@ -18,6 +18,8 @@ import elf_oracle_fixture
 import elf_profile_oracle
 import prepare_core
 import exercise
+import exercise_grpc
+import exercise_h2
 import exercise_ws
 import exercise_logical
 
@@ -852,6 +854,53 @@ class ProfileTests(unittest.TestCase):
                     first.replace(b"X-Profile-Fixture: yes", b"X-Profile-Fixture: " + b"x" * 4097)):
             with self.assertRaises(RuntimeError):
                 exercise.read_fixture_response(io.BytesIO(bad), b"defer")
+
+    def test_load_clock_stops_before_the_percentile(self):
+        class Clock:
+            now = 10
+
+            def monotonic(self):
+                self.now += 2
+                return self.now
+
+            def sort(self, values):
+                self.now += 100
+                return sorted(values)
+
+        response = Mock(status=200, getheader=Mock(return_value="yes"), read=Mock(return_value=b"wait"))
+        connection = Mock(getresponse=Mock(return_value=response))
+        streams = {sid: dict(status=b"200", body=b"ok", end=True) for sid in range(1, 16, 2)}
+        cases = (
+            (exercise, exercise.http.client, dict(HTTPConnection=Mock(return_value=connection)),
+             lambda: exercise.load(1, "wait", [0], b"wait"), "requests", "requests_per_second", "p99_ns", 1024),
+            (exercise_h2, exercise_h2.wire, dict(connect=MagicMock(), collect=Mock(return_value=streams)),
+             lambda: exercise_h2.load(1, [0]), "completed_streams", "streams_per_second_including_connections",
+             "batch_p99_ns", 512),
+            (exercise_grpc, exercise_grpc.wire, dict(connect=MagicMock(), rpc_send=Mock(), rpc_collect=Mock(), assert_rpc=Mock()),
+             lambda: exercise_grpc.load(1, [0]), "completed_rpcs", "rpcs_per_second_including_connections",
+             "rpc_status_roundtrip_p99_ns", 512),
+            (exercise_ws, exercise_ws, dict(session=MagicMock(), expect_frame=Mock(), close_session=Mock()),
+             lambda: exercise_ws.matched_load(1, [0]), "echoed_messages", "messages_per_second_including_sessions",
+             "echo_p99_ns", 512),
+        )
+        for module, target, fakes, load, count, rate, percentile, expected in cases:
+            clock = Clock()
+            shared = getattr(module, "ex", module)
+            with self.subTest(module=module.__name__), patch.multiple(target, **fakes), \
+                    patch("time.monotonic", clock.monotonic), patch("os.sched_getaffinity", return_value={0}, create=True), \
+                    patch.object(module, "sorted", clock.sort, create=True), \
+                    patch.object(shared, "sorted", clock.sort, create=True):
+                result = load()
+            # One clock step passes between start and stop. A sort inside the window would add 100 seconds.
+            self.assertEqual((result[count], result["elapsed_seconds"], result[rate]), (expected, 2, expected / 2))
+            self.assertGreaterEqual(result[percentile], 0)
+            self.assertGreaterEqual(clock.now, 114)
+
+    def test_percentile_is_the_nearest_rank_of_unsorted_values(self):
+        values = [3, 1, 2]
+        self.assertEqual((exercise.p99(values), values), (3, [3, 1, 2]))
+        self.assertEqual(exercise.p99(list(range(100, 0, -1))), 99)
+        self.assertEqual(exercise.p99(list(range(101, 0, -1))), 100)
 
     def test_collection_bound(self):
         with tempfile.TemporaryDirectory() as temporary:
