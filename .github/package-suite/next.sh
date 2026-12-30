@@ -21,5 +21,23 @@ case "$1" in
         suite_test //weighted:weighted_test
         suite_build //weighted/bench:selection
         ./bazel-bin/weighted/bench/selection ;;
+    auth)
+        cd packages/fang-auth
+        suite_build //:fang_auth //:roles
+        suite_test //:auth_test
+        timeout 30 ./bazel-bin/roles ;;
+    mcp)
+        cd packages/fang-mcp
+        suite_test //:mcp_test
+        cd ../../tools/fang-dev-mcp
+        suite_build //:dev_mcp
+        timeout 50 python3 -I client.py ./bazel-bin/dev_mcp ;;
+    mysql)
+        (cd packages/fang-sql && suite_test //:builder_test)
+        cd packages/fang-sql/mysql
+        suite_test --@fang_openssl_backend//:mode=system //:adapter_test
+        suite_build --@fang_openssl_backend//:mode=system //:backend_test
+        bash ../../fang-mysql/ci/check-verdict.sh bazel-bin/backend_test.verdict.axioms
+        bash tests/backend.sh --bench ;;
     *) exit 2 ;;
 esac
