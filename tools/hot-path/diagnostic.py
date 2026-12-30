@@ -7,6 +7,7 @@ import re
 import statistics
 import subprocess
 import sys
+from collections import Counter, defaultdict
 from fractions import Fraction
 from pathlib import Path
 
@@ -27,26 +28,37 @@ PROFILES = tuple(f"{name}-{count}-{index}.callgrind"
                  for index in range(hot_path.REPETITIONS))
 
 
-def parse_code(text):
-    """Use complete instruction rows only. A hole inside a symbol is not evidence of its size."""
+def parse_code(text, observed=None):
+    """Keep local definitions separate. Resolve a repeated name only with unambiguous instruction PCs."""
+    observed = observed or {}
     listing, sizes, uncertain = [], {}, set()
+    definitions, matches = defaultdict(list), defaultdict(set)
+    direct = Counter()
     current = None
     for line in text.splitlines():
         if header := re.fullmatch(r"([0-9a-f]+) <(.+)>:", line):
             current = header[2]
-            if current in sizes:
-                raise ValueError(f"ambiguous disassembly for {current}")
             first = int(header[1], 16)
-            sizes[current] = 0
+            if first in sizes:
+                raise ValueError(f"duplicate disassembly address {first:x}")
+            definitions[current].append(first)
+            sizes[first] = 0
             prologue = hot_path.PROLOGUE
-            listing.append(line)
+            # The V1 frame parser keys its output by symbol name. Give it unique local keys.
+            # Leave call operands as printed so its static call counts still use the real names.
+            listing.append(f"{first:x} <{first:x}>:")
         elif current is not None and (re.match(r"\s*[0-9a-f]+:", line) or line.strip() == "..."):
             code = INSTRUCTION.fullmatch(line)
             octets = code[2].split() if code else []
             if not (1 <= len(octets) <= 15 and all(len(byte) == 2 for byte in octets)
-                    and int(code[1], 16) == first + sizes[current]):
+                    and int(code[1], 16) == first + sizes[first]):
                 raise ValueError(f"incomplete instruction bytes for {current}")
-            sizes[current] += len(octets)
+            pc = first + sizes[first]
+            if pc in observed.get(current, ()):
+                matches[first].add(pc)
+            sizes[first] += len(octets)
+            if target := re.fullmatch(r"call\w*\s+([0-9a-f]+)\s+<([^>+]+)>", code[3]):
+                direct[target[2], int(target[1], 16)] += 1
             listing.append(f"{code[1]}:\t{code[3]}")
             if prologue:
                 operation = code[3].split()[0]
@@ -58,12 +70,32 @@ def parse_code(text):
                     if (operation in ("(bad)", ".byte", "enter", "enterq") or
                             re.search(r",\s*%rsp$", code[3]) and operation not in ("add", "addq") and
                             not re.fullmatch(r"(?:subq?\s+\$0x[0-9a-f]+|leaq?\s+-0x[0-9a-f]+\(%rsp\)),\s*%rsp", code[3])):
-                        uncertain.add(current)
+                        uncertain.add(first)
     if not any(sizes.values()):
         raise ValueError("no instruction bytes in the disassembly")
+    last = 0
+    for start in sorted(sizes):
+        if start < last:
+            raise ValueError(f"overlapping disassembly at {start:x}")
+        last = start + sizes[start]
     frames, _, sites = hot_path.parse_code("\n".join(listing))
-    return {name: {"frame": None if name in uncertain else frames[name], "size": size,
-                   "call_sites": sites.get(name, 0)} if size else UNKNOWN for name, size in sizes.items()}
+    result = {}
+    for name, starts in definitions.items():
+        first, calls = starts[0], sites.get(name, 0)
+        if len(starts) > 1:
+            if any(not sizes[start] for start in starts):
+                raise ValueError(f"incomplete repeated disassembly for {name}")
+            # Profiles aggregate by name. Never attribute all calls to the last definition.
+            pcs = observed.get(name)
+            found = [start for start in starts if pcs and matches[start] == pcs]
+            if len(found) != 1 or sum(direct[name, start] for start in starts) != calls:
+                result[name] = UNKNOWN
+                continue
+            first = found[0]
+            calls = direct[name, first]
+        result[name] = ({"frame": None if first in uncertain else frames[f"{first:x}"],
+                         "size": sizes[first], "call_sites": calls} if sizes[first] else UNKNOWN)
+    return result
 
 
 def growth(low, high):
@@ -198,6 +230,7 @@ def measure(server, profiles):
             return hashlib.file_digest(source, "sha256").hexdigest()
 
     inputs = {"elf": elf()}
+    observed = defaultdict(set)
 
     def decode(name, data):
         inputs[name] = hashlib.sha256(data).hexdigest()
@@ -205,16 +238,19 @@ def measure(server, profiles):
 
     def counts(name, requests, repetition):
         key = f"{name}-{requests}-{repetition}.callgrind"
-        return hot_path.parse_counts(decode(key, (profiles / key).read_bytes()))
+        profile = hot_path.parse_counts(decode(key, (profiles / key).read_bytes()))
+        for function, pc in profile[0]:
+            observed[function].add(pc)
+        return profile
 
     # Do not let objdump abbreviate runs of zeroes inside a symbol.
     data = subprocess.check_output(["objdump", "-d", "-z", "--insn-width=15", str(server)])
     if elf() != inputs["elf"]:
         raise ValueError("the server changed during disassembly")
-    code = parse_code(decode("disassembly", data))
+    listing = decode("disassembly", data)
     details = {name: [detail(counts(name, hot_path.LOW, repetition), counts(name, hot_path.HIGH, repetition))
                       for repetition in range(hot_path.REPETITIONS)] for name in hot_path.WORKLOADS}
-    return build(details, code, inputs)
+    return build(details, parse_code(listing, observed), inputs)
 
 
 def canonical(record):
