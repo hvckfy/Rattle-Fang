@@ -1,0 +1,14 @@
+#![dialect(Rust)]
+
+//! Optional W3C propagation, trace protobuf encoding and bounded admission.
+//! No default server instrumentation, transport, randomness, or global collector.
+mod cap;
+mod propagation;
+mod span;
+mod queue;
+
+pub use propagation::{Context, Inbound, InboundTrust, extract_remote, PropagationError, TraceState, parse_parent, parse_state, MAX_STATE_BYTES};
+pub use span::{Span, Kind, SpanError, encode_batch, MAX_BATCH, MAX_NAME_BYTES};
+pub use queue::{Admission, QueueCounts, QueueError, Receiver, Sender, bounded_queue, MAX_QUEUE};
+#[cfg(test)]
+mod tests;

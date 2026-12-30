@@ -1,0 +1,148 @@
+-- Which extension a name has, and that its media type depends on nothing else and comes from the table.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.core.specs.Text.Str use SameButCase, in_lowercase
+from Rattle.fang.specs.Mime use Listed, fallback, find, has_no_dot, last_extension, media_type, same_but_case, table
+from RattleGenerated.Prelude use None, Some
+from native.Bool use eqb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- ---- The scan from the end
+
+one_byte_back : (name : List ℕ) (at byte : ℕ)
+    → HasAt name at byte
+    → last_extension (drop (suc at) name) ≡ None
+    → last_extension (drop at name) ≡ cond (eqb byte 46) (Some (drop (suc at) name)) None
+one_byte_back name at byte found none = grind only (drop_at name at found, none)
+
+later_dot_wins : (at : ℕ) (name extension : List ℕ)
+    → last_extension (drop at name) ≡ Some extension
+    → last_extension name ≡ Some extension
+later_dot_wins zero _ _ found = found
+later_dot_wins (suc _) [] _ found = found
+later_dot_wins (suc at) (_ ∷ rest) extension found = grind only (later_dot_wins at rest extension found)
+
+pub no_dot_before : (name : List ℕ) (start byte : ℕ)
+    → 0 < start
+    → HasAt name (start - 1) byte
+    → eqb byte 46 ≡ false
+    → last_extension (drop start name) ≡ None
+    → last_extension (drop (start - 1) name) ≡ None
+no_dot_before name start byte positive found other none =
+    let same : suc (start - 1) ≡ start = omega only positive in
+    grind only (one_byte_back name (start - 1) byte found, same, other, none)
+
+pub last_dot : (name : List ℕ) (start byte : ℕ)
+    → 0 < start
+    → HasAt name (start - 1) byte
+    → eqb byte 46 ≡ true
+    → last_extension (drop start name) ≡ None
+    → last_extension name ≡ Some (drop start name)
+last_dot name start byte positive found dot none =
+    let same : suc (start - 1) ≡ start = omega only positive in
+    later_dot_wins (start - 1) name (drop start name)
+        (grind only (one_byte_back name (start - 1) byte found, same, dot, none))
+
+-- ---- The comparison
+
+same_in : (one other : List ℕ) → SameButCase one other → same_but_case one other ≡ true
+same_in [] [] _ = refl
+same_in [] (_ ∷ _) same = absurd (grind only same.0)
+same_in (_ ∷ _) [] same = absurd (grind only same.0)
+same_in (x ∷ one) (y ∷ other) same =
+    grind only (same.1 0 x y omega refl refl,
+        same_in one other (grind only same.0, λ i a b below at_one at_other.
+            same.1 (suc i) a b (omega only below) at_one at_other))
+
+same_at : (one other : List ℕ)
+    → same_but_case one other ≡ true
+    → (i x y : ℕ)
+    → get_elem? one i ≡ Some x
+    → get_elem? other i ≡ Some y
+    → to_ascii_lowercase x ≡ to_ascii_lowercase y
+same_at [] _ _ _ _ _ at_one _ = absurd (grind only at_one)
+same_at (_ ∷ _) [] same _ _ _ _ _ = absurd (grind only same)
+same_at (_ ∷ _) (_ ∷ _) same zero _ _ at_one at_other = grind only (same, at_one, at_other)
+same_at (_ ∷ one) (_ ∷ other) same (suc i) x y at_one at_other =
+    same_at one other (grind only same) i x y at_one at_other
+
+same_length : (one other : List ℕ) → same_but_case one other ≡ true → length one ≡ length other
+same_length [] [] _ = refl
+same_length [] (_ ∷ _) same = absurd (grind only same)
+same_length (_ ∷ _) [] same = absurd (grind only same)
+same_length (_ ∷ one) (_ ∷ other) same = grind only (same_length one other (grind only same))
+
+-- The standard library's comparison is the one of the specification.
+pub same_but_case_is_tested : (result : Bool) (one other : List ℕ)
+    → (result ≡ true ↔ SameButCase one other)
+    → same_but_case one other ≡ result
+same_but_case_is_tested true one other tested = same_in one other (tested.0 refl)
+same_but_case_is_tested false one other tested = refuted (same_but_case one other) λ same.
+    tested.1 (same_length one other same, λ i x y _. same_at one other same i x y)
+  where
+    refuted : (b : Bool) → (b ≡ true → false ≡ true) → b ≡ false
+    refuted false _ = refl
+    refuted true absurdly = sym (absurdly refl)
+
+-- ---- What the specification says
+
+pub name_without_a_dot_has_no_extension : (name : List ℕ) → has_no_dot name ≡ true → last_extension name ≡ None
+name_without_a_dot_has_no_extension [] _ = refl
+name_without_a_dot_has_no_extension (_ ∷ rest) clean =
+    grind only (name_without_a_dot_has_no_extension rest (grind only clean), clean)
+
+pub extension_follows_the_last_dot : (stem extension : List ℕ)
+    → has_no_dot extension ≡ true
+    → last_extension (stem ++ (46 ∷ extension)) ≡ Some extension
+extension_follows_the_last_dot [] extension clean =
+    grind only (name_without_a_dot_has_no_extension extension clean)
+extension_follows_the_last_dot (_ ∷ stem) extension clean =
+    grind only (extension_follows_the_last_dot stem extension clean)
+
+-- Whatever comes before the last dot has no influence.
+pub media_type_ignores_the_stem : (stem extension : List ℕ)
+    → has_no_dot extension ≡ true
+    → media_type (stem ++ (46 ∷ extension)) ≡ find extension table
+media_type_ignores_the_stem stem extension clean =
+    ap (λ it. elim it [ None ↦ fallback | Some found ↦ find found table ])
+        (extension_follows_the_last_dot stem extension clean)
+
+same_in_lowercase : (one other : List ℕ) → same_but_case (in_lowercase one) other ≡ same_but_case one other
+same_in_lowercase [] [] = refl
+same_in_lowercase [] (_ ∷ _) = refl
+same_in_lowercase (_ ∷ _) [] = refl
+same_in_lowercase (_ ∷ one) (_ ∷ other) = grind (same_in_lowercase one other)
+
+pub lookup_ignores_case : (extension : List ℕ) (rows : List (List ℕ × List ℕ))
+    → find (in_lowercase extension) rows ≡ find extension rows
+lookup_ignores_case _ [] = refl
+lookup_ignores_case extension (row ∷ rows) =
+    grind only (same_in_lowercase extension row.0, lookup_ignores_case extension rows)
+
+found_is_listed : (extension : List ℕ) (rows : List (List ℕ × List ℕ)) → Listed (find extension rows) rows
+found_is_listed _ [] = refl
+found_is_listed extension (row ∷ rows) = pick (found_is_listed extension rows) (same_but_case extension row.0)
+  where
+    pick : Listed (find extension rows) rows
+        → (same : Bool)
+        → Listed (cond same row.1 (find extension rows)) (row ∷ rows)
+    pick _ true = inl refl
+    pick later false = inr later
+
+fallback_is_listed : (rows : List (List ℕ × List ℕ)) → Listed fallback rows
+fallback_is_listed [] = refl
+fallback_is_listed (_ ∷ rows) = inr (fallback_is_listed rows)
+
+-- A media type is a literal of the table or the fallback, for any name.
+pub media_type_is_listed : (name : List ℕ) → Listed (media_type name) table
+media_type_is_listed name = elim (last_extension name) as (λ it.
+    Listed (elim it [ None ↦ fallback | Some extension ↦ find extension table ]) table) [
+    | None ↦ fallback_is_listed table
+    | Some extension ↦ found_is_listed extension table
+  ]

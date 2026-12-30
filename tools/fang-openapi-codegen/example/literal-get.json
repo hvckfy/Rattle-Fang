@@ -1,0 +1,40 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Current item", "version": "1"},
+  "paths": {
+    "/items/current": {
+      "get": {
+        "operationId": "CurrentItem",
+        "responses": {
+          "200": {
+            "description": "Current item",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Item"}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Label": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": false
+      },
+      "Item": {
+        "type": "object",
+        "properties": {
+          "label": {"$ref": "#/components/schemas/Label"},
+          "id": {"type": "integer", "format": "int32"}
+        },
+        "required": ["id", "label"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
