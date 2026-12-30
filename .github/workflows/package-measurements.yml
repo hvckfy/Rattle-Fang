@@ -1,0 +1,66 @@
+name: Optional package measurements
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [json, workers, secrets, postgres, jobs]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+
+      - name: Confirm the Rattle toolchain
+        run: |
+          test "$RATTLE_COMMIT" = 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          test -d "$RATTLE_WORKSPACE"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+
+      - name: Restore standard library proofs from the existing seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+
+      - name: Run matched local fixtures
+        env:
+          PROFILE: ${{ matrix.profile }}
+          OUT: ${{ runner.temp }}/measurements
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir "$OUT"
+          {
+            git log -1 --format='%H %T'
+            echo "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $RATTLE_COMMIT"
+            uname -a
+            lscpu
+            bazel --version
+            sha256sum "$(command -v rattle)"
+          } > "$OUT/inputs.txt"
+          bash benchmarks/optional/run.sh "$PROFILE"
+          test -s "$OUT/samples.jsonl"
+          (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: measurements-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/measurements/
+          retention-days: 30
+          if-no-files-found: error
