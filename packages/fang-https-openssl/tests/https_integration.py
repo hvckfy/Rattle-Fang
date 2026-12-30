@@ -598,6 +598,67 @@ def exercise_cancel(f):
         assert idle_reader.read(1) == b""
 
 
+class PartialHandshake:
+    """A TLS client that stops after the first server bytes, so the server is inside its handshake."""
+    def __init__(self, f):
+        self.raw = f.tcp()
+        self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = f.context(alpn=["http/1.1"]).wrap_bio(self.incoming, self.outgoing, server_hostname="localhost")
+        assert not self.advance()
+        self.receive()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.raw.close()
+
+    def advance(self):
+        try:
+            self.tls.do_handshake()
+            done = True
+        except ssl.SSLWantReadError:
+            done = False
+        self.raw.sendall(self.outgoing.read())
+        return done
+
+    def receive(self):
+        data = self.raw.recv(65536)
+        if data:
+            self.incoming.write(data)
+        else:
+            self.incoming.write_eof()
+
+    def finish(self):
+        while not self.advance():
+            self.receive()
+
+    def read(self):
+        while True:
+            try:
+                return self.tls.read(1)
+            except ssl.SSLWantReadError:
+                self.receive()
+
+
+def set_stop(port):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as control:
+        assert control.recv(1) == b"", "stop flag not acknowledged"
+
+
+def exercise_handshake_cancel(f, control):
+    with PartialHandshake(f):
+        # The client leaves, so the server's handshake fails after stop.
+        set_stop(control)
+    with PartialHandshake(f) as client:
+        # The handshake completes after stop. Without close_notify this read raises SSLEOFError.
+        set_stop(control)
+        client.finish()
+        assert client.read() == b"", "HTTP data after stop"
+    f.plain_rejected()
+    assert f.request(CLOSE_GET)[0] == HEALTH
+
+
 def main(executable):
     check_chunk_decoder()
     check_checkpoint_reader()
@@ -606,7 +667,7 @@ def main(executable):
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
                             ("body-deadlines", 2), ("producer-results", 2),
-                            ("cancel", 2), ("accept-cancel", 1), ("shutdown", 2)):
+                            ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
@@ -628,6 +689,10 @@ def main(executable):
                     exercise_producer_results(f)
                 elif mode == "cancel":
                     exercise_cancel(f)
+                elif mode == "handshake-cancel":
+                    control = process.stdout.readline()
+                    assert control.startswith("CONTROL "), control
+                    exercise_handshake_cancel(f, int(control.split()[1]))
                 elif mode == "shutdown":
                     # The next admission must wake after both polling windows.
                     time.sleep(0.4)
@@ -643,6 +708,8 @@ def main(executable):
                     assert output.count("cancelled") == 2, output
                 if mode == "accept-cancel":
                     assert "accept cancelled" in output
+                if mode == "handshake-cancel":
+                    assert "handshake cancelled" in output, output
                 if mode == "shutdown":
                     assert output.count("shutdown passed") == 1, output
                 print(f"{mode}: {f.count} actual HTTPS connections passed")

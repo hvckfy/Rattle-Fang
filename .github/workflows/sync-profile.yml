@@ -179,7 +179,7 @@ jobs:
             --candidate-postgres "$RUNNER_TEMP/rss-candidate-sync_rss_postgres" \
             --operations 512 > "$OUT/rss-phases.jsonl"
           python3 -I benchmarks/sync/rss_profile.py report "$OUT/rss-phases.jsonl" > "$OUT/rss-phases.md"
-          # The full 4-phase × 6-arm report can be large. Keep it with the
+          # The full 5-phase × 6-arm report can be large. Keep it with the
           # raw samples and provenance in the existing workflow artifact.
           printf '\nHistorical RSS attribution: see rss-phases.md, rss-phases.jsonl and rss-inputs.txt in the artifact.\n' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable service

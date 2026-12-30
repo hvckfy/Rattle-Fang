@@ -110,6 +110,10 @@ for _ in range(count):
     print(0 if scenario == 'latency' else 12, flush=True)
 print('RELEASED' if scenario != 'released' else 'WRONG', flush=True)
 sys.stdin.buffer.read(1)
+if scenario == 'missing_trimmed':
+    sys.exit(0)
+print('TRIMMED' if scenario != 'trimmed' else 'WRONG', flush=True)
+sys.stdin.buffer.read(1)
 if scenario == 'exit':
     sys.exit(1)
 if scenario == 'trailing':
@@ -118,15 +122,20 @@ if scenario == 'trailing':
         path.chmod(0o755)
         return path
 
-    def test_ordinary_four_phase_protocol_and_invalid_events(self):
+    def test_five_phase_protocol_and_invalid_events(self):
         signal.signal(signal.SIGALRM, rss.timeout)
         with tempfile.TemporaryDirectory() as work:
-            for scenario in ("success", "startup", "done", "latency", "released", "exit", "trailing"):
+            for scenario in ("success", "startup", "done", "latency", "released",
+                             "trimmed", "missing_trimmed", "exit", "trailing"):
                 path = self.fixture(Path(work) / scenario, scenario)
-                with self.subTest(scenario=scenario), patch.object(rss, "stopped_snapshot", return_value=snapshot()):
+                views = [dict(snapshot(), smaps_rss_kib=20 + i * 4) for i in range(5)]
+                with self.subTest(scenario=scenario), patch.object(rss, "stopped_snapshot", side_effect=views) as stop:
                     if scenario == "success":
                         result = rss.sample(path, "json", 1, "fast", 100)
+                        self.assertEqual(tuple(result["phases"]), ("startup", "warm", "steady", "released", "trimmed"))
                         self.assertEqual(set(result["phases"]), set(rss.PHASES))
+                        self.assertEqual(stop.call_count, 5)
+                        self.assertEqual(list(result["phases"].values()), views)
                         self.assertEqual(result["sample_capacity_bytes"], 1600)
                         self.assertEqual(result["p99_ns"], 12)
                         self.assertEqual(len(result["latencies_ns"]), 100)
@@ -169,13 +178,16 @@ class MatrixTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as output:
                 rss.report(path)
             self.assertIn("Startup→released anon KiB", output.getvalue())
+            self.assertIn("Released→trimmed anon KiB", output.getvalue())
+            self.assertIn("Released→trimmed RSS KiB", output.getvalue())
             self.assertIn("combined→isolated", output.getvalue())
 
             for bad in (rows[:-1], rows + rows[:1], [rows[1], rows[0], *rows[2:]]):
                 write(bad)
                 with self.assertRaises(ValueError):
                     rss.load_complete(path)
-            for updates in ({"phases": {"startup": snapshot()}}, {"sample_capacity_bytes": 5},
+            old_phases = {phase: row for phase, row in rows[0]["phases"].items() if phase != "trimmed"}
+            for updates in ({"phases": {"startup": snapshot()}}, {"phases": old_phases}, {"sample_capacity_bytes": 5},
                             {"binary_sha256": "0"*64}, {"p99_ns": 11},
                             {"latencies_ns": [0]*100}, {"position": 4}, {"cpu_ns_per_op": 0}):
                 write([dict(rows[0], **updates), *rows[1:]])

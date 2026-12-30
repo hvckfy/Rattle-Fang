@@ -69,11 +69,14 @@ pub(crate) fn startup(args: &Arguments) {
     }
 }
 
-// This phase follows worker return and destruction of the operation-owned
-// values and the latency vector, not allocator trimming.
+// Observe ordinary scope exit first; only then ask the pinned allocator
+// to release unused memory. Both stops are outside the measured interval.
 pub(crate) fn released(args: &Arguments) {
     if args.rss_phases {
         println!("RELEASED");
+        control();
+        std::alloc::release_kept();
+        println!("TRIMMED");
         control();
     }
 }

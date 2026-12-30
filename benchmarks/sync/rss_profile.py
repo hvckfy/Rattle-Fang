@@ -20,7 +20,7 @@ from measure import process_clock, timeout
 CASES = {"json": (1, 100, 1000), "prepared": (1,), "batch": (1, 10, 100)}
 ARMS = ("master", "base", "fast")
 LAYOUTS = ("combined", "isolated")
-PHASES = ("startup", "warm", "steady", "released")
+PHASES = ("startup", "warm", "steady", "released", "trimmed")
 STATUS_FIELDS = ("VmHWM", "VmRSS", "RssAnon", "RssFile", "RssShmem")
 MAP_FIELDS = ("Rss", "Pss", "Anonymous", "Private_Clean", "Private_Dirty", "Swap")
 MAP_START = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) [-rwxps]{4} [0-9a-f]+ ([0-9a-f]+):([0-9a-f]+) (\d+)(?:\s+.*)?$")
@@ -187,6 +187,9 @@ def sample(binary, kind, size, mode, count):
             values = positive_latencies(raw, count)
             marker(proc, b"RELEASED\n")
             released = stopped_snapshot(proc, identity)
+            advance(proc)
+            marker(proc, b"TRIMMED\n")
+            trimmed = stopped_snapshot(proc, identity)
             trailing, _ = proc.communicate(b"S", timeout=60)
             if proc.returncode or trailing:
                 raise RuntimeError(f"sync RSS child exited with {proc.returncode} or unexpected trailing output")
@@ -196,7 +199,7 @@ def sample(binary, kind, size, mode, count):
                 proc.kill()
     elapsed = int(done[1])
     return {
-        "phases": {"startup": startup, "warm": warm, "steady": steady, "released": released},
+        "phases": {"startup": startup, "warm": warm, "steady": steady, "released": released, "trimmed": trimmed},
         "sample_capacity_bytes": sample_capacity,
         "tracked_workload_capacity_bytes": tracked_capacity,
         "cpu_ns": cpu,
@@ -375,11 +378,14 @@ def report(path):
                     print(f"| {case} | {size} | {layout} | {arm} | " + " | ".join(cells) + " |")
     print("\n### Anonymous growth and known live capacity\n")
     print("Known capacity covers the latency vector and the explicit reference-document or batch-row vector; "
-          "the driver's other live capacities are not exposed. The released phase follows scope exit, "
-          "not allocator trimming. The remaining anonymous RSS is not an allocator-only measurement.\n")
+          "the driver's other live capacities are not exposed. Released follows scope exit; trimmed follows "
+          "the pinned allocator's explicit release_kept call. The released→trimmed delta observes the effect "
+          "of that intervention, not the allocator's total reserved bytes. The remaining anonymous RSS is "
+          "not an allocator-only measurement.\n")
     print("| Case | Size | Link | Arm | Sample capacity bytes | Tracked workload capacity bytes | "
-          "Warm→steady anon KiB | Startup→released anon KiB | Steady→released anon KiB |\n"
-          "|---|---:|---|---|---:|---:|---:|---:|---:|")
+          "Warm→steady anon KiB | Startup→released anon KiB | Steady→released anon KiB | "
+          "Released→trimmed anon KiB | Released→trimmed RSS KiB |\n"
+          "|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
     for case, sizes in CASES.items():
         for size in sizes:
             for layout in LAYOUTS:
@@ -387,8 +393,13 @@ def report(path):
                     rows = [data[case, size, i, arm, layout] for i in range(6)]
                     cells = [summarize([row[field] for row in rows]) for field in
                              ("sample_capacity_bytes", "tracked_workload_capacity_bytes")]
-                    for before, after in (("warm", "steady"), ("startup", "released"), ("steady", "released")):
-                        cells.append(paired(*[[row["phases"][phase]["smaps_anonymous_kib"] for row in rows]
+                    comparisons = (("warm", "steady", "smaps_anonymous_kib"),
+                                   ("startup", "released", "smaps_anonymous_kib"),
+                                   ("steady", "released", "smaps_anonymous_kib"),
+                                   ("released", "trimmed", "smaps_anonymous_kib"),
+                                   ("released", "trimmed", "smaps_rss_kib"))
+                    for before, after, field in comparisons:
+                        cells.append(paired(*[[row["phases"][phase][field] for row in rows]
                                               for phase in (before, after)]))
                     print(f"| {case} | {size} | {layout} | {arm} | " + " | ".join(cells) + " |")
 

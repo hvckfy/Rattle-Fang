@@ -2025,7 +2025,519 @@ fn templated_buffered_client_adapter_contracts() {
     );
 }
 
+// Both generated directions below share one operation description. The
+// application-owned fixtures use only in-memory router/client transport.
+fn shared_input_label(prefix: &str, input: &fang::InputError) -> String {
+    let category = match input.kind() {
+        fang::InputErrorKind::Document => "document",
+        fang::InputErrorKind::Missing => "missing",
+        fang::InputErrorKind::Duplicate => "duplicate",
+        fang::InputErrorKind::WrongType => "wrong-type",
+        fang::InputErrorKind::OutOfRange => "range",
+        fang::InputErrorKind::Invalid => "invalid",
+    };
+    format!("{}-{}:{}", prefix, category, std::str::from_utf8(input.path()).unwrap())
+}
+
+fn shared_server_error(error: fang_buffered_operation_server::OpenApiBufferedAdapterError) -> Response {
+    let label = match error {
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::PathInput(input) => shared_input_label("path", &input),
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::QueryInput(input) => shared_input_label("query", &input),
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::QueryDocument => "query-document".to_string(),
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::UnknownQueryParameter => "unknown".to_string(),
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::QueryTooLarge => "query-large".to_string(),
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::Method => "method".to_string(),
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::Target => "target".to_string(),
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::UnexpectedBody => "body".to_string(),
+        fang_buffered_operation_server::OpenApiBufferedAdapterError::Codec(_) => "codec".to_string(),
+        _ => "other".to_string(),
+    };
+    Response::new(Status::BadRequest, label.into_bytes()).unwrap()
+}
+
+fn shared_server_read(request: &Request) -> Result<Response, RequestError> {
+    let draft = match fang_buffered_operation_server::GetRequest_readPath::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(shared_server_error(error)),
+    };
+    if request.target() == b"/unit/path+%C3%A9/true/007/0?slug=query+%2F&limit=2&enabled=false&offset=3" {
+        assert_eq!(draft.p_slug.as_bytes(), b"path+\xc3\xa9");
+        assert!(draft.p_enabled);
+        assert_eq!(draft.p_limit, 7);
+        assert_eq!(draft.p_offset, 0);
+        assert_eq!(draft.q_slug.as_str(), "query /");
+        assert_eq!(draft.q_enabled, Some(false));
+        assert_eq!(draft.q_limit, Some(2));
+        assert_eq!(draft.q_offset, Some(3));
+    }
+    if request.target() == b"/unit/x/false/100/9223372036854775807?slug=q" {
+        assert_eq!(draft.p_slug.as_str(), "x");
+        assert!(!draft.p_enabled);
+        assert_eq!(draft.p_limit, 100);
+        assert_eq!(draft.p_offset, i64::MAX);
+        assert_eq!(draft.q_slug.as_str(), "q");
+        assert!(draft.q_enabled.is_none());
+        assert!(draft.q_limit.is_none());
+        assert!(draft.q_offset.is_none());
+    }
+    let result = fang_buffered_operation_server::GetResponse_readPath {
+        body: fang_buffered_operation_server::Model_Snapshot { f_revision: draft.p_offset },
+    };
+    Ok(result.to_response().unwrap())
+}
+
+fn shared_server_optional(request: &Request) -> Result<Response, RequestError> {
+    let draft = match fang_buffered_operation_server::GetRequest_optionalPath::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(shared_server_error(error)),
+    };
+    let revision = draft.p_slug.len() + draft.q_cursor.as_ref().map(|value| value.len()).unwrap_or(0);
+    let result = fang_buffered_operation_server::GetResponse_optionalPath {
+        body: fang_buffered_operation_server::Model_Snapshot { f_revision: revision as i64 },
+    };
+    Ok(result.to_response().unwrap())
+}
+
+fn shared_server_fixed_query(request: &Request) -> Result<Response, RequestError> {
+    let draft = match fang_buffered_operation_server::GetRequest_fixedQuery::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(shared_server_error(error)),
+    };
+    let result = fang_buffered_operation_server::GetResponse_fixedQuery {
+        body: fang_buffered_operation_server::Model_Snapshot {
+            f_revision: draft.q_cursor.as_ref().map(|value| value.len()).unwrap_or(0) as i64,
+        },
+    };
+    Ok(result.to_response().unwrap())
+}
+
+fn shared_server_fixed(request: &Request) -> Result<Response, RequestError> {
+    if let Err(error) = fang_buffered_operation_server::GetRequest_fixedPrecedence::from_request(request) {
+        return Ok(shared_server_error(error));
+    }
+    let result = fang_buffered_operation_server::GetResponse_fixedPrecedence {
+        body: fang_buffered_operation_server::Model_Snapshot { f_revision: 99 },
+    };
+    Ok(result.to_response().unwrap())
+}
+
+fn shared_server_post(request: &Request) -> Result<Response, RequestError> {
+    let draft = match fang_buffered_operation_server::PostRequest_writePath::from_request(request) {
+        Ok(value) => value,
+        Err(error) => return Ok(shared_server_error(error)),
+    };
+    assert_eq!(draft.p_slug.as_str(), "entry");
+    assert!(draft.p_enabled);
+    assert_eq!(draft.p_limit, 7);
+    assert_eq!(draft.p_offset, 1);
+    let result = fang_buffered_operation_server::PostResponse_writePath {
+        body: fang_buffered_operation_server::Model_UpdateResult { f_accepted: draft.body.f_label.as_str() == "ok" },
+    };
+    Ok(result.to_response().unwrap())
+}
+
+fn buffered_operation_server_contracts() {
+    assert_eq!(fang_buffered_operation_server::GetRequest_readPath::ROUTE, "/unit/:slug/:enabled/:limit/:offset");
+    let mut routes = RouterBuilder::new(&[]);
+    routes.add_pattern(b"GET", fang_buffered_operation_server::GetRequest_readPath::ROUTE.as_bytes(), shared_server_read, &[]).unwrap();
+    routes.add_pattern(b"POST", fang_buffered_operation_server::PostRequest_writePath::ROUTE.as_bytes(), shared_server_post, &[]).unwrap();
+    routes.add_pattern(b"GET", fang_buffered_operation_server::GetRequest_optionalPath::ROUTE.as_bytes(), shared_server_optional, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/summary", shared_server_fixed_query, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/unit/literal/true/7/0", shared_server_fixed, &[]).unwrap();
+    let router = routes.build().unwrap();
+
+    expect_query_revision(&router, b"GET /unit/path+%C3%A9/true/007/0?slug=query+%2F&limit=2&enabled=false&offset=3 HTTP/1.0\r\n\r\n", 0);
+    expect_query_revision(&router, b"GET /unit/x/false/100/9223372036854775807?slug=q HTTP/1.0\r\n\r\n", i64::MAX);
+    expect_query_revision(&router, b"GET /optional/x HTTP/1.0\r\n\r\n", 1);
+    expect_query_revision(&router, b"GET /optional/x? HTTP/1.0\r\n\r\n", 1);
+    expect_query_revision(&router, b"GET /optional/x?cursor=%C3%A9+z HTTP/1.0\r\n\r\n", 5);
+    expect_query_revision(&router, b"GET /summary?cursor=%C3%A9+z HTTP/1.0\r\n\r\n", 4);
+    expect_query_revision(&router, b"GET /summary HTTP/1.0\r\n\r\n", 0);
+    expect_query_revision(&router, b"GET /unit/literal/true/7/0 HTTP/1.0\r\n\r\n", 99);
+
+    let invalid: &[(&[u8], &str)] = &[
+        (b"GET /unit/x/true/7/0 HTTP/1.0\r\n\r\n", "query-missing:slug"),
+        (b"GET /unit/x/true/7/0?slug= HTTP/1.0\r\n\r\n", "query-invalid:slug"),
+        (b"GET /unit/x/true/7/0?slug=a&%73lug=b HTTP/1.0\r\n\r\n", "query-duplicate:slug"),
+        (b"GET /unit/x/true/7/0?Slug=a HTTP/1.0\r\n\r\n", "unknown"),
+        (b"GET /unit/x/true/7/0?slug=a&extra=x HTTP/1.0\r\n\r\n", "unknown"),
+        (b"GET /unit/x/true/7/0?slug=%00 HTTP/1.0\r\n\r\n", "query-document"),
+        (b"GET /unit/x/true/7/0?slug=%FF HTTP/1.0\r\n\r\n", "query-wrong-type:slug"),
+        (b"GET /unit/%00/true/7/0?slug=a HTTP/1.0\r\n\r\n", "path-wrong-type:slug"),
+        (b"GET /unit/x/true/0/0?slug=a HTTP/1.0\r\n\r\n", "path-range:limit"),
+        (b"GET /unit/x/true/7/0?slug=a&limit=0 HTTP/1.0\r\n\r\n", "query-range:limit"),
+        (b"GET /unit/x/true/7/0?slug=a&offset=9223372036854775808 HTTP/1.0\r\n\r\n", "query-range:offset"),
+        (b"GET /unit/x/true/7/0?slug=a&enabled=True HTTP/1.0\r\n\r\n", "query-wrong-type:enabled"),
+        (b"GET /unit/x/true/7/0?slug=a HTTP/1.0\r\nContent-Length: 1\r\n\r\nx", "body"),
+        (b"GET /unit/literal/true/7/0?slug=q HTTP/1.0\r\n\r\n", "target"),
+        (b"POST /unit/entry/true/7/1?slug=q HTTP/1.0\r\nContent-Length: 0\r\n\r\n", "target"),
+        (b"POST /unit/entry/true/7/1 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", "codec"),
+    ];
+    for &(request, category) in invalid {
+        expect_buffered_fixture_error(&router, request, category);
+    }
+    assert_eq!(
+        fang::testing::exchange(&router, b"POST /unit/entry/true/7/1 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"label\":\"ok\"}").unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+    );
+    let mut wrong_names = RouterBuilder::new(&[]);
+    wrong_names.add_pattern(b"GET", b"/unit/:different/:enabled/:limit/:offset", shared_server_read, &[]).unwrap();
+    let wrong = wrong_names.build().unwrap();
+    expect_buffered_fixture_error(&wrong, b"GET /unit/x/true/7/0?slug=q HTTP/1.0\r\n\r\n", "target");
+
+    assert_eq!(
+        fang::testing::exchange(&router, b"GET /optional/x?cursor=%GG HTTP/1.0\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n",
+    );
+    // The existing full request line boundary is tighter than the
+    // defensive complete target ceiling; both path and query are present.
+    let prefix = b"GET /optional/";
+    let suffix = b"?cursor=x HTTP/1.0\r\n";
+    let payload_len = 2_048 - prefix.len() - suffix.len();
+    let mut exact_line = prefix.to_vec();
+    exact_line.extend_from_slice(&vec![b'x'; payload_len]);
+    exact_line.extend_from_slice(suffix);
+    assert_eq!(exact_line.len(), 2048);
+    exact_line.extend_from_slice(b"\r\n");
+    expect_query_revision(&router, &exact_line, payload_len as i64 + 1);
+    let mut over_line = prefix.to_vec();
+    over_line.extend_from_slice(&vec![b'x'; payload_len + 1]);
+    over_line.extend_from_slice(suffix);
+    over_line.extend_from_slice(b"\r\n");
+    assert_eq!(
+        fang::testing::exchange(&router, &over_line).unwrap().as_slice(),
+        b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n",
+    );
+}
+
+fn shared_client_optional_fixture(
+    draft: fang_buffered_operation_client::GetRequest_optionalPath, expected: &[u8],
+) {
+    let (request, request_body) = draft.to_request().unwrap();
+    assert!(request_body.is_empty());
+    let (mut connection, sent) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"revision\":7}",
+    );
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    assert_eq!(fang_buffered_operation_client::GetResponse_optionalPath::from_response(&response, &bytes).unwrap().body.f_revision, 7);
+    drop(response);
+    assert_eq!(sent.lock().unwrap().as_slice(), expected);
+}
+
+fn buffered_operation_client_contracts() {
+    let mut draft = fang_buffered_operation_client::GetRequest_readPath {
+        p_slug: "path+é?".to_string(), p_enabled: true, p_limit: 7, p_offset: 0,
+        q_enabled: Some(false), q_limit: Some(2), q_offset: Some(3), q_slug: "query+/%é".to_string(),
+    };
+    let (request, request_body) = draft.to_request().unwrap();
+    assert!(request_body.is_empty());
+    let (mut connection, sent) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"revision\":7}",
+    );
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    assert_eq!(fang_buffered_operation_client::GetResponse_readPath::from_response(&response, &bytes).unwrap().body.f_revision, 7);
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"GET /unit/path%2B%C3%A9%3F/true/7/0?enabled=false&limit=2&offset=3&slug=query%2B%2F%25%C3%A9 HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n",
+    );
+
+    draft.p_slug = "a/b".to_string();
+    assert!(matches!(draft.to_request(), Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::PathEncoding(fang_http_client::Error::Input))));
+    draft.p_slug = "valid".to_string();
+    draft.p_limit = 0;
+    let Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::PathInput(input)) = draft.to_request() else {
+        panic!("out-of-range path limit admitted");
+    };
+    assert_eq!(input.kind(), fang::InputErrorKind::OutOfRange);
+    assert_eq!(input.path(), b"limit");
+    draft.p_limit = 7;
+    draft.q_limit = Some(0);
+    let Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::QueryInput(input)) = draft.to_request() else {
+        panic!("out-of-range query limit admitted");
+    };
+    assert_eq!(input.kind(), fang::InputErrorKind::OutOfRange);
+    assert_eq!(input.path(), b"limit");
+    draft.q_limit = None;
+    draft.q_slug = "".to_string();
+    let Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::QueryInput(input)) = draft.to_request() else {
+        panic!("empty required query string admitted");
+    };
+    assert_eq!(input.kind(), fang::InputErrorKind::Invalid);
+    assert_eq!(input.path(), b"slug");
+
+    // Same-method fixed literal collision is a path error before query
+    // validation, including a nonempty or invalid required query value.
+    draft.p_slug = "literal".to_string();
+    assert!(matches!(draft.to_request(), Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::PathConflict)));
+    draft.q_slug = "query".to_string();
+    assert!(matches!(draft.to_request(), Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::PathConflict)));
+
+    shared_client_optional_fixture(
+        fang_buffered_operation_client::GetRequest_optionalPath {
+            p_slug: "x".to_string(), q_cursor: None,
+        },
+        b"GET /optional/x HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n",
+    );
+    shared_client_optional_fixture(
+        fang_buffered_operation_client::GetRequest_optionalPath {
+            p_slug: "x+?".to_string(), q_cursor: Some("a/b%".to_string()),
+        },
+        b"GET /optional/x%2B%3F?cursor=a%2Fb%25 HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n",
+    );
+
+    // With no query pairs, the whole 2,048-byte target is admissible.
+    // A present query requires an actual delimiter and encoded bytes.
+    let mut target = b"/optional/".to_vec();
+    target.extend_from_slice(&vec![b'x'; 2038]);
+    assert_eq!(target.len(), 2048);
+    let mut expected = b"GET ".to_vec();
+    expected.extend_from_slice(&target);
+    expected.extend_from_slice(b" HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n");
+    shared_client_optional_fixture(
+        fang_buffered_operation_client::GetRequest_optionalPath {
+            p_slug: String::from_utf8(vec![b'x'; 2038]).unwrap(), q_cursor: None,
+        },
+        &expected,
+    );
+    let extra_query = fang_buffered_operation_client::GetRequest_optionalPath {
+        p_slug: String::from_utf8(vec![b'x'; 2038]).unwrap(), q_cursor: Some("x".to_string()),
+    };
+    assert!(matches!(extra_query.to_request(), Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::QueryEncoding(fang_http_client::Error::Limit))));
+    let extra_path = fang_buffered_operation_client::GetRequest_optionalPath {
+        p_slug: String::from_utf8(vec![b'x'; 2039]).unwrap(), q_cursor: None,
+    };
+    assert!(matches!(extra_path.to_request(), Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::PathEncoding(fang_http_client::Error::Limit))));
+
+    // Both component encoders must share one exact cap, including '?',
+    // name, '=' and expanded bytes in both locations.
+    let mut path_data = vec![b' '; 675];
+    path_data.extend_from_slice(b"xx");
+    let mut target = b"/optional/".to_vec();
+    for _ in 0..675 { target.extend_from_slice(b"%20"); }
+    target.extend_from_slice(b"xx?cursor=%20");
+    assert_eq!(target.len(), 2048);
+    let mut expected = b"GET ".to_vec();
+    expected.extend_from_slice(&target);
+    expected.extend_from_slice(b" HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n");
+    shared_client_optional_fixture(
+        fang_buffered_operation_client::GetRequest_optionalPath {
+            p_slug: String::from_utf8(path_data.clone()).unwrap(), q_cursor: Some(" ".to_string()),
+        },
+        &expected,
+    );
+    let over_query = fang_buffered_operation_client::GetRequest_optionalPath {
+        p_slug: String::from_utf8(path_data).unwrap(), q_cursor: Some(" x".to_string()),
+    };
+    assert!(matches!(over_query.to_request(), Err(fang_buffered_operation_client::OpenApiBufferedClientAdapterError::QueryEncoding(fang_http_client::Error::Limit))));
+
+    let fixed = fang_buffered_operation_client::GetRequest_fixedQuery { q_cursor: Some("a/b%".to_string()) };
+    let (request, request_body) = fixed.to_request().unwrap();
+    assert!(request_body.is_empty());
+    let (mut connection, sent) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"revision\":7}",
+    );
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    assert_eq!(fang_buffered_operation_client::GetResponse_fixedQuery::from_response(&response, &bytes).unwrap().body.f_revision, 7);
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"GET /summary?cursor=a%2Fb%25 HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n",
+    );
+
+    // The fixed literal GET does not shadow a templated POST.
+    let post = fang_buffered_operation_client::PostRequest_writePath {
+        p_slug: "literal".to_string(), p_enabled: true, p_limit: 7, p_offset: 0,
+        body: fang_buffered_operation_client::Model_Change { f_label: "ok".to_string() },
+    };
+    let (request, request_body) = post.to_request().unwrap();
+    let (mut connection, sent) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+    );
+    let mut writer = connection.start(&request, request_body.len(), outbound_fixture_timeouts(), None).unwrap();
+    writer.write(&request_body).unwrap();
+    let mut response = writer.finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    assert!(fang_buffered_operation_client::PostResponse_writePath::from_response(&response, &bytes).unwrap().body.f_accepted);
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"POST /unit/literal/true/7/0 HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 14\r\nContent-Type: application/json\r\n\r\n{\"label\":\"ok\"}",
+    );
+}
+
+// Description-only 200 and JSON 200 coexist in one explicit shared
+// schema. The synthetic server never creates a listener.
+fn bodyless_server_read(request: &Request) -> Result<Response, RequestError> {
+    let _draft = fang_buffered_operation_bodyless_server::GetRequest_emptyRead::from_request(request).unwrap();
+    Ok(fang_buffered_operation_bodyless_server::GetResponse_emptyRead {}.to_response().unwrap())
+}
+
+fn bodyless_server_write(request: &Request) -> Result<Response, RequestError> {
+    let draft = fang_buffered_operation_bodyless_server::PostRequest_emptyWrite::from_request(request).unwrap();
+    assert_eq!(draft.p_id, 7);
+    assert_eq!(draft.body.f_value.as_str(), "ok");
+    Ok(fang_buffered_operation_bodyless_server::PostResponse_emptyWrite {}.to_response().unwrap())
+}
+
+fn bodyless_server_json(request: &Request) -> Result<Response, RequestError> {
+    let _draft = fang_buffered_operation_bodyless_server::GetRequest_jsonRead::from_request(request).unwrap();
+    let result = fang_buffered_operation_bodyless_server::GetResponse_jsonRead {
+        body: fang_buffered_operation_bodyless_server::Model_Payload { f_value: "ok".to_string() },
+    };
+    Ok(result.to_response().unwrap())
+}
+
+fn buffered_operation_bodyless_server_contracts() {
+    let mut routes = RouterBuilder::new(&[]);
+    routes.add_pattern(b"GET", b"/empty", bodyless_server_read, &[]).unwrap();
+    routes.add_pattern(b"POST", fang_buffered_operation_bodyless_server::PostRequest_emptyWrite::ROUTE.as_bytes(), bodyless_server_write, &[]).unwrap();
+    routes.add_pattern(b"GET", b"/json", bodyless_server_json, &[]).unwrap();
+    let router = routes.build().unwrap();
+    let expected_empty = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(
+        fang::testing::exchange(&router, b"GET /empty HTTP/1.0\r\n\r\n").unwrap().as_slice(),
+        expected_empty,
+    );
+    assert_eq!(
+        fang::testing::exchange(&router, b"POST /submit/7 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"value\":\"ok\"}").unwrap().as_slice(),
+        expected_empty,
+    );
+    assert_eq!(
+        fang::testing::exchange(&router, b"GET /json HTTP/1.0\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"value\":\"ok\"}",
+    );
+}
+
+fn bodyless_client_failure(wire: &[u8], head: bool) -> fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError {
+    let request = if head {
+        // This is a caller-owned synthetic HEAD response to exercise
+        // BodyKind::None, not an operation generated by the schema.
+        fang_http_client::Request::new(fang_http_client::Method::Head, b"/empty").unwrap()
+    } else {
+        fang_buffered_operation_bodyless_client::GetRequest_emptyRead {}.to_request().unwrap().0
+    };
+    let (mut connection, _) = outbound_fixture_connection(wire);
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    match fang_buffered_operation_bodyless_client::GetResponse_emptyRead::from_response(&response, &bytes) {
+        Err(error) => error,
+        Ok(_) => panic!("invalid description-only response admitted"),
+    }
+}
+
+fn buffered_operation_bodyless_client_contracts() {
+    let draft = fang_buffered_operation_bodyless_client::GetRequest_emptyRead {};
+    let (request, request_body) = draft.to_request().unwrap();
+    assert!(request_body.is_empty());
+    let (mut connection, sent) = outbound_fixture_connection(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    assert!(bytes.is_empty());
+    let _empty = fang_buffered_operation_bodyless_client::GetResponse_emptyRead::from_response(&response, &bytes).unwrap();
+    assert!(matches!(
+        fang_buffered_operation_bodyless_client::GetResponse_emptyRead::from_response(&response, b"x"),
+        Err(fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::Length)
+    ));
+    // The empty contract permits no supplied body at any size.
+    let mismatched = vec![b'x'; 65_537];
+    assert!(matches!(
+        fang_buffered_operation_bodyless_client::GetResponse_emptyRead::from_response(&response, &mismatched),
+        Err(fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::Length)
+    ));
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"GET /empty HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 0\r\n\r\n",
+    );
+
+    let post = fang_buffered_operation_bodyless_client::PostRequest_emptyWrite {
+        p_id: 7,
+        body: fang_buffered_operation_bodyless_client::Model_Payload { f_value: "ok".to_string() },
+    };
+    let (request, request_body) = post.to_request().unwrap();
+    let (mut connection, sent) = outbound_fixture_connection(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let mut writer = connection.start(&request, request_body.len(), outbound_fixture_timeouts(), None).unwrap();
+    writer.write(&request_body).unwrap();
+    let mut response = writer.finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    let _stored = fang_buffered_operation_bodyless_client::PostResponse_emptyWrite::from_response(&response, &bytes).unwrap();
+    drop(response);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        b"POST /submit/7 HTTP/1.1\r\nHost: adapter.test:8123\r\nContent-Length: 14\r\nContent-Type: application/json\r\n\r\n{\"value\":\"ok\"}",
+    );
+
+    let (request, _) = draft.to_request().unwrap();
+    let (mut connection, _) = outbound_fixture_connection(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx");
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    assert!(matches!(
+        fang_buffered_operation_bodyless_client::GetResponse_emptyRead::from_response(&response, b""),
+        Err(fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::IncompleteResponse)
+    ));
+    let bytes = outbound_fixture_read(&mut response);
+    assert!(matches!(
+        fang_buffered_operation_bodyless_client::GetResponse_emptyRead::from_response(&response, &bytes),
+        Err(fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::Length)
+    ));
+    drop(response);
+
+    assert!(matches!(
+        bodyless_client_failure(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n", false),
+        fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::Status
+    ));
+    assert!(matches!(
+        bodyless_client_failure(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", false),
+        fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::Framing
+    ));
+    assert!(matches!(
+        bodyless_client_failure(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", false),
+        fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::Framing
+    ));
+    assert!(matches!(
+        bodyless_client_failure(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true),
+        fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::Framing
+    ));
+    for wire in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Type: application/json\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\ncontent-type:\r\n\r\n"[..],
+    ] {
+        assert!(matches!(
+            bodyless_client_failure(wire, false),
+            fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::MediaType
+        ));
+    }
+    for wire in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Encoding: identity\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\ncontent-encoding:\r\n\r\n"[..],
+    ] {
+        assert!(matches!(
+            bodyless_client_failure(wire, false),
+            fang_buffered_operation_bodyless_client::OpenApiBufferedClientAdapterError::ContentEncoding
+        ));
+    }
+
+    // The sibling JSON operation retains its typed body and strict media
+    // contract in the very same generated client library.
+    let (request, _) = fang_buffered_operation_bodyless_client::GetRequest_jsonRead {}.to_request().unwrap();
+    let (mut connection, _) = outbound_fixture_connection(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"value\":\"ok\"}",
+    );
+    let mut response = connection.start(&request, 0, outbound_fixture_timeouts(), None).unwrap().finish().unwrap();
+    let bytes = outbound_fixture_read(&mut response);
+    let result = fang_buffered_operation_bodyless_client::GetResponse_jsonRead::from_response(&response, &bytes).unwrap();
+    assert_eq!(result.body.f_value.as_str(), "ok");
+    drop(response);
+}
+
 fn main() {
+    buffered_operation_bodyless_server_contracts();
+    buffered_operation_bodyless_client_contracts();
+    buffered_operation_server_contracts();
+    buffered_operation_client_contracts();
     templated_buffered_client_adapter_contracts();
     templated_buffered_adapter_contracts();
     literal_buffered_query_client_required_contracts();
