@@ -511,13 +511,13 @@ def pinned(command, env, cpus):
 
 
 def first_batch(worker, clients, batch, rated):
-    """At a fixed rate, the first connection of each worker is shorter by a different amount (see the client)."""
-    return batch - worker * batch // clients if rated else batch
+    """At a fixed rate, the first connections are shorter by different amounts (see the client)."""
+    return batch - worker * batch // min(clients, batch) % batch if rated else batch
 
 
 def client_connections(clients, per_client, batch, rated):
-    """Return the connections that each client needs for all its requests. They never decrease along the list."""
-    return [1 + math.ceil(max(0, per_client - first_batch(worker, clients, batch, rated)) / batch) for worker in range(clients)]
+    """Return the connections that the clients need for all their requests, in ascending order."""
+    return sorted(1 + math.ceil(max(0, per_client - first_batch(worker, clients, batch, rated)) / batch) for worker in range(clients))
 
 
 def rated_connections(clients, per_client, batch):
@@ -561,7 +561,7 @@ def check_client_result(raw, clients, per_client, batch, expected_connections, *
     needed = client_connections(clients, per_client, batch, rated)
     completed = clients - failed
     others = successes - completed * per_client
-    first = first_batch(clients - 1, clients, batch, rated)
+    first = min(first_batch(worker, clients, batch, rated) for worker in range(clients))
     again = min(failed, others // first)
     again += (others - again * first) // batch
     if not (sum(needed[:completed]) + math.ceil(others / batch) <= connections

@@ -106,8 +106,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git hash-object --no-filters benchmarks/client/main.go)" = a0fc8c67dcab416418a1ce19943afc6daf92fc6c
-          test "$(git hash-object --no-filters benchmarks/client/main_test.go)" = 7366d6b01ea8ca3e220852a42bab07fa26384c6a
+          test "$(git hash-object --no-filters benchmarks/client/main.go)" = 07aa2869456410f5aa3c7c8794c44ac8de3b6773
+          test "$(git hash-object --no-filters benchmarks/client/main_test.go)" = b46775c0bfc3a6d0903b2b38d1b8d3e4ad751c05
           test "$(git hash-object --no-filters benchmarks/gin/go.mod)" = 5a308a048582a2d8c27452001db0b8bfbd0ccbbb
           mkdir -p "$RUNNER_TEMP/strict-proof" "$RUNNER_TEMP/controlled-bin" "$RUNNER_TEMP/controlled-output"
           python3 -I benchmarks/strict_build_inputs.py --help

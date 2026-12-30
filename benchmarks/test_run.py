@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from run import (SERVER_TIMEOUT, SLOWEST_PERCENT_RULE, adaptive_cases, adaptive_summary, check_client_result, cpu_percent, latency_metrics, slowest_percent, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, check_descriptor_budget, connection_tracking, context_switches,
-                 diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
+                 diagnostic_cases, fang_only_arms, fang_only_cases, first_batch, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
                  observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
                  MAX_READY_BYTES, await_port, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
@@ -811,8 +811,7 @@ class ClientResultTests(unittest.TestCase):
             yield done, 0, connections
 
         for clients, per_client, batch, rated in itertools.product((1, 2, 3), range(1, 7), range(1, 5), (False, True)):
-            workers = [set(outcomes(per_client, batch, batch - worker * batch // clients if rated else batch))
-                       for worker in range(clients)]
+            workers = [set(outcomes(per_client, batch, first_batch(worker, clients, batch, rated))) for worker in range(clients)]
             for successes, errors, connections in {tuple(map(sum, zip(*each))) for each in itertools.product(*workers)}:
                 raw = client_raw(latency_ns=[1000] * successes, errors=["reset"] * errors, connections=connections)
                 if rated:
@@ -1004,11 +1003,17 @@ class RateTests(unittest.TestCase):
         self.assertAlmostEqual(load["client_cpu_share"], 0.7, places=3)
         self.assertEqual(load["client_limits"], [])
 
+    def test_neighbors_reconnect_after_different_requests(self):
+        for clients, batch, first in ((2, 4, [4, 2]), (4, 4, [4, 3, 2, 1]), (10, 4, [4, 3, 2, 1, 4, 3, 2, 1, 4, 3]), (3, 1, [1, 1, 1])):
+            with self.subTest(clients=clients, batch=batch):
+                self.assertEqual([first_batch(worker, clients, batch, True) for worker in range(clients)], first)
+        self.assertEqual([first_batch(worker, 3, 4, False) for worker in range(3)], [4, 4, 4])
+
     def test_connection_count_follows_the_spread_reconnects(self):
         self.assertEqual(rated_connections(2, 6, 4), 4)
         self.assertEqual(rated_connections(1, 8, 4), 2)
         self.assertEqual(rated_connections(3, 5, 1), 15)
-        # Groups of 16 workers share a first length, and only the first group starts with a full connection.
+        # 16 workers share each first length. Only those with a full first connection need two connections.
         self.assertEqual(rated_connections(1024, 128, 64), 16 * 2 + 1008 * 3)
 
     def test_only_the_generator_marks_a_sample_as_client_limited(self):

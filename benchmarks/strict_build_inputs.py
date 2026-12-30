@@ -28,7 +28,7 @@ FANG_FIXED = {
     "benchmarks/BUILD.bazel": "f9ae65e6bcf0353ff5c42d2381e49fd4dea24fd2",
     "benchmarks/MODULE.bazel": "1d0484c8ee2a3009ac2f9aba223a2d8abb50079d",
     "benchmarks/fang_server.rt": "800f17476cc7b5805b95e18b5aad61d8d134328a",
-    "benchmarks/client/main.go": "a0fc8c67dcab416418a1ce19943afc6daf92fc6c",
+    "benchmarks/client/main.go": "07aa2869456410f5aa3c7c8794c44ac8de3b6773",
 }
 STD_BUILDS = {
     "core": "a5addf06d5972eb92228258bdf803ec5c995414a",

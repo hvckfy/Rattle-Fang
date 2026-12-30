@@ -150,10 +150,12 @@ func (s *schedule) due(worker, request int) time.Duration {
 	return time.Duration((int64(request)*int64(s.clients) + int64(worker)) * int64(time.Second) / int64(s.rate))
 }
 
-// firstBatch shortens the first connection of each worker by a different amount. Otherwise all
-// workers reach the connection limit together, and their reconnects delay every other request.
+// firstBatch shortens the first connections by different amounts, so that the reconnects spread evenly.
+// Otherwise all workers reach the connection limit together, and their reconnects delay every other
+// request. With more workers than requests per connection, the amounts repeat. Neighbors still differ,
+// because a group that reconnects one after another delays the next sends of the client.
 func (s *schedule) firstBatch(worker int) int {
-	return s.batch - worker*s.batch/s.clients
+	return s.batch - worker*s.batch/min(s.clients, s.batch)%s.batch
 }
 
 // await sleeps until a request is due and splits the delay after that time. The worker is free
