@@ -32,6 +32,13 @@ impl Cell {
 
     fn charge(&self) -> &CompletionCharge { self.charge.as_ref().expect("completion charge") }
 
+    // Call with the actual state locked. Never reconstitute a state from
+    // producer-supplied flags or an event descriptor.
+    fn may_advance(&self, state: &State, publishing: bool) -> bool {
+        self.charge().may_advance(self.cancelled.load(Ordering::Acquire), publishing,
+            matches!(state, State::Pending), matches!(state, State::Ready(_)))
+    }
+
     // Cancellation does not wait on the producer or state lock. If a
     // short state transaction is in progress, that owner or the final
     // Arc drops any stored payload. The last-owner refund may acquire
@@ -240,7 +247,7 @@ impl CompletionSender {
         let Some(cell) = self.cell.take() else { return Ok(false); };
         let published = match cell.state.lock() {
             Ok(mut state) => {
-                if cell.cancelled.load(Ordering::Acquire) || !matches!(&*state, State::Pending) {
+                if !cell.may_advance(&*state, true) {
                     false
                 } else {
                     *state = State::Ready(response.take().expect("completion response"));
@@ -294,7 +301,7 @@ impl Receiver {
             };
             // Only a matching source event can call this method. A
             // Pending/Cancelled/Taken report cannot create a response.
-            if cell.cancelled.load(Ordering::Acquire) || !matches!(&*state, State::Ready(_)) {
+            if !cell.may_advance(&*state, false) {
                 None
             } else {
                 let State::Ready(body) = mem::replace(&mut *state, State::Taken) else {
