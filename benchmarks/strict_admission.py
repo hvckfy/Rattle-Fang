@@ -342,14 +342,8 @@ def ka_raw(report, output):
             require(rel not in canonical, "duplicate KA phase member")
             canonical.add(rel)
             raw = read_json(output / rel)
-            latencies = raw["latency_ns"]
+            latencies = controlled_tcp.checked_latencies(raw, nclient, per_client, batch)
             expected = nclient * per_client
-            require(isinstance(latencies, list) and len(latencies) == expected
-                    and all(type(n) is int and n > 0 for n in latencies)
-                    and raw["errors"] == [] and raw["connections"] == nclient * math.ceil(per_client / batch)
-                    and type(raw["elapsed_ns"]) is int and raw["elapsed_ns"] > 0
-                    and max(latencies) <= raw["elapsed_ns"]
-                    and sum(latencies) <= nclient * raw["elapsed_ns"], "wrong actual raw KA count/time evidence")
             saved = row[phase]
             times = sorted(latencies)
             metrics = {"average": statistics.mean(times) / 1e6,

@@ -8,6 +8,16 @@ import strict_build_inputs as source
 
 
 class StrictSource(unittest.TestCase):
+    def test_reviewed_workload_matches_harness_and_runtime_pins(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/controlled-benchmark-verified.yml").read_text()
+        for name in ("benchmarks/client/main.go", "benchmarks/client/main_test.go", "benchmarks/gin/go.mod"):
+            with self.subTest(name=name):
+                actual = source.git_blob(source.regular(root / name))
+                self.assertIn(f'test "$(git hash-object --no-filters {name})" = {actual}\n', workflow)
+                if name == "benchmarks/client/main.go":
+                    self.assertEqual(source.FANG_FIXED[name], actual)
+
     def test_exact_mode_blob_and_original_file(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

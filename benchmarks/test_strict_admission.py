@@ -36,6 +36,28 @@ def metadata():
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_keep_alive_replay_rejects_mixed_and_impossible_worker_results(self):
+        key = ("base-1", "json", 2, 1, False)
+        logs = "controlled-json-keep-alive-2-1-base-1"
+        raw = dict(elapsed_ns=10, latency_ns=[8, 2, 4, 1], connections=2, errors=[])
+        warmup = dict(successes=4, connections=2, elapsed_seconds=1e-8, requests_per_second=4e8,
+                      latency_ms=dict(average=3.75e-6, p50=2e-6, p95=8e-6, p99=8e-6))
+        row = dict(logs=logs, warmup=warmup)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(admission.controlled, "recompute"), \
+                patch.object(admission.controlled, "schedule", return_value=[key]), \
+                patch.object(admission.controlled, "phases", return_value={"warmup": (2, 2, 16)}):
+            root = Path(tmp)
+            (root / logs).mkdir()
+            (root / "progress.jsonl").write_bytes(admission.canonical_json(row))
+            phase = root / logs / "warmup.json"
+            phase.write_bytes(admission.canonical_json(raw))
+            self.assertEqual(len(admission.ka_raw({"samples": [row]}, root)), 1)
+            for bad in (dict(raw, wait_latency_ns=[1]), dict(raw, latency_ns=[8, 4, 2, 1])):
+                phase.write_bytes(admission.canonical_json(bad))
+                with self.assertRaises(ValueError):
+                    admission.ka_raw({"samples": [row]}, root)
+
     def test_exact_metadata_and_external_associations(self):
         artifact, run, wanted, name = metadata()
         admission.validate_metadata(artifact, run, wanted, name)

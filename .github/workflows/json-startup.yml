@@ -92,6 +92,11 @@ jobs:
           sha256sum "$bin/"* | tee "$out/images.sha256"
       - name: Measure JSON keep-alive in an isolated loopback namespace
         run: |
+          # Preserve the shared sampler's minimum headroom for 1,024 concurrent clients.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
+          fi
           sudo ip netns add startup
           sudo ip -n startup link set lo up
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \

@@ -86,7 +86,8 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/controlled-output" "$RUNNER_TEMP/controlled-bin"
-          python3 -I -m unittest discover -s benchmarks -p 'test_[cr]*.py'
+          python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+          bash scripts/test-rss-diagnostic.sh
       - name: Test the opt-in new-TCP profile
         if: env.CONTROLLED_PROFILE == 'new-tcp'
         run: python3 -I -m unittest discover -s benchmarks -p 'test_new_tcp_controlled.py'
@@ -168,6 +169,11 @@ jobs:
         if: env.CONTROLLED_PROFILE == 'new-tcp'
         run: |
           set -o pipefail
+          # This step runs in a separate shell. Record the same soft limit the sampler will inherit.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
+          fi
           init_ns="$(sudo readlink /proc/1/ns/cgroup)"
           if [[ ! "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]; then
             echo "::error::Cannot establish the runner init cgroup namespace."
@@ -227,6 +233,11 @@ jobs:
               exit 1
             fi
             capacity_env=("FANG_CONTROLLED_INIT_CGROUP_NS=$FANG_CONTROLLED_INIT_CGROUP_NS")
+          fi
+          # Preserve the shared sampler's minimum headroom for 1,024 concurrent clients.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
           fi
           sudo ip netns add controlled
           sudo ip -n controlled link set lo up

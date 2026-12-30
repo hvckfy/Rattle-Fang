@@ -106,8 +106,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git hash-object --no-filters benchmarks/client/main.go)" = 81e957b8c0aa663e6d2a1671e9b3445e5ac2651a
-          test "$(git hash-object --no-filters benchmarks/client/main_test.go)" = efb815c3f0966306460ece91f27e0d07b2028d1e
+          test "$(git hash-object --no-filters benchmarks/client/main.go)" = a0fc8c67dcab416418a1ce19943afc6daf92fc6c
+          test "$(git hash-object --no-filters benchmarks/client/main_test.go)" = 7366d6b01ea8ca3e220852a42bab07fa26384c6a
           test "$(git hash-object --no-filters benchmarks/gin/go.mod)" = 5a308a048582a2d8c27452001db0b8bfbd0ccbbb
           mkdir -p "$RUNNER_TEMP/strict-proof" "$RUNNER_TEMP/controlled-bin" "$RUNNER_TEMP/controlled-output"
           python3 -I benchmarks/strict_build_inputs.py --help
@@ -116,7 +116,8 @@ jobs:
           python3 -I benchmarks/strict_admission.py --help
           python3 -I -m unittest discover -s benchmarks -p 'test_strict_build_inputs.py'
           python3 -I -m unittest discover -s benchmarks -p 'test_strict_admission.py'
-          python3 -I -m unittest discover -s benchmarks -p 'test_[cr]*.py'
+          python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+          bash scripts/test-rss-diagnostic.sh
       - name: Verify unchanged opt-in new-TCP driver
         if: env.CONTROLLED_PROFILE == 'new-tcp'
         run: python3 -I -m unittest discover -s benchmarks -p 'test_new_tcp_controlled.py'
@@ -222,6 +223,11 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.measure
         run: |
           set -o pipefail
+          # This step runs in a separate shell. Record the same soft limit the sampler will inherit.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
+          fi
           init_ns="$(sudo readlink /proc/1/ns/cgroup)"
           if [[ ! "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]; then
             echo "::error::Cannot establish the runner init cgroup namespace."
@@ -291,6 +297,11 @@ jobs:
               exit 1
             fi
             capacity_env=("FANG_CONTROLLED_INIT_CGROUP_NS=$FANG_CONTROLLED_INIT_CGROUP_NS")
+          fi
+          # Preserve the shared sampler's minimum headroom for 1,024 concurrent clients.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
           fi
           sudo ip netns add controlled
           sudo ip -n controlled link set lo up

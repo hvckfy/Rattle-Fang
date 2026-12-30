@@ -1,0 +1,29 @@
+-- What a response says about an error of a flat JSON record.
+from Prim.Native.Nat use ℕ
+from Rattle.fang.types use json_record-JsonRecordError as RecordError, protocol-Status as Status
+from RattleGenerated.Prelude use None, Option, Some
+from RattleOwnership.References use RefValue
+from std.List use List
+from text.TextBytes use bytes
+
+abbrev pub status : RecordError → Status
+status (RecordError.Invalid _) = Status.UnprocessableContent
+status _ = Status.BadRequest
+
+abbrev pub Text : Type 0
+Text = RefValue (List ℕ)
+
+abbrev pub borrow : List ℕ → Text
+borrow spelled = record { now = spelled }
+
+-- The code and the field name. The name is the application's own, so no submitted byte is reported.
+abbrev pub described : RecordError → Option (Text × Option Text)
+described RecordError.Document = Some (borrow (bytes "invalid_document"), None)
+described RecordError.NotObject = Some (borrow (bytes "not_an_object"), None)
+described RecordError.TooManyFields = Some (borrow (bytes "too_many_fields"), None)
+described (RecordError.Missing name) = Some (borrow (bytes "missing"), Some name)
+described (RecordError.Duplicate name) = Some (borrow (bytes "duplicate"), Some name)
+described (RecordError.WrongType name) = Some (borrow (bytes "wrong_type"), Some name)
+described (RecordError.OutOfRange name) = Some (borrow (bytes "out_of_range"), Some name)
+described (RecordError.Invalid name) = Some (borrow (bytes "invalid"), Some name)
+described RecordError.Internal = None

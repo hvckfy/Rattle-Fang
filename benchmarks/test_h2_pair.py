@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import socket
@@ -136,6 +137,58 @@ def execute(case, server, listeners=0, **counts):
     except Exception as error:
         load.fail(error)
     return load
+
+
+class Scripted(h2_pair.Client):
+    """A connection without a socket. Each read takes the next step of its script: a frame, or the error that ends it."""
+
+    STEPS = {"goaway": (h2_pair.GOAWAY, 0, 0, struct.pack("!II", 0, h2_pair.PROTOCOL_ERROR)), "answer": (h2_pair.DATA, 1, 1, b"ok"),
+             "eof": EOFError, "reset": ConnectionResetError, "timeout": TimeoutError, "broken": ValueError}
+
+    def __init__(self, script):
+        self.script, self.reads, self.closed, self.buffer = script.split(), 0, False, bytearray()
+        self.goaway = self.goaway_ns = self.ending = self.ended_ns = None
+
+    def frame(self):
+        step = self.STEPS[self.script[self.reads]]
+        self.reads += 1
+        if isinstance(step, tuple):
+            return step
+        raise step
+
+    def offend(self):
+        return 0, None
+
+    def get(self):
+        self.frame()
+
+    def finish(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def scripted(case, scripts, limit, sockets=lambda: 0, load=h2_pair.Load, **counts):
+    """Run a case against scripted connections, in the order in which it opens them. Returns its load and these connections."""
+    waiting, opened = iter(scripts), []
+
+    def connect(port):
+        opened.append(Scripted(next(waiting)))
+        return opened[-1]
+
+    with patch.object(h2_pair, "Client", connect), patch.object(h2_pair, "TIMEOUT_LIMIT", limit), patch.object(h2_pair, "TIMEOUT", 0):
+        load = load(0, sockets=sockets)
+        try:
+            case(load, **counts)
+        except Exception as error:
+            load.fail(error)
+    return load, opened
+
+
+def recount(load):
+    """The connections with a timeout, counted over all rows."""
+    return sum("timeout" in (row.get("ending"), row.get("release"), row.get("outcome")) for row in (*load.connections, *load.probes))
 
 
 def row_of(load, **changes):
@@ -590,17 +643,119 @@ class CaseTests(unittest.TestCase):
             with self.subTest(code):
                 load, client = h2_pair.Load(0), types.SimpleNamespace(goaway=code, ending="eof")
                 if accepted:
-                    load.ended(client, None)
+                    load.record(client, None)
                     self.assertEqual(load.connections, [dict(goaway=code is not None, ending="eof", send=None, read="eof")])
                 else:
                     with self.assertRaisesRegex(h2_pair.Failure, f"GOAWAY code {code} after a protocol error"):
-                        load.ended(client, None)
+                        load.record(client, None)
                     self.assertEqual((load.connections, load.completed), ([], 0))
 
     def test_a_wrong_answer_at_the_limit_is_an_error_and_not_an_outcome(self):
         with Fake(hold=1, body=b"no") as server:
             load = execute(h2_pair.slot_boundary, server, rounds=1, slots=4)
         self.assertEqual((load.probes, dict(load.errors)), ([], {"Failure": 1}))
+
+
+class TimeoutTests(unittest.TestCase):
+    """The limit of silent connections and its count, against scripted connections."""
+
+    def test_closing_slots_stops_at_the_read_that_reaches_the_limit(self):
+        load, opened = scripted(h2_pair.closing_slots, ["timeout"] * 8 + ["answer"], limit=2, rounds=1, slots=8)
+        self.assertEqual([client.reads for client in opened], [1, 1, 0, 0, 0, 0, 0, 0])
+        self.assertTrue(all(client.closed for client in opened))
+        self.assertEqual(load.connections, [dict(goaway=False, ending="timeout", send=None, read="timeout")] * 2)
+        self.assertEqual((load.completed, load.timeouts, load.probes), (2, 2, []))
+        self.assertEqual(h2_pair.problem(row_of(load)), "1 × Failure (Failure: 2 connections timed out)")
+
+    def test_a_stop_keeps_what_was_seen_before_it(self):
+        load, opened = scripted(h2_pair.closing_slots, ["goaway eof", "timeout", "eof", "timeout", "goaway eof"], limit=2, rounds=1, slots=5)
+        self.assertEqual([client.reads for client in opened], [1, 1, 1, 1, 0])
+        self.assertEqual([(row["goaway"], row["ending"]) for row in load.connections],
+                         [(True, None), (False, "timeout"), (False, "eof"), (False, "timeout")])
+        self.assertEqual((load.completed, load.timeouts), (3, 2))
+
+    def test_mixed_endings_count_once_and_keep_the_order_of_the_connections(self):
+        # In each round one connection times out before its GOAWAY and one after it. A second count of the first would reach the limit.
+        scripts = ["goaway eof", "timeout", "eof", "goaway timeout", "goaway reset", "answer"]
+        load, opened = scripted(h2_pair.closing_slots, scripts * 2, limit=5, rounds=2, slots=5)
+        self.assertIsNone(h2_pair.problem(row_of(load)))
+        self.assertEqual([(row["goaway"], row["ending"]) for row in load.connections],
+                         [(True, "eof"), (False, "timeout"), (False, "eof"), (True, "timeout"), (True, "reset")] * 2)
+        self.assertEqual([client.reads for client in opened], [2, 1, 1, 2, 2, 1] * 2)
+        self.assertEqual((load.completed, load.timeouts, len(load.probes)), (10, 4, 2))
+        self.assertTrue(all(client.closed for client in opened))
+
+    def test_a_timeout_after_the_goaway_or_of_the_new_connection_reaches_the_limit_too(self):
+        for scripts, reads, probes in ((["goaway timeout"] * 3 + ["answer"], [2, 2, 1, 1], ["answered"]),
+                                       (["timeout", "goaway eof", "goaway eof", "timeout"], [1, 1, 1, 1], ["timeout"])):
+            with self.subTest(scripts):
+                load, opened = scripted(h2_pair.closing_slots, scripts, limit=2, rounds=1, slots=3)
+                self.assertEqual([client.reads for client in opened], reads)
+                self.assertEqual([probe["outcome"] for probe in load.probes], probes)
+                self.assertEqual((len(load.connections), load.timeouts), (3, 2))
+                self.assertIn("2 connections timed out", h2_pair.problem(row_of(load)))
+                self.assertTrue(all(client.closed for client in opened))
+
+    def test_a_timeout_at_the_end_and_at_the_release_is_one_connection(self):
+        # The server's list of sockets is empty at first and then never again.
+        load, opened = scripted(h2_pair.close_held, ["timeout"] * 3, limit=2, sockets=itertools.chain([0], itertools.repeat(1)).__next__,
+                                count=3)
+        self.assertEqual([(row["ending"], row["release"]) for row in load.connections], [("timeout", "timeout")] * 2)
+        self.assertEqual((load.completed, load.timeouts, len(opened)), (2, 2, 2))
+
+    def test_a_connection_seen_again_keeps_its_row_and_its_count(self):
+        load, client = h2_pair.Load(0), Scripted("goaway timeout")
+        client.read_end(until_goaway=True)
+        row = load.record(client, None)
+        self.assertEqual((load.connections, load.completed), ([dict(goaway=True, ending=None, send=None, read=None)], 0))
+        for _ in range(3):
+            client.read_end()
+            self.assertIs(load.record(client, None, row), row)
+            self.assertEqual(load.connections, [dict(goaway=True, ending="timeout", send=None, read="timeout")])
+            self.assertEqual((load.completed, load.timeouts, client.reads), (1, 1, 2))
+
+    def test_every_connection_is_closed_after_an_unexpected_error(self):
+        for scripts in (["goaway eof", "broken", "goaway eof"], ["goaway eof"] * 3 + ["broken"], ["goaway eof", "goaway broken", "eof", "answer"]):
+            with self.subTest(scripts):
+                load, opened = scripted(h2_pair.closing_slots, scripts, limit=2, rounds=1, slots=3)
+                self.assertEqual(dict(load.errors), {"ValueError": 1})
+                self.assertTrue(all(client.closed for client in opened))
+
+    def test_the_count_equals_a_recount_of_all_rows(self):
+        counts = []
+
+        class Checked(h2_pair.Load):
+            def limit_timeouts(self, *outcomes):
+                try:
+                    super().limit_timeouts(*outcomes)
+                finally:
+                    counts.append((self.timeouts, recount(self)))
+
+        rounds = {"no timeout": ["goaway eof"] * 4 + ["answer"], "all timeouts": ["timeout"] * 5,
+                  "mixed": ["goaway eof", "timeout", "goaway timeout", "reset", "timeout"]}
+        for name, scripts in rounds.items():
+            for repeated in (10, 20):
+                with self.subTest(name, rounds=repeated):
+                    counts.clear()
+                    load, _ = scripted(h2_pair.closing_slots, scripts * repeated, limit=1000, load=Checked, rounds=repeated, slots=4)
+                    self.assertIsNone(h2_pair.problem(row_of(load)))
+                    # One count for each of the four held connections and the new one, so twice the rounds cost twice the work.
+                    self.assertEqual(len(counts), 5 * repeated)
+                    self.assertEqual([count for count, _ in counts], [again for _, again in counts])
+
+    def test_counting_does_not_read_the_earlier_rows(self):
+        class Unread(list):
+            def __iter__(self):
+                raise AssertionError("the earlier rows were read again")
+
+        class Kept(h2_pair.Load):
+            def __init__(self, *arguments, **options):
+                super().__init__(*arguments, **options)
+                self.connections, self.probes = Unread(), Unread()
+
+        load, _ = scripted(h2_pair.closing_slots, ["goaway eof", "timeout", "answer"] * 3, limit=4, load=Kept, rounds=3, slots=2)
+        self.assertIsNone(h2_pair.problem(row_of(load)))
+        self.assertEqual((len(load.connections), len(load.probes), load.timeouts), (6, 3, 3))
 
 
 class SampleTests(unittest.TestCase):
