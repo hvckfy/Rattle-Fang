@@ -166,14 +166,15 @@ func TestScheduleOffersAConstantRate(t *testing.T) {
 }
 
 func TestScheduleSpreadsReconnects(t *testing.T) {
-	for _, tc := range []struct{ clients, batch, gap int }{
-		{16, 64, 63}, {64, 64, 63}, {256, 64, 63}, {1024, 64, 63}, {1024, 16, 15},
+	for _, tc := range []struct{ clients, batch, most, gap int }{
+		{16, 64, 1, 63}, {64, 64, 1, 63}, {256, 64, 4, 63}, {1024, 64, 16, 63}, {1024, 16, 64, 15},
 		// Neither number divides the other.
-		{3, 64, 62}, {1000, 64, 39},
+		{3, 64, 1, 62}, {1000, 64, 16, 39},
 		// Every request opens a connection.
-		{256, 1, 1},
+		{256, 1, 256, 1},
 	} {
 		plan := schedule{clients: tc.clients, batch: tc.batch, rate: 1}
+		together := map[int]int{}
 		// The places of the reconnects in the order of all requests.
 		var places []int
 		for worker := range tc.clients {
@@ -181,8 +182,14 @@ func TestScheduleSpreadsReconnects(t *testing.T) {
 			if first < 1 || first > tc.batch {
 				t.Fatalf("the first connection of worker %d takes %d requests", worker, first)
 			}
+			together[first]++
 			for request := first; request < 4*tc.batch; request += tc.batch {
 				places = append(places, request*tc.clients+worker)
+			}
+		}
+		for first, workers := range together {
+			if workers > tc.most {
+				t.Fatalf("%d of %d workers reconnect after request %d", workers, tc.clients, first)
 			}
 		}
 		slices.Sort(places)
