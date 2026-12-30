@@ -125,6 +125,13 @@ rattle_library(
     proofs = [],
     deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
 )
+rattle_library(
+    name = "fang_templated_buffered_adapters",
+    root = "generated/templated_buffered_adapters.rt",
+    srcs = ["generated/templated_buffered_adapters.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
 rattle_binary(
     name = "consumer",
     root = "consumer.rt",
@@ -149,6 +156,7 @@ rattle_binary(
         ":fang_literal_buffered_query_adapters",
         ":fang_literal_buffered_query_client_adapters",
         ":fang_literal_buffered_query_client_required",
+        ":fang_templated_buffered_adapters",
         "@fang_http_client//:fang_http_client",
         "@fang//:fang",
         "@rattle//library/std",

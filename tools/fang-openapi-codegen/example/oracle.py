@@ -1660,6 +1660,222 @@ for item in required_query_client_reversed["paths"].values():
 if accept_query_client(encode(required_query_client_reversed)) != required_query_client_expected:
     raise AssertionError("required query scalar source changed under reordering")
 
+# Templated buffered server adapters accept only explicitly declared
+# whole path segments. Fixed literal operations may coexist, but two
+# intersecting templated path shapes are deliberately refused.
+TEMPLATE_MODE = "--templated-buffered-adapters"
+template_fixture = (HERE / "templated-buffered-adapters.json").read_bytes()
+template_document = json.loads(template_fixture)
+template_path = "/unit/{slug}/{enabled}/{limit}/{offset}"
+
+
+def accept_template(data):
+    return accept(data, TEMPLATE_MODE)
+
+
+def reject_template(data):
+    reject(data, TEMPLATE_MODE)
+
+
+# Independent public declaration oracle: private helper layout is not
+# specified here. Compile the exact actual source after deterministic
+# replay/reordering and qualification of these fixed public declarations.
+template_source = accept_template(template_fixture)
+if accept_template(template_fixture) != template_source:
+    raise AssertionError("templated source changed between generations")
+template_reordered = reverse_members(template_document)
+for item in template_reordered["paths"].values():
+    for operation in item.values():
+        if isinstance(operation, dict) and "parameters" in operation:
+            operation["parameters"].reverse()
+if accept_template(encode(template_reordered)) != template_source:
+    raise AssertionError("templated source changed under reordered members/parameters")
+
+for public in (
+    b"pub struct GetRequest_readPath {\n    pub p_slug: String,\n    pub p_enabled: bool,\n    pub p_limit: i32,\n    pub p_offset: i64,\n}",
+    b"pub struct PostRequest_writePath {\n    pub p_slug: String,\n    pub p_enabled: bool,\n    pub p_limit: i32,\n    pub p_offset: i64,\n    pub body: Model_Change,\n}",
+    b"pub const PATH: &'static str = \"/unit/{slug}/{enabled}/{limit}/{offset}\";",
+    b"pub const ROUTE: &'static str = \"/unit/:slug/:enabled/:limit/:offset\";",
+    b"pub struct GetResponse_readPath {\n    pub body: Model_Snapshot,\n}",
+    b"pub struct PostResponse_writePath {\n    pub body: Model_UpdateResult,\n}",
+    b"pub struct GetRequest_fixedPrecedence {}",
+    b"pub struct GetRequest_read {}",
+    b"pub struct PostRequest_update {\n    pub body: Model_Change,\n}",
+    b"pub fn from_request(request: &Request) -> Result<Self, OpenApiBufferedAdapterError>",
+    b"pub fn to_response(&self) -> Result<Response, OpenApiBufferedAdapterError>",
+):
+    if public not in template_source:
+        raise AssertionError("templated public declaration missing or changed")
+
+reject(template_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE):
+    reject(template_fixture, old_mode)
+    reject(template_fixture, old_mode, TEMPLATE_MODE)
+    reject(template_fixture, TEMPLATE_MODE, old_mode)
+reject(template_fixture, TEMPLATE_MODE, TEMPLATE_MODE)
+for no_template in (get_fixture, post_fixture, mixed_fixture, combined_fixture, query_fixture, codec_fixture):
+    reject_template(no_template)
+
+padded_template = template_fixture + b" " * (65536 - len(template_fixture))
+if accept_template(padded_template) != template_source:
+    raise AssertionError("exact templated input cap did not retain the same source")
+reject_template(padded_template + b" ")
+
+
+def template_parameters(doc, method="get"):
+    return doc["paths"][template_path][method]["parameters"]
+
+
+def template_parameter(doc, name):
+    return next(parameter for parameter in template_parameters(doc) if parameter["name"] == name)
+
+
+def changed_template(edit):
+    doc = copy.deepcopy(template_document)
+    edit(doc)
+    return encode(doc)
+
+
+def template_param(name, schema=None):
+    if schema is None:
+        schema = {"type": "string", "minLength": 1}
+    return {"name": name, "in": "path", "required": True, "schema": schema}
+
+
+def template_get(name, parameters):
+    return {
+        "get": {
+            "operationId": name, "parameters": parameters,
+            "responses": copy.deepcopy(template_document["paths"][template_path]["get"]["responses"]),
+        },
+    }
+
+
+def with_template_paths(paths):
+    doc = copy.deepcopy(template_document)
+    doc["paths"] = paths
+    return encode(doc)
+
+
+for count in (1, 8):
+    names = ["p" + str(i) for i in range(count)]
+    path = "/p/" + "/".join("{" + name + "}" for name in names)
+    admitted = accept_template(with_template_paths({
+        path: template_get("many", [template_param(name) for name in reversed(names)]),
+    }))
+    offset = -1
+    for name in names:
+        declaration = f"    pub p_{name}: String,\n".encode()
+        if admitted.count(declaration) != 1 or admitted.index(declaration) <= offset:
+            raise AssertionError("placeholder field order changed")
+        offset = admitted.index(declaration)
+names = ["p" + str(i) for i in range(9)]
+reject_template(with_template_paths({
+    "/p/" + "/".join("{" + name + "}" for name in names):
+        template_get("many", [template_param(name) for name in names]),
+}))
+for length in (58, 59):
+    path = "/" + "x" * length + "/{id}"
+    data = with_template_paths({path: template_get("wide", [template_param("id")])})
+    if length == 58:
+        accept_template(data)
+    else:
+        reject_template(data)
+
+# Intersections are rejected even with distinct capture names and distinct
+# fixed positions. Conflicting fixed bytes make the shapes disjoint.
+for first, second in (
+    ("/a/{x}", "/a/{y}"),
+    ("/a/{x}", "/{y}/b"),
+):
+    reject_template(with_template_paths({
+        first: template_get("first", [template_param("x")]),
+        second: template_get("second", [template_param("y")]),
+    }))
+accept_template(with_template_paths({
+    "/a/{x}": template_get("first", [template_param("x")]),
+    "/b/{y}": template_get("second", [template_param("y")]),
+    "/a/b": copy.deepcopy(template_document["paths"]["/unit/literal/true/7/0"]),
+}))
+
+
+def counted_templates(shared, extra):
+    doc = copy.deepcopy(template_document)
+    doc["paths"] = {}
+    if extra:
+        doc["paths"]["/extra/{id}"] = template_get("extra", [template_param("id")])
+    for i in reversed(range(shared)):
+        item = copy.deepcopy(template_document["paths"][template_path])
+        item["get"]["operationId"] = "Read" + str(i)
+        item["post"]["operationId"] = "Write" + str(i)
+        doc["paths"]["/p" + str(i) + "/{slug}/{enabled}/{limit}/{offset}"] = item
+    return encode(doc)
+
+
+eight_templates = accept_template(counted_templates(4, False))
+if eight_templates.count(b"pub fn from_request(") != 8:
+    raise AssertionError("templated operation count changed")
+reject_template(counted_templates(4, True))
+
+for bad in (
+    "/a/{id}/", "/a//{id}", "/a/prefix{id}", "/a/{id}suffix", "/a/{id}/{id}",
+    "/a/{}", "/a/{9id}", "/a/{bad-name}", "/a/{id}/.", "/a/{id}/..",
+    "/a/{id}/*tail", "/a/{id}/:other", "/a/{id}/a.b",
+    "/a/{id}/%20", "/a/{id}?query", "/a/{id}/\u00e9",
+):
+    reject_template(with_template_paths({bad: template_get("bad", [template_param("id")])}))
+
+for edit in (
+    lambda doc: doc["paths"][template_path].update({"parameters": template_parameters(doc)}),
+    lambda doc: doc["paths"][template_path]["get"].pop("parameters"),
+    lambda doc: doc["paths"][template_path]["post"].pop("parameters"),
+    lambda doc: doc["paths"][template_path]["get"].__setitem__("parameters", {}),
+    lambda doc: template_parameters(doc).pop(),
+    lambda doc: template_parameters(doc).append(template_param("extra")),
+    lambda doc: template_parameters(doc).append(copy.deepcopy(template_parameter(doc, "slug"))),
+    lambda doc: template_parameter(doc, "slug").__setitem__("name", "other"),
+    lambda doc: template_parameter(doc, "slug").__setitem__("required", False),
+    lambda doc: template_parameter(doc, "slug").__setitem__("required", 1),
+    lambda doc: template_parameter(doc, "slug").pop("required"),
+    lambda doc: template_parameter(doc, "slug").__setitem__("in", "query"),
+    lambda doc: template_parameter(doc, "slug").update({"style": "simple"}),
+    lambda doc: template_parameter(doc, "slug").update({"explode": False}),
+    lambda doc: template_parameter(doc, "slug").update({"description": "extra"}),
+    lambda doc: doc["paths"][template_path]["post"].pop("requestBody"),
+    lambda doc: request_body(doc["paths"][template_path]["post"]).__setitem__("required", False),
+    lambda doc: post_response_media(doc["paths"][template_path]["get"]).__setitem__("schema", ref("Missing")),
+    lambda doc: doc["paths"][template_path]["post"].update({"security": []}),
+    lambda doc: doc["paths"][template_path]["post"].__setitem__("operationId", "readPath"),
+    lambda doc: doc.update({"security": []}),
+):
+    reject_template(changed_template(edit))
+
+for bad_schema in (
+    {"type": "string"}, {"type": "string", "minLength": 0}, {"type": "string", "minLength": 2},
+    {"type": "string", "minLength": 1, "default": "value"},
+    {"type": "boolean", "default": False},
+    {"type": "integer", "format": "int32"},
+    {"type": "integer", "format": "int32", "minimum": -1},
+    {"type": "integer", "format": "int32", "minimum": 1, "maximum": 0},
+    {"type": "integer", "format": "int32", "minimum": 0, "maximum": 2147483648},
+    {"type": "integer", "format": "int64", "minimum": 0, "maximum": 9223372036854775808},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1}, ref("Snapshot"),
+):
+    reject_template(changed_template(lambda doc: template_parameter(doc, "limit").__setitem__("schema", bad_schema)))
+
+template_compact = encode(template_document)
+for old, new in (
+    (b'"name":"slug"', b'"name":"slug","name":"slug"'),
+    (b'"name":"slug"', b'"name":"\\u0073lug"'),
+    (b'"in":"path"', b'"in":"\\u0070ath"'),
+    (b'"minimum":1', b'"minimum":1e0'),
+    (b'"/unit/{slug}', b'"/unit/{\\u0073lug}'),
+):
+    invalid = template_compact.replace(old, new, 1)
+    if invalid == template_compact:
+        raise AssertionError("malformed templated fixture replacement did not apply")
+    reject_template(invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -1734,4 +1950,8 @@ actual = accept_query_client(required_query_client_fixture)
 if actual != required_query_client_expected:
     raise AssertionError("required outbound query source changed after qualification")
 (generated / "literal_buffered_query_client_required.rt").write_bytes(actual)
+actual = accept_template(template_fixture)
+if actual != template_source:
+    raise AssertionError("templated adapter source changed after qualification")
+(generated / "templated_buffered_adapters.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
