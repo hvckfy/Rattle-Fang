@@ -10,7 +10,7 @@ from unittest.mock import Mock, call, patch
 from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, check_descriptor_budget, connection_tracking, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
                  observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
-                 run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
+                 MAX_READY_BYTES, await_port, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
                  verify_backlog, waiting_cases, waiting_async_cases)
 
@@ -1098,3 +1098,83 @@ class ListenerTests(unittest.TestCase):
             self.assertEqual(binary_identity({"client": binary})["client"], {
                 "bytes": 3, "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             })
+
+
+class ReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.log = self.root / "server.stdout.log"
+        self.server = Mock(returncode=1)
+        self.server.poll.return_value = None
+
+    def test_fragmented_port_and_terminator(self):
+        for record in (b"READY 1\n", b"READY 65535\r\n"):
+            for split in range(len(record)):
+                with self.subTest(record=record, split=split):
+                    self.log.write_bytes(b"starting\n" + record[:split])
+                    with self.log.open("ab", buffering=0) as writer, patch("run.time.sleep") as sleep:
+                        sleep.side_effect = lambda _: writer.write(record[split:])
+                        self.assertEqual(await_port(self.server, self.log), int(record.split()[1]))
+                        sleep.assert_called_once()
+
+    def test_record_limit_and_long_diagnostic(self):
+        exact = b"READY " + b"0" * (MAX_READY_BYTES - len(b"READY 7\n")) + b"7\n"
+        self.log.write_bytes(b"x" * (MAX_READY_BYTES + 1) + b"READY 3\n" + exact)
+        self.assertEqual(await_port(self.server, self.log), 7)
+        self.log.write_bytes(exact[:-1] + b"0\n")
+        with self.assertRaisesRegex(RuntimeError, "exceeds byte limit"):
+            await_port(self.server, self.log)
+
+    def test_invalid_announcement_is_terminal(self):
+        for field in (b"", b"0", b"65536", b"+1", b"3 ", b"8\r1", b"\xff"):
+            with self.subTest(field=field):
+                self.log.write_bytes(b"READY " + field + b"\nREADY 1\n")
+                with self.assertRaisesRegex(RuntimeError, "invalid server readiness"):
+                    await_port(self.server, self.log)
+
+    def test_exit_or_expired_deadline_during_read(self):
+        self.log.write_bytes(b"READY 42\n")
+        self.server.poll.side_effect = [None, 1]
+        with self.assertRaisesRegex(RuntimeError, "exited before readiness"):
+            await_port(self.server, self.log)
+        self.server.poll.side_effect = None
+        with patch("run.time.monotonic", side_effect=[0, 0, SERVER_TIMEOUT]):
+            with self.assertRaisesRegex(RuntimeError, "did not announce"):
+                await_port(self.server, self.log)
+
+    def test_slow_fragments_do_not_renew_the_deadline(self):
+        self.log.write_bytes(b"READY ")
+        clock = 0
+        fragments = iter((b"8", b"0", b"\n"))
+
+        def append_delay(_):
+            nonlocal clock
+            clock += SERVER_TIMEOUT / 3 + 0.1
+            with self.log.open("ab") as writer:
+                writer.write(next(fragments))
+
+        with patch("run.time.monotonic", side_effect=lambda: clock), patch("run.time.sleep", side_effect=append_delay):
+            with self.assertRaisesRegex(RuntimeError, "did not announce"):
+                await_port(self.server, self.log)
+        self.assertEqual(self.log.read_bytes(), b"READY 80\n")
+
+    def test_incomplete_sample_times_out_and_reaps_without_load(self):
+        binary = self.root / "fang"
+        binary.write_bytes(b"x")
+
+        def launch(*args, **kwargs):
+            kwargs["stdout"].write("READY 80")
+            kwargs["stdout"].flush()
+            return self.server
+
+        self.server.wait.side_effect = [subprocess.TimeoutExpired([], SERVER_TIMEOUT), -9]
+        with patch("run.subprocess.Popen", side_effect=launch), patch("run.request_phase") as phase, \
+                patch("run.time.sleep"), patch("run.time.monotonic", side_effect=range(100)):
+            report = sample("fang", "json", 1, "keep-alive", 1, {"fang": binary}, self.root, {})
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("did not announce", report["reason"])
+        self.assertIsNone(report["measurement"])
+        phase.assert_not_called()
+        self.server.stdin.close.assert_called_once()
+        self.server.kill.assert_called_once()
+        self.assertEqual(self.server.wait.call_args_list, [call(timeout=SERVER_TIMEOUT), call()])
