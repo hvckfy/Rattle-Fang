@@ -1,6 +1,6 @@
 //! Compare complete immutable commit IDs. Visibility remains a caller policy.
 
-use crate::{Error, MAX_LIST_BYTES, Repository, decode, process, validate};
+use crate::{Error, MAX_LIST_BYTES, Repository, Reviewed, decode, process, validate};
 use rattle_process::ExitStatus;
 use std::sync::atomic::AtomicBool;
 
@@ -92,11 +92,29 @@ impl<'a> Repository<'a> {
         Ok((left, right))
     }
 
-    pub(crate) fn verified_tree(&self, tip: &str) -> Result<String, Error> {
+    pub(crate) fn verified_commit_tree(&self, tip: &str) -> Result<(String, String), Error> {
         if !validate::oid(tip, self.width) { return Err(Error::InvalidInput); }
         let (commit, tree) = self.resolve_two(&format!("{}^{{commit}}", tip), &format!("{}^{{tree}}", tip))?;
         if !commit.as_bytes().eq_ignore_ascii_case(tip.as_bytes()) { return Err(Error::InvalidInput); }
-        Ok(tree)
+        Ok((commit, tree))
+    }
+
+    /// Reuse the commit and tree identity on a repository already opened,
+    /// including one opened with a caller deadline.
+    pub fn review(&self, oid: &str) -> Result<Reviewed<'a>, Error> {
+        let (commit, tree) = self.verified_commit_tree(oid)?;
+        let repository = Self { path: self.path, width: self.width, control: self.control };
+        Ok(Reviewed { repository, commit, tree })
+    }
+
+    /// Fuse the bare/format check with verification of one complete commit
+    /// and its tree. Invalid syntax never reaches Git's revision parser.
+    pub fn open_reviewed(path: &'a str, stop: Option<&'a AtomicBool>, oid: &str) -> Result<Reviewed<'a>, Error> {
+        if !matches!(oid.len(), 40 | 64) || !validate::oid(oid, oid.len()) {
+            return Self::open_with_stop(path, stop)?.review(oid);
+        }
+        let (repository, commit, tree) = Self::open_revisions(path, stop, oid, None)?;
+        Ok(Reviewed { repository, commit, tree })
     }
 
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Error> {
@@ -106,7 +124,7 @@ impl<'a> Repository<'a> {
 
     pub(crate) fn ancestor_pair(&self, left: &str, right: &str) -> Result<bool, Error> {
         let args = ["merge-base", "--is-ancestor", left, right];
-        match process::outcome(self.path, self.stop, &args, 0)?.0 {
+        match process::outcome(self.path, self.control, &args, 0)?.0 {
             ExitStatus::Exited(0) => Ok(true),
             ExitStatus::Exited(1) => Ok(false),
             _ => Err(Error::Git),
@@ -158,17 +176,28 @@ impl<'a> Repository<'a> {
             let (left, right) = repo.verify_pair(base, head)?;
             return Ok((repo, left, right));
         }
+        Self::open_revisions(path, stop, base, Some(head))
+    }
+
+    // Both callers have checked the hex spelling and candidate width of
+    // every input. An absent second ID requests the first commit's tree.
+    fn open_revisions(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: Option<&str>)
+        -> Result<(Self, String, String), Error> {
         validate::directory(path)?;
         let first = format!("{}^{{commit}}", base);
-        let second = format!("{}^{{commit}}", head);
+        let second = match head {
+            Some(id) => format!("{}^{{commit}}", id),
+            None => format!("{}^{{tree}}", base),
+        };
         let args = ["rev-parse", "--is-bare-repository", "--show-object-format",
             "--revs-only", first.as_str(), second.as_str(), "--"];
         let max_output = b"false\nsha256\n".len() + 2 * (64 + 1);
-        let data = match process::run(path, stop, &args, max_output) {
+        let control = process::Control::new(stop);
+        let data = match process::run(path, control, &args, max_output) {
             Ok(data) => data,
             Err(Error::Git) => {
                 // A failed resolution can suppress the repository preamble
-                // or an earlier tag. Recover the first error, never a diff.
+                // or an earlier tag. Recover the first error, never proceed.
                 Self::open_with_stop(path, stop)?.verify_commit(base)?;
                 return Err(Error::Git);
             }
@@ -185,8 +214,16 @@ impl<'a> Repository<'a> {
         };
         // A 40-digit argument can resolve as an abbreviation in SHA-256 storage.
         if width != base.len() { return Err(Error::InvalidInput); }
-        let repo = Self { path, stop, width };
-        let (left, right) = repo.checked_pair(base, head, pair_records(ids, width))?;
+        let repo = Self { path, control, width };
+        let pair = pair_records(ids, width);
+        let (left, right) = match head {
+            Some(id) => repo.checked_pair(base, id, pair)?,
+            None => {
+                let (commit, tree) = pair?;
+                if !commit.as_bytes().eq_ignore_ascii_case(base.as_bytes()) { return Err(Error::InvalidInput); }
+                (commit, tree)
+            }
+        };
         Ok((repo, left, right))
     }
 

@@ -5,7 +5,7 @@ rattle_test(name = "queue_test", crate = ":fang_workers", fallback = False)
 rattle_binary(
     name = "executor_bench",
     root = "bench/main.rt",
-    srcs = ["bench/main.rt"],
+    srcs = ["bench/main.rt", "bench/intervals.rt"],
     deps = [":fang_workers", "@rattle//library/std"],
     proofs = [],
     o3 = True,

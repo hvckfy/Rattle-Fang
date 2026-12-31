@@ -58,6 +58,65 @@ and round within this run. Timing includes process startup and repository
 open with potentially warm filesystem caches. A faster synthetic operation
 alone does not establish a service speedup.
 
+## Reviewed snapshots and edits
+
+The [review driver](review.py) uses the same pinned Forge source, optimized
+two-adapter image, process assumptions and Linux measurement helpers as
+the cold comparison. Start with an unused path for the raw CSV.
+
+```sh
+timeout 30m python3 -IB packages/rattle-git/bench/review.py "$FORGE" \
+  --samples 100 --raw review-pairs.csv > review-summary.csv 2> review-build.log
+```
+
+Pass `--process /path/to/checkout` for either supported local process pin.
+Each SHA-1 and SHA-256 fixture has the same two immutable tips for both
+arms. Pairs alternate order. The default 100 pairs per operation and
+format give 1,600 timed invocations. Each starts a new process. Every
+repository open and object check is timed. Fixture copies, independent
+result checks and cleanup run outside timing.
+
+| Case | Forge | Package | Independent check |
+| --- | --- | --- | --- |
+| `tag` | `tag_revision` | `tag_snapshot` | Full raw tag ID and peeled commit |
+| `files` | `explore` files | `open_reviewed` then `Reviewed::files` | Exact NUL-delimited recursive listing |
+| `edit` | `prepare_edit` then `publish` | `open_reviewed`, `Reviewed::prepare_edit` then `publish_edit` | Parent, new bytes, exact file list, unchanged source and identical resulting tree |
+| `stale` | `EditError::Conflict` | `WriteError::Stale` | Same existing but incorrect expected commit, every ref unchanged |
+
+Edits use a single LF text payload in a private copy. Forge performs its
+browser-specific text checks. The package accepts binary input and checks
+the reviewed commit type. Both paths use the same author label and
+message. Git timestamps can differ. The harness compares trees and parents.
+
+For `files`, `edit` and `stale` the package opens and verifies the commit
+and tree in one command. Forge's file listing and early stale rejection
+do not perform these extra object checks. The measured outputs match,
+but the APIs have different validation and serialization costs. Each
+`tag` call observes the live tag, including the direct-ref check on the
+package side.
+
+Pass `--reuse` to append `tag-x8`, `files-x8` and `stale-x8`. Both sides
+repeat the complete operation eight times in a single process. The package
+opens once per batch. For files and stale preconditions it verifies the
+immutable commit and tree once. Every repetition reads the listing or
+checks the actual named ref again. The synthetic stale case only exercises
+failed preconditions and never publishes. Both arms emit all eight results,
+which the harness compares byte for byte with the repeated oracle. No
+setup is moved outside timing. The batch is the unit of measurement for
+these rows, including `cpu_ms_op`, Git counts and elapsed p99. Divide CPU
+and counts by eight for per-call averages. The batch p99 describes the
+whole sequence.
+
+Before any timing, separate `strace` runs count successful Git executions
+and check complete outputs for every case and arm. Each timed result is
+also checked. The raw CSV includes pair, position, Git count, elapsed and
+CPU milliseconds and peak RSS in KiB. CPU is user plus system time reported
+by Linux `wait4` for the consumer and its waited children. RSS is the
+largest individual peak, without summing concurrent residents. Summary
+rows show mean CPU, median elapsed time, nearest-rank p99 and maximum peak
+RSS. With short smoke runs the p99 can simply be the maximum. Use only a
+completed run and retain its build log with the raw and summary CSV files.
+
 ## Repeated reads in one process
 
 Run [warm.py](warm.py) separately on the same hosted Ubuntu 24.04 setup.

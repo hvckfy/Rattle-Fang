@@ -1,10 +1,10 @@
 //! Single owner for opt-in HTTP/1 transports. The ordinary worker loop has
 //! no readiness adapter, allocation, or dispatch through a transport trait.
 mod binary;
-pub use self::binary::{BinaryProgress, BinaryReply, BinarySignal, BinaryStream};
+pub use self::binary::{BinaryAdmission, BinaryProgress, BinaryReply, BinarySignal, BinaryStream};
 
 use super::{completion, CompletionAdmission, ExtraBudget};
-use crate::protocol::{Chunks, Head, Progress, Request, Signal, Version};
+use crate::protocol::{Chunks, Expectation, Head, Progress, Request, Signal, Version};
 use crate::readiness::Readiness;
 use crate::{BodyReader, CompletionConfig, Next, Router, ServerConfig, Service, Wire};
 use std::io;
@@ -135,7 +135,9 @@ impl<T: ReadyHttpTransport> Connection<T> {
     }
 
     fn read_start(&mut self, owner: &Owner, now: Instant) -> io::Result<Wait> {
-        self.phase = Phase::Head(Head::new(true));
+        let mut head = Head::new(true);
+        head.expectation = Expectation::Absent;
+        self.phase = Phase::Head(head);
         self.waiting_first = self.served > 0 && self.next == self.end;
         self.total = deadline(now, if self.waiting_first { owner.config.idle_timeout } else { owner.config.read_timeout })?;
         self.idle = Some(deadline(now, owner.config.idle_timeout)?);
@@ -186,7 +188,13 @@ impl<T: ReadyHttpTransport> Connection<T> {
         let Progress::Complete(version, request) = decision else { return self.dispatch(owner, decision) };
         let Phase::Head(head) = &self.phase else { return Err(io::ErrorKind::Other.into()) };
         let is_head = request.method() == b"HEAD";
-        if let Some(limits) = owner.router.binary_limits(&request) {
+        let binary = owner.router.binary_limits(&request);
+        if matches!(head.expectation, Expectation::Refuse) ||
+            (matches!(head.expectation, Expectation::Continue) && (binary.is_none() || !head.has_body())) {
+            let reply = b"HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            return self.send(owner, Output::Ordinary(reply.to_vec()), false);
+        }
+        if let Some(limits) = binary {
             return self.start_binary(owner, version, request, limits);
         }
         if owner.router.body_limits(&request).is_some() {

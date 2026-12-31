@@ -1,0 +1,163 @@
+//! A named ref is observed once. Reachability and peeling use only captured IDs.
+
+use crate::{Error, Repository, Signature, Target, WriteError, decode, process, publish, validate};
+use rattle_process::ExitStatus;
+
+pub const MAX_VISIBLE_REFS: usize = 64;
+
+// Git retrieves the raw and dereferenced fields from the same ref record.
+// The starred atoms dereference one level. A nested tag needs a further
+// lookup by immutable ID, never a second observation of the tag name.
+const TAG_RECORD: &str = "--format=%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(refname)%00%(objectname)%00%(flag)";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub branch: String,
+    /// None denotes an unborn branch.
+    pub oid: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagSnapshot {
+    pub raw: String,
+    pub commit: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Guard<'a> {
+    pub target: Target<'a>,
+    /// Always the raw ref value, even for an annotated tag.
+    pub expected: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Witness<'a> {
+    pub target: Target<'a>,
+    pub expected: String,
+}
+
+impl Witness<'_> {
+    pub fn guard(&self) -> Guard<'_> {
+        Guard { target: self.target, expected: self.expected.as_str() }
+    }
+}
+
+impl Repository<'_> {
+    /// Detached HEAD has no symbolic name. Resolve the name once, then read
+    /// that exact branch, even if HEAD itself changes in between.
+    pub fn symbolic_head(&self) -> Result<Option<Head>, Error> {
+        let args = ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"];
+        let (status, data) = process::outcome(self.path, self.control, &args, 2048)?;
+        match status {
+            ExitStatus::Exited(1) if data.is_empty() => return Ok(None),
+            ExitStatus::Exited(0) => {}
+            _ => return Err(Error::Git),
+        }
+        let full = decode::line(&data)?;
+        let branch = full.strip_prefix("refs/heads/").ok_or(Error::InvalidData)?;
+        if !validate::name(branch) { return Err(Error::InvalidData); }
+        let oid = self.direct_id(full)?;
+        Ok(Some(Head { branch: branch.to_string(), oid }))
+    }
+
+    fn peel(&self, oid: &str) -> Result<Option<String>, Error> {
+        let spec = format!("{}^{{}}", oid);
+        let raw = self.git(&["rev-parse", "--verify", &spec], self.width + 1)?;
+        let peeled = decode::oid(decode::line(&raw)?, self.width)?;
+        match self.git(&["cat-file", "-t", &peeled], 16)?.as_slice() {
+            b"commit\n" => Ok(Some(peeled)),
+            b"blob\n" | b"tree\n" => Ok(None),
+            _ => Err(Error::InvalidData),
+        }
+    }
+
+    pub fn tag_snapshot(&self, name: &str) -> Result<TagSnapshot, Error> {
+        let full = Target::Tag(name).full()?;
+        let data = self.git(&["for-each-ref", "--count=1", "--sort=refname", TAG_RECORD, &full], 2048)?;
+        if data.is_empty() {
+            self.check_missing(&full)?;
+            return Err(Error::Git);
+        }
+        let mut line = decode::line(&data)?;
+        let kind = decode::take(&mut line, "\0")?;
+        let peeled_kind = decode::take(&mut line, "\0")?;
+        let peeled = decode::take(&mut line, "\0")?;
+        if line.split_once("\0").ok_or(Error::InvalidData)?.0 != full.as_str() {
+            self.check_missing(&full)?;
+            return Err(Error::Git);
+        }
+        let raw = publish::direct(line, &full, self.width).ok_or(Error::InvalidData)?.to_string();
+        let commit = match kind {
+            "commit" if peeled_kind.is_empty() && peeled.is_empty() => Some(raw.clone()),
+            "tree" | "blob" if peeled_kind.is_empty() && peeled.is_empty() => None,
+            "tag" if validate::oid(peeled, self.width) => match peeled_kind {
+                "commit" => Some(peeled.to_string()),
+                "tree" | "blob" => None,
+                "tag" => self.peel(peeled)?,
+                _ => return Err(Error::InvalidData),
+            },
+            _ => return Err(Error::InvalidData),
+        };
+        Ok(TagSnapshot { raw, commit })
+    }
+
+    /// In caller order, find the first selected direct ref whose captured
+    /// commit contains the requested commit. Do not silently widen the set.
+    pub fn witness<'a>(&self, oid: &str, visible: &[Target<'a>]) -> Result<Option<Witness<'a>>, Error> {
+        if visible.len() > MAX_VISIBLE_REFS { return Err(Error::Limit); }
+        let mut names = Vec::new();
+        for target in visible {
+            let full = target.full()?;
+            if names.contains(&full) { return Err(Error::InvalidInput); }
+            names.push(full);
+        }
+        let id = self.verify_commit(oid)?;
+        for (index, full) in names.iter().enumerate() {
+            let expected = match self.direct_id(full)? {
+                Some(value) => value,
+                None => continue,
+            };
+            let target = visible[index];
+            let commit = match target {
+                Target::Branch(_) => self.verify_commit(&expected)?,
+                Target::Tag(_) => match self.peel(&expected)? {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            if id == commit || self.ancestor_pair(&id, &commit)? {
+                return Ok(Some(Witness { target, expected }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn guard_name(&self, name: &str, guard: Guard<'_>) -> Result<String, WriteError> {
+        let source = guard.target.full()?;
+        if source.as_str() == name || !validate::oid(guard.expected, self.width) {
+            return Err(Error::InvalidInput.into());
+        }
+        self.expect_ref(&source, Some(guard.expected))?;
+        Ok(source)
+    }
+
+    pub fn create_ref_guarded(&self, target: Target<'_>, at: &str, guard: Guard<'_>, who: Signature<'_>)
+        -> Result<(), WriteError> {
+        who.check()?;
+        let name = target.full()?;
+        let commit = self.verify_commit(at)?;
+        let source = self.guard_name(&name, guard)?;
+        self.expect_ref(&name, None)?;
+        self.publish_reviewed(&name, None, Some(&commit), Some((&source, guard.expected)), who)
+    }
+
+    pub fn delete_ref_guarded(&self, target: Target<'_>, expected: &str, survivor: Guard<'_>, who: Signature<'_>)
+        -> Result<(), WriteError> {
+        who.check()?;
+        let name = target.full()?;
+        if !validate::oid(expected, self.width) { return Err(Error::InvalidInput.into()); }
+        let source = self.guard_name(&name, survivor)?;
+        self.expect_ref(&name, Some(expected))?;
+        self.publish_reviewed(&name, Some(expected), None, Some((&source, survivor.expected)), who)
+    }
+}

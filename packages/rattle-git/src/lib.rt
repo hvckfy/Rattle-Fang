@@ -6,17 +6,22 @@
 mod compare;
 mod decode;
 mod edit;
+mod inspect;
 mod pages;
 mod process;
 mod publish;
+mod snapshot;
 mod validate;
 
 pub use crate::compare::{Change, Delta, Diff, MAX_ARCHIVE_BYTES, Patch};
-pub use crate::edit::{Edit, MAX_EDITS, MergeMode, Tip};
+pub use crate::edit::{Edit, MAX_EDITS, MAX_REPLAY_COMMITS, MergeMode, PreparedEdit, Tip};
+pub use crate::inspect::{BlameLine, GraphCommit, InspectionLimits, Revision, SearchHit};
 pub use crate::pages::{Listing, MAX_SNAPSHOT_ROWS};
 pub use crate::publish::{CommitInfo, ObjectFormat, Signature, Target, WriteError};
+pub use crate::snapshot::{Guard, Head, MAX_VISIBLE_REFS, TagSnapshot, Witness};
 
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 pub const MAX_BLOB_BYTES: usize = 1_048_576;
 pub const MAX_LIST_BYTES: usize = 1_048_576;
@@ -71,7 +76,21 @@ pub struct Entry {
 pub struct Repository<'a> {
     path: &'a str,
     width: usize,
-    stop: Option<&'a AtomicBool>,
+    control: process::Control<'a>,
+}
+
+/// One verified immutable commit and its tree, bound to the repository's
+/// original cancellation and deadline. No live ref or access decision is kept.
+pub struct Reviewed<'a> {
+    repository: Repository<'a>,
+    commit: String,
+    tree: String,
+}
+
+impl<'a> Reviewed<'a> {
+    pub fn oid(&self) -> &str { self.commit.as_str() }
+
+    pub fn repository(&self) -> &Repository<'a> { &self.repository }
 }
 
 impl<'a> Repository<'a> {
@@ -82,19 +101,28 @@ impl<'a> Repository<'a> {
 
     /// The one-way stop flag applies to opening and every subsequent operation.
     pub fn open_with_stop(path: &'a str, stop: Option<&'a AtomicBool>) -> Result<Self, Error> {
+        Self::open_controlled(path, process::Control::new(stop))
+    }
+
+    /// One absolute deadline for opening and all children, including publication.
+    pub fn open_until(path: &'a str, stop: Option<&'a AtomicBool>, deadline: Instant) -> Result<Self, Error> {
+        Self::open_controlled(path, process::Control { stop, deadline: Some(deadline) })
+    }
+
+    fn open_controlled(path: &'a str, control: process::Control<'a>) -> Result<Self, Error> {
         validate::directory(path)?;
-        let data = process::run(path, stop, &["rev-parse", "--is-bare-repository", "--show-object-format"], 32)?;
+        let data = process::run(path, control, &["rev-parse", "--is-bare-repository", "--show-object-format"], 32)?;
         let width = match data.as_slice() {
             b"true\nsha1\n" => 40,
             b"true\nsha256\n" => 64,
             b"false\nsha1\n" | b"false\nsha256\n" => return Err(Error::NotBare),
             _ => return Err(Error::InvalidData),
         };
-        Ok(Self { path, width, stop })
+        Ok(Self { path, width, control })
     }
 
     fn git(&self, args: &[&str], bytes: usize) -> Result<Vec<u8>, Error> {
-        process::run(self.path, self.stop, args, bytes)
+        process::run(self.path, self.control, args, bytes)
     }
 
     fn refs(&self, prefix: &str, limit: usize) -> Result<Vec<Reference>, Error> {
