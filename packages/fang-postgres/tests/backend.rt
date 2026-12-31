@@ -4,7 +4,7 @@ use fang_postgres::{Connection, CountedSessionOperations, DmlPolicy, DmlResult, 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
-use fang_postgres::{Decision, Disposition, Settlement, SettlementReport, StatementError, TransactionMode, TransactionOutcome};
+use fang_postgres::{Decision, Disposition, ReturningPolicy, Settlement, SettlementReport, StatementError, TransactionMode, TransactionOutcome, WriteCommand, MAX_TRANSACTION_STATEMENTS};
 
 const PORT: u16 = 15432;
 const AUTH_PORT: u16 = 15433;
@@ -751,6 +751,171 @@ fn settled_leases() -> Result<(), Error> {
     Ok(())
 }
 
+const ADD_USER: &str = "INSERT INTO public.return_users(name) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id, name";
+const USERS: &str = "SELECT count(*) FROM public.return_users";
+
+fn returning(command: WriteCommand, columns: &[Type], minimum: usize, maximum: usize) -> ReturningPolicy<'_> {
+    ReturningPolicy { command, columns, minimum, maximum }
+}
+
+fn returning_writes() -> Result<(), Error> {
+    let mut observer = connect()?;
+    observer.query("CREATE TABLE public.scoped_items(n int PRIMARY KEY)", &[])?;
+    observer.query("CREATE TABLE public.return_users(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name varchar(9) UNIQUE)", &[])?;
+    observer.query("CREATE TABLE public.return_sessions(user_id bigint REFERENCES public.return_users ON DELETE CASCADE, digest bytea PRIMARY KEY, live bool NOT NULL)", &[])?;
+    let stop = AtomicBool::new(false);
+    let strict = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?;
+    let scoped = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+        .with_controlled_reads(&[USERS], 1)?.with_scoped_inserts(&[ADD_USER, SETTLED_INSERT])?;
+    let added = returning(WriteCommand::Insert, &[Type::I64, Type::Text], 0, 1);
+
+    // The same registered insert behaves the same on both kinds of lease.
+    let mut ids = Vec::new();
+    for (pool, mode, name) in [(&strict, TransactionMode::ReadCommittedWrite, "ann"),
+        (&scoped, TransactionMode::ScopedReadCommittedWrite, "bob")] {
+        for commit in [false, true] {
+            let report = pool.checkout(TIMEOUT)?.settle_transaction(mode, TIMEOUT, &stop, |tx| {
+                let row = &[Parameter::Text(name)];
+                let mut answer = tx.execute_returning(ADD_USER, row, added)?;
+                assert_eq!(answer.command.as_slice(), b"INSERT 0 1");
+                let fields = answer.rows.pop().unwrap();
+                assert_eq!(fields[1], Field::Text(name.as_bytes().to_vec()));
+                // A conflict returns no row and leaves the transaction usable.
+                let skipped = tx.execute_returning(ADD_USER, row, added)?;
+                assert!(skipped.rows.is_empty() && skipped.command.as_slice() == b"INSERT 0 0");
+                let Field::I64(id) = &fields[0] else { panic!("expected id"); };
+                if commit { Ok(Settlement::Commit(*id)) } else { Ok(Settlement::Refuse("undo")) }
+            });
+            assert_eq!((report.failure, report.cleanup, report.disposition), (None, Ok(()), Disposition::Returned));
+            match report.outcome {
+                TransactionOutcome::Committed(id) if commit => ids.push(id),
+                outcome => assert!(!commit && outcome == TransactionOutcome::Refused("undo")),
+            }
+        }
+        // The rows of a write never enter the read cache.
+        assert_eq!(pool.checkout(TIMEOUT)?.release_with_stats()?.cache_hits, 0);
+    }
+    assert_eq!(observer.query("SELECT id FROM public.return_users ORDER BY id", &[])?.rows,
+        vec![vec![Field::I64(ids[0])], vec![Field::I64(ids[1])]]);
+
+    // Each failure is sticky, prevents the commit and leaves no row behind.
+    for (pool, mode) in [(&strict, TransactionMode::ReadCommittedWrite), (&scoped, TransactionMode::ScopedReadCommittedWrite)] {
+        for (policy, error, open) in [
+            (returning(WriteCommand::Insert, &[Type::I64, Type::Text], 0, 0), Error::Limit, true),
+            (returning(WriteCommand::Insert, &[Type::I64, Type::Text], 2, 2), Error::Limit, true),
+            (returning(WriteCommand::Insert, &[Type::I64], 0, 1), Error::Protocol, false),
+            (returning(WriteCommand::Insert, &[Type::I32, Type::Text], 0, 1), Error::Protocol, false),
+            (returning(WriteCommand::Update, &[Type::I64, Type::Text], 0, 1), Error::InvalidInput, true),
+        ] {
+            let report = pool.checkout(TIMEOUT)?.settle_transaction(mode, TIMEOUT, &stop, |tx| {
+                let failed = tx.execute_returning(ADD_USER, &[Parameter::Text("eve")], policy).unwrap_err();
+                assert_eq!(failed, StatementError::Driver(error));
+                assert_eq!(tx.execute_returning(ADD_USER, &[Parameter::Text("eve")], added).unwrap_err(), failed);
+                Ok(Settlement::<(), ()>::Commit(()))
+            });
+            assert_eq!(report.outcome, TransactionOutcome::Failed(error));
+            assert_eq!(report.cleanup, if open { Ok(()) } else { Err(Error::Closed) });
+            assert_eq!(report.disposition, Disposition::Retired);
+        }
+        let report = pool.checkout(TIMEOUT)?.settle_transaction(mode, TIMEOUT, &stop, |tx| {
+            tx.execute_returning(ADD_USER, &[Parameter::Text("far too long")], added)?;
+            Ok(Settlement::<(), ()>::Commit(()))
+        });
+        assert_eq!(report.outcome, TransactionOutcome::Failed(Error::Database(*b"22001")));
+        assert_eq!(report.cleanup, Ok(()));
+        let report = pool.checkout(TIMEOUT)?.settle_transaction(mode, TIMEOUT, &stop, |tx| {
+            stop.store(true, Ordering::Release);
+            let failed = tx.execute_returning(ADD_USER, &[Parameter::Text("eve")], added).unwrap_err();
+            stop.store(false, Ordering::Release);
+            assert_eq!(failed, StatementError::Cancelled);
+            Ok(Settlement::<(), ()>::Commit(()))
+        });
+        assert_eq!(report.outcome, TransactionOutcome::Cancelled);
+        // An insert without RETURNING has no rows to describe.
+        let report = pool.checkout(TIMEOUT)?.settle_transaction(mode, TIMEOUT, &stop, |tx| {
+            tx.execute_returning(SETTLED_INSERT, &[Parameter::I32(1)], added)?;
+            Ok(Settlement::<(), ()>::Commit(()))
+        });
+        assert_eq!(report.outcome, TransactionOutcome::Failed(Error::Protocol));
+    }
+    assert_eq!(observer.query(USERS, &[])?.rows, vec![vec![Field::I64(2)]]);
+
+    // Session issuance: reap, insert under a condition, return the owner.
+    const REAP: &str = "WITH expired AS (DELETE FROM public.return_sessions
+        WHERE user_id=$1 AND NOT live RETURNING user_id) SELECT count(*) FROM expired";
+    const ISSUE: &str = "INSERT INTO public.return_sessions(user_id,digest,live) SELECT $1,$2,$3
+        WHERE (SELECT count(*) FROM public.return_sessions WHERE user_id=$1)<2 RETURNING user_id";
+    let count = returning(WriteCommand::WithSelect, &[Type::I64], 1, 1);
+    let owner = returning(WriteCommand::Insert, &[Type::I64], 0, 1);
+    let user = ids[0];
+    for (digest, live, reaped, issued) in [(1u8, false, 0, true), (2, true, 1, true), (3, true, 0, true), (4, true, 0, false)] {
+        let report = strict.checkout(TIMEOUT)?.settle_transaction(TransactionMode::ReadCommittedWrite, TIMEOUT, &stop, |tx| {
+            assert_eq!(tx.execute_returning(REAP, &[Parameter::I64(user)], count)?.rows, vec![vec![Field::I64(reaped)]]);
+            let answer = tx.execute_returning(ISSUE, &[Parameter::I64(user), Parameter::Bytes(&[digest]), Parameter::Bool(live)], owner)?;
+            if answer.rows.is_empty() { return Ok(Settlement::Refuse("too many sessions")); }
+            assert_eq!(answer.rows, vec![vec![Field::I64(user)]]);
+            Ok(Settlement::Commit(()))
+        });
+        assert_eq!(report.outcome, if issued { TransactionOutcome::Committed(()) } else { TransactionOutcome::Refused("too many sessions") });
+    }
+    // Neither a scoped lease nor a read-only transaction gains these writes.
+    const RENAME: &str = "UPDATE public.return_users SET name=$2 WHERE id=$1 RETURNING name";
+    const DROP_USER: &str = "DELETE FROM public.return_users WHERE id=$1 RETURNING id";
+    for (pool, mode, sql, command) in [
+        (&scoped, TransactionMode::ScopedReadCommittedWrite, REAP, WriteCommand::WithSelect),
+        (&scoped, TransactionMode::ScopedReadCommittedWrite, ISSUE, WriteCommand::Insert),
+        (&scoped, TransactionMode::ScopedReadCommittedWrite, DROP_USER, WriteCommand::Delete),
+        (&strict, TransactionMode::RepeatableReadOnly, REAP, WriteCommand::WithSelect),
+        (&strict, TransactionMode::ReadCommittedReadOnly, ADD_USER, WriteCommand::Insert),
+        (&strict, TransactionMode::ReadCommittedReadOnly, DROP_USER, WriteCommand::Delete),
+    ] {
+        let mut sent = 0;
+        let report = pool.checkout(TIMEOUT)?.settle_transaction(mode, TIMEOUT, &stop, |tx| {
+            sent += 1;
+            tx.execute_returning(sql, &[Parameter::I64(user)], returning(command, &[Type::I64], 0, 1))?;
+            Ok(Settlement::<(), ()>::Commit(()))
+        });
+        assert_eq!(sent, 1);
+        assert_eq!(report.outcome, TransactionOutcome::Failed(Error::InvalidInput));
+        assert_eq!(report.cleanup, Ok(()));
+    }
+    // Rename, then delete the user and the sessions in one transaction.
+    let report = strict.checkout(TIMEOUT)?.settle_transaction(TransactionMode::SerializableWrite, TIMEOUT, &stop, |tx| {
+        let renamed = tx.execute_returning(RENAME, &[Parameter::I64(user), Parameter::Text("amy")],
+            returning(WriteCommand::Update, &[Type::Text], 1, 1))?;
+        assert_eq!(renamed.rows, vec![vec![Field::Text(b"amy".to_vec())]]);
+        assert!(tx.execute_returning(RENAME, &[Parameter::I64(-1), Parameter::Text("x")],
+            returning(WriteCommand::Update, &[Type::Text], 0, 1))?.rows.is_empty());
+        let digests = tx.execute_returning("DELETE FROM public.return_sessions RETURNING digest", &[],
+            returning(WriteCommand::Delete, &[Type::Bytes], 2, 2))?;
+        assert_eq!(digests.command.as_slice(), b"DELETE 2");
+        tx.execute_returning(DROP_USER, &[Parameter::I64(user)], returning(WriteCommand::Delete, &[Type::I64], 1, 1))?;
+        Ok(Settlement::<(), ()>::Commit(()))
+    });
+    assert_eq!(report.outcome, TransactionOutcome::Committed(()));
+    let report = strict.checkout(TIMEOUT)?.settle_transaction(TransactionMode::ReadCommittedWrite, TIMEOUT, &stop, |tx| {
+        for _ in 0..MAX_TRANSACTION_STATEMENTS {
+            tx.execute_returning(RENAME, &[Parameter::I64(-1), Parameter::Text("x")],
+                returning(WriteCommand::Update, &[Type::Text], 0, 1))?;
+        }
+        let failed = tx.execute_returning(ADD_USER, &[Parameter::Text("eve")], added).unwrap_err();
+        assert_eq!(failed, StatementError::Driver(Error::Limit));
+        Ok(Settlement::<(), ()>::Commit(()))
+    });
+    assert_eq!(report.outcome, TransactionOutcome::Failed(Error::Limit));
+    // The driver limit applies before the policy.
+    let report = strict.checkout(TIMEOUT)?.settle_transaction(TransactionMode::ReadCommittedWrite, TIMEOUT, &stop, |tx| {
+        tx.execute_returning("INSERT INTO public.return_users(name) SELECT n::text FROM generate_series(1,1025) n RETURNING id",
+            &[], returning(WriteCommand::Insert, &[Type::I64], 0, 1024))?;
+        Ok(Settlement::<(), ()>::Commit(()))
+    });
+    assert_eq!(report.outcome, TransactionOutcome::Failed(Error::Limit));
+    assert_eq!(report.cleanup, Err(Error::Closed));
+    assert_eq!(observer.query(USERS, &[])?.rows, vec![vec![Field::I64(1)]]);
+    observer.query("DROP TABLE public.return_sessions, public.return_users, public.scoped_items", &[])?;
+    Ok(())
+}
+
 fn atomic_insert_batch() -> Result<(), Error> {
     let mut conn = connect()?;
     conn.query("CREATE TEMP TABLE batch_items(n int PRIMARY KEY)", &[])?;
@@ -787,6 +952,7 @@ fn main() -> Result<(), Error> {
     scoped_writes()?;
     managed_transactions()?;
     settled_leases()?;
+    returning_writes()?;
     controlled_reads()?;
     changed_result_type_retires_cached_session()?;
     atomic_insert_batch()?;

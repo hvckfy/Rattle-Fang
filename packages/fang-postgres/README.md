@@ -30,9 +30,10 @@ Use `execute_many_in_transaction(sql, rows, timeout)` after `begin()` on a sessi
 
 The experimental [transaction helper](src/transaction.rt) takes an idle
 lease by value and calls the application at most once. The callback borrows
-only `select`, counted `execute` and batched `execute_many`. Keep authorization,
-trusted single-statement SQL, application refusals and conflict handling in
-the application. An ordinary write uses the strict reset policy.
+only `select`, counted `execute`, batched `execute_many` and
+`execute_returning`. Keep authorization, trusted single-statement SQL,
+application refusals and conflict handling in the application. An ordinary
+write uses the strict reset policy.
 
 ```rust
 use fang_postgres::{Decision, DmlPolicy, Parameter, TransactionMode, TransactionOutcome};
@@ -91,6 +92,48 @@ let report = lease.transaction(TransactionMode::ScopedReadCommittedWrite, wait, 
   resets. Never release a consumed lease again. An initial active lease is
   rejected and discarded without running the callback or opening a nested
   transaction. Existing lower-level methods remain available.
+
+### Return rows from a write
+
+`select` admits only reads, and `execute` and `execute_many` return counts.
+Use `execute_returning` in a write transaction for an INSERT, UPDATE or
+DELETE with `RETURNING`, or for a `WITH` whose data-modifying statements a
+final SELECT reads. The policy declares the only acceptable result.
+
+```rust
+use fang_postgres::{ReturningPolicy, Type, WriteCommand};
+
+const REAP: &str = "WITH expired AS (DELETE FROM public.sessions WHERE user_id = $1 AND NOT live
+    RETURNING user_id) SELECT count(*) FROM expired";
+const ADD: &str = "INSERT INTO public.sessions(user_id, digest) VALUES ($1, $2)
+    ON CONFLICT DO NOTHING RETURNING id";
+let report = lease.transaction(TransactionMode::ReadCommittedWrite, wait, &stop, |tx| {
+    tx.execute_returning(REAP, &[Parameter::I64(user)], ReturningPolicy {
+        command: WriteCommand::WithSelect, columns: &[Type::I64], minimum: 1, maximum: 1 })?;
+    let added = tx.execute_returning(ADD, &[Parameter::I64(user), Parameter::Bytes(&digest)], ReturningPolicy {
+        command: WriteCommand::Insert, columns: &[Type::I64], minimum: 0, maximum: 1 })?;
+    if added.rows.is_empty() { return Ok(Decision::Refuse("duplicate")); }
+    Ok(Decision::Commit(added.rows))
+});
+```
+
+* The SQL starts with the declared uppercase keyword and a space, and has no
+  semicolon. `WithSelect` also needs an uppercase INSERT, UPDATE or DELETE
+  directly after an opening parenthesis. These checks catch mistakes. They
+  do not parse or authorize SQL.
+* `columns` lists 1–128 types in order. Cast other types in the SQL. A value
+  can still be `Field::Null`. A different column count or type, or a
+  command tag that does not name the command and count the received rows,
+  fails with `Error::Protocol` and closes the transport.
+* `minimum` and `maximum` bound the returned rows, up to 1,024. A number
+  outside the range fails with `Error::Limit` after synchronization. Declare
+  a minimum of zero if the application decides what a missing row means.
+* Each call spends one execution of the transaction. As with every other
+  failed statement, the callback cannot commit after an error.
+* A read-only mode refuses the call before it sends SQL. So does
+  `ScopedReadCommittedWrite`, unless the exact INSERT is registered with
+  `with_scoped_inserts`. The insert then runs as an unnamed statement. It
+  does not enter the read cache or make other writes eligible.
 
 ### Retire a session on refusal or failure
 

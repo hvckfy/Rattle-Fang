@@ -214,7 +214,7 @@ impl Statement {
 }
 
 #[derive(Clone, Copy)]
-enum Start { Parse, Boundary, Controlled, Bind, Replace }
+enum Start { Parse, Boundary, Controlled, Returning, Bind, Replace }
 
 /// Saturating, per-physical-session counters. Exchanges and resets count
 /// attempts after local validation. TLS reads include authentication.
@@ -401,6 +401,25 @@ impl<T: Transport> Session<T> {
         }
         outcome?;
         Ok(counts)
+    }
+
+    // Rows of one registered insert inside a transaction. It stays unnamed, so
+    // it takes no cache slot. A synchronized SQL error requires rollback.
+    pub(crate) fn insert_returning(&mut self, sql: &str, params: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error> {
+        let deadline = Deadline::new(timeout)?;
+        let request = wire::request(sql, params)?;
+        let mut stream = self.stream.take().ok_or(Error::Closed)?;
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, &deadline, &request, None, Start::Returning, collect_row);
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
+        deadline.remaining()?;
+        let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
+        let expected = if outcome.is_err() { TransactionStatus::Failed } else { TransactionStatus::InTransaction };
+        self.expect_status(expected)?;
+        outcome?;
+        Ok(answer)
     }
 
     // Do not restore the transport until the exact boundary and ReadyForQuery
@@ -801,7 +820,7 @@ fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
     let mut storage = Vec::new();
     loop {
         let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
-        // A controlled read must describe rows and leave settings unchanged.
+        // An audited statement must describe rows and leave settings unchanged.
         if tag == b'S' && !matches!(start, Start::Parse) { return Err(Error::Protocol); }
         if matches!(tag, b'n' | b'I') && !matches!(start, Start::Parse | Start::Boundary) {
             return Err(Error::Protocol);
@@ -837,7 +856,7 @@ fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
                     }
                     b'C' => {
                         let command = wire::command(&body)?;
-                        if !matches!(start, Start::Parse | Start::Boundary) {
+                        if !matches!(start, Start::Parse | Start::Boundary | Start::Returning) {
                             if !command.starts_with(b"SELECT ") || dml::decimal_count(&command[7..]) != Some(rows as u64) {
                                 return Err(Error::Protocol);
                             }

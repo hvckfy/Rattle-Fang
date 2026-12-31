@@ -332,6 +332,24 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         self.connection()?.query_dml_with_timeout(sql, parameters, policy, expected_status, timeout)
     }
 
+    // A strict lease can run any returning write, a scoped one only an exact
+    // registered insert. A result that fails its check closes the transport,
+    // unless only the number of rows is wrong.
+    pub(crate) fn query_returning<F: FnOnce(&QueryResult) -> Result<(), Error>>(&mut self, sql: &str,
+        parameters: &[Parameter<'_>], timeout: Duration, check: F) -> Result<QueryResult, Error> {
+        let answer = if self.mode == Mode::Scoped {
+            if !self.pool.inserts.contains(&sql) { return Err(Error::InvalidInput); }
+            self.connection.as_mut().ok_or(Error::Closed)?.insert_returning(sql, parameters, timeout)?
+        } else {
+            self.connection()?.query_with_timeout(sql, parameters, timeout)?
+        };
+        if let Err(error) = check(&answer) {
+            if error == Error::Protocol { self.connection.as_mut().ok_or(Error::Closed)?.retire(); }
+            return Err(error);
+        }
+        Ok(answer)
+    }
+
     pub fn begin(&mut self) -> Result<(), Error> { self.connection()?.begin() }
     /// Only the registered reads and explicitly audited batches may run
     /// between these boundaries. Ordinary begin() always takes the strict path.

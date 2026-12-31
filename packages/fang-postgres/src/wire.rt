@@ -19,6 +19,11 @@ impl Type {
     fn oid(self) -> u32 {
         match self { Self::Bool => 16, Self::I32 => 23, Self::I64 => 20, Self::Text => 25, Self::Bytes => 17, Self::Uuid => 2950 }
     }
+
+    // Both text and varchar decode as Text.
+    pub(crate) fn describes(self, oid: u32) -> bool {
+        self.oid() == oid || (self == Self::Text && oid == 1043)
+    }
 }
 
 /// Values are transmitted separately from the SQL text in binary format. NULL has

@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-use fang_postgres::{Decision, Disposition, LoopbackTransport, Settlement, SettlementReport, StatementError, Transaction, TransactionMode, TransactionOutcome};
+use fang_postgres::{Decision, Disposition, LoopbackTransport, ReturningPolicy, Settlement, SettlementReport, StatementError, Transaction, TransactionMode, TransactionOutcome, Type, WriteCommand};
 
 const AUTHENTICATED_IDLE: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
 
@@ -826,7 +826,7 @@ where F: FnOnce(&mut Transaction<'_, '_, LoopbackTransport>) -> Result<Settlemen
     }).unwrap();
     let (pool, mode) = if scoped {
         (pool.with_controlled_reads(&["SELECT 1"], 1).unwrap()
-            .with_scoped_inserts(&["INSERT INTO items VALUES(1)"]).unwrap(), TransactionMode::ScopedReadCommittedWrite)
+            .with_scoped_inserts(&["INSERT INTO items VALUES(1)", RETURNING]).unwrap(), TransactionMode::ScopedReadCommittedWrite)
     } else { (pool, TransactionMode::ReadCommittedWrite) };
     thread::scope(|scope| {
         let t = scope.spawn(move || -> io::Result<()> {
@@ -848,6 +848,8 @@ where F: FnOnce(&mut Transaction<'_, '_, LoopbackTransport>) -> Result<Settlemen
         Ok(report)
     })
 }
+
+const RETURNING: &str = "INSERT INTO items VALUES(1) RETURNING n";
 
 fn settled_retirement() -> io::Result<()> {
     const INSERT: &[u8] = b"\0INSERT INTO items VALUES(1)\0\0\0";
@@ -896,6 +898,33 @@ fn settled_retirement() -> io::Result<()> {
     Ok(())
 }
 
+// One int4 row, then the given end of the response.
+fn returned_row(end: &[u8], expected: Error) -> io::Result<()> {
+    let mut reply = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x01D\0\0\0\x0e\0\x01\0\0\0\x04\0\0\0\x07".to_vec();
+    reply.extend_from_slice(end);
+    for scoped in [false, true] {
+        let report = settle_with_peer(scoped, &[(BEGIN_WRITE, BEGUN),
+            (b"\0INSERT INTO items VALUES(1) RETURNING n\0\0\0", reply.as_slice())], |tx| {
+            tx.execute_returning(RETURNING, &[], ReturningPolicy { command: WriteCommand::Insert,
+                columns: &[Type::I32], minimum: 0, maximum: 1 })?;
+            Ok(Settlement::Commit(()))
+        })?;
+        assert_eq!(report.outcome, TransactionOutcome::Failed(expected));
+        assert_eq!((report.failure, report.cleanup), (Some(StatementError::Driver(expected)), Err(Error::Closed)));
+    }
+    Ok(())
+}
+
+fn returned_rows() -> io::Result<()> {
+    returned_row(b"C\0\0\0\x0fINSERT 0 2\0Z\0\0\0\x05T", Error::Protocol)?;
+    returned_row(b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05T", Error::Protocol)?;
+    returned_row(b"s\0\0\0\x04Z\0\0\0\x05T", Error::Limit)?;
+    returned_row(b"C\0\0\0\x0fINSERT 0 1\0", Error::Io)?;
+    returned_row(b"C\0\0\0\x0fINSERT 0 1\0C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T", Error::Protocol)?;
+    println!("Returned rows need one matching command tag and synchronization");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     refuse(b"R\0\0\0\x08\0\0\0\x03", Error::AuthenticationRequired)?;
     refuse(b"R\xff\xff\xff\xff", Error::Limit)?;
@@ -913,6 +942,7 @@ fn main() -> io::Result<()> {
     leased_dml_lost_commit(false, true)?;
     leased_dml_lost_commit(true, true)?;
     settled_retirement()?;
+    returned_rows()?;
     println!("Malformed peer, deadline and pool reset tests passed");
     Ok(())
 }
