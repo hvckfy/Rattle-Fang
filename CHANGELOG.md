@@ -6,6 +6,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- `EventSender::send_event` adds a bounded `EventId` to a [parked event](docs/DESIGN.md#resume-after-a-disconnect), so a browser can resume with `Last-Event-ID`. The application stores and replays events. See [#788](https://github.com/hvckfy/Rattle-Fang/issues/788).
 - [`JsonValue::borrow_string`](docs/DESIGN.md#nested-json) returns the bytes of a string from the parsed document without a copy, or `None` for a string that is written with an escape. `string()` is unchanged. See [#796](https://github.com/hvckfy/Rattle-Fang/issues/796).
 - [Parked SSE](docs/DESIGN.md#parked-event-streams) exposes a bounded publisher on the TCP and HTTPS readiness drivers. [Binary handlers](docs/DESIGN.md#nonblocking-binary-streams) may borrow the request head again before accepting and after staging input.
 - Optional [file](packages/fang-files/ready/README.md), [child process](packages/fang-process-stream/README.md) and [Git](packages/fang-git-http/README.md) handlers use binary streams. [Repository operations](packages/rattle-git/README.md) support revision-pinned review and edits.
@@ -109,6 +110,20 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - `Http2Server` now avoids resetting a connection that it ends while bytes from the client are unread, for example a PING that follows the client's GOAWAY, when those bytes fit its limits. It ends its write side and then discards up to 64 KiB for about 100 ms, as the HTTP/1 servers do. It can still close with unread bytes, and so reset, when the byte or time limit is used up, a new connection takes the slot or the server's drain ends. The server compares the time limit at times it samples, so 100 ms is not a hard wall-clock bound. See [the listener's design](docs/DESIGN.md#experimental-cleartext-http2-listener) and [#497](https://github.com/hvckfy/Rattle-Fang/issues/497).
 
 ### Optional packages and tools
+
+- `fang_git_http` 0.1.0 adds [`ready::mount_with_lookup`](packages/fang-git-http/README.md#carry-an-owned-lookup). A mount can carry an owned value of up to 1,024 bytes, such as a login and a complete credential digest, to both authorization checks. `mount` keeps the `u64` key. See [#785](https://github.com/hvckfy/Rattle-Fang/issues/785).
+
+- [Readiness file routes](packages/fang-files/ready/README.md#keep-an-existing-transfer-protocol) can answer a successful commit with an empty 204 and send the checksum under an application-selected field name. The defaults stay 201 and `X-Checksum-SHA256`. See [#787](https://github.com/hvckfy/Rattle-Fang/issues/787).
+
+- [Git inspection](packages/rattle-git/README.md#show-the-first-page-of-a-longer-result) can return the first rows of a longer graph, file history or line history and report that more exist. A graph page accepts up to 16,384 tips. `newest_tags` lists tags by creator date with their subject, and `blame_with_summary` adds the commit summary to each line. The strict operations are unchanged. See [#786](https://github.com/hvckfy/Rattle-Fang/issues/786).
+
+- `fang_postgres` 0.1.0 adds [`Transaction::execute_returning`](packages/fang-postgres/README.md#return-rows-from-a-write), which returns the rows of an INSERT, UPDATE, DELETE or data-modifying `WITH` and checks the declared command, column types and row count. See [#790](https://github.com/hvckfy/Rattle-Fang/issues/790) and [#808](https://github.com/hvckfy/Rattle-Fang/issues/808).
+
+- `fang_postgres` 0.1.0 adds [`SessionLease::settle_transaction`](packages/fang-postgres/README.md#retire-a-session-on-refusal-or-failure). A callback can close the physical session with `Settlement::Retire`, every failure closes it, and the report separates the outcome, the first failure, the cleanup and the state of the session. `transaction` is unchanged. See [#792](https://github.com/hvckfy/Rattle-Fang/issues/792) and [#808](https://github.com/hvckfy/Rattle-Fang/issues/808).
+
+- `fang_postgres_secure` 0.1.0 adds [`readiness::verify_lease`](packages/fang-postgres-secure/README.md#keep-the-observed-session), which makes the startup observation on a lease that the caller already holds and returns the same lease. `probe` is unchanged. See [#791](https://github.com/hvckfy/Rattle-Fang/issues/791).
+
+- `fang_postgres` 0.1.0 adds two opt-in paths for scoped pools without a claimed gain. [`with_prepared_inserts`](packages/fang-postgres/README.md#keep-registered-inserts-prepared) keeps registered inserts prepared and counts their parses, hits and bytes. [`settle_transaction_with_read`](packages/fang-postgres/README.md#start-a-transaction-with-its-first-read) sends BEGIN and the first registered read in one exchange. See [#794](https://github.com/hvckfy/Rattle-Fang/issues/794), [#795](https://github.com/hvckfy/Rattle-Fang/issues/795) and [#809](https://github.com/hvckfy/Rattle-Fang/issues/809).
 
 - `fang_workers` 0.1.0 adds [`Submitter::submit_within`](packages/fang-workers/README.md#wait-for-a-busy-lock), which waits a bounded time for a busy admission lock and never retries a real refusal, and `admission()`, which counts refusals by cause and expired jobs. `try_submit` still makes one attempt. See [#793](https://github.com/hvckfy/Rattle-Fang/issues/793).
 
