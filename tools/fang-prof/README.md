@@ -232,14 +232,14 @@ The separate [RPC profile exercise](exercise_grpc.py) builds the same existing [
 
 The [profiler workflow](../../.github/workflows/profiler.yml) installs the pinned compiler on GitHub-hosted Ubuntu Linux. It tests parser bounds and matches every anchor against the current sources, uses the independent Bazel module to build the fixture with proofs enabled and O3, and executes the same validated request sequence for both baseline and instrumented callback arms, in rotated order. Three repetitions per workload and placement rotate baseline, application-meter and isolated-core-meter arms and report median throughput/P99, paired CPU/resource changes and timeline distributions with no performance pass/fail threshold. CI checks the legacy aggregate sampling ratio, bounded timeline schema, retained handler/exchange timestamp containment and deferred wait/callback ordering, and guards against moving the head-fragment timing inside the byte loop on this fixed short-header fixture. The buffer workload validates a bounded 16 KiB POST body and a 64 KiB response, and all workloads validate the middleware response header. Separate external-observation arms capture procfs and optional perf, including the syscall-count arm. The fixed observation interval can contain idle time, so external profiles are not normalized per request or treated as pure handler timings.
 
-The `profiler` job [prepares the standard library](prepare_stdlib.sh) in
-each Bazel workspace, including the temporary meter controls. Pushes and
-manual runs start with an empty directory on the runner. Pull requests
-can restore the [standard library proofs](../../.github/workflows/proof-cache.yml).
-Only builds of `@rattle//library/std` and `@rattle//bazel:checked_linux_logic`
-use the shared disk cache. Subsequent Fang builds use each workspace's
-local action cache. The job publishes no cache. The preparation logs
-identify each workspace and Bazel reports disk hits when it reuses proofs.
+On pushes and manual runs, the `profiler` job starts with an empty
+directory and builds the two [standard library targets](../../.github/workflows/proof-cache.yml)
+from the pinned Rattle sources. It discards the seed output base and
+removes write permission from the disk cache before building Fang.
+All workspaces, including the temporary meter controls, can read those
+results. Bazel can warn about refused cache writes for new actions.
+The job keeps its normal build and test checks and publishes no cache.
+Pull requests still restore the pinned standard library proofs.
 
 The separate `fang-prof-verdicts-<attempt>` artifact retains the exact native meter and fixture verdict action graphs for review.
 
