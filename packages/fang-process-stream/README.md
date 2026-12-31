@@ -115,7 +115,8 @@ The caller can still choose an HTTP error before returning the draft. After the 
 
 The [response ownership benchmark](../fang-files/http/bench/README.md)
 compares the mutex handoff and direct move with identical synthetic bytes.
-It excludes process setup and pipe I/O.
+Its [timings and allocation counts](../../benchmarks/optional/http-components.md#move-only-producers-and-byte-ranges)
+exclude process setup and pipe I/O.
 
 The [paired Linux harness](../fang-git-http/bench/README.md) serves matching
 ZIP archives with the pinned RattleForge producer and this package. It runs
@@ -141,4 +142,9 @@ a non-Git tar archive and its metadata, bounded control replies, abandoned
 and refused handoffs, heartbeats with the worker occupied and shutdown
 with a live child.
 
-For [#731](https://github.com/hvckfy/Rattle-Fang/issues/731), serve identical archive bytes from the [reference producer](https://github.com/hvckfy/RattleForge/blob/4619a1422b8c93291a7da035fead59bb277fcddf/forge_git_http/src/download.rt) and this adapter in isolated local test servers with matching workers and sufficient deadlines. Run `tests/compare.py --before PID URL HEALTH_URL --after PID URL HEALTH_URL` with Python 3. Use `--ca FILE` for a test trust root and `--mib-per-second N` to pace the reader. Compare fresh processes at matched payload sizes, both paced and at a rate above link capacity. The script rejects unmatched payloads and reports throughput, process and waited-child CPU time, server lifetime peak RSS, sampled direct-child RSS and p99 of concurrent small requests. Sampling can miss short-lived children. No benchmark or hosted verification result is claimed.
+For [#731](https://github.com/hvckfy/Rattle-Fang/issues/731), serve identical archive bytes from the [reference producer](https://github.com/hvckfy/RattleForge/blob/4619a1422b8c93291a7da035fead59bb277fcddf/forge_git_http/src/download.rt) and this adapter in isolated local test servers with matching workers and sufficient deadlines. Run `tests/compare.py --before PID URL HEALTH_URL --after PID URL HEALTH_URL` with Python 3. Use `--ca FILE` for a test trust root and `--mib-per-second N` to pace the reader. Compare fresh processes at matched payload sizes, both paced and at a rate above link capacity. The script rejects unmatched payloads and reports throughput, process and waited-child CPU time, server lifetime peak RSS, sampled direct-child RSS and p99 of concurrent small requests. Sampling can miss short-lived children.
+
+The [Debian ZIP results](../../benchmarks/optional/git-http.md) come from
+the paired Linux harness with four pairs per case. The client used
+cleartext loopback and a warm page cache. The paced case capped reads
+at 8 MiB/s.

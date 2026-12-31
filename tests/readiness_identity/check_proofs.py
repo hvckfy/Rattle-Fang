@@ -299,6 +299,7 @@ NATIVE_NAMES = (
     "fang::pool::extra_budget::tests::concurrent_three_kinds_share_fixed_last_count_and_byte_admission",
     "fang::pool::extra_budget::tests::exact_issuer_move_and_forget_fail_closed",
     "fang::pool::extra_budget::tests::scalar_and_mixed_admission_exact_bounds",
+    "fang::pool::extra_tests::a_connection_loses_its_registration_before_its_socket_closes",
     "fang::pool::extra_tests::actual_legacy_wait_and_upgrade_share_one_allowance_and_adaptive_has_no_defer",
     "fang::pool::extra_tests::failed_add_and_failed_arm_refund_and_remove_the_actual_wait_registration",
     "fang::pool::extra_tests::failed_reply_start_refunds_before_any_wait_is_published",

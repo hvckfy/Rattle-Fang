@@ -76,12 +76,16 @@ handler is fine. If it comes close to that number, choose one of these:
   as a database query, or when waits are short and CPU matters more than memory.
   Each worker is a native thread, and peak memory grows with their number.
 
-On a [separate machine](benchmarks.md#handlers-that-wait-1-ms), with 256 clients
-and a wait of 1 ms, 64 blocking workers serve 27% fewer requests per second than
-Axum. Both methods remove that difference. 256 workers use 12.9 MiB and 33 µs
-of server CPU per request, the deferred reply 4.9 MiB and 46 µs. With a wait of
-20 ms and 1,024 clients, the deferred reply uses less memory and slightly less
-CPU than 1,024 blocking workers in the [hosted evaluation](#hosted-evaluation-results).
+In the [VM comparison at `88e46a5`](benchmarks.md#handlers-that-wait-1-ms),
+256 clients waited 1 ms per request. With 64 blocking workers, Fang served
+27% fewer requests per second than Axum. With 256 workers or deferred replies,
+the throughput intervals against Axum included zero. The 256 workers used
+12.9 MiB and 33 µs of server CPU per request. Deferred replies used
+4.9 MiB and 46 µs.
+
+The [hosted evaluation](#hosted-evaluation-results) used a 20 ms wait
+and 1,024 clients. Deferred replies used less memory and slightly less
+CPU than 1,024 blocking workers in that workload.
 [Issue #299](https://github.com/hvckfy/Rattle-Fang/issues/299) tracks the CPU
 cost of deferred replies.
 
