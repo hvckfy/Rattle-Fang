@@ -62,4 +62,3 @@ register_toolchains(
     "@rust_toolchains//:all",
     dev_dependency = True,
 )
-

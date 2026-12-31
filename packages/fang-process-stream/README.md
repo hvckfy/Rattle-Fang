@@ -70,8 +70,9 @@ the signal, child, permit and metadata scoped to one transfer.
 
 The worker reads only on demand. One reusable vector moves through a
 mutex-protected slot, with up to 65,536 bytes in flight plus the bounded
-preflight prefix. Each delivered vector wakes the driver once. The driver
-can split it across multiple writes and requests a refill only after the
+preflight prefix. Each delivered vector wakes the driver once. If the slot
+is busy the driver schedules another poll and returns pending. It can
+split a vector across multiple writes and request a refill only after the
 last write. All payload copies and pipe I/O occur outside the shared
 critical section. A stalled peer can consume one admitted application
 worker, a pipe and kernel buffers, but cannot create additional reads or

@@ -3,7 +3,7 @@
 use crate::{FAILED, MAX_CHUNK_BYTES, ProcessStream};
 use fang::{ApplicationError, BinaryProgress, BinarySignal, RequestError};
 use std::mem;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -65,9 +65,19 @@ impl ProcessOutput {
     pub fn produce(&mut self, out: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
         if out.is_empty() || !live(&self.link.signal) { return Err(ApplicationError::Internal); }
         if self.offset == self.bytes.len() {
-            // Only move the vector under the mutex. No allocation, I/O,
-            // callbacks, pipe waits or payload copying under this lock.
-            let mut slot = self.link.slot.lock().map_err(|_| ApplicationError::Internal)?;
+            // The producer can hold the slot immediately before sleeping
+            // for demand. Re-arm our poll on contention so neither side
+            // has to wait for the other to publish the next event.
+            let mut slot = match self.link.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::WouldBlock) => {
+                    if !matches!(self.link.signal.notify(), Ok(true)) {
+                        return Err(ApplicationError::Internal);
+                    }
+                    return Ok(BinaryProgress::Pending);
+                }
+                Err(_) => return Err(ApplicationError::Internal),
+            };
             match &*slot {
                 Slot::Complete => return Ok(BinaryProgress::Bytes(0)),
                 Slot::Failed => return Err(ApplicationError::Internal),

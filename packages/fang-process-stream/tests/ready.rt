@@ -10,7 +10,7 @@ use fang_process_stream::{ProcessOutput, ProcessStream, process_output};
 use rattle_process::{Command, Group, Stdio};
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -69,7 +69,13 @@ impl BinaryStream for Route {
     }
 
     fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
-        let head = self.head.lock().map_err(|_| BROKEN)?.take();
+        let head = match self.head.try_lock() {
+            Ok(mut slot) => slot.take(),
+            // Only Job::publish competes for this slot. It always wakes
+            // the driver after installing the response.
+            Err(TryLockError::WouldBlock) => return Ok(BinaryReply::Pending),
+            Err(_) => return Err(BROKEN),
+        };
         match head {
             Some(Head::Stream(output, media)) => {
                 self.output = Some(output);
