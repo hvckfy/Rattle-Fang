@@ -375,6 +375,13 @@ not run the separate proof mutation checks. Actual observation order, applicatio
 database semantics, scheduling, returning callbacks and transport cleanup
 remain assumptions. No proof covers the complete transaction trace.
 
+`settle_transaction`, `execute_returning`, prepared inserts and the combined BEGIN and first read
+have runtime checks only. The [backend](../packages/fang-postgres/tests/backend.rt),
+[peer](../packages/fang-postgres/tests/peer.rt) and [wire](../packages/fang-postgres/src/connection.rt)
+scenarios cover retirement, returned tags and shapes, slot reuse, partial replies and unknown commits.
+`verify_lease` observes one backend at one moment. No theorem covers the retirement policy, SQL
+effects or server behavior after an error before Sync.
+
 The [sync changes](https://github.com/hvckfy/Rattle-Fang/issues/638) need separate hosted evidence. Scalar byte checks do not prove the new JSON builder or ownership transfer. PostgreSQL frame accounting now returns an admitted size before the driver resizes its scratch buffer. The pool wrapper supplies reset eligibility to the slot transition. The slot contracts cannot establish that registered SQL has no session effects. Prepared statement lifecycle, callback behavior and batch atomicity also depend on protocol handling and the database.
 
 ## Independent packages and tools
