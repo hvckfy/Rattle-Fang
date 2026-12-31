@@ -75,7 +75,8 @@ fn fixture<F: FnOnce(SocketAddr, &Slot, &AtomicBool)>(test: F) {
         let owner = scope.spawn(|| {
             let profile = ReadyHttpConfig { connections: 8, max_requests: 1,
                 handshake_timeout: Duration::from_secs(2), completion: None };
-            run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), profile, |s| Ok(s))
+            let config = ServerConfig { response_body_limit: 12, ..ServerConfig::default() };
+            run_ready_http1(&listener, &router, &stop, &config, profile, |s| Ok(s))
         });
         test(addr, &slot, &stop);
         drop(guard);
@@ -114,7 +115,7 @@ fn parked_events_share_one_driver_and_preserve_framing() {
         }
         let mut active = client(addr, b"GET /events?prefill HTTP/1.1\r\nHost:x\r\n\r\n");
         exact(&mut active, HEAD);
-        exact(&mut active, b"11\r\ndata: a\ndata: b\n\n\r\n8\r\ndata: \n\n\r\n");
+        exact(&mut active, b"c\r\ndata: a\ndata\r\n5\r\n: b\n\n\r\n8\r\ndata: \n\n\r\n");
         let mut sender = slot.lock().unwrap().take().unwrap();
         for _ in 0..8 {
             thread::sleep(Duration::from_millis(20));

@@ -27,9 +27,11 @@ show_foreign_verdict() {
 
 run_repository_cases() {
     suite_test "$@" //:direct_refs_test
-    suite_build "$@" @rattle_git//:rattle_git //:fixture //:inventory
+    suite_build "$@" @rattle_git//:rattle_git //:fixture //:inventory //:review
     show_foreign_verdict fixture process
     show_foreign_verdict inventory process
+    show_foreign_verdict review process
+    timeout --kill-after=15s 5m python3 -IB ../tests/review.py ./bazel-bin/review
     timeout --kill-after=15s 5m python3 ../tests/repositories.py ./bazel-bin/fixture ./bazel-bin/inventory
 }
 
@@ -62,9 +64,15 @@ case "$1" in
     731)
         cd packages/fang-process-stream
         run_transport_cases fang_process_stream process_stream_test process_fixture
+        suite_build //:ready_fixture
+        show_foreign_verdict ready_fixture https
+        timeout --kill-after=10s 3m python3 -B tests/ready.py ./bazel-bin/ready_fixture
         ;;
     732)
         cd packages/fang-git-http
         run_transport_cases fang_git_http git_http_test git_http_fixture
+        suite_build //:ready_fixture
+        show_foreign_verdict ready_fixture https
+        timeout --kill-after=10s 8m python3 -IB ready-tests/exercise.py ./bazel-bin/ready_fixture
         ;;
 esac

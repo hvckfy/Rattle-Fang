@@ -426,6 +426,34 @@ After writing the complete head and checking the deadline and cancellation, the 
 
 There is no asynchronous queue or compression. Writes block on the socket; `flush()` just checks state and deadline, not packet delivery. The monotonic total budget covers the head, synchronous production, every short write and the final chunk. A producer that does not return cannot be interrupted. After producer success in chunked mode Fang writes `0\r\n\r\n` only if no writer error was latched and budget remains. A size error, expired budget, producer error or failed write closes without attempting another status or a clean terminator. A transport failure can leave a partial chunk. Writes can detect a disconnected peer but not necessarily immediately; a client that closes only its write half can still read the stream. An active stream occupies an existing worker; stopping admission does not interrupt the producer or a blocked write, or establish a hard shutdown deadline.
 
+### Parked event streams
+
+For mostly idle HTTP/1.1 connections use `ReadyEvents::new` inside
+`RouterBuilder::add_pattern_with_binary`. Register GET and HEAD explicitly.
+[The TCP fixture](../src/sse/tests.rt) passes a single `EventSender` to a
+coordinator. [The TLS fixture](../packages/fang-https-openssl/tests/fixture.rt)
+runs on the optional HTTPS readiness driver. Do not retain borrowed request
+data or block during subscription. HEAD sends the media type without opening
+a subscription. A nonempty body fails before registration. HTTP/1.0 receives
+501 on binary routes. Synchronous `Response::sse` retains its existing policy.
+
+Each listener slot holds one FIFO. Choose 1–256 pending events, 8–16,384
+encoded bytes per event and a product at most 1 MiB. The budget counts
+`data: ` prefixes, line normalization and final LFs. Provision space for
+metadata, the producer's one temporary frame and the transport buffers as
+well. One event can span several HTTP chunks. `send_data` returns immediately.
+`Busy` and `Full` leave the event with the caller. Reschedule it through
+bounded application logic or discard it according to the event policy.
+`TooLarge` requires a smaller event. `Closed` is terminal.
+
+The reader parks between events without reserving a worker. Set both an
+idle write deadline and a total lifetime, each positive and at most one day.
+Choose an idle interval longer than the application heartbeat period.
+Fang never inserts heartbeats or replays events. Dropping the sender drains
+the accepted FIFO. Cancellation, peer loss, expiry and shutdown discard
+unwritten output without a successful final chunk. Sender handles keep a weak
+reference to the queue and cannot publish to a later request.
+
 ### Nonblocking binary streams
 
 Register a dedicated HTTP/1.1 method and pattern with `RouterBuilder::add_pattern_with_binary`. The usual winning route supplies captures. Its global and local pre middleware run before the factory receives the parsed head, an empty body, request values and a `BinarySignal`. A response from a pre callback ends the exchange without calling the factory. Entered contextual post hooks prevent admission. This profile applies the router's security fields, CORS and request ID on a successful reply. It does not report a synchronous dispatch-log event or invoke a custom error renderer for the incremental callbacks.
@@ -471,6 +499,7 @@ For HTTPS, pass the same router to [`HttpsServer::run_ready`](../packages/fang-h
 - `consume` accepts a positive prefix of the borrowed decoded input, at most 16 KiB. A short acceptance preserves the suffix. While a span is pending, the owner reads no further socket bytes. Both fixed and chunked input use `BodyLimits` up to 1 TiB and one day. The server idle budget covers pauses between reads or positive consumption. Invalid framing and oversized bodies end in 400 or 413.
 - `admit` runs before `consume`, including on empty requests. The default accepts immediately. Return `BinaryAdmission::Pending` to wait for a signal without reading more bytes or advancing the saved prefix. A refusal uses `Refuse(Response)`, so a 401 can include a challenge and a 503 can include retry information. The connection closes after a refusal.
 - A single case-insensitive `Expect: 100-continue` on HTTP/1.1 with a positive length or chunked body receives one interim reply after successful admission, including when a prefix arrived with the head. Duplicate or unsupported expectations and unsuitable routes receive a final 417 and close. A known oversized length receives 413 before the factory runs. Chunked excess can be known only after the interim reply. Ordinary listeners retain their 400 behavior.
+- `admit_request` and `reply_request` borrow the request head on their respective polls. Their defaults call `admit` and `reply`. A [Git transfer](../packages/fang-git-http/src/ready.rt) can therefore parse credentials again after staging without retaining the decoded bytes. Offload authorization lookups to an application worker.
 - After the complete body, `reply` returns a buffered response eligible for reuse, or `BinaryReply::Stream(status, options)` for a terminal stream. By default pending decisions spend the original total and idle budgets. Return a positive `work_timeout` of at most one day to give admission and post-upload work separate absolute deadlines. Repeated wakes never renew them. The original socket deadlines still apply to actual payload I/O. A peer can half-close its writing side while awaiting a response. A pending owner detects a reset or full hangup, and a silent half-close can retain the slot until the deadline.
 - The [typed download example](../packages/fang-https-openssl/tests/fixture.rt) implements `headers` on the same stream. Set a media type with `BinaryHeaders::content_type` and use `add_header` for ETag, Content-Range, private caching, disposition and checksums. All fields share the ordinary 32-line, 8,192-byte limit with router policy. Duplicate names, controls, reserved fields and conflicting framing invalidate the draft before transmission. For a typed 206 the single byte window must agree with the exact length and total. Send 416 with `bytes */length` and use buffered replies for authentication challenges. With no supplied fields, streams retain their octet-stream default. HEAD suppresses production. The [status and length rules](#streaming-and-server-sent-events) apply.
 - When a binary callback returns an application error before the response head, Fang runs the selected route's error policy and CORS decoration once and closes after the final response. A rejected header draft gets a fixed 500. Cancellation or an expired deadline discards a late result, including one returned by the error policy. After streaming starts, a failure ends the connection.

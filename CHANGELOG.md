@@ -6,6 +6,11 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [Parked SSE](docs/DESIGN.md#parked-event-streams) exposes a bounded publisher on the TCP and HTTPS readiness drivers. [Binary handlers](docs/DESIGN.md#nonblocking-binary-streams) may borrow the request head again before accepting and after staging input.
+- Optional [file](packages/fang-files/ready/README.md), [child process](packages/fang-process-stream/README.md) and [Git](packages/fang-git-http/README.md) handlers use binary streams. [Repository operations](packages/rattle-git/README.md) support revision-pinned review and edits.
+- [MCP applications](packages/fang-mcp/README.md#tools-only-application-profile) can filter up to 64 tools by credential and validate closed argument objects using `JsonValue::member_count`.
+- [UUID generation](packages/fang-uuid-random/README.md) uses bounded local storage for small batches. [Workers](packages/fang-workers/README.md) can reject a full queue before acquiring the admission mutex. [Deployment checks](packages/fang-secrets/deployment/README.md) exercise synthetic private files.
+
 - Request headers support borrowed first, unique and presence queries. [Incremental multipart](docs/DESIGN.md#multipart-form-data) emits bounded part events. [Single ranges](docs/DESIGN.md#select-a-single-byte-range) work with an application-supplied size and validator. See [#774](https://github.com/hvckfy/Rattle-Fang/issues/774), [#775](https://github.com/hvckfy/Rattle-Fang/issues/775) and [#776](https://github.com/hvckfy/Rattle-Fang/issues/776).
 - [Readiness routes](docs/DESIGN.md#nonblocking-binary-streams) support pending admission, separate work deadlines, validated representation headers and HTTP/1.1 upload preflight. [Owned completions](docs/ASYNC_HANDLERS.md#route-owned-application-fields) support protected fields, 401 profiles, local redirects and cookies. See [#765](https://github.com/hvckfy/Rattle-Fang/issues/765), [#140](https://github.com/hvckfy/Rattle-Fang/issues/140) and [#508](https://github.com/hvckfy/Rattle-Fang/issues/508).
 - Optional packages expose [bounded Basic extraction](packages/fang-auth/README.md) and [owned concurrency permits](packages/fang-resilience/ADMISSION.md). See [#763](https://github.com/hvckfy/Rattle-Fang/issues/763) and [#764](https://github.com/hvckfy/Rattle-Fang/issues/764).

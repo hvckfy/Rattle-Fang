@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// One connection's encoded queue and write deadlines. Provision a matching
-/// listener response limit. The earlier of the idle and total deadlines wins.
+/// The earlier of the idle and total deadlines wins. An event larger than
+/// the listener's write unit spans multiple HTTP chunks.
 #[derive(Clone, Copy)]
 pub struct EventLimits {
     /// 1..=256 queued events, up to 1 MiB of encoded data in total.
@@ -106,6 +106,7 @@ pub struct ReadyEvents<F> {
     queue: Arc<Queue>,
     signal: BinarySignal,
     open: Option<F>,
+    offset: usize,
 }
 
 impl<F: FnOnce(EventSender) -> Result<(), ApplicationError>> ReadyEvents<F> {
@@ -122,7 +123,7 @@ impl<F: FnOnce(EventSender) -> Result<(), ApplicationError>> ReadyEvents<F> {
             events: Mutex::new(VecDeque::with_capacity(limits.pending)),
             finished: AtomicBool::new(false), limits,
         });
-        Ok(Self { queue, signal, open })
+        Ok(Self { queue, signal, open, offset: 0 })
     }
 }
 
@@ -143,21 +144,24 @@ impl<F: FnOnce(EventSender) -> Result<(), ApplicationError>> BinaryStream for Re
     }
 
     fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
-        let event = {
-            let mut events = match self.queue.events.try_lock() {
-                Ok(events) => events,
-                Err(TryLockError::WouldBlock) => return Ok(BinaryProgress::Pending),
-                Err(_) => return Err(ApplicationError::Internal),
-            };
-            match events.pop_front() {
-                Some(event) => event,
-                None if self.queue.finished.load(Ordering::Acquire) => return Ok(BinaryProgress::Bytes(0)),
-                None => return Ok(BinaryProgress::Pending),
-            }
+        let mut events = match self.queue.events.try_lock() {
+            Ok(events) => events,
+            Err(TryLockError::WouldBlock) => return Ok(BinaryProgress::Pending),
+            Err(_) => return Err(ApplicationError::Internal),
         };
-        if event.len() > output.len() { return Err(ApplicationError::Internal); }
-        output[..event.len()].copy_from_slice(&event);
-        Ok(BinaryProgress::Bytes(event.len()))
+        let Some(event) = events.front() else {
+            if self.queue.finished.load(Ordering::Acquire) { return Ok(BinaryProgress::Bytes(0)); }
+            return Ok(BinaryProgress::Pending);
+        };
+        let n = output.len().min(event.len() - self.offset);
+        if n == 0 { return Err(ApplicationError::Internal); }
+        output[..n].copy_from_slice(&event[self.offset..self.offset + n]);
+        self.offset += n;
+        if self.offset == event.len() {
+            events.pop_front();
+            self.offset = 0;
+        }
+        Ok(BinaryProgress::Bytes(n))
     }
 }
 

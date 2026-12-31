@@ -74,7 +74,13 @@ jobs:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
 
-      - if: matrix.profile == 'https' || matrix.profile == 'mysql' || matrix.profile == 'process-stream' || matrix.profile == 'git-http'
+      - if: matrix.profile == 'git-http'
+        run: |
+          if ! command -v strace; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends strace
+          fi
+      - if: matrix.profile == 'https' || matrix.profile == 'files' || matrix.profile == 'mysql' || matrix.profile == 'process-stream' || matrix.profile == 'git-http'
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh
       - name: Build and verify
         env:

@@ -2,6 +2,8 @@
 
 ## Current state
 
+[Parked event streams](DESIGN.md#parked-event-streams) and binary HTTP/1.1 routes share the TCP and optional TLS readiness drivers. Optional modules provide [file transfers](../packages/fang-files/ready/README.md), [Git Smart HTTP](../packages/fang-git-http/README.md) and [child process output](../packages/fang-process-stream/README.md). Their application workers own blocking setup, storage and cleanup. The separate [tools-only MCP profile](../packages/fang-mcp/README.md#tools-only-application-profile) runs on bounded concurrent workers.
+
 Fang implements bounded HTTP/1 on a pinned Linux toolchain. The public API is experimental. Rattle warns against production use.
 
 - [Release and installation](#release-and-installation) lists published archives and the registry version.
