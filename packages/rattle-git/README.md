@@ -142,6 +142,64 @@ its archive attributes. Overflow yields `Truncated` with no partial ZIP.
 The adapter never extracts files. Treat member names, contents and
 symlinks as untrusted. Enforce separate limits on decompressed size.
 
+## Inspect a reviewed snapshot
+
+Resolve names at the application boundary and authorize the requested
+repository and objects. Keep the same full commit IDs for the entire view.
+The [review consumer](consumer/review.rt) exercises this API independently
+of any web server, worker pool or database.
+
+| Operation | Input | Result and bounds |
+| --- | --- | --- |
+| `symbolic_head` | Repository | Symbolic branch name and optional direct tip. An unborn branch has no tip. Detached HEAD returns `None`. |
+| `tag_snapshot` | Exact tag name | Raw ID from one ref observation and optional recursively peeled commit. A blob or tree yields no commit. Failure to resolve an object is an error. |
+| `witness` | Commit, caller-selected distinct `Target` values | First containing branch or tag in caller order, with its raw expected ID. At most 64 choices. Absence of a witness returns `None`. |
+| `revision` | Commit, `InspectionLimits` | Parent IDs, raw author field and complete UTF-8 message including trailing newlines. Rows count parents. |
+| `commit_patch` | Commit, 0–1 MiB | Root creation or patch against the first parent. Returns `Patch::Complete` or `Patch::Truncated`. |
+| `topological` | Up to 64 commit IDs, limits | Commits in Git topological order with parents. Labels can be attached from the application's captured tips. Empty input returns no rows. |
+| `files` | Commit, limits | Recursive names in Git tree order, including symlinks and gitlinks. |
+| `search` | Commit, query, limits | Fixed-string, case-insensitive Git grep under the C locale. Skips binary files. Returns path, one-based line and text. Query is 1–200 bytes without LF or NUL. |
+| `file_history` | Commit, path, limits | Git history following detected renames of one literal path. |
+| `line_history` | Commit, path, first, last, limits | Git line history over an inclusive one-based range. |
+| `blame` | Commit, path, optional range, limits | Commit ID, author, original and final line numbers and text per source line. |
+
+`InspectionLimits { rows, bytes }` accepts 1–16,384 rows and 1–1,048,576
+bytes. These are limits on the complete response, including framing and
+Git metadata in the byte budget. The history queries request one extra row
+to detect overflow and allow up to 16,384 parent edges in total. Selected
+line numbers must be in 1–1,048,576 and ordered. Git can shorten a range at
+EOF. Text operations require UTF-8. Missing matches and empty listings
+return empty vectors. Row overflow gives `Error::Limit` and byte overflow
+gives `Error::Truncated`, without partial rows. A failed Git command gives
+`Error::Git`. Patches use the independent raw byte result described above.
+
+HEAD and its named branch are observed in sequence. A witness walks only
+the requested names, skips missing choices and checks ancestry against each
+captured object. The caller chooses which names are visible. A ref that
+moves afterwards cannot redirect an object read. These observations do
+not lock refs or give a common timestamp across them. Exclude concurrent
+symbolic ref conversions, repository replacement and pruning of objects
+still in use. A guard compares the current raw ID and cannot detect a ref
+moving away and back to the same ID.
+
+```rust
+use rattle_git::{Repository, Signature, Target, WriteError};
+
+fn branch_from_visible(repo: &Repository<'_>, id: &str, who: Signature<'_>)
+    -> Result<(), WriteError> {
+    let visible = [Target::Branch("main"), Target::Tag("release")];
+    let witness = repo.witness(id, &visible)?.ok_or(WriteError::Stale)?;
+    repo.create_ref_guarded(Target::Branch("review"), id, witness.guard(), who)
+}
+```
+
+Use the same commit for the witness and creation. A guard alone asserts
+only that the specified direct ref still has the expected raw ID. In
+particular, changing an annotation while keeping the same commit invalidates
+a tag witness. `delete_ref_guarded` verifies a different surviving branch
+or tag while deleting the target. Both operations check the guard under
+Git's ref locks in the same transaction as the change.
+
 ## Publish a reviewed change
 
 The [write fixture](consumer/writes.rt) uses explicit signatures, a reviewed
@@ -181,7 +239,10 @@ repo.delete_ref(Target::Branch("topic"), &head, reviewer)?;
 * `edit` takes `None` for an absent branch and an empty starting tree.
   An empty edit list is allowed only then. `Some(expected)` requires that
   exact parent. `Create` adds a 100644 file and any missing directories.
-  `Replace` preserves mode 100644 or 100755. `Delete` removes a regular
+  `Replace` preserves mode 100644 or 100755. `Rename` moves a regular
+  file to an absent path, preserves its mode and reuses the original blob
+  when `data` is `None`. Both paths count against the edit limits.
+  `Delete` removes a regular
   file and prunes empty parents. File bytes pass unchanged through
   `hash-object --no-filters`. Existing symlinks and submodules cannot
   be edited or traversed.
@@ -195,13 +256,66 @@ repo.delete_ref(Target::Branch("topic"), &head, reviewer)?;
 * `FastForward` requires strict ancestry. `MergeCommit` uses Git's
   `merge-tree --write-tree` and creates a two-parent commit with the
   destination first. The merge output budget is 1 MiB, including conflict
-  records. Already integrated tips are refused. Both modes check both
+  records. Already integrated tips are refused. All modes check both
   original IDs under Git's ref locks and update only the destination.
   The merge preflight reads the two full ref names, direct flags, object
   types and IDs together. Only two exact direct commit matches qualify.
   Other listings take the ordered object and ref checks. The final
   transaction compares both IDs even on the fast path. Keep branch refs
   direct throughout the operation, including for concurrent writers.
+
+### Prepare, recheck access and publish
+
+```rust
+use rattle_git::{CommitInfo, Edit, Repository, WriteError};
+
+fn move_tool(repo: &Repository<'_>, reviewed: &str, info: &CommitInfo<'_>,
+    still_allowed: fn(&str) -> bool) -> Result<Option<String>, WriteError> {
+    let edits = [Edit::Rename { from: "bin/tool", path: "tools/run", data: None }];
+    let prepared = repo.prepare_edit("main", Some(reviewed), &edits, info)?;
+    if !still_allowed(prepared.oid()) { return Ok(None); }
+    let commit = repo.publish_edit(prepared, "review", info.committer)?;
+    Ok(Some(commit))
+}
+```
+
+The callback represents the application's permission and policy recheck
+for this repository, user, source and destination. Preparation creates
+objects only. Inspect the proposed commit or drop the value to abandon it.
+Publishing consumes it. Pass `"main"` in this example to update the same
+branch from exactly `reviewed`. A different destination must be absent,
+and Git verifies the original branch still points to `reviewed` when
+creating it. An initial edit without a parent can only create the requested
+branch. Keep the original repository and deadline throughout the handoff.
+`edit` performs both phases immediately on the same branch.
+
+### Integrate a reviewed branch
+
+| `MergeMode` | Successful destination |
+| --- | --- |
+| `FastForward` | The source commit when the target is its strict ancestor |
+| `MergeCommit` | A clean two-parent commit with the target first |
+| `Squash` | The same clean merged tree in one new commit with only the target as parent |
+| `Replay { limit }` | A linear sequence starting at the target, or the unchanged source ID for an eligible fast-forward |
+
+Every mode rejects a final tree identical to the target, including an
+empty fast-forward. Only the destination changes, once, after all object
+work succeeds. The existing source and both expected IDs must still
+match. `Squash` and `MergeCommit` use the supplied author, committer and
+message. Replay accepts a limit of 1–32, checks the complete source-only
+range before replay and refuses roots or merges in it. A zero limit or
+nonlinear range gives `Failure(InvalidInput)`. More commits than the
+configured limit or a limit over 32 gives `Failure(Limit)`.
+
+On divergence, Git merges each original change using its parent as the
+explicit merge base. The new commits use the supplied committer and
+preserve the original author field, timezone and complete UTF-8 message.
+Intermediate empty changes are retained. The final change must be
+nonempty. A conflict at any step prevents publication. Each original
+and rewritten commit is capped at 1 MiB. Replay omits signatures and
+other optional headers bound to the old commits. It requires Git support
+for `merge-tree --write-tree --merge-base`. No rebase or checkout state
+is created.
 
 ### Recover from write failures
 
@@ -218,9 +332,20 @@ can leave unreachable objects for normal Git garbage collection.
 | `WriteError::Failure(error)` | Input, process, storage or capture failure before publication. No update was accepted. |
 | `WriteError::Unconfirmed(error)` | A publication lost its acknowledgement. Reconcile against the repository and audit trail before taking further action. Never retry blindly. |
 
+Pass an absolute `std::time::Instant` to `Repository::open_until(path,
+Some(&stop), deadline)`. Compute it before submitting to a bounded
+executor so time waiting for a worker counts. Let the submitting side
+own the one-way stop flag for the full lifetime of the work. The
+[single-slot example](consumer/review.rt) covers cancellation after
+preparation and expiration across a handoff. No executor dependency is
+required. Each command runs until the earlier of the caller deadline
+and its own ten-second deadline.
+
 Cancellation applies during preparation and until the final transaction
-starts. After that point the adapter waits for Git's acknowledgement under
-the same ten-second command deadline. A late stop cannot turn a confirmed
+starts. A stop or expiration observed before spawning that transaction
+returns `Failure(Cancelled)` or `Failure(Timeout)`. After spawn the adapter
+waits for Git's acknowledgement until the effective deadline. A late
+stop cannot turn a confirmed
 commit into a cancellation. A signal, timeout or lost acknowledgement
 during publication can leave the outcome unknown. A killed Git process
 may leave Git-owned temporary or lock files. The adapter never removes
@@ -259,8 +384,8 @@ internal work on compressed objects.
 * `log(id, count)` accepts 1 through 100. Author timestamps are Unix seconds.
   An extra record determines `has_more`. The 1 MiB limit on each listing
   includes the sentinel. Byte overflow always fails the operation.
-* Each child has its own ten-second monotonic deadline. Opening, listing,
-  branch resolution, tree and log each start one Git command. Tag peeling
+* Each child has a ten-second monotonic ceiling. Opening, listing,
+  branch resolution, tree and log each start one Git command. `resolve_tag`
   and successful blob reads use two. The latter checks size before reading.
   Calls own their buffers and share no child. Budget concurrent operations,
   Git CPU, memory and disk separately.
@@ -307,8 +432,25 @@ equal IDs. Patch-only cases include non-UTF-8 text, an exact 1 MiB patch,
 one byte over that limit and a missing blob behind a valid commit.
 The same fixture creates new bare repositories,
 checks object integrity independently, races two writers, holds a competing
-lock, rejects stale deletes, preserves binary edits and exercises both merge
-modes and content conflicts.
+lock, rejects stale deletes, preserves binary edits and exercises
+fast-forward, two-parent merges and content conflicts.
+
+The [review scenarios](tests/review.py) extend the
+[downstream fixtures](https://github.com/hvckfy/RattleForge/blob/4619a1422b8c93291a7da035fead59bb277fcddf/forge_git/tests/test_git.py)
+for both object formats. They exercise an unborn HEAD, hidden commits,
+packed refs, replacement objects, a tag reissued at the same commit,
+literal paths, multiline messages, root and first-parent patch bytes,
+abandoned edits and competing publishers. A separate Git transaction
+holds a source or surviving ref until the consumer starts `update-ref`.
+The tests then change or delete that ref and require a stale result.
+Additional cases cover publication timeout, all merge modes, a 32-commit
+replay with an empty step, exact author and message bytes, a configured
+limit and a 33rd commit. The tests use Linux `/proc` and the files ref
+backend. To run just these scenarios from `consumer/`, build `//:review`
+and run `python3 -IB ../tests/review.py bazel-bin/review`.
+
+See the [review comparison](bench/README.md#reviewed-snapshots-and-edits)
+for matched read, edit and failed-precondition measurements.
 
 ### Collect paired measurements
 
