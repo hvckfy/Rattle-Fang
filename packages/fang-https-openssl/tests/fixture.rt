@@ -151,12 +151,14 @@ fn main() -> io::Result<()> {
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
     if count == 0 || count > 100 || args.next_bytes().is_some() ||
         !matches!(mode.as_str(), "single" | "persistent" | "streams" | "cancel" | "accept-cancel" |
-            "body-deadlines" | "producer-results" | "fixed" | "ready" | "binary" | "composed" | "measure" | "shutdown" | "handshake-cancel") ||
+            "body-deadlines" | "producer-results" | "fixed" | "ready" | "binary" | "composed" | "parked" |
+            "measure" | "shutdown" | "handshake-cancel") ||
         (mode.as_str() == "handshake-cancel" && count != 4) ||
         (mode.as_str() == "fixed" && count != 7) ||
         (mode.as_str() == "ready" && count != 11) ||
         (mode.as_str() == "binary" && count != 29) ||
         (mode.as_str() == "composed" && count != 63) ||
+        (mode.as_str() == "parked" && count != 16) ||
         (mode.as_str() == "measure" && count != 100) ||
         (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -198,7 +200,7 @@ fn main() -> io::Result<()> {
     let capacity = match mode.as_str() {
         "handshake-cancel" => 1,
         "ready" | "binary" => 4,
-        "composed" => 6,
+        "composed" | "parked" => 6,
         _ => 2,
     };
     let server = Arc::new(if persistent {
@@ -223,6 +225,7 @@ fn main() -> io::Result<()> {
 
     if mode.as_str() == "ready" { return ready_completion(&server); }
     if mode.as_str() == "composed" { return composed(&server); }
+    if mode.as_str() == "parked" { return parked_events(&server); }
     if matches!(mode.as_str(), "binary" | "measure") {
         return binary_transfers(&server, mode.as_str() == "measure");
     }
@@ -522,6 +525,118 @@ fn ready_completion(server: &HttpsServer) -> io::Result<()> {
         }
         handle.join().unwrap()?;
         println!("ready completion passed");
+        Ok(())
+    })
+}
+
+// One subscriber per role per listener. The client waits for the response
+// head before starting another subscription, so registration never contends.
+#[derive(Default)]
+struct Subscribers {
+    active: Vec<fang::EventSender>,
+    idle: Vec<fang::EventSender>,
+    reset: Vec<fang::EventSender>,
+    stopped: Vec<fang::EventSender>,
+    cancel: Vec<fang::EventSender>,
+    expire: Vec<fang::EventSender>,
+}
+
+fn send_event(sender: &mut fang::EventSender, text: &str) {
+    let start = Instant::now();
+    loop {
+        match sender.send_data(text) {
+            Ok(()) => return,
+            Err(fang::EventError::Busy) => {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => panic!("event rejected after the client drained the queue"),
+        }
+    }
+}
+
+fn expect_closed(mut sender: fang::EventSender) {
+    let start = Instant::now();
+    while !sender.is_closed() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(sender.send_data("late"), Err(fang::EventError::Closed));
+}
+
+fn parked_events(server: &HttpsServer) -> io::Result<()> {
+    use fang::{EventError, EventLimits, ReadyEvents, ReadyHttpConfig, RouterBuilder, run_ready_http1};
+    use std::sync::Mutex;
+    let slots = Arc::new(Mutex::new(Subscribers::default()));
+    let mut builder = RouterBuilder::new(&[]);
+    let body = BodyLimits { bytes: 8, time: Duration::from_secs(3) };
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        let issued = slots.clone();
+        builder.add_pattern_with_binary(method, b"/events", body, move |request, _, signal| {
+            let case = request.raw_query().unwrap_or(b"").to_vec();
+            let idle = if case.as_slice() == b"expire" { Duration::from_millis(300) }
+                else { Duration::from_secs(20) };
+            let limits = EventLimits { pending: 2, event_bytes: 17, idle, lifetime: Duration::from_secs(30) };
+            let held = issued.clone();
+            ReadyEvents::new(request, signal, limits, move |mut sender| {
+                let mut group = held.try_lock().map_err(|_| ApplicationError::Internal)?;
+                let pair = match case.as_slice() {
+                    b"active" => {
+                        assert_eq!(sender.send_data("a\r\nb"), Ok(()));
+                        assert_eq!(sender.send_data("a\nbc"), Err(EventError::TooLarge));
+                        assert_eq!(sender.send_data(""), Ok(()));
+                        assert_eq!(sender.send_data("x"), Err(EventError::Full));
+                        &mut group.active
+                    }
+                    b"idle" => &mut group.idle,
+                    b"reset" => &mut group.reset,
+                    b"stop" => &mut group.stopped,
+                    b"cancel" => &mut group.cancel,
+                    b"expire" => &mut group.expire,
+                    _ => panic!("unexpected subscription"),
+                };
+                assert!(pair.len() < 2);
+                pair.push(sender);
+                Ok(())
+            })
+        }, &[]).unwrap();
+    }
+    builder.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("healthy"), &[]).unwrap();
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    println!("READY {}", server.local_addr()?.port());
+    println!("PLAIN {}", listener.local_addr()?.port());
+    await_descriptor_check(b"EVENT_BASELINE\n")?;
+    thread::scope(|scope| -> io::Result<()> {
+        let https = scope.spawn(|| server.run_ready(&router, &stop, None));
+        let http = scope.spawn(|| {
+            let limits = ReadyHttpConfig { connections: 6, max_requests: 3,
+                handshake_timeout: Duration::from_secs(3), completion: None };
+            run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), limits, |stream| Ok(stream))
+        });
+        await_descriptor_check(b"EVENTS_READY\n")?;
+        let mut group = std::mem::take(&mut *slots.lock().unwrap());
+        for pair in [&group.active, &group.idle, &group.reset, &group.stopped, &group.cancel, &group.expire] {
+            assert_eq!(pair.len(), 2);
+        }
+        for sender in group.expire { expect_closed(sender); }
+        for sender in group.reset { expect_closed(sender); }
+        for index in 0..8 {
+            await_descriptor_check(b"NEXT_EVENT\n")?;
+            let text = format!("event {}", index);
+            for sender in group.active.iter_mut() { send_event(sender, &text); }
+        }
+        drop(group.active);
+        for mut sender in group.idle { send_event(&mut sender, "last"); }
+        for sender in group.cancel { sender.cancel(); }
+        await_descriptor_check(b"EVENT_STOP\n")?;
+        stop.store(true, Ordering::Release);
+        https.join().unwrap()?;
+        http.join().unwrap()?;
+        for sender in group.stopped { expect_closed(sender); }
+        await_descriptor_check(b"EVENTS_DRAINED\n")?;
+        println!("parked TCP and HTTPS events passed");
         Ok(())
     })
 }

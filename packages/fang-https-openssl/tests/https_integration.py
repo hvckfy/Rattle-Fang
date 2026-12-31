@@ -1049,6 +1049,83 @@ class Composed:
             self.final(last, 200, b"stored")
 
 
+def exercise_parked(f, port):
+    read_checkpoint(f.process, "EVENT_BASELINE\n", 5)
+    baseline = fd_count(f.process)
+    acknowledge(f)
+    read_checkpoint(f.process, "EVENTS_READY\n", 5)
+    tasks = pathlib.Path(f"/proc/{f.process.pid}/task")
+    threads = {t.name for t in tasks.iterdir()}
+    peers = (lambda: socket.create_connection(("127.0.0.1", port), timeout=5), lambda: open_tls(f))
+    tail = b" HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"
+    head = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n"
+    stream = head + b"Transfer-Encoding: chunked\r\n\r\n"
+    legacy = b"HTTP/1.0 501 Not Implemented\r\nConnection: close\r\nContent-Length: 16\r\n\r\nNot Implemented\n"
+
+    def exact(connect, request, expected):
+        with connect() as sock, sock.makefile("rb") as reader:
+            sock.sendall(request)
+            assert reader.read(len(expected)) == expected
+            assert reader.read(1) == b""
+
+    def events(stack, connect, case):
+        sock = stack.enter_context(connect())
+        reader = stack.enter_context(sock.makefile("rb"))
+        sock.sendall(b"GET /events?" + case + tail)
+        assert reader.read(len(stream)) == stream
+        return sock, reader
+
+    for connect in peers:
+        exact(connect, b"HEAD /events" + tail, head + b"\r\n")
+        exact(connect, b"GET /events HTTP/1.0\r\n\r\n", legacy)
+        with contextlib.ExitStack() as stack:
+            start = time.monotonic()
+            _, expired = events(stack, connect, b"expire")
+            truncated(expired)
+            elapsed = time.monotonic() - start
+            assert 0.25 <= elapsed < 2, ("event idle timeout", elapsed)
+
+    with contextlib.ExitStack() as stack:
+        stopping = [events(stack, connect, b"stop")[1] for connect in peers]
+        # Both owners have retired the expired requests before writing these
+        # heads. Keep both subscriptions live until the explicit stop.
+        parked = fd_count(f.process)
+        idle = [events(stack, connect, b"idle")[1] for connect in peers]
+        cancelled = [events(stack, connect, b"cancel")[1] for connect in peers]
+        active = [events(stack, connect, b"active")[1] for connect in peers]
+        for reader in active:
+            read_chunk(reader, b"data: a\ndata: b\n\n")
+            read_chunk(reader, b"data: \n\n")
+        for connect in peers:
+            with contextlib.ExitStack() as lost:
+                sock, _ = events(lost, connect, b"reset")
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        acknowledge(f)
+        for index in range(8):
+            read_checkpoint(f.process, "NEXT_EVENT\n", 5)
+            assert {t.name for t in tasks.iterdir()} == threads, "extra thread while waiting for events"
+            for connect in peers:
+                exact(connect, CLOSE_GET, HEALTH)
+            acknowledge(f)
+            for reader in active:
+                read_chunk(reader, f"data: event {index}\n\n".encode("ascii"))
+        for reader in idle:
+            read_chunk(reader, b"data: last\n\n")
+        for reader in active + idle:
+            read_chunk(reader, b"")
+            assert reader.read(1) == b""
+        for reader in cancelled:
+            truncated(reader)
+        read_checkpoint(f.process, "EVENT_STOP\n", 5)
+        wait_fds(f.process, parked)
+        assert fd_count(f.process) == parked, "parked sessions did not survive until stop"
+        acknowledge(f)
+        for reader in stopping:
+            truncated(reader)
+    read_checkpoint(f.process, "EVENTS_DRAINED\n", 5)
+    check_final_fds(f, baseline)
+
+
 def exercise_composed(f, port):
     read_checkpoint(f.process, "COMPOSED_READY\n", 5)
     plain = Composed(f.process, lambda: socket.create_connection(("127.0.0.1", port), timeout=5))
@@ -1253,11 +1330,11 @@ def main(executable):
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
                             ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7), ("ready", 11), ("binary", 29),
-                            ("composed", 63), ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
+                            ("composed", 63), ("parked", 16), ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
-                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams", "ready", "binary", "composed") else None,
+                                       stdin=subprocess.PIPE if mode in ("body-deadlines", "streams", "ready", "binary", "composed", "parked") else None,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 ready = process.stdout.readline()
@@ -1279,6 +1356,10 @@ def main(executable):
                     plain = process.stdout.readline()
                     assert plain.startswith("PLAIN "), plain
                     exercise_composed(f, int(plain.split()[1]))
+                elif mode == "parked":
+                    plain = process.stdout.readline()
+                    assert plain.startswith("PLAIN "), plain
+                    exercise_parked(f, int(plain.split()[1]))
                 elif mode == "ready":
                     exercise_ready(f)
                 elif mode == "fixed":
@@ -1306,6 +1387,8 @@ def main(executable):
                     assert output.count("binary transfers passed") == 1, output
                 if mode == "composed":
                     assert output.count("composed TCP and HTTPS passed") == 1, output
+                if mode == "parked":
+                    assert output.count("parked TCP and HTTPS events passed") == 1, output
                 if mode == "ready":
                     assert output.count("ready completion passed") == 1, repr(output)
                 if mode == "fixed":

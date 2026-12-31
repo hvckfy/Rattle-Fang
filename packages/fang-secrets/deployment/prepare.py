@@ -13,7 +13,7 @@ import tarfile
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 LIBS = Path("/lib/x86_64-linux-gnu")
 ALLOWED = frozenset(("ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libgcc_s.so.1",
-                     "libstdc++.so.6", "libcrypto.so.3", "libssl.so.3", "libz.so.1",
+                     "libstdc++.so.6", "libcrypto.so.3", "libssl.so.3", "libz.so.1", "libzstd.so.1",
                      "libpthread.so.0", "libdl.so.2", "librt.so.1"))
 SYNTHETIC = b"\x00fang\xff\r\n\n"
 

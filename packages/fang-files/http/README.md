@@ -59,6 +59,10 @@ without a Fang dependency.
 
 ## Upload lifecycle
 
+The [readiness adapter](../ready/README.md) uses the same
+[one-file checks](../src/single_file.rt) on a bounded worker for HTTP/1.1
+and HTTPS. These synchronous handlers continue to run on their caller.
+
 Register `App::route_with_reader` with finite `BodyLimits` for total wire payload and time. Share one `Uploads` budget for active drafts and an independent file byte cap. Call `stage_body` for raw content or `stage_part` for the supported multipart profile. Both use a fixed 8 KiB read buffer and return an unpublished sealed object only after complete input. Decide authorization and content policy again before calling `commit`. Drop or discard on any refusal. A collision, write or seal failure never overwrites an existing object. A client disconnect after successful publication can lose the acknowledgement. Reconcile through an application request identifier.
 
 The streaming multipart helper deliberately accepts one strict spelling. Use a single `Content-Type: multipart/form-data; boundary=TOKEN` with 1–70 alphanumeric, hyphen or underscore bytes. The sole part has exactly `Content-Disposition: form-data; name="file"; filename="DISPLAY"` with optional following `Content-Type: application/octet-stream`. DISPLAY is 1–256 printable ASCII bytes excluding quotes and backslash. It is discarded. The server supplies the ID independently. Require CRLF, a final closing delimiter with CRLF and no epilogue. A second part or a delimiter prefix inside the payload with a malformed suffix aborts the upload. Quoted boundaries, alternate header spellings and general multipart forms are outside this profile.
@@ -66,6 +70,17 @@ The streaming multipart helper deliberately accepts one strict spelling. Use a s
 The opening delimiter and part headers together have a 1,024-byte acceptance cap. The adapter supplies one 8 KiB block at a time to Fang's `Request::multipart_stream`. The core parser retains a boundary and up to 2,052 bytes of header storage between calls. The adapter checks the exact raw header spelling before appending file bytes. It checks interruption before reads, during delivery and after sealing. A synchronous filesystem operation already under way can block. A short request, oversized object, malformed later part or interrupted stream drops the unnamed file. The adapter requires the final CRLF and successful EOF before sealing. On success the staged object retains its upload permit through the publication decision.
 
 ## Hosted Linux consumer
+
+The client also starts a second disposable listener with a four-byte
+regular-file size limit. Both raw and multipart uploads must fail after
+a real partial write, leave no visible object, then publish an exact
+four-byte payload and preserve it on collision. A separate read fixture
+checks the exact response limit, unknown MIME fallback, directory and
+writable-file rejection, HEAD errors and substitution of a symlink
+between requests. The [Linux test](../linux/tests/confinement.c) covers
+substitution during descriptor selection and directory replacement.
+All these checks depend on the experimental Linux contract. They cannot
+establish upstream support for rooted creation or selection.
 
 Use the [paired benchmark and memory example](bench/README.md) to compare
 the original and core selectors and both producer handoffs.

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import struct
 import sys
 import time
 
@@ -116,6 +117,17 @@ def uploads(server):
 
 
 def cancellation(server):
+    before = server.idle()
+    with server.open("POST", "/put/write", b"abc") as (conn, _):
+        saturation(server, 1)
+        # A reset is an unambiguous transport failure, unlike a half-close.
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    server.wait(cancelled=1, active=1, uploads=1)
+    saturation(server, 1)
+    server.control("go")
+    after = server.idle()
+    require(after["discarded"] == before["discarded"] + 1 and after["published"] == before["published"],
+            "disconnect while writing")
     for path in ("write", "seal", "lost"):
         before = server.idle()
         with server.open("POST", "/put/" + path, b"abc") as (_, reader):
@@ -174,8 +186,10 @@ def ranges(server):
     with server.open("GET", "/private/current") as (_, reader):
         metadata(head(reader, 200), '"object-5"', 8 * MIB)
         require(reader.read(1) == b"A", "original first byte")
+        server.wait(waiting=1, active=1)
         server.control("replace")
         (server.root / "object-5").unlink()
+        server.control("go")
         consume(reader, 8 * MIB - 1, b"A")
     server.idle()
     fields = b'Range: bytes=5-\r\nIf-Range: "object-5"\r\n'

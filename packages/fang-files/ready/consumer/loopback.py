@@ -16,7 +16,7 @@ MIB = 1024 * 1024
 LARGE = 5120 * MIB
 OBJECTS = {"/private/100m": (3, 100 * MIB), "/private/5g": (4, LARGE)}
 ACCESS = b"X-Fixture-Access: granted\r\n"
-STAT_NAMES = ("active", "uploads", "opened", "published", "discarded", "checks", "reads", "waiting")
+STAT_NAMES = ("active", "uploads", "opened", "published", "discarded", "checks", "reads", "waiting", "cancelled")
 
 
 def require(ok, *message):

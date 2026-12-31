@@ -4,7 +4,9 @@ import http.client
 import io
 import os
 from pathlib import Path
+import resource
 import select
+import signal
 import socket
 import subprocess
 import tempfile
@@ -21,7 +23,14 @@ def expect(condition, message):
         raise RuntimeError(message)
 
 
-def serve(base):
+def restrict_writes():
+    # Only the disposable child's regular-file writes are constrained.
+    # A longer O_TMPFILE write accepts four bytes and then fails with EFBIG.
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+
+
+def serve(base, fault=False):
     root = base / "store"
     root.mkdir(mode=0o700)
     outside = base / "outside"
@@ -30,16 +39,20 @@ def serve(base):
     (root / "object-3").symlink_to(outside)
     os.mkfifo(root / "object-4", mode=0o400)
     os.link(outside, root / "object-5")
-    for number, payload in ((6, b"0123456789"), (7, b""), (8, ORIGINAL), (9, REPLACEMENT)):
+    (root / "object-10").mkdir(mode=0o700)
+    (root / "object-11").write_bytes(b"mutable")
+    (root / "object-11").chmod(0o600)
+    for number, payload in ((6, b"0123456789"), (7, b""), (8, ORIGINAL), (9, REPLACEMENT), (12, b"0123456789abcdef")):
         file = root / f"object-{number}"
         file.write_bytes(payload)
         file.chmod(0o400)
 
-    server = subprocess.Popen(["./bazel-bin/routes", root], stdout=subprocess.PIPE)
+    server = subprocess.Popen(["./bazel-bin/routes", root], stdout=subprocess.PIPE,
+                              preexec_fn=restrict_writes if fault else None)
     try:
         expect(select.select([server.stdout], [], [], 10)[0], "no listener")
         port = int(server.stdout.readline())
-        run(server, root, port)
+        run(server, root, port, fault)
         expect(server.wait(timeout=10) == 0, "server exited abnormally")
     finally:
         if server.poll() is None:
@@ -47,13 +60,14 @@ def serve(base):
             server.wait()
 
 
-def wire_head(port, path, headers):
+def wire_head(port, path, headers, missing=False):
     # HTTPResponse.read() suppresses a HEAD payload regardless of the actual
     # wire bytes. Read the underlying stream through the first byte after CRLF.
     with socket.create_connection(("127.0.0.1", port), timeout=8) as client, client.makefile("rb") as reader:
         fields = "".join(f"{key}: {value}\r\n" for key, value in headers.items())
         client.sendall(f"HEAD {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{fields}\r\n".encode("ascii"))
-        expect(reader.readline(8192) == b"HTTP/1.1 200 OK\r\n", "HEAD status")
+        status = b"HTTP/1.1 404 Not Found\r\n" if missing else b"HTTP/1.1 200 OK\r\n"
+        expect(reader.readline(8192) == status, "HEAD status")
         raw = bytearray()
         while True:
             line = reader.readline(8192)
@@ -63,7 +77,7 @@ def wire_head(port, path, headers):
                 break
         result = http.client.parse_headers(io.BytesIO(raw))
         expect(result["Connection"] == "close" and not result["Transfer-Encoding"] and
-               len(result.get_all("Content-Length", [])) == 1, "HEAD framing")
+               len(result.get_all("Content-Length", [])) == (0 if missing else 1), "HEAD framing")
         expect(not result["Content-Range"] and reader.read(1) == b"", "unexpected HEAD payload or range")
         return result
 
@@ -104,7 +118,7 @@ def check_resume(port, exchange):
         expect(client.recv(1) == b"H", "stream did not start")
 
 
-def run(server, root, port):
+def run(server, root, port, fault):
     def exchange(method, path, status, body=None, headers=None):
         client = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
         try:
@@ -120,9 +134,39 @@ def run(server, root, port):
             client.close()
 
     url = "/static/report.TXT"
+    if fault:
+        form = {"Content-Type": "multipart/form-data; boundary=b"}
+        start = b'--b\r\nContent-Disposition: form-data; name="file"; filename="ignored"\r\n\r\n'
+        close = b"\r\n--b--\r\n"
+        for path, number, prefix, suffix, headers in (
+            ("/upload", 1, b"", b"", {}), ("/multipart", 2, start, close, form),
+        ):
+            target = root / f"object-{number}"
+            exchange("POST", path, 500, prefix + b"prefix" + suffix, headers)
+            expect(not target.exists(), "partial write was published")
+            exchange("POST", path, 204, prefix + b"1234" + suffix, headers)
+            exchange("POST", path, 500, prefix + b"abcd" + suffix, headers)
+            expect(target.read_bytes() == b"1234", "collision replaced a published object")
+        exchange("POST", "/stop", 204, b"")
+        return
     for path in (url, "/static/link", "/static/pipe", "/static/hard", "/static/large",
+                 "/static/directory", "/static/writable",
                  "/static/%72eport.TXT", "/static/../outside", "/static/%2e%2e%2foutside"):
         exchange("GET", path, 404)
+        missing = wire_head(port, path, {}, missing=True)
+        expect(not missing["ETag"] and str(root).encode() not in missing.as_bytes(), "missing metadata leak")
+    unknown = "/static/plain.unknownext"
+    headers, data = exchange("GET", unknown, 200)
+    expect(data == b"0123456789abcdef", "inclusive response limit")
+    expect(headers["Content-Type"] == "application/octet-stream", "unknown MIME fallback")
+    bare = wire_head(port, unknown, {})
+    for key in ("Content-Type", "Content-Length", "ETag", "Cache-Control", "X-Content-Type-Options"):
+        expect(bare.get_all(key) == headers.get_all(key) and len(bare.get_all(key, [])) == 1, "HEAD parity")
+    # A name switched to a link before the next request must fail closed.
+    (root / "object-12").rename(root / "retained")
+    (root / "object-12").symlink_to(root.parent / "outside")
+    exchange("GET", unknown, 404)
+    wire_head(port, unknown, {}, missing=True)
     # A short body must drop the unnamed prefix before the next request.
     with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
         client.sendall(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\nabc")
@@ -228,4 +272,6 @@ def run(server, root, port):
 
 with tempfile.TemporaryDirectory() as directory:
     serve(Path(directory).resolve())
+with tempfile.TemporaryDirectory() as directory:
+    serve(Path(directory).resolve(), fault=True)
 print("Rooted upload, GET, HEAD and byte-range loopback scenarios passed")

@@ -3,6 +3,32 @@
 use super::*;
 use std::cell::Cell;
 
+#[test]
+fn both_http_adapters_share_one_bounded_file_header_profile() {
+    let mut field = b"multipart/form-data; boundary=".to_vec();
+    assert!(SingleFile::new(&field).is_err());
+    field.extend_from_slice(&[b'a'; 70]);
+    let profile = SingleFile::new(&field).unwrap();
+    field.push(b'a');
+    assert!(SingleFile::new(&field).is_err());
+    for &invalid in &[b"multipart/form-data; boundary=\"a\"".as_slice(),
+        b"multipart/form-data; boundary=a b", b"multipart/form-data; boundary=a; charset=utf-8"] {
+        assert!(SingleFile::new(invalid).is_err());
+    }
+    let mut header = b"Content-Disposition: form-data; name=\"file\"; filename=\"".to_vec();
+    header.extend_from_slice(&[b'f'; 256]);
+    header.push(b'"');
+    assert!(profile.check(&header).is_ok());
+    let mut oversized = header.clone();
+    oversized.pop();
+    oversized.extend_from_slice(b"f\"");
+    assert!(profile.check(&oversized).is_err());
+    header.extend_from_slice(b"\r\nContent-Type: application/octet-stream");
+    assert!(profile.check(&header).is_ok());
+    header.extend_from_slice(b"\r\nX-Additional: denied");
+    assert!(profile.check(&header).is_err());
+}
+
 struct Target<'a> {
     published: &'a Cell<usize>,
     discarded: &'a Cell<usize>,

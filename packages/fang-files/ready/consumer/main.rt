@@ -92,10 +92,12 @@ fn ready_routes(builder: &mut RouterBuilder, files: Files<Key>, state: &Arc<Stat
 fn controls(builder: &mut RouterBuilder, state: &Arc<State>, permits: PermitPool) {
     let data = state.clone();
     builder.add_pattern_with_context(b"GET", b"/stats", move |_, _| {
-        let line = format!("{} {} {} {} {} {} {} {}", permits.active(), data.uploads.active(),
+        let current = data.signal.try_lock().map_err(|_| ApplicationError::ServiceUnavailable)?;
+        let cancelled = current.as_ref().map_or(false, |signal| signal.is_closed() && signal.is_cancelled());
+        let line = format!("{} {} {} {} {} {} {} {} {}", permits.active(), data.uploads.active(),
             data.opened.load(Ordering::Acquire), data.published.load(Ordering::Acquire),
             data.discarded.load(Ordering::Acquire), data.checks.load(Ordering::Acquire),
-            data.reads.load(Ordering::Acquire), data.waiting.load(Ordering::Acquire) as usize);
+            data.reads.load(Ordering::Acquire), data.waiting.load(Ordering::Acquire) as usize, cancelled as usize);
         Response::text(&line)
     }, &[]).unwrap();
     let data = state.clone();

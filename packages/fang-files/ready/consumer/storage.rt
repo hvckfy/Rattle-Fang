@@ -59,14 +59,14 @@ impl State {
     }
 }
 
-struct Observed<'a, S> { state: &'a State, source: S, stall: bool }
+struct Observed<'a, S> { state: &'a State, source: S, stall_at: Option<u64> }
 
 impl<S: Snapshot> Snapshot for Observed<'_, S> {
     fn length(&self) -> Option<u64> { self.source.length() }
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
         self.state.reads.fetch_add(1, Ordering::Relaxed);
-        if self.stall {
-            self.stall = false;
+        if self.stall_at.map_or(false, |point| offset >= point) {
+            self.stall_at = None;
             self.state.barrier();
         }
         self.source.read_at(offset, out)
@@ -173,13 +173,17 @@ pub fn handle(state: &State, root: &Root, key: Key, work: Work<'_>) -> Result<Ou
             let source = root.snapshot(id).map_err(|_| ApplicationError::NotFound)?;
             let checksum = if id == 1 { Some(ABC) } else { None };
             let metadata = Representation::new(format!("\"object-{}\"", id).as_bytes(), MIME, Some(NAME), checksum)?;
-            work.send(Observed { state, source, stall: false }, metadata)
+            // Hold the original after its first successful read. The client
+            // changes the mapping and unlinks it before the remaining reads.
+            let stall_at = if id == 5 { Some(1) } else { None };
+            work.send(Observed { state, source, stall_at }, metadata)
         }
         Key::Memory | Key::SlowRead => {
             let data = state.memory.lock().unwrap().clone().ok_or(ApplicationError::NotFound)?;
             let tag = format!("\"memory-{}\"", state.published.load(Ordering::Acquire));
             let metadata = Representation::new(tag.as_bytes(), MIME, None, None)?;
-            work.send(Observed { state, source: Memory(data), stall: key == Key::SlowRead }, metadata)
+            let stall_at = if key == Key::SlowRead { Some(0) } else { None };
+            work.send(Observed { state, source: Memory(data), stall_at }, metadata)
         }
         _ => upload(state, root, key, work),
     }
