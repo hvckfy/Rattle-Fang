@@ -91,7 +91,7 @@ To cite an experiment that will not be merged:
 
 For a short script or a patch, an issue comment with its full text is enough.
 
-The [documentation workflow](.github/workflows/docs.yml) runs the [reference check](scripts/check-doc-references.py) against the branches, tags and pull requests of this repository. It cannot recognize the name of a branch that is already deleted, so reviewers still check for one.
+The [documentation workflow](.github/workflows/docs.yml) runs the [reference check](scripts/check-doc-references.py) against the branches, tags and pull requests of this repository. It also accepts the tag of the version that `MODULE.bazel` declares, so a release pull request can link its own tag before publication. It cannot recognize the name of a branch that is already deleted, so reviewers still check for one.
 
 ## Submit and merge
 
