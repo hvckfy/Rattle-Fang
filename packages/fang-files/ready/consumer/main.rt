@@ -2,13 +2,14 @@
 
 //! A disposable loopback consumer. Trusted object identifiers and control
 //! operations are fixture policy. Never expose this listener externally.
+mod sha256;
 mod storage;
 
 use fang::{ApplicationError, BodyLimits, ConcurrentConfig, ReadyHttpConfig, ReferrerPolicy, Request,
     Response, Router, RouterBuilder, Server, ServerConfig, Status, StreamOptions, StreamWriter, run_ready_http1};
 use fang_files::{Download, Request as Method, Snapshot};
 use fang_files_linux::Root;
-use fang_files_ready::{Body, Files, Limits, Transfer, Workers};
+use fang_files_ready::{Body, Files, Limits, ResponsePolicy, Transfer, Workers};
 use fang_https_openssl::HttpsServer;
 use fang_resilience::PermitPool;
 use std::fs;
@@ -19,6 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use storage::{Key, State, LARGE, MIME};
+
+// The field name of an existing client, for its declared and received digests.
+const CHECKSUM: &[u8] = b"X-RF-SHA256";
 
 fn lifetime() -> Duration { Duration::from_secs(300) }
 fn idle() -> Duration { Duration::from_secs(10) }
@@ -32,34 +36,51 @@ fn authorize(request: &Request) -> Result<(), ApplicationError> {
 
 fn file_key(request: &Request, state: &State) -> Result<Key, ApplicationError> {
     authorize(request)?;
-    match request.path() {
-        b"/private/small" => Ok(Key::File(1)),
-        b"/private/form" => Ok(Key::File(2)),
-        b"/private/100m" => Ok(Key::File(3)),
-        b"/private/5g" => Ok(Key::File(4)),
-        b"/private/current" => Ok(Key::File(if state.replacement.load(Ordering::Acquire) { 6 } else { 5 })),
-        b"/private/oversized" => Ok(Key::File(7)),
-        b"/private/memory" => Ok(Key::Memory),
-        b"/private/stall" => Ok(Key::SlowRead),
+    match request.param(b"name") {
+        Some(b"small") => Ok(Key::File(1)),
+        Some(b"form") => Ok(Key::File(2)),
+        Some(b"100m") => Ok(Key::File(3)),
+        Some(b"5g") => Ok(Key::File(4)),
+        Some(b"current") => Ok(Key::File(if state.replacement.load(Ordering::Acquire) { 6 } else { 5 })),
+        Some(b"oversized") => Ok(Key::File(7)),
+        Some(b"blob") => Ok(Key::File(8)),
+        Some(b"memory") => Ok(Key::Memory),
+        Some(b"stall") => Ok(Key::SlowRead),
         _ => Err(ApplicationError::NotFound),
     }
 }
 
+fn declared_digest(request: &Request) -> Result<[u8; 32], ApplicationError> {
+    let hex = request.unique_header(CHECKSUM).ok().flatten().ok_or(ApplicationError::BadRequest)?;
+    if hex.len() != 64 { return Err(ApplicationError::BadRequest); }
+    let mut digest = [0u8; 32];
+    for (i, &byte) in hex.iter().enumerate() {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => return Err(ApplicationError::BadRequest),
+        };
+        digest[i / 2] = digest[i / 2] * 16 + digit;
+    }
+    Ok(digest)
+}
+
 fn upload_key(request: &Request) -> Result<Key, ApplicationError> {
     authorize(request)?;
-    Ok(match request.path() {
-        b"/put/raw" => Key::Raw,
-        b"/put/form" => Key::Form,
-        b"/put/many" => Key::Many,
-        b"/put/discard" => Key::Discard,
-        b"/put/quota" => Key::Quota,
-        b"/put/refuse" => Key::Refuse,
-        b"/put/withdraw" => Key::Withdraw,
-        b"/put/write" => Key::SlowWrite,
-        b"/put/seal" => Key::SlowSeal,
-        b"/put/fail-write" => Key::WriteError,
-        b"/put/fail-seal" => Key::SealError,
-        b"/put/lost" => Key::Lost,
+    Ok(match request.param(b"name") {
+        Some(b"raw") => Key::Raw,
+        Some(b"form") => Key::Form,
+        Some(b"many") => Key::Many,
+        Some(b"discard") => Key::Discard,
+        Some(b"quota") => Key::Quota,
+        Some(b"refuse") => Key::Refuse,
+        Some(b"withdraw") => Key::Withdraw,
+        Some(b"write") => Key::SlowWrite,
+        Some(b"seal") => Key::SlowSeal,
+        Some(b"fail-write") => Key::WriteError,
+        Some(b"fail-seal") => Key::SealError,
+        Some(b"lost") => Key::Lost,
+        Some(b"blob") => Key::Blob(declared_digest(request)?),
         _ => return Err(ApplicationError::NotFound),
     })
 }
@@ -69,19 +90,19 @@ fn remember(state: &State, signal: fang::BinarySignal, transfer: Transfer) -> Re
     Ok(transfer)
 }
 
-fn ready_routes(builder: &mut RouterBuilder, files: Files<Key>, state: &Arc<State>) {
+fn ready_routes(builder: &mut RouterBuilder, files: Files<Key>, state: &Arc<State>, read: &[u8], write: &[u8]) {
     let limits = BodyLimits { bytes: 65536, time: Duration::from_secs(10) };
     for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
         let handle = files.clone();
         let data = state.clone();
-        builder.add_pattern_with_binary(method, b"/private/:asset", limits, move |request, _, signal| {
+        builder.add_pattern_with_binary(method, read, limits, move |request, _, signal| {
             let key = file_key(request, &data)?;
             let transfer = handle.download(key, request, signal.clone())?;
             remember(&data, signal, transfer)
         }, &[]).unwrap();
     }
     let data = state.clone();
-    builder.add_pattern_with_binary(b"POST", b"/put/:case", limits, move |request, _, signal| {
+    builder.add_pattern_with_binary(b"POST", write, limits, move |request, _, signal| {
         let key = upload_key(request)?;
         let mode = if key == Key::Form { Body::SingleFile } else { Body::Raw };
         let transfer = files.upload(key, request, signal.clone(), mode)?;
@@ -94,10 +115,11 @@ fn controls(builder: &mut RouterBuilder, state: &Arc<State>, permits: PermitPool
     builder.add_pattern_with_context(b"GET", b"/stats", move |_, _| {
         let current = data.signal.try_lock().map_err(|_| ApplicationError::ServiceUnavailable)?;
         let cancelled = current.as_ref().map_or(false, |signal| signal.is_closed() && signal.is_cancelled());
-        let line = format!("{} {} {} {} {} {} {} {} {}", permits.active(), data.uploads.active(),
+        let line = format!("{} {} {} {} {} {} {} {} {} {}", permits.active(), data.uploads.active(),
             data.opened.load(Ordering::Acquire), data.published.load(Ordering::Acquire),
             data.discarded.load(Ordering::Acquire), data.checks.load(Ordering::Acquire),
-            data.reads.load(Ordering::Acquire), data.waiting.load(Ordering::Acquire) as usize, cancelled as usize);
+            data.reads.load(Ordering::Acquire), data.waiting.load(Ordering::Acquire) as usize, cancelled as usize,
+            data.hashed.load(Ordering::Acquire));
         Response::text(&line)
     }, &[]).unwrap();
     let data = state.clone();
@@ -123,7 +145,7 @@ fn controls(builder: &mut RouterBuilder, state: &Arc<State>, permits: PermitPool
 // Same read sizes, stream units, headers and immutable Linux version as
 // the readiness benchmark. This control is only for full benchmark GETs.
 fn synchronous(builder: &mut RouterBuilder, root: Arc<Root>, state: Arc<State>, permits: PermitPool) {
-    builder.add_pattern_with_context(b"GET", b"/private/:asset", move |request, _| {
+    builder.add_pattern_with_context(b"GET", b"/private/:name", move |request, _| {
         let Key::File(id) = file_key(request, &state)? else { return Err(ApplicationError::NotFound); };
         if !matches!(id, 3 | 4) { return Err(ApplicationError::NotFound); }
         let charge = permits.try_acquire().ok_or(ApplicationError::ServiceUnavailable)?;
@@ -209,7 +231,11 @@ fn main() -> io::Result<()> {
             write_idle: idle(), object_bytes: LARGE };
         let data = state.clone();
         let owner = Workers::new(limits, permits.clone(), move |key, work| storage::handle(&data, &root, key, work)).unwrap();
-        ready_routes(&mut builder, owner.files(), &state);
+        let files = owner.files();
+        let policy = ResponsePolicy::default().empty_commit().checksum_field(CHECKSUM).unwrap();
+        let mapped = files.with_responses(policy);
+        ready_routes(&mut builder, files, &state, b"/private/:name", b"/put/:name");
+        ready_routes(&mut builder, mapped, &state, b"/mapped/:name", b"/mapped/:name");
         controls(&mut builder, &state, permits.clone());
         workers = Some(owner);
     } else {

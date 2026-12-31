@@ -8,7 +8,7 @@ mod storage;
 mod tests;
 
 pub use self::owner::Transfer;
-pub use self::representation::Representation;
+pub use self::representation::{Representation, ResponsePolicy};
 pub use self::storage::{Decision, Outcome, Work};
 
 use fang::{ApplicationError, BinarySignal, MultipartLimits, MultipartStream, Request};
@@ -105,11 +105,13 @@ pub struct Files<K> {
     submitter: Submitter<Job<K>>,
     permits: PermitPool,
     limits: Limits,
+    policy: Arc<ResponsePolicy>,
 }
 
 impl<K> Clone for Files<K> {
     fn clone(&self) -> Self {
-        Self { submitter: self.submitter.clone(), permits: self.permits.clone(), limits: self.limits }
+        Self { submitter: self.submitter.clone(), permits: self.permits.clone(), limits: self.limits,
+            policy: self.policy.clone() }
     }
 }
 
@@ -137,13 +139,19 @@ impl<K: Copy + Send + 'static> Workers<K> {
     }
 
     pub fn files(&self) -> Files<K> {
-        Files { submitter: self.executor.submitter(), permits: self.permits.clone(), limits: self.limits }
+        Files { submitter: self.executor.submitter(), permits: self.permits.clone(), limits: self.limits,
+            policy: Arc::new(ResponsePolicy::default()) }
     }
 
     pub fn shutdown(self) { self.executor.shutdown(); }
 }
 
 impl<K: Copy + Send + 'static> Files<K> {
+    /// A handle on the same workers and permits whose routes use this policy.
+    pub fn with_responses(&self, policy: ResponsePolicy) -> Self {
+        Self { policy: Arc::new(policy), ..self.clone() }
+    }
+
     /// Register on a POST or PUT binary route with an explicit wire budget.
     pub fn upload(&self, key: K, request: &Request, signal: BinarySignal, mode: Body)
         -> Result<Transfer, ApplicationError> {
@@ -181,6 +189,6 @@ impl<K: Copy + Send + 'static> Files<K> {
         });
         let job = Job { key, input, link: link.clone() };
         self.submitter.try_submit(job, 1, self.limits.lifetime).map_err(|_| BUSY)?;
-        Ok(Transfer::new(link))
+        Ok(Transfer::new(link, self.policy.clone()))
     }
 }

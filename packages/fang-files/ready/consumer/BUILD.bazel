@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "transfers",
     root = "main.rt",
-    srcs = ["main.rt", "storage.rt"],
+    srcs = ["main.rt", "sha256.rt", "storage.rt"],
     deps = [
         "@fang//:fang",
         "@fang_files//:fang_files",

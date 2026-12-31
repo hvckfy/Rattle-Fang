@@ -1,5 +1,5 @@
 //! Only the readiness owner touches Fang's borrowed spans and request head.
-use super::{Decision, Link, Slot, BUSY, FAILED, INCOMING, INVALID};
+use super::{Decision, Link, ResponsePolicy, Slot, BUSY, FAILED, INCOMING, INVALID};
 use super::representation::Plan;
 use fang::{ApplicationError, BinaryAdmission, BinaryHeaders, BinaryProgress, BinaryReply,
     BinaryStream, Request, Response, Status, StreamOptions};
@@ -37,12 +37,15 @@ impl Link {
 /// cancellation without running a backend destructor on this thread.
 pub struct Transfer {
     link: Arc<Link>,
+    policy: Arc<ResponsePolicy>,
     plan: Option<Plan>,
     offset: usize,
 }
 
 impl Transfer {
-    pub(super) fn new(link: Arc<Link>) -> Self { Self { link, plan: None, offset: 0 } }
+    pub(super) fn new(link: Arc<Link>, policy: Arc<ResponsePolicy>) -> Self {
+        Self { link, policy, plan: None, offset: 0 }
+    }
 }
 
 impl Drop for Transfer {
@@ -57,13 +60,14 @@ impl BinaryStream for Transfer {
 
     fn admit_request(&mut self, request: &Request) -> Result<BinaryAdmission, ApplicationError> {
         let plan = &mut self.plan;
+        let policy = &self.policy;
         self.link.poll(BinaryAdmission::Pending, |slot| {
             match slot {
                 Slot::Pending => return Ok(BinaryAdmission::Pending),
                 Slot::Accept(_) => *plan = Some(Plan::Upload),
                 Slot::Open(_, _) => {
                     let Slot::Open(metadata, length) = mem::replace(slot, Slot::Pending) else { return Err(FAILED); };
-                    let (reply, action) = metadata.select(request, length)?;
+                    let (reply, action) = metadata.select(policy, request, length)?;
                     *plan = Some(reply);
                     *slot = action;
                 }
@@ -111,6 +115,7 @@ impl BinaryStream for Transfer {
                         *slot = Slot::End(now.checked_add(limits.work_timeout).ok_or(FAILED)?);
                     }
                     Slot::UploadDone(Decision::Commit) => {
+                        if self.policy.empty_commit { return Ok(BinaryReply::Buffered(Response::no_content())); }
                         let response = Response::new(Status::Created, Vec::new()).ok_or(FAILED)?;
                         return Ok(BinaryReply::Buffered(response));
                     }
@@ -126,7 +131,7 @@ impl BinaryStream for Transfer {
 
     fn headers(&mut self, headers: &mut BinaryHeaders) -> Result<(), ApplicationError> {
         let Some(Plan::Stream(metadata, interval, _)) = &self.plan else { return Err(FAILED); };
-        metadata.stream_fields(headers, interval.as_ref().map(|value| value.as_bytes())).map_err(|_| FAILED)
+        metadata.stream_fields(&self.policy, headers, interval.as_ref().map(|value| value.as_bytes())).map_err(|_| FAILED)
     }
 
     fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {

@@ -3,6 +3,7 @@ use fang::{ApplicationError, BinarySignal};
 use fang_files::{Digest, Error, Pending, Snapshot, Uploads};
 use fang_files_linux::Root;
 use fang_files_ready::{Decision, Outcome, Representation, Work};
+use crate::sha256::Sha256;
 use std::mem;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,16 +15,20 @@ pub const MIME: &[u8] = b"application/octet-stream";
 pub const NAME: &[u8] = b"release.bin";
 const ABC: &[u8] = b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const MANY: usize = 32771;
+const BLOB: u64 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     File(u64), Memory, SlowRead, Raw, Form, Many, Discard, Quota, Refuse,
     Withdraw, SlowWrite, SlowSeal, WriteError, SealError, Lost,
+    /// The digest that the client declares before it sends the body.
+    Blob([u8; 32]),
 }
 
 pub struct State {
     pub signal: Mutex<Option<BinarySignal>>,
     pub reads: AtomicUsize,
+    pub hashed: AtomicUsize,
     pub opened: AtomicUsize,
     pub published: AtomicUsize,
     pub discarded: AtomicUsize,
@@ -34,16 +39,20 @@ pub struct State {
     pub replacement: AtomicBool,
     pub uploads: Uploads,
     memory: Mutex<Option<Vec<u8>>>,
+    // Set once after the blob is published. Every later response reuses it.
+    checksum: Mutex<Option<String>>,
 }
 
 impl State {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            signal: Mutex::new(None), reads: AtomicUsize::new(0), opened: AtomicUsize::new(0),
+            signal: Mutex::new(None), reads: AtomicUsize::new(0), hashed: AtomicUsize::new(0),
+            opened: AtomicUsize::new(0),
             published: AtomicUsize::new(0), discarded: AtomicUsize::new(0), checks: AtomicUsize::new(0),
             waiting: AtomicBool::new(false), release: AtomicBool::new(false),
             grant: AtomicBool::new(true), replacement: AtomicBool::new(false),
             uploads: Uploads::new(1, MANY as u64).unwrap(), memory: Mutex::new(None),
+            checksum: Mutex::new(None),
         })
     }
 
@@ -167,8 +176,31 @@ fn upload(state: &State, root: &Root, key: Key, work: Work<'_>) -> Result<Outcom
     work.receive(item, digest, decide)
 }
 
+// Compare the client's digest in the decision instead of passing it to receive,
+// so only a mismatch over a complete body is a 422.
+fn blob(state: &State, root: &Root, declared: [u8; 32], work: Work<'_>) -> Result<Outcome, ApplicationError> {
+    state.opened.fetch_add(1, Ordering::Release);
+    let item = root.begin(&state.uploads, BLOB, None, Sha256::new(&state.hashed))
+        .map_err(|_| ApplicationError::Internal)?;
+    let outcome = work.receive(item, None, |info| {
+        state.checks.fetch_add(1, Ordering::Release);
+        if info.digest != Some(declared) { return Err(ApplicationError::UnprocessableContent); }
+        Ok(Decision::Commit)
+    })?;
+    let hex: String = declared.iter().map(|byte| format!("{:02x}", byte)).collect();
+    *state.checksum.lock().unwrap() = Some(hex);
+    Ok(outcome)
+}
+
 pub fn handle(state: &State, root: &Root, key: Key, work: Work<'_>) -> Result<Outcome, ApplicationError> {
     match key {
+        Key::File(BLOB) => {
+            let source = root.snapshot(BLOB).map_err(|_| ApplicationError::NotFound)?;
+            let hex = state.checksum.lock().unwrap().clone().ok_or(ApplicationError::NotFound)?;
+            let metadata = Representation::new(b"\"object-8\"", MIME, Some(NAME), Some(hex.as_bytes()))?;
+            work.send(Observed { state, source, stall_at: None }, metadata)
+        }
+        Key::Blob(declared) => blob(state, root, declared, work),
         Key::File(id) => {
             let source = root.snapshot(id).map_err(|_| ApplicationError::NotFound)?;
             let checksum = if id == 1 { Some(ABC) } else { None };

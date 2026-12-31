@@ -16,7 +16,8 @@ MIB = 1024 * 1024
 LARGE = 5120 * MIB
 OBJECTS = {"/private/100m": (3, 100 * MIB), "/private/5g": (4, LARGE)}
 ACCESS = b"X-Fixture-Access: granted\r\n"
-STAT_NAMES = ("active", "uploads", "opened", "published", "discarded", "checks", "reads", "waiting", "cancelled")
+STAT_NAMES = ("active", "uploads", "opened", "published", "discarded", "checks", "reads", "waiting", "cancelled",
+              "hashed")
 
 
 def require(ok, *message):
@@ -29,14 +30,17 @@ def single(headers, name, value):
     require(values == ([] if value is None else [value]), name, value, values)
 
 
-def metadata(headers, tag, length, interval=None, checksum=None):
+CHECKSUMS = ("X-Checksum-SHA256", "X-RF-SHA256")
+
+
+def metadata(headers, tag, length, interval=None, checksum=None, field=CHECKSUMS[0]):
     for name, value in (
         ("Content-Length", None if length is None else str(length)), ("Transfer-Encoding", None),
         ("Content-Range", interval), ("Accept-Ranges", "bytes"), ("ETag", tag),
         ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
         ("Cache-Control", "private, no-store, no-transform"),
         ("Content-Disposition", 'attachment; filename="release.bin"'),
-        ("X-Checksum-SHA256", checksum), ("Content-Encoding", None),
+        ("Content-Encoding", None), *((name, checksum if name == field else None) for name in CHECKSUMS),
     ):
         single(headers, name, value)
 
