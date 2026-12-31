@@ -551,8 +551,9 @@ high-water mark without a simultaneous process-tree sum. Both summaries
 use nearest-rank p99 in elapsed milliseconds. Keep stderr metadata, raw
 pairs and summary CSV together. Compare only within this harness revision.
 The consumer now checks the optional fixture-mode argument in both arms.
-The OS filesystem cache can remain warm. A repeated-read comparison would
-need a separate cell with a shared open Repository, the stateless forge API
-in the same fresh process and opening cost reported separately. Standalone
-results exclude Smart HTTP, network transfers and application services.
-See the [cold process measurements](../../benchmarks/optional/git.md) for the initial fixture.
+The [cold process measurements](../../benchmarks/optional/git.md) include
+startup even when the OS filesystem cache stays warm. The separate
+[repository reuse comparison](../../benchmarks/optional/git-warm.md)
+times RattleForge, opening on each read and retaining one `Repository`
+in the same process. Only the reuse arm opens the package handle before
+timing. Both fixtures exclude Smart HTTP and application services.

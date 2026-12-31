@@ -94,6 +94,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Fixed
 
+- The concurrent and adaptive servers now end a connection for its client as soon as a worker closes the socket. Before, if a request arrived in more than one part, a client that waits for the close could get the whole response and then see the end only when another connection had traffic. This was possible with a server from `Server::bind`, after a request with `Connection: close`, and at the end of a WebSocket. See [#780](https://github.com/hvckfy/Rattle-Fang/issues/780).
 - [UUID projection verification](packages/fang-uuid-random/README.md) checks the exact ten-test inventory including UUIDv4 on both positive controls and rejects missing or repeated results. See [#771](https://github.com/hvckfy/Rattle-Fang/issues/771).
 
 - An error for a JSON member with an empty name now has the path `[""]` instead of an empty path, and a value below it has a path such as `[""].x` instead of `x`. `InputError::response()` therefore reports the field instead of omitting it. All other paths are unchanged. See [nested JSON](docs/DESIGN.md#nested-json) and [#591](https://github.com/hvckfy/Rattle-Fang/issues/591).

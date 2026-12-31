@@ -250,7 +250,9 @@ latencies and sample counts alongside nearest-rank p99. For short runs
 the p99 can equal the maximum. The harness reports paired differences
 and medians. These are fixture-level comparisons. The synchronous fixture
 has one transfer slot and the readiness fixture has two. Both run one
-clone at a time, with different worker models and timeout settings.
+clone at a time, with different worker models and timeout settings. The
+HTTPS session limits also differ. A clone and two simultaneous probes can
+exceed the synchronous limit of two sessions. The readiness limit is 16.
 
 ### Other comparison tools
 
@@ -261,4 +263,9 @@ standalone client below for externally provisioned servers or TLS.
 
 The standalone remote Linux targets are `//:fang_git_http`, `//:git_http_test` and `//:git_http_fixture`. With Git, Python 3 and the OpenSSL CLI installed, `python3 tests/integration.py bazel-bin/git_http_fixture` exercises both loopback transports against disposable repositories. Cases include empty and annotated refs, Git protocol negotiation, read-only and revoked access, interrupted requests, failed reporting, broken configuration and an 11 MiB clone through CGI. Test roles and control routes belong only to the fixture.
 
-For [#732](https://github.com/hvckfy/Rattle-Fang/issues/732), provision isolated [RattleForge](https://github.com/hvckfy/RattleForge/tree/4619a1422b8c93291a7da035fead59bb277fcddf/forge_git_http) and adapter servers with identical refs, objects, limits, transports and worker counts. Run `python3 tests/benchmark.py --before PID URL HEALTH_URL GIT_CONFIG --after PID URL HEALTH_URL GIT_CONFIG` with a disposable client configuration for each server and optional `--ca FILE`. Use fresh processes and repeat for default and custom Git configuration. The driver requires matching ref digests and nonempty pack sizes. Throughput counts locally stored pack bytes per clone second. It reports server and waited-child CPU time, server lifetime peak RSS, sampled direct-child RSS and p99 for concurrent small requests. Short-lived children and grandchildren can escape RSS sampling. No performance numbers or transport pass are claimed.
+For [#732](https://github.com/hvckfy/Rattle-Fang/issues/732), provision isolated [RattleForge](https://github.com/hvckfy/RattleForge/tree/4619a1422b8c93291a7da035fead59bb277fcddf/forge_git_http) and adapter servers with identical refs, objects, limits, transports and worker counts. Run `python3 tests/benchmark.py --before PID URL HEALTH_URL GIT_CONFIG --after PID URL HEALTH_URL GIT_CONFIG` with a disposable client configuration for each server and optional `--ca FILE`. Use fresh processes and repeat for default and custom Git configuration. The driver requires matching ref digests and nonempty pack sizes. Throughput counts locally stored pack bytes per clone second. It reports server and waited-child CPU time, server lifetime peak RSS, sampled direct-child RSS and p99 for concurrent small requests. Short-lived children and grandchildren can escape RSS sampling.
+
+The [Debian RattleForge comparison](../../benchmarks/optional/git-http.md)
+uses the paired Linux harness over cleartext loopback. In both clone cases
+the throughput difference changed direction across pairs. This run covers
+neither TLS nor push.

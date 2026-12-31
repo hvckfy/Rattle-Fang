@@ -4,7 +4,7 @@
 
 [Issue #745](https://github.com/hvckfy/Rattle-Fang/issues/745) adds guarded leasing by ID for an application-selected job. The existing FIFO operation remains available.
 
-[Issue #734](https://github.com/hvckfy/Rattle-Fang/issues/734) adds the experimental `fang_jobs` types and optional `fang_jobs_sqlite` coordinator. The source includes a [report worker](examples/reports/reports.rt), failure fixtures and a contention benchmark. Hosted builds, proof verdicts, runtime checks and comparative measurements are pending.
+[Issue #734](https://github.com/hvckfy/Rattle-Fang/issues/734) adds the experimental `fang_jobs` types and optional `fang_jobs_sqlite` coordinator. The source includes a [report worker](examples/reports/reports.rt) and failure fixtures. The [hosted SQLite measurements](../../benchmarks/optional/jobs.md) compare FIFO and application-selected leases under contention. They exclude worker execution and RattleForge policy.
 
 Use one coordinator with a trusted local SQLite file. Remote workers communicate with the consuming application. It authenticates workers, binds their stable positive integer IDs, authorizes operations and supplies a bounded transport. A worker can depend on the [types alone](MODULE.bazel). The queue has no dependency on HTTP, Fang core or the [local executor](../fang-workers/README.md). Neither package launches jobs or manages remote processes.
 

@@ -1,6 +1,6 @@
 # Fang documentation
 
-Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). To compare servers under load, read the [benchmark results](benchmarks.md), starting with the [comparison with Axum](benchmarks.md#comparison-with-axum-on-a-separate-machine).
+Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). For measured throughput and P99 latency, start with the [four-server results](benchmarks.md#latest-verified-results).
 
 The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
 
@@ -23,7 +23,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Optional package measurements](../benchmarks/optional/README.md) | Reproduce matched package comparisons and inspect the available paired observations. |
-| [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
+| [Benchmarks](benchmarks.md) | Compare [routine](benchmarks.md#routine-matrix) and [higher-concurrency](benchmarks.md#extended-scaling-matrix) HTTP workloads, [CPU placement](benchmarks.md#comparison-with-axum-on-a-separate-machine) and [optional packages](../benchmarks/optional/README.md#find-a-comparison). |
 | [Built with Fang](BUILT_WITH_FANG.md) | Matched application workloads for RattleForge and Fang-Atuin, with exact inputs and measurement limits. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
 | [RSS diagnostics](../benchmarks/rss-diagnostic.md) | Candidate manual diagnostic of one recorded peak-memory difference; not a performance result or gate. |

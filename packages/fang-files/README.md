@@ -40,7 +40,10 @@ The [readiness adapter](ready/README.md) connects private transfers to
 Fang's HTTP/1.1 and HTTPS readiness drivers with bounded off-loop workers.
 It shares the [single-file profile](src/single_file.rt) with the synchronous
 HTTP helper. The [consumer](ready/consumer/README.md) exercises the in-memory
-and Linux backends and includes a separate network benchmark.
+and Linux backends. Its [loopback results](ready/consumer/README.md#debian-comparison)
+compare synchronous and readiness downloads alongside ordinary requests.
+The [local storage results](../../benchmarks/optional/files.md) measure
+staging and reads without HTTP.
 
 The [single-range policy](src/ranges.rt) chooses a full response, one window or an unsatisfiable request for a known length. The [HTTP adapter](http/README.md) supplies strong validators, metadata, explicit literal routes and bounded streaming upload handlers. The [Linux adapter](linux/README.md) isolates the foreign filesystem assumptions, native scenarios and optional paired measurements. Each is a separate Bazel root. The host-independent transfer tests include the range decisions.
 
