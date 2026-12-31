@@ -79,6 +79,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Changed
 
+- [JSON validation and indexing](docs/DESIGN.md#nested-json) pass names and strings that nobody asks for with a [proven byte scan](docs/GUARANTEES.md#json-strings-that-nobody-reads) instead of decoding them. Accepted input, errors and results are unchanged. CPU time [fell by about half or more](benchmarks/json-strings/README.md#result) on the measured pages. See [#564](https://github.com/hvckfy/Rattle-Fang/issues/564) and [#817](https://github.com/hvckfy/Rattle-Fang/issues/817).
+
 - [Stream and SSE producers](docs/DESIGN.md#streaming-and-server-sent-events) accept move-only `FnOnce` closures. Existing `Fn` producers still work. The file and process adapters move their resources into the producer directly. See [#773](https://github.com/hvckfy/Rattle-Fang/issues/773).
 
 - The [HTTP/1 benchmarks](docs/benchmarks.md#fixed-rate-matrix) use one Linux C generator with epoll and built-in JSON POST support. Fixed-rate results separate kernel arrival from client processing and avoid forced closes on partial final connections. Compare measurements only within the same generator and schedule.
@@ -124,7 +126,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 - `fang_postgres_secure` 0.1.0 adds [`readiness::verify_lease`](packages/fang-postgres-secure/README.md#keep-the-observed-session), which makes the startup observation on a lease that the caller already holds and returns the same lease. `probe` is unchanged. See [#791](https://github.com/hvckfy/Rattle-Fang/issues/791).
 
-- `fang_postgres` 0.1.0 adds two opt-in paths for scoped pools without a claimed gain. [`with_prepared_inserts`](packages/fang-postgres/README.md#keep-registered-inserts-prepared) keeps registered inserts prepared and counts their parses, hits and bytes. [`settle_transaction_with_read`](packages/fang-postgres/README.md#start-a-transaction-with-its-first-read) sends BEGIN and the first registered read in one exchange. See [#794](https://github.com/hvckfy/Rattle-Fang/issues/794), [#795](https://github.com/hvckfy/Rattle-Fang/issues/795) and [#809](https://github.com/hvckfy/Rattle-Fang/issues/809).
+- `fang_postgres` 0.1.0 adds [`settle_transaction_with_read`](packages/fang-postgres/README.md#start-a-transaction-with-its-first-read), an opt-in for scoped pools that sends BEGIN and the first registered read in one exchange. A read with one insert [finished more transactions per second](benchmarks/optional/postgres.md#opt-in-variants) on a shared runner. See [#795](https://github.com/hvckfy/Rattle-Fang/issues/795) and [#809](https://github.com/hvckfy/Rattle-Fang/issues/809).
 
 - `fang_workers` 0.1.0 adds [`Submitter::submit_within`](packages/fang-workers/README.md#wait-for-a-busy-lock), which waits a bounded time for a busy admission lock and never retries a real refusal, and `admission()`, which counts refusals by cause and expired jobs. `try_submit` still makes one attempt. See [#793](https://github.com/hvckfy/Rattle-Fang/issues/793).
 
