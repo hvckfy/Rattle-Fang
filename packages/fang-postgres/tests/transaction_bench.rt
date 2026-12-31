@@ -44,7 +44,8 @@ fn managed(db: Lease<'_>, row: &[Parameter<'_>], workload: &str, mode: Transacti
 fn main() -> Result<(), Error> {
     let capacity = std::env::args().nth(1).unwrap().parse::<usize>().unwrap();
     let scoped = std::env::args().nth(2).unwrap() == "scoped";
-    let helper = std::env::args().nth(3).unwrap() == "managed";
+    let api = std::env::args().nth(3).unwrap();
+    let helper = api != "direct";
     let workload = std::env::args().nth(4).unwrap();
     let pool = Pool::loopback_trust_extended(15432, "fang", "fang", capacity, WAIT)?;
     let pool = if scoped {

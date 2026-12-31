@@ -30,9 +30,10 @@ fn main() -> Result<(), Error> {
     let password = std::fs::read(path.as_str()).map_err(|_| Error::Io)?;
     let address = "127.0.0.1:15434".parse().map_err(|_| Error::InvalidInput)?;
     let config = Config::new(address, "localhost", &ca, "fang", "fang", &password)?.with_read_ahead(buffered);
-    let writes = mode == "strict-write" || mode == "scoped-write";
+    let writes = mode.ends_with("-write");
+    let scoped = writes && mode != "strict-write";
     let db = pool(config, 1, timeout)?.with_controlled_reads(&[PAGE, COUNT], 1)?;
-    let db = if mode == "scoped-write" { db.with_scoped_inserts(&[WRITE])? } else { db };
+    let db = if scoped { db.with_scoped_inserts(&[WRITE])? } else { db };
     if writes {
         let mut setup = db.checkout(timeout)?;
         setup.query("CREATE TABLE public.fang_scoped_probe(n int PRIMARY KEY)", &[])?;
@@ -97,9 +98,13 @@ fn main() -> Result<(), Error> {
     let hits = after.cache_hits - before.cache_hits;
     let resets = after.resets - before.resets;
     let reads = after.tls_reads - before.tls_reads;
-    let retained = mode == "controlled" || mode == "scoped-write";
+    let retained = mode == "controlled" || scoped;
     assert_eq!(exchanges, match mode.as_str() {
-        "controlled" => 30, "strict" | "scoped-write" => 40, "strict-write" => 50, "batch" => 60, _ => 1050,
+        "controlled" => 30,
+        "strict" | "scoped-write" => 40,
+        "strict-write" => 50,
+        "batch" => 60,
+        _ => 1050,
     });
     assert_eq!(hits, if retained { 9 } else { 0 });
     assert_eq!(resets, if retained { 0 } else { 10 });
