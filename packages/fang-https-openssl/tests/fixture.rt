@@ -158,7 +158,7 @@ fn main() -> io::Result<()> {
         (mode.as_str() == "ready" && count != 11) ||
         (mode.as_str() == "binary" && count != 29) ||
         (mode.as_str() == "composed" && count != 63) ||
-        (mode.as_str() == "parked" && count != 16) ||
+        (mode.as_str() == "parked" && count != 20) ||
         (mode.as_str() == "measure" && count != 100) ||
         (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
