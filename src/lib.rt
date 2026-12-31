@@ -22,6 +22,7 @@ mod hpack_table;
 mod json;
 mod json_bounds;
 mod json_record;
+mod json_scan;
 mod json_tree;
 mod mime;
 mod pool;

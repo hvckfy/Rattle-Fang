@@ -320,12 +320,12 @@ fn borrowed_strings_equal_decoded_strings() {
     };
     assert_eq!(kept, [0, 5, 7, 6]);
     // Every escape goes to the complete decoder, also next to plain text or at an end.
-    let escaped: &[(&[u8], &[u8])] = &[(b"\"\\\"\"", b"\""), (b"\"\\\\\"", b"\\"), (b"\"a\\u0000\"", b"a\x00"),
-        (b"\"\\/z\"", b"/z"), (b"\"\\ud83d\\ude03\"", b"\xf0\x9f\x98\x83"), (b"\"\\n\\t\"", b"\n\t")];
-    for &(bytes, expected) in escaped {
-        let tree = JsonTree::parse(bytes).unwrap();
-        assert!(tree.root().borrow_string().unwrap().is_none());
-        assert_eq!(tree.root().string().unwrap().as_slice(), expected);
+    for (document, text) in crate::json::string_corpus() {
+        let tree = JsonTree::parse(&document).unwrap();
+        assert_eq!(tree.root().string().unwrap(), text);
+        let borrowed = tree.root().borrow_string().unwrap();
+        if document.contains(&b'\\') { assert!(borrowed.is_none()); }
+        else { assert_eq!(borrowed.unwrap(), text.as_slice()); }
     }
     // The document parser refuses these, so there is no value to borrow from.
     let invalid: &[&[u8]] = &[b"\"", b"\"\\\"", b"\"\\x\"", b"\"\x00\"", b"\"\xff\"", b"\"\\ud83d\""];

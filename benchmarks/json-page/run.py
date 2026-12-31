@@ -31,7 +31,7 @@ SOURCE_BASE = "d87acfe561049ff525caa088098cf7d82917fbb0"
 SOURCE_PINS = {
     "benchmarks/sync/measure.py": "61626acb6f7e479a68a636c1df73cbe11f8f0870",
     "src/json_record.rt": "2bb9a8a4d43e08ff26efe08ec3887875ba57cb6d",
-    "src/json.rt": "3f5b34b281683ca460e3581ca8fb23503716c8b0",
+    "src/json.rt": "73bf0f2b2750f7be7593ccd827b0bb2c5dbbeb7a",
 }
 HARNESS_FILES = (".bazelversion", "MODULE.bazel", "BUILD.bazel", "main.rt",
                  "run.py", "test_run.py", "README.md")

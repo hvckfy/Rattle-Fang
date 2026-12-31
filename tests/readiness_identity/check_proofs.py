@@ -219,6 +219,7 @@ NATIVE_NAMES = (
     "fang::input_error::only_rules_are_unprocessable",
     "fang::input_error::unusual_paths_are_escaped_or_refused",
     "fang::json::admission_arithmetic_never_wraps_or_spends_the_closer",
+    "fang::json::corpus_strings_are_accepted_whole_as_names_and_values",
     "fang::json::depth_counts_empty_and_nonempty_containers",
     "fang::json::explicit_document_limits_and_quote_expansion",
     "fang::json::field_counts_root_occurrences_before_reporting_duplicates",
@@ -233,6 +234,7 @@ NATIVE_NAMES = (
     "fang::json::maximum_document_bound_is_real_but_not_unlimited",
     "fang::json::plain_ascii_matches_scalar_rule_in_words_and_tail",
     "fang::json::quote_credit_matches_all_escape_widths_and_closer",
+    "fang::json::skipping_a_string_stops_where_reading_it_does",
     "fang::json::string_round_trip_and_expansion_limits",
     "fang::json_record::array_rows_preserve_the_root_and_bound",
     "fang::json_record::checked_borrow_charges_destination_and_preserves_input",
@@ -1039,12 +1041,12 @@ CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
 CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt",
-                       "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
-                       "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
+                       "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/JsonStrings.antt",
+                       "specs/Mime.antt", "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
                        "specs/Whitespace.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
                      "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
-                     "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
+                     "proofs/Invariants.antt", "proofs/JsonStrings.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
                      "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
