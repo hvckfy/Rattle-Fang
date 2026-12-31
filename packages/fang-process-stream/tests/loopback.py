@@ -40,7 +40,7 @@ class Endpoint:
 
 
 @contextlib.contextmanager
-def serve(binary, root, tls):
+def serve(binary, root, tls, *, controlled=False):
     cert = None
     args = [binary, root]
     if tls:
@@ -50,13 +50,25 @@ def serve(binary, root, tls):
                         "-addext", "basicConstraints=critical,CA:FALSE", "-out", cert, "-keyout", key],
                        check=True, timeout=15, stderr=subprocess.PIPE)
         args.extend([cert, key])
-    with subprocess.Popen(args, stdout=subprocess.PIPE, bufsize=0) as process:
+    with subprocess.Popen(args, stdout=subprocess.PIPE, bufsize=0,
+                          stdin=subprocess.PIPE if controlled else None) as process:
         try:
             endpoint = Endpoint(process, cert)
             yield endpoint
-            endpoint.post("/stop")
+            if controlled:
+                if not process.stdin.closed:
+                    process.stdin.close()
+            else:
+                endpoint.post("/stop")
             assert process.wait(timeout=8) == 0
             assert process.stdout.read() == b""
         finally:
             if process.poll() is None:
-                process.kill()
+                if controlled:
+                    process.stdin.close()
+                    try:
+                        process.wait(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                else:
+                    process.kill()
