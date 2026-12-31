@@ -124,6 +124,17 @@ impl<'a> JsonValue<'a> {
         self.text().decode_string().map_err(|_| self.error(InputErrorKind::WrongType))
     }
 
+    /// Borrow the UTF-8 bytes of a string from the document, without allocating. They equal
+    /// the result of `string`. Return `None` for a string that is written with an escape,
+    /// which only `string` can decode.
+    pub fn borrow_string(&self) -> Result<Option<&'a [u8]>, InputError> {
+        let raw = self.raw();
+        if raw[0] != b'"' { return Err(self.error(InputErrorKind::WrongType)); }
+        let inner = &raw[1..raw.len() - 1];
+        // The parser accepted this string, so a backslash can only start an escape.
+        if inner.iter().any(|byte| *byte == b'\\') { Ok(None) } else { Ok(Some(inner)) }
+    }
+
     /// Convert a number without a fraction or exponent.
     pub fn integer(&self) -> Result<i64, InputError> {
         match parse_integer(self.raw()) {
@@ -291,6 +302,44 @@ fn element_positions_survive_nested_and_empty_siblings() {
     for (index, item) in tree.root().items().unwrap().iter().enumerate() {
         assert_eq!(item.path(), format!("[{}]", index).into_bytes());
     }
+}
+
+#[test]
+fn borrowed_strings_equal_decoded_strings() {
+    let bytes = "[\"\",\"plain\",\"\u{e9}\u{1f603}\u{7f}\",\"/'{[,:\"]".as_bytes().to_vec();
+    let kept = {
+        let tree = JsonTree::parse(&bytes).unwrap();
+        let mut kept = Vec::new();
+        for item in tree.root().items().unwrap() {
+            let text = item.borrow_string().unwrap().unwrap();
+            assert_eq!(text, item.string().unwrap().as_slice());
+            assert_eq!(text.len() + 2, item.text().as_bytes().len());
+            kept.push(text.len());
+        }
+        kept
+    };
+    assert_eq!(kept, [0, 5, 7, 6]);
+    // Every escape goes to the complete decoder, also next to plain text or at an end.
+    let escaped: &[(&[u8], &[u8])] = &[(b"\"\\\"\"", b"\""), (b"\"\\\\\"", b"\\"), (b"\"a\\u0000\"", b"a\x00"),
+        (b"\"\\/z\"", b"/z"), (b"\"\\ud83d\\ude03\"", b"\xf0\x9f\x98\x83"), (b"\"\\n\\t\"", b"\n\t")];
+    for &(bytes, expected) in escaped {
+        let tree = JsonTree::parse(bytes).unwrap();
+        assert!(tree.root().borrow_string().unwrap().is_none());
+        assert_eq!(tree.root().string().unwrap().as_slice(), expected);
+    }
+    // The document parser refuses these, so there is no value to borrow from.
+    let invalid: &[&[u8]] = &[b"\"", b"\"\\\"", b"\"\\x\"", b"\"\x00\"", b"\"\xff\"", b"\"\\ud83d\""];
+    for &bytes in invalid { assert!(matches!(JsonTree::parse(bytes), Err(JsonError::Invalid))); }
+    let tree = JsonTree::parse(b"{\"a\":[null,1,true,[],{}]}").unwrap();
+    for (index, item) in tree.root().field("a").unwrap().items().unwrap().iter().enumerate() {
+        rejects(item.borrow_string(), InputErrorKind::WrongType, format!("a[{}]", index).as_bytes());
+    }
+    // The budget counts the quotes, so the longest string of the standard limit is still borrowed whole.
+    let mut bytes = vec![b'"'];
+    bytes.resize(crate::BODY_LIMIT - 1, b'x');
+    bytes.push(b'"');
+    let tree = JsonTree::parse(&bytes).unwrap();
+    assert_eq!(tree.root().borrow_string().unwrap().unwrap(), &bytes[1..crate::BODY_LIMIT - 1]);
 }
 
 #[test]

@@ -252,6 +252,7 @@ NATIVE_NAMES = (
     "fang::json_record::single_buffer_reserves_every_closer_and_rejects_partial_output",
     "fang::json_record::writer_keeps_order_and_reads_back",
     "fang::json_record::writer_limit_covers_the_complete_document",
+    "fang::json_tree::borrowed_strings_equal_decoded_strings",
     "fang::json_tree::element_positions_survive_nested_and_empty_siblings",
     "fang::json_tree::empty_names_differ_from_the_whole_document",
     "fang::json_tree::explicit_tree_budget_retains_index_and_depth_limits",
