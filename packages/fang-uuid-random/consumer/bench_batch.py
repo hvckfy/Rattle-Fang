@@ -41,7 +41,7 @@ def sample(binary, arm, count):
         # Source-level counts, not instrumented production provider counters.
         "provider_calls_per_batch": count if arm == "repeated" else 1,
         # Logical random storage only; result vector of 16*count is common.
-        "random_storage_bytes": 10 if arm == "repeated" else 1280 if arm == "atuin-reference" else 10 * count,
+        "random_storage_bytes": 10 if arm == "repeated" else 10 * count if arm == "heap" else 1280,
         "projection_scratch_bytes": 10 if arm == "batch" else 8 if arm == "atuin-reference" else 0,
         "result_payload_bytes": 16 * count,
     }
