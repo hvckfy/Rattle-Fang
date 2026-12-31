@@ -65,7 +65,12 @@ and [MCP tool samples](mcp-tools.jsonl) for the application-facing fixtures.
 
 The [Debian comparison](git-review.md) covers tag snapshots, recursive
 listings, successful edits and stale preconditions in both object formats.
+[Git Smart HTTP measurements](git-ready.md) compare synchronous and
+readiness handlers alongside short requests and heartbeats.
 
 ## HTTP/1 transport
+
+[Mixed HTTP/1.1 measurements](mixed-http.md) pair admission, typed downloads
+and delayed completion with concurrent short requests on TCP and TLS.
 
 See [paired HTTP and HTTPS measurements](transport.md) for ordinary requests, deferred completion, fixed lengths and binary streams. The [driver](../../.github/package-suite/transport-measure.sh) builds a separate baseline and candidate.

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static MARKERS: AtomicUsize = AtomicUsize::new(0);
 
+// Keep a distinct symbol for the debugger's allocation counter breakpoints.
 #[inline(never)]
 fn snapshot() {
     MARKERS.fetch_add(1, Ordering::Relaxed);

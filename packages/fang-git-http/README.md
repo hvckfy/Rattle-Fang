@@ -229,7 +229,9 @@ servers and mirrors for each side, alternating order across 2, 4, 6 or
 8 pairs. Each pair uses Git protocol v2, identical refs, the same pack
 size and a strict object check. The default four pairs cover HTTP and
 HTTPS with both the default direct path and forced CGI, for 32 clones.
-Use results only when the JSONL ends with a `complete` event.
+Use results only when the JSONL ends with a `complete` event. The
+[Debian run](../../benchmarks/optional/git-ready.md) includes all four
+pairs for each path and transport.
 
 Throughput uses stored pack bytes over mirror clone time. Client startup
 is included. Mirror validation follows timing. Server CPU and waited-child

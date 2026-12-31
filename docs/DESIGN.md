@@ -184,8 +184,10 @@ or `bytes=-suffix` can select a nonempty interval. End positions and
 suffix lengths clip to the representation. A start at or beyond the
 length, a zero suffix or a valid range on an empty object is
 unsatisfiable. The selector checks every digit and caps overflowing
-decimal numbers at `u64::MAX`. Missing, malformed, reversed, repeated
-or multiple ranges and unknown units select the full representation.
+decimal numbers at `u64::MAX` before comparing the endpoints. If both
+endpoints overflow, the capped start is already outside the object and
+the result is 416. Missing, malformed, reversed, repeated or multiple
+ranges and unknown units select the full representation.
 
 With If-Range, selection requires one exact match to a valid strong
 application tag of at most 256 bytes. A weak tag, date, mismatch,
