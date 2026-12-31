@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod ChunkBodies
+pub mod ChunkRuns
 pub mod Chunks
 pub mod ContextSlots
 pub mod Cors

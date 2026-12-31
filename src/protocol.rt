@@ -2028,6 +2028,33 @@ fn both_ways_to_store_a_body_end_at_the_same_byte_with_the_same_payload() {
                 let Some((index, false)) = stopped else { panic!("{} bytes within {}", payload.len(), limit) };
                 assert!(index < end && wire[index - 1] == b'\n' && payload.starts_with(&body));
             }
+            // The production loops take payload in runs, as long as the input and the reservation allow.
+            for allowed in [1, 2, 3, 5, usize::MAX] {
+                let (mut runs, mut stored, mut next) = (Chunks::new(limit), Vec::new(), 0);
+                let ended = loop {
+                    let count = runs.take_payload(allowed.min(wire.len() - next));
+                    if count != 0 {
+                        assert!(count <= allowed);
+                        stored.extend_from_slice(&wire[next..next + count]);
+                        next += count;
+                        continue;
+                    }
+                    let before = stored.len();
+                    let answer = runs.push(wire[next], &mut stored, limit);
+                    assert_eq!(stored.len(), before);
+                    next += 1;
+                    match answer {
+                        Ok(false) => (),
+                        Ok(true) => break true,
+                        Err(error) => {
+                            assert!(matches!(error, ChunkError::TooLarge));
+                            break false;
+                        }
+                    }
+                };
+                assert_eq!(stopped, Some((next, ended)));
+                assert_eq!(stored, body);
+            }
         }
     }
 }

@@ -76,7 +76,8 @@ jobs:
             'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/chunks-graph.json"
           sources=(--code src/protocol/chunks.rt --code src/protocol/chunk_data.rt --code src/chunk_size.rt
                    --spec specs/Chunks.antt --spec specs/Lib.antt
-                   --proof proofs/Chunks.antt --proof proofs/ChunkBodies.antt --proof proofs/Lib.antt)
+                   --proof proofs/Chunks.antt --proof proofs/ChunkBodies.antt
+                   --proof proofs/ChunkRuns.antt --proof proofs/Lib.antt)
           python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/chunks-graph.json" "${sources[@]}" \
             --record "$RUNNER_TEMP/chunks-proof-chains.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
             --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"

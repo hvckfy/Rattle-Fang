@@ -3053,7 +3053,7 @@ def verify(value, provider, target, ledger, head):
                             "InputErrors.antt", "Lib.antt", "LineBytes.antt", "Mime.antt", "RecordErrors.antt", "TextInput.antt",
                             "TrustedProxies.antt", "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("ChunkBodies.antt", "Chunks.antt", "ContextSlots.antt", "Cors.antt",
+                            ("ChunkBodies.antt", "ChunkRuns.antt", "Chunks.antt", "ContextSlots.antt", "Cors.antt",
                              "Framing.antt", "HeadLines.antt", "Html.antt", "InputErrors.antt", "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt",
                              "TrustedProxies.antt", "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS

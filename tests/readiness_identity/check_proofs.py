@@ -1014,7 +1014,7 @@ CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Chunks.antt", "specs/ContextSlot
                        "specs/Framing.antt", "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt",
                        "specs/LineBytes.antt", "specs/Mime.antt", "specs/RecordErrors.antt", "specs/TextInput.antt",
                        "specs/TrustedProxies.antt", "specs/Whitespace.antt")
-LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ChunkBodies.antt", "proofs/Chunks.antt",
+LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ChunkBodies.antt", "proofs/ChunkRuns.antt", "proofs/Chunks.antt",
                      "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt", "proofs/HeadLines.antt",
                      "proofs/Html.antt", "proofs/InputErrors.antt", "proofs/Invariants.antt", "proofs/Mime.antt",
                      "proofs/TextInput.antt", "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")

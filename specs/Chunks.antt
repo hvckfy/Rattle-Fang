@@ -1,5 +1,5 @@
 -- The HTTP/1 chunked coding: what a chunk line says, and what the decoder does with each byte of a body.
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌/◌, ◌≤◌
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌/◌, ◌≤◌
 from Rattle.fang.specs.LineBytes use token
 from Rattle.fang.specs.Whitespace use is_ows as ows
 from Rattle.fang.types use protocol-ChunkError as Error, protocol-ChunkState as State, protocol-Chunks as Chunks,
@@ -7,7 +7,7 @@ from Rattle.fang.types use protocol-ChunkError as Error, protocol-ChunkState as 
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
 from Rattle.core.specs.Text.Char use is_within
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, length, take
+from native.List use drop, get_elem?, length, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use none, some
@@ -243,3 +243,55 @@ admitted left room (chunk ∷ more) last =
     (line left chunk.0 ≡ Ok (length chunk.1)) × (0 < length chunk.1) × (length chunk.0 + 2 ≤ line_limit)
         × (length chunk.0 + 4 ≤ room)
         × admitted (left - length chunk.1) (room - (length chunk.0 + 4)) more last
+
+-- What becomes of a body within some bytes: a byte is refused, the body ends with some bytes after it, or the
+-- decoder waits for more.
+pub data Fate : Type 0 where
+  Refused : (error : Error) → Fate
+  Ended : (rest : List ℕ) → Fate
+  Waiting : (decoder : Chunks) → Fate
+
+-- The payload that has been stored, and what becomes of the body.
+abbrev pub Outcome : Type 0
+Outcome = List ℕ × Fate
+
+abbrev pub adds : List ℕ → Outcome → Outcome
+adds bytes later = (bytes ++ later.0, later.1)
+
+-- What a decoder makes of some bytes, one at a time.
+abbrev pub outcome : Chunks → ℕ → List ℕ → Outcome
+outcome c left [] = ([], Waiting c)
+outcome c left (b ∷ wire) =
+    elim (push c b left) [
+        Err error ↦ ([], Refused error)
+      | Ok next ↦ adds (added c b)
+            (cond next.1 ([], Ended wire) (outcome next.0 (left - length (added c b)) wire))
+    ]
+
+-- How many payload bytes the decoder takes at once when `available` bytes may be taken, and the decoder then.
+abbrev pub run_length : Chunks → ℕ → ℕ
+run_length c available = elim c.state [ State.Data n ↦ min n available | _ ↦ 0 ]
+
+abbrev pub after_run : Chunks → ℕ → Chunks
+after_run c count =
+    cond (eqb count 0) c
+        (elim c.state [
+            State.Data n ↦ record c { state = cond (eqb count n) State.DataCr (State.Data (n - count)) }
+          | _ ↦ c
+        ])
+
+-- The same for a caller that takes payload in runs. Before each step it allows a run of some length, which may be
+-- zero. The step takes that run, or a single byte if there is none. After the last of these lengths it goes on one
+-- byte at a time.
+abbrev pub in_runs : Chunks → ℕ → List ℕ → List ℕ → Outcome
+in_runs c left [] wire = outcome c left wire
+in_runs c left (allowed ∷ later) [] = ([], Waiting c)
+in_runs c left (allowed ∷ later) (b ∷ wire) =
+    let count : ℕ = run_length c (min allowed (length (b ∷ wire))) in
+    cond (eqb count 0)
+        (elim (push c b left) [
+            Err error ↦ ([], Refused error)
+          | Ok next ↦ adds (added c b)
+                (cond next.1 ([], Ended wire) (in_runs next.0 (left - length (added c b)) later wire))
+        ])
+        (adds (take count (b ∷ wire)) (in_runs (after_run c count) (left - count) later (drop count (b ∷ wire))))

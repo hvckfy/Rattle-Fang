@@ -15,8 +15,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DECODER = "src/protocol/chunks.rt"
 DIGITS = "src/chunk_size.rt"
+PAYLOAD = "src/protocol/chunk_data.rt"
 SPEC = "specs/Chunks.antt"
-THEOREMS = ("proofs/Chunks.antt", "proofs/ChunkBodies.antt")
+THEOREMS = ("proofs/Chunks.antt", "proofs/ChunkBodies.antt", "proofs/ChunkRuns.antt")
 ANSWERS = "proofs/Lib.antt"
 INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs")
 
@@ -80,6 +81,11 @@ CASES = [
     (DECODER, "push", r"if byte != b'\r' { return Err(ChunkError::Malformed); }", ""),
     (DECODER, "push", r"if byte == b'\n' { Ok(true) }", "if byte != 0 { Ok(true) }"),
     (DECODER, "push", "Ok(true)", "Ok(false)"),
+
+    # A run of payload: longer than what the caller allows, not counted, or without the line ending after it.
+    (PAYLOAD, "take_payload", "left.min(available)", "left"),
+    (PAYLOAD, "take_payload", "ChunkState::Data(left - count)", "ChunkState::Data(left)"),
+    (PAYLOAD, "take_payload", "{ ChunkState::DataCr }", "{ ChunkState::DataLf }"),
 ]
 
 # Some of the wrong decisions above, each in a full build of its own. Both theorem actions must reject it at the
@@ -106,23 +112,31 @@ NAMED = (
     ("no line ending asked for after the data",
         (DECODER, "push", "ChunkState::DataCr } else", "ChunkState::Size } else")),
     ("wrong value of an upper-case digit", (DIGITS, "hex", "byte - b'A' + 10", "byte - b'A' + 11")),
+    ("run of payload longer than the caller allows", (PAYLOAD, "take_payload", "left.min(available)", "left")),
 )
 
 # The same mistake in the code and in the specification. The contracts agree with it, so only the named lemma can
-# reject it, and the named theorem needs that lemma. Each one is a full build of its own.
+# reject it, and the named theorem needs that lemma. Each one is a full build of its own. A change of `take_payload`
+# includes its older contract, which stands in the code.
 SHARED_CASES = [
     ("only_a_correct_body_is_decoded", "line_taken",
-        ("push", ">= CHUNK_LINE_LIMIT", "> CHUNK_LINE_LIMIT"),
+        [(DECODER, "push", ">= CHUNK_LINE_LIMIT", "> CHUNK_LINE_LIMIT")],
         ("cond (leb line_limit (length c.line))", "cond (ltb line_limit (length c.line))")),
     ("framing_is_within_its_budget", "counted_at",
-        ("push", "self.overhead += 1;", ""),
+        [(DECODER, "push", "self.overhead += 1;", "")],
         ("record c { overhead = c.overhead + 1 }", "c")),
     ("only_a_correct_body_is_decoded", "final_return_told",
-        ("push", r"if byte != b'\r' { return Err(ChunkError::Malformed); }", ""),
+        [(DECODER, "push", r"if byte != b'\r' { return Err(ChunkError::Malformed); }", "")],
         ("cond (eqb b 13) (onward c State.FinalLf) (Err Error.Malformed)", "onward c State.FinalLf")),
     ("a_correct_body_is_decoded", "data_stored",
-        ("push", "ChunkState::DataCr } else", "ChunkState::Size } else"),
+        [(DECODER, "push", "ChunkState::DataCr } else", "ChunkState::Size } else")],
         ("(cond (eqb n 1) State.DataCr", "(cond (eqb n 1) State.Size")),
+    ("runs_give_what_bytes_give", "one_byte",
+        [(PAYLOAD, "take_payload", "if count == left { ChunkState::DataCr } else { ChunkState::Data(left - count) }",
+            "ChunkState::Data(left - count)"),
+         (PAYLOAD, "take_payload", "(cond (eqb result left) types.DataCr (types.protocol-ChunkState.Data (left - result)))",
+            "(types.protocol-ChunkState.Data (left - result))")],
+        ("cond (eqb count n) State.DataCr (State.Data (n - count))", "State.Data (n - count)")),
 ]
 
 EQUIVALENT = (DECODER, "read_line", "if continues(place, byte) { continue; }", "")
@@ -158,7 +172,7 @@ def trial(directory):
     return subprocess.run(
         ["bazel", "run", "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
          "--sandbox_default_allow_network=false", "--color=no", "--curses=no",
-         "//:fang.dev", "--", "--only", "protocol-chunks", "--only", "chunk_size-hex", "--only", "chunk_size-step"],
+         "//:fang.dev", "--", "--only", "protocol-chunks", "--only", "protocol-chunk_data", "--only", "chunk_size-hex", "--only", "chunk_size-step"],
         cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1800,
     )
 
@@ -232,7 +246,9 @@ def require_rejection(run, name, accepted):
 
 
 def goal(source, function):
-    """The checker's name for the contract of a function. `new` and `push` are methods of `Chunks`."""
+    """The checker's name for the contract of a function. `new`, `push` and `take_payload` are methods of `Chunks`."""
+    if source == PAYLOAD:
+        return f"protocol-chunk_data-impl-Chunks-{function}"
     if source == DIGITS:
         return f"chunk_size-{function}"
     return f"protocol-chunks-impl-Chunks-{function}" if function in ("new", "push") else f"protocol-chunks-{function}"
@@ -288,7 +304,7 @@ def main():
         def read(name):
             return (work / name).read_bytes().decode("utf-8")
 
-        originals = {name: read(name) for name in (DECODER, DIGITS, SPEC)}
+        originals = {name: read(name) for name in (DECODER, DIGITS, PAYLOAD, SPEC)}
         proofs = {name: read(name) for name in THEOREMS}
         answers = read(ANSWERS)
 
@@ -328,7 +344,8 @@ def main():
 
             for theorem, lemma, code, specified in SHARED_CASES:
                 print(f"full build: {lemma}, with the specification changed alike", flush=True)
-                change(work, DECODER, *code)
+                for edit in code:
+                    change(work, *edit)
                 (work / SPEC).write_bytes(replace_one(originals[SPEC], *specified, SPEC).encode("utf-8"))
                 rejecting = require_lemma(build(work, negative=True), lemma, proofs)
                 print(f"the contracts accept it; both production and test theorem reject it in {rejecting}: "
