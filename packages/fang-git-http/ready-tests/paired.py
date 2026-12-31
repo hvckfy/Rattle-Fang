@@ -107,7 +107,7 @@ def clone(server, target, gate, stop):
 
 
 def sample(binary, root, tls, mode, refs):
-    with serve(binary, root, tls) as server, tempfile.TemporaryDirectory() as folder:
+    with serve(binary, root, tls, controlled=(mode == "ready")) as server, tempfile.TemporaryDirectory() as folder:
         target = Path(folder) / "mirror.git"
         pid = server.process.pid
         # The synchronous fixture has no dedicated heartbeat path. Use the

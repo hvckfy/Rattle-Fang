@@ -1,14 +1,14 @@
 #![dialect(Rust)]
 
 // Controlled loopback test server. Keys are synthetic fixture labels.
-use fang::{ReadyHttpConfig, Request, RequestError, Response, RouterBuilder, ServerConfig, run_ready_http1};
+use fang::{ReadyHttpConfig, Request, RequestError, Response, Router, RouterBuilder, ServerConfig, run_ready_http1};
 use fang_auth::{BasicProfile, GIT_BASIC_BYTES, with_basic};
 use fang_git_http::{Access, CONTROL_BYTES, Denial, Limits};
 use fang_git_http::ready::{Push, Repositories, Task, mount};
 use fang_https_openssl::HttpsServer;
 use fang_resilience::{OwnedPermit, PermitPool};
 use fang_workers::{Executor, ExecutorConfig, JobContext};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -112,12 +112,6 @@ fn main() -> io::Result<()> {
         let Some(permit) = shared.try_acquire() else { return false; };
         submitter.try_submit((task, permit), 1, Duration::from_secs(65)).is_ok()
     }).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let shutdown = stop.clone();
-    builder.add_pattern_with_context(b"POST", b"/stop", move |_, _| {
-        shutdown.store(true, Ordering::Release);
-        Ok(Response::no_content())
-    }, &[]).unwrap();
     builder.add_pattern_with_context(b"GET", b"/heartbeat", |_, _| Response::text("ok"), &[]).unwrap();
     builder.add_pattern_with_context(b"GET", b"/active", move |_, _| {
         Response::text(&permits.active().to_string())
@@ -149,24 +143,40 @@ fn main() -> io::Result<()> {
         Response::text(demo.events.lock().unwrap().as_str())
     }, &[]).unwrap();
     let router = builder.build().unwrap();
+    // EOF on a separate pipe stops the driver even with a blocked Git child.
+    // No HTTP reply needs to race listener shutdown.
+    let stop = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let controller = scope.spawn(|| {
+            let mut command = [0; 1];
+            let _ = io::stdin().read_exact(&mut command);
+            stop.store(true, Ordering::Release);
+        });
+        let result = serve(&args, &router, &stop, timeout);
+        controller.join().unwrap();
+        result
+    });
+    workers.shutdown();
+    result
+}
+
+fn serve(args: &[String], router: &Router, stop: &AtomicBool, timeout: Duration) -> io::Result<()> {
     let address = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
     let handshake = Duration::from_secs(5);
     let config = ServerConfig { response_body_limit: CONTROL_BYTES,
         idle_timeout: Duration::from_secs(1), write_timeout: timeout, ..ServerConfig::default() };
-    let result = if args.len() == 4 {
+    if args.len() == 4 {
         let cert = std::fs::read(args[2].as_str())?;
         let key = std::fs::read(args[3].as_str())?;
         let server = HttpsServer::bind(address, config, 16, handshake, &cert, &key)?;
         announce(server.local_addr()?.port())?;
-        server.run_ready(&router, &stop, None)
+        server.run_ready(router, stop, None)
     } else {
         assert_eq!(args.len(), 2);
         let listener = TcpListener::bind(address)?;
         announce(listener.local_addr()?.port())?;
         let ready = ReadyHttpConfig { connections: 16, max_requests: 20,
             handshake_timeout: handshake, completion: None };
-        run_ready_http1(&listener, &router, &stop, &config, ready, |stream| Ok(stream))
-    };
-    workers.shutdown();
-    result
+        run_ready_http1(&listener, router, stop, &config, ready, |stream| Ok(stream))
+    }
 }

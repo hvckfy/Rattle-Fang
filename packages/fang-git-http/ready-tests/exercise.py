@@ -195,6 +195,11 @@ def downloads(root, server, repo, tip, blob):
     return work
 
 
+def http_statuses(trace):
+    # The trace also contains request headers. Only expose numeric response codes.
+    return [int(code) for code in re.findall(rb"<= Recv header: HTTP/1\.[01] ([0-9]{3})\b", trace or b"")]
+
+
 def push(server, work, *names, reject=False):
     env = dict(ENV, GIT_TRACE_CURL="1", GIT_TRACE_CURL_NO_DATA="1")
     if server.cert:
@@ -202,14 +207,20 @@ def push(server, work, *names, reject=False):
     args = ["git", "-c", "protocol.version=2", "-c", "http.version=HTTP/1.1",
             "-c", "http.postBuffer=16777216", "-c", "http.extraHeader=Authorization: " + basic("writer"),
             "push", "--porcelain", server.url + BASE, *(f"HEAD:refs/heads/{name}" for name in names)]
-    result = subprocess.run(args, cwd=work, env=env, capture_output=True, timeout=45)
-    assert bool(result.returncode) == reject, (names, result.stdout)
+    try:
+        result = subprocess.run(args, cwd=work, env=env, capture_output=True, timeout=45)
+    except subprocess.TimeoutExpired as exc:
+        # TimeoutExpired includes the command line with http.extraHeader.
+        raise AssertionError((names, "push timed out", http_statuses(exc.stderr))) from None
     # Match the actual outgoing HTTP request lines. Never log trace contents.
     rpc = b"POST " + PUSH.encode("ascii") + b" HTTP/1.1"
-    assert result.stderr.count(rpc) == 1, (names, "expected exactly one receive-pack request")
+    posts = result.stderr.count(rpc)
+    details = (names, "exit", result.returncode, "HTTP", http_statuses(result.stderr), "POSTs", posts)
+    assert bool(result.returncode) == reject, details
+    assert posts == 1, details
     for name in names:
-        line, = [line for line in result.stdout.splitlines() if b":refs/heads/" + name.encode() + b"\t" in line]
-        assert line.startswith(b"!\t") == (name == "protected"), line
+        lines = [line for line in result.stdout.splitlines() if b":refs/heads/" + name.encode() + b"\t" in line]
+        assert len(lines) == 1 and lines[0].startswith(b"!\t") == (name == "protected"), (name, details)
 
 
 def events(server):
@@ -250,15 +261,35 @@ def pushes(root, server, repo, tip, work):
     left = new_commit(work, "left", random.Random(1).randbytes(96 * 1024))
     other = root / "cgi"
     right = new_commit(other, "right", random.Random(2).randbytes(96 * 1024))
+    drained(root, server)
+    initial = checks(server)
     server.post("/barrier")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(push, server, work, "left"), pool.submit(push, server, other, "right")]
-        for future in futures:
-            future.result(timeout=50)
+        first = pool.submit(push, server, work, "left")
+
+        def waiting():
+            if first.done():
+                first.result()
+                raise AssertionError("first push finished before the second discovery")
+            return events(server)
+
+        # Hold the first admitted POST at begin_push. The second discovery
+        # can use the free worker, then its POST must release the barrier.
+        started = eventually(waiting, "first push never reached begin_push")
+        assert len(started) == 1 and started[0][0] == b"begin", started
+        assert response(server, "/active") == b"1"
+        assert checks(server) == initial + 3  # discovery, admission, final authorization
+        second = pool.submit(push, server, other, "right")
+        second.result(timeout=50)
+        first.result(timeout=50)
+    assert checks(server) == initial + 6
     rows = events(server)
+    assert rows[:1] == started
     assert [row[0] for row in rows] == [b"begin", b"begin", b"end", b"end"], rows
-    accepted = {attributed(repo, "left", left), attributed(repo, "right", right)}
-    assert len(accepted) == 2 and accepted == {rpc for _, rpc in rows[:2]} == {rpc for _, rpc in rows[2:]}
+    ids = [attributed(repo, "left", left), attributed(repo, "right", right)]
+    assert ids == [rpc for _, rpc in rows[:2]], rows
+    accepted = set(ids)
+    assert len(accepted) == 2 and accepted == {rpc for _, rpc in rows[2:]}
     reader = root / "direct-0"
     git(reader, "fetch", server.url + BASE, "left", server=server)
     assert git(reader, "rev-parse", "FETCH_HEAD") == left
@@ -353,7 +384,7 @@ def exercise(binary, tls):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         repo, tip, blob = fixture(root)
-        with serve(binary, root, tls) as server:
+        with serve(binary, root, tls, controlled=True) as server:
             admission(server)
             work = downloads(root, server, repo, tip, blob)
             head = pushes(root, server, repo, tip, work)
@@ -374,7 +405,7 @@ def silent(binary, tls, shutdown):
         os.mkfifo(repo / "config")
         client = None
         try:
-            with serve(binary, root, tls) as server:
+            with serve(binary, root, tls, controlled=True) as server:
                 client = connect(server)
                 client.timeout = 28
                 started = time.monotonic()
@@ -386,7 +417,10 @@ def silent(binary, tls, shutdown):
                     small(server, "/heartbeat")
                     time.sleep(0.25)
                 assert pids & children(server), "work stopped at the ordinary idle timeout"
-                if not shutdown:
+                if shutdown:
+                    # Keep the HTTP client open while the listener stops.
+                    server.process.stdin.close()
+                else:
                     try:
                         with client.getresponse() as reply:
                             assert reply.status in (502, 503, 504), reply.status
@@ -425,15 +459,16 @@ def receive_trace(binary, tls):
                             "-addext", "basicConstraints=critical,CA:FALSE", "-out", cert, "-keyout", key],
                            check=True, timeout=15, stderr=subprocess.PIPE)
             args.extend((cert, key))
-        with subprocess.Popen(args, stdout=subprocess.PIPE, start_new_session=True) as process:
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True) as process:
             try:
                 server = Endpoint(process, cert)
                 server.post("/fail-report")
                 push(server, work, "accepted")
                 rpc = attributed(repo, "accepted", oid)
                 assert events(server) == [(b"begin", rpc), (b"end", rpc)]
-                server.post("/stop")
+                process.stdin.close()
                 assert process.wait(timeout=10) == 0
+                assert process.stdout.read() == b""
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
