@@ -75,8 +75,9 @@ step_same c left allowed b later wire count false long some same =
     grind (long, some, same (after_run c count) (left - count) (drop count (b ∷ wire)),
         run_is_its_bytes count n (b ∷ wire) c left here within there)
 
--- However a caller divides the payload into runs, it stores the same payload, refuses the same byte for the same
--- reason, and ends the body at the same byte as one byte at a time. A run that isn't allowed is a single byte.
+-- However a caller divides the payload into runs, it stores the same payload, refuses for the same reason, and
+-- ends the body at the same byte as one byte at a time. A run that isn't allowed is a single byte. The statement
+-- does not name the refused byte.
 pub runs_give_what_bytes_give : (allowed : List ℕ) → Same allowed
 runs_give_what_bytes_give [] c left wire = refl
 runs_give_what_bytes_give (first ∷ later) c left [] = refl

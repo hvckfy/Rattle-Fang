@@ -75,7 +75,7 @@ The decoder answers `TooLarge` at the first byte past the 1,024 bytes of a size 
 
 These theorems speak of single bytes. [proofs/ChunkRuns.antt](../proofs/ChunkRuns.antt) carries them over to runs. The contract of `take_payload` says that it takes the run `run_length` and leaves the decoder `after_run`:
 
-- **`runs_give_what_bytes_give`:** before each step the caller may allow a run of any length, also zero. Whatever lengths it allows, it stores the same payload as one byte at a time, meets the same refusal at the same byte, ends the body at the same byte and leaves the same bytes after it.
+- **`runs_give_what_bytes_give`:** before each step the caller may allow a run of any length, also zero. Whatever lengths it allows, it stores the same payload as one byte at a time, meets the same refusal, ends the body at the same byte and leaves the same bytes after it. The theorem names the error of a refusal, not its place. Which byte is refused follows by applying it to each beginning of the bytes; that step is not in the proof.
 - **`outcome_tells`:** the payload, the end and the waiting decoder in that statement are the ones of the theorems above.
 - **`runs_stay_within_the_limit`:** so the payload of a body that is read in runs never exceeds its limit.
 
