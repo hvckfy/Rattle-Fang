@@ -62,6 +62,59 @@ pub struct TransactionReport<V, R> {
     pub stats: Option<SessionStats>,
 }
 
+/// Like `Decision`, with a refusal that also closes the physical session.
+pub enum Settlement<V, R> {
+    Commit(V),
+    /// Roll back. The session can return to the pool.
+    Refuse(R),
+    /// Roll back, then close the session even if the rollback succeeds.
+    Retire(R),
+}
+
+/// What became of the physical session. The pool slot is free in both cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// Idle in the pool, after the reset that the mode requires.
+    Returned,
+    /// Closed. The next checkout of this slot opens another session.
+    Retired,
+}
+
+/// Separate observations of one settled transaction.
+pub struct SettlementReport<V, R> {
+    /// A refusal keeps its reason, even if it follows a failed statement.
+    pub outcome: TransactionOutcome<V, R>,
+    /// The first error of BEGIN, a statement or the deadline, or the
+    /// cancellation. A COMMIT error appears only in `outcome`.
+    pub failure: Option<StatementError>,
+    /// Err if a rollback, reset or return to the pool lacks confirmation.
+    pub cleanup: Result<(), Error>,
+    pub disposition: Disposition,
+    pub stats: Option<SessionStats>,
+}
+
+fn unfinished<V, R>(error: StatementError) -> TransactionOutcome<V, R> {
+    match error {
+        StatementError::Cancelled => TransactionOutcome::Cancelled,
+        StatementError::Driver(error) => TransactionOutcome::Failed(error),
+    }
+}
+
+// The work of one transaction, before the lease is settled.
+struct Attempt<V, R> {
+    outcome: TransactionOutcome<V, R>,
+    failure: Option<StatementError>,
+    retire: bool,
+    // Set once BEGIN can have reached the server.
+    rollback: Option<Duration>,
+}
+
+impl<V, R> Attempt<V, R> {
+    fn failed(error: StatementError, rollback: Option<Duration>) -> Self {
+        Self { outcome: unfinished(error), failure: Some(error), retire: true, rollback }
+    }
+}
+
 pub struct Transaction<'a, 'pool, T: Transport + Send + 'static> {
     lease: &'a mut SessionLease<'pool, T>,
     stop: &'a AtomicBool,
@@ -137,22 +190,73 @@ impl<'a, 'pool, T: Transport + Send + 'static> Transaction<'a, 'pool, T> {
 }
 
 impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
-    fn finish_transaction<V, R>(mut self, outcome: TransactionOutcome<V, R>, rollback: Option<Duration>)
-        -> TransactionReport<V, R> {
-        if let Some(timeout) = rollback {
-            if let Some(status) = self.transaction_status() {
-                if protocol::needs_rollback(status) {
-                    let result = self.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK",
-                        TransactionStatus::Idle, timeout);
-                    if let Err(error) = result {
-                        // Drop retires an unconfirmed rollback, even on Idle.
-                        return TransactionReport { outcome, release: Err(error), stats: self.stats() };
-                    }
-                }
-            }
+    fn roll_back(&mut self, budget: Option<Duration>) -> Result<(), Error> {
+        let (Some(timeout), Some(status)) = (budget, self.transaction_status()) else { return Ok(()); };
+        if !protocol::needs_rollback(status) { return Ok(()); }
+        self.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, timeout)
+            .map(|_| ())
+    }
+
+    // At most one BEGIN, one callback and one COMMIT. Nothing is replayed.
+    fn attempt<V, R, F>(&mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool, body: F)
+        -> Attempt<V, R>
+    where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Settlement<V, R>, StatementError> {
+        let operation = match self.prepare_transaction(mode == TransactionMode::ScopedReadCommittedWrite) {
+            Ok(limit) => limit,
+            Err(error) => return Attempt::failed(StatementError::Driver(error), None),
+        };
+        let deadline = match Deadline::new(timeout) {
+            Ok(value) => value,
+            Err(error) => return Attempt::failed(StatementError::Driver(error), None),
+        };
+        if stop.load(Ordering::Acquire) { return Attempt::failed(StatementError::Cancelled, None); }
+        let begin_time = match deadline.remaining() {
+            Ok(left) => left.min(operation),
+            Err(error) => return Attempt::failed(StatementError::Driver(error), None),
+        };
+        let rollback = Some(operation);
+        if let Err(error) = self.query_command_with_timeout(mode.begin(), &[], b"BEGIN",
+            TransactionStatus::InTransaction, begin_time) {
+            return Attempt::failed(StatementError::Driver(error), rollback);
         }
-        let (release, stats) = self.settle();
-        TransactionReport { outcome, release, stats }
+        if stop.load(Ordering::Acquire) { return Attempt::failed(StatementError::Cancelled, rollback); }
+        if let Err(error) = deadline.remaining() {
+            return Attempt::failed(StatementError::Driver(error), rollback);
+        }
+        let mut tx = Transaction {
+            lease: &mut *self, stop, deadline: &deadline, operation, read_only: mode.read_only(),
+            remaining: MAX_TRANSACTION_STATEMENTS, failure: None,
+        };
+        let decision = body(&mut tx);
+        let failure = tx.failure;
+        let value = match decision {
+            Err(error) => return Attempt::failed(failure.unwrap_or(error), rollback),
+            Ok(Settlement::Refuse(reason)) => return Attempt {
+                outcome: TransactionOutcome::Refused(reason), failure, retire: false, rollback,
+            },
+            Ok(Settlement::Retire(reason)) => return Attempt {
+                outcome: TransactionOutcome::Refused(reason), failure, retire: true, rollback,
+            },
+            Ok(Settlement::Commit(value)) => value,
+        };
+        let active = self.transaction_status() == Some(TransactionStatus::InTransaction);
+        let left = deadline.remaining();
+        let stopped = stop.load(Ordering::Acquire);
+        if !protocol::commit_admitted(failure.is_none(), active, stopped, left.is_ok()) {
+            let error = match failure {
+                Some(error) => error,
+                None if stopped => StatementError::Cancelled,
+                None => StatementError::Driver(left.err().unwrap_or(Error::TransactionState)),
+            };
+            return Attempt::failed(error, rollback);
+        }
+        // A failed declared COMMIT retires the transport. Never roll back or
+        // replay after one.
+        match self.query_command_with_timeout("COMMIT", &[], b"COMMIT",
+            TransactionStatus::Idle, left.unwrap().min(operation)) {
+            Ok(_) => Attempt { outcome: TransactionOutcome::Committed(value), failure: None, retire: false, rollback: None },
+            Err(error) => Attempt { outcome: TransactionOutcome::CommitUnknown(error), failure: None, retire: true, rollback: None },
+        }
     }
 
     /// Consume the lease. Work, including BEGIN and COMMIT, shares one
@@ -160,60 +264,44 @@ impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
     pub fn transaction<V, R, F>(mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool, body: F)
         -> TransactionReport<V, R>
     where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Decision<V, R>, StatementError> {
-        let operation = match self.prepare_transaction(mode == TransactionMode::ScopedReadCommittedWrite) {
-            Ok(limit) => limit,
-            Err(error) => return self.finish_transaction(TransactionOutcome::Failed(error), None),
-        };
-        let deadline = match Deadline::new(timeout) {
-            Ok(value) => value,
-            Err(error) => return self.finish_transaction(TransactionOutcome::Failed(error), None),
-        };
-        if stop.load(Ordering::Acquire) {
-            return self.finish_transaction(TransactionOutcome::Cancelled, None);
+        let work = self.attempt(mode, timeout, stop, |tx| Ok(match body(tx)? {
+            Decision::Commit(value) => Settlement::Commit(value),
+            Decision::Refuse(reason) => Settlement::Refuse(reason),
+        }));
+        let outcome = match work.failure { Some(error) => unfinished(error), None => work.outcome };
+        if let Err(error) = self.roll_back(work.rollback) {
+            // Drop retires an unconfirmed rollback, even on Idle.
+            return TransactionReport { outcome, release: Err(error), stats: self.stats() };
         }
-        let begin_time = match deadline.remaining() {
-            Ok(left) => left.min(operation),
-            Err(error) => return self.finish_transaction(TransactionOutcome::Failed(error), None),
-        };
-        if let Err(error) = self.query_command_with_timeout(mode.begin(), &[], b"BEGIN",
-            TransactionStatus::InTransaction, begin_time) {
-            return self.finish_transaction(TransactionOutcome::Failed(error), Some(operation));
-        }
-        let decision = if stop.load(Ordering::Acquire) {
-            Err(StatementError::Cancelled)
-        } else if let Err(error) = deadline.remaining() {
-            Err(StatementError::Driver(error))
-        } else {
-            let mut tx = Transaction {
-                lease: &mut self, stop, deadline: &deadline, operation, read_only: mode.read_only(),
-                remaining: MAX_TRANSACTION_STATEMENTS, failure: None,
+        let (release, stats) = self.settle();
+        TransactionReport { outcome, release, stats }
+    }
+
+    fn conclude<V, R>(mut self, work: Attempt<V, R>) -> SettlementReport<V, R> {
+        let rolled_back = self.roll_back(work.rollback);
+        if work.retire || work.failure.is_some() || rolled_back.is_err() {
+            // Drop closes the session without a reset and frees the slot.
+            let cleanup = match (rolled_back, self.transaction_status()) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Some(TransactionStatus::Idle)) => Ok(()),
+                (Ok(()), Some(_)) => Err(Error::TransactionState),
+                (Ok(()), None) => Err(Error::Closed),
             };
-            let result = body(&mut tx);
-            match tx.failure { Some(error) => Err(error), None => result }
-        };
-        let active = self.transaction_status() == Some(TransactionStatus::InTransaction);
-        let left = deadline.remaining();
-        let stopped = stop.load(Ordering::Acquire);
-        let admitted = protocol::commit_admitted(matches!(&decision, Ok(Decision::Commit(_))),
-            active, stopped, left.is_ok());
-        let outcome = match decision {
-            Err(StatementError::Driver(error)) => TransactionOutcome::Failed(error),
-            Err(StatementError::Cancelled) => TransactionOutcome::Cancelled,
-            Ok(Decision::Refuse(reason)) => TransactionOutcome::Refused(reason),
-            Ok(Decision::Commit(value)) if admitted => {
-                let timeout = left.unwrap().min(operation);
-                let result = self.query_command_with_timeout("COMMIT", &[], b"COMMIT",
-                    TransactionStatus::Idle, timeout);
-                let outcome = match result {
-                    Ok(_) => TransactionOutcome::Committed(value),
-                    Err(error) => TransactionOutcome::CommitUnknown(error),
-                };
-                // A failed declared COMMIT already retired the transport.
-                return self.finish_transaction(outcome, None);
-            }
-            Ok(Decision::Commit(_)) if stopped => TransactionOutcome::Cancelled,
-            Ok(Decision::Commit(_)) => TransactionOutcome::Failed(left.err().unwrap_or(Error::TransactionState)),
-        };
-        self.finish_transaction(outcome, Some(operation))
+            return SettlementReport { outcome: work.outcome, failure: work.failure, cleanup,
+                disposition: Disposition::Retired, stats: self.stats() };
+        }
+        let (cleanup, stats) = self.settle();
+        let disposition = if cleanup.is_ok() { Disposition::Returned } else { Disposition::Retired };
+        SettlementReport { outcome: work.outcome, failure: work.failure, cleanup, disposition, stats }
+    }
+
+    /// Like `transaction`, but the callback can also ask to close the physical
+    /// session, and every failure closes it. Only an acknowledged commit or a
+    /// refusal without a failed statement returns the session to the pool.
+    pub fn settle_transaction<V, R, F>(mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool,
+        body: F) -> SettlementReport<V, R>
+    where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Settlement<V, R>, StatementError> {
+        let work = self.attempt(mode, timeout, stop, body);
+        self.conclude(work)
     }
 }

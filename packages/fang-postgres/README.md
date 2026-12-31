@@ -92,6 +92,54 @@ let report = lease.transaction(TransactionMode::ScopedReadCommittedWrite, wait, 
   rejected and discarded without running the callback or opening a nested
   transaction. Existing lower-level methods remain available.
 
+### Retire a session on refusal or failure
+
+`transaction` returns the session to the pool after every confirmed rollback.
+Use `settle_transaction` if a failure, a cancellation or a particular refusal
+must also close the physical session. It takes the same arguments and sends
+the same statements. The callback returns a `Settlement`.
+
+```rust
+use fang_postgres::{Disposition, Settlement};
+
+let report = pool.checkout(wait)?.settle_transaction(TransactionMode::ReadCommittedWrite, wait, &stop, |tx| {
+    let policy = tx.select("SELECT current_setting('row_security')", &[])?;
+    if policy.rows != vec![vec![Field::Text(b"on".to_vec())]] { return Ok(Settlement::Retire("policy")); }
+    let rows = tx.execute(INSERT, &[Parameter::I32(44)], DmlPolicy::InsertOne)?;
+    if rows == 0 { return Ok(Settlement::Refuse("duplicate")); }
+    Ok(Settlement::Commit(rows))
+});
+if report.disposition == Disposition::Retired { /* count or log it */ }
+```
+
+On a scoped pool, pass `TransactionMode::ScopedReadCommittedWrite` and use
+registered templates only. The retirement rules are the same.
+
+| End of the work | `outcome` | Rollback | Session |
+| --- | --- | --- | --- |
+| Acknowledged commit | `Committed` | none | returned |
+| `Refuse`, no failed statement | `Refused` | yes | returned |
+| `Retire` | `Refused` | yes | retired |
+| `Refuse` after a failed statement | `Refused` | if synchronized | retired |
+| Driver error, expired deadline | `Failed` | if synchronized | retired |
+| Cancellation | `Cancelled` | if synchronized | retired |
+| COMMIT without acknowledgement | `CommitUnknown` | never | retired |
+| Failed rollback or reset | unchanged | not repeated | retired |
+
+* `failure` holds the first error of BEGIN, a statement or the deadline, or
+  the cancellation. A statement that the driver refuses locally counts too.
+  A refusal that the callback derives from a failed statement stays in
+  `outcome`. The deadline and the cancellation count when they stop a
+  statement or the commit, not when a refusal follows them.
+* `cleanup` is `Ok` if no transaction of this lease is left open and the
+  reset, if one was due, succeeded. `Err(Error::Closed)` means that the
+  transport closed before a rollback could be confirmed.
+* A returned session follows the mode: `DISCARD ALL` after a strict
+  transaction, no reset after a scoped one. A retired session is closed
+  without a reset. Its slot is free before the call returns.
+* One lease, at most one BEGIN, one callback and one COMMIT. Nothing is
+  replayed. The commit path has the same exchanges and resets as `transaction`.
+
 The [backend](tests/backend.rt) and [peer](tests/peer.rt) fixtures include
 refusal with same-PID reuse and missing final synchronization. The
 [comparison](tests/transaction_bench.py) takes the built

@@ -4,7 +4,7 @@ use fang_postgres::{Connection, CountedSessionOperations, DmlPolicy, DmlResult, 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
-use fang_postgres::{Decision, StatementError, TransactionMode, TransactionOutcome};
+use fang_postgres::{Decision, Disposition, Settlement, SettlementReport, StatementError, TransactionMode, TransactionOutcome};
 
 const PORT: u16 = 15432;
 const AUTH_PORT: u16 = 15433;
@@ -625,6 +625,132 @@ fn managed_transactions() -> Result<(), Error> {
     Ok(())
 }
 
+const BACKEND: &str = "SELECT pg_backend_pid()";
+
+fn backend_pid(rows: &[Vec<Field>]) -> i32 {
+    match &rows[0][0] { Field::I32(pid) => *pid, _ => panic!("expected backend pid") }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End { Commit, Refuse, Retire, Rejected, Duplicate, Mapped, Unregistered, Stopped, Expired }
+
+// One settled transaction and the backend that ran it.
+fn settle_once(pool: &Pool, mode: TransactionMode, end: End, n: i32) -> (SettlementReport<i32, &'static str>, i32) {
+    let stop = AtomicBool::new(false);
+    let mut pid = 0;
+    let limit = if end == End::Expired { Duration::from_millis(100) } else { TIMEOUT };
+    let report = pool.checkout(TIMEOUT).unwrap().settle_transaction(mode, limit, &stop, |tx| {
+        pid = backend_pid(&tx.select(BACKEND, &[])?.rows);
+        let row = &[Parameter::I32(n)];
+        assert_eq!(tx.execute(SCOPED_INSERT, row, DmlPolicy::InsertOne)?, 1);
+        match end {
+            End::Commit => (),
+            End::Refuse => return Ok(Settlement::Refuse("refused")),
+            End::Retire => return Ok(Settlement::Retire("policy")),
+            // Conflicts are data. Only the application decides what they mean.
+            End::Rejected => if tx.execute(SCOPED_INSERT, row, DmlPolicy::InsertOne)? == 0 {
+                return Ok(Settlement::Refuse("duplicate"));
+            },
+            End::Duplicate => { let _ = tx.execute_many(SETTLED_INSERT, &[row]); }
+            End::Mapped => if tx.execute_many(SETTLED_INSERT, &[row]).is_err() {
+                return Ok(Settlement::Refuse("name taken"));
+            },
+            End::Unregistered => { tx.execute("UPDATE public.scoped_items SET n = 0", &[], DmlPolicy::InsertOne)?; }
+            End::Stopped => stop.store(true, Ordering::Release),
+            End::Expired => thread::sleep(Duration::from_millis(150)),
+        }
+        Ok(Settlement::Commit(n))
+    });
+    (report, pid)
+}
+
+const SETTLED_INSERT: &str = "INSERT INTO public.scoped_items VALUES ($1)";
+
+fn settled_leases() -> Result<(), Error> {
+    let mut observer = connect()?;
+    observer.query("CREATE TABLE public.scoped_items(n int PRIMARY KEY)", &[])?;
+    let taken = StatementError::Driver(Error::Database(*b"23505"));
+    let mut visible = 0;
+    for scoped in [false, true] {
+        let mode = if scoped { TransactionMode::ScopedReadCommittedWrite } else { TransactionMode::ReadCommittedWrite };
+        let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?;
+        let pool = if scoped {
+            pool.with_controlled_reads(&[BACKEND], 1)?.with_scoped_inserts(&[SCOPED_INSERT, SETTLED_INSERT])?
+        } else { pool };
+        let resets = if scoped { 0 } else { 1 };
+        let n = if scoped { 20 } else { 10 };
+        let stop = AtomicBool::new(false);
+        let plain = pool.checkout(TIMEOUT)?.transaction(mode, TIMEOUT, &stop, |tx| {
+            tx.select(BACKEND, &[])?;
+            tx.execute(SCOPED_INSERT, &[Parameter::I32(n)], DmlPolicy::InsertOne)?;
+            Ok(Decision::<(), ()>::Commit(()))
+        });
+        assert_eq!(plain.outcome, TransactionOutcome::Committed(()));
+        let plain = plain.stats.unwrap();
+        let (report, pid) = settle_once(&pool, mode, End::Commit, n + 1);
+        assert_eq!(report.outcome, TransactionOutcome::Committed(n + 1));
+        assert_eq!((report.failure, report.cleanup, report.disposition), (None, Ok(()), Disposition::Returned));
+        // The success path costs the same exchanges and resets as before.
+        let stats = report.stats.unwrap();
+        assert_eq!(plain.exchanges, 4 + resets);
+        assert_eq!(stats.exchanges, 2 * plain.exchanges);
+        assert_eq!((plain.resets, stats.resets), (resets, 2 * resets));
+        visible += 2;
+
+        for (end, reason) in [(End::Refuse, "refused"), (End::Rejected, "duplicate")] {
+            let (report, same) = settle_once(&pool, mode, end, n + 2);
+            assert_eq!(report.outcome, TransactionOutcome::Refused(reason));
+            assert_eq!((report.failure, report.cleanup, report.disposition), (None, Ok(()), Disposition::Returned));
+            assert_eq!(same, pid);
+        }
+        let mut pid = pid;
+        for (end, outcome, failure) in [
+            (End::Retire, TransactionOutcome::Refused("policy"), None),
+            (End::Duplicate, TransactionOutcome::Failed(Error::Database(*b"23505")), Some(taken)),
+            // The refusal and the statement that caused it are both visible.
+            (End::Mapped, TransactionOutcome::Refused("name taken"), Some(taken)),
+            (End::Unregistered, TransactionOutcome::Failed(Error::InvalidInput),
+                Some(StatementError::Driver(Error::InvalidInput))),
+            (End::Stopped, TransactionOutcome::Cancelled, Some(StatementError::Cancelled)),
+            (End::Expired, TransactionOutcome::Failed(Error::Timeout), Some(StatementError::Driver(Error::Timeout))),
+        ] {
+            let (report, used) = settle_once(&pool, mode, end, n + 2);
+            assert_eq!(used, pid);
+            assert_eq!(report.outcome, outcome);
+            // The rollback is confirmed, no reset follows it, and the session is closed.
+            assert_eq!((report.failure, report.cleanup, report.disposition), (failure, Ok(()), Disposition::Retired));
+            let end = report.stats.unwrap();
+            let mut lease = pool.checkout(TIMEOUT)?;
+            assert_eq!(lease.stats().unwrap().exchanges, 0);
+            assert!(end.exchanges > 0);
+            // The slot came back once.
+            assert!(matches!(pool.checkout(Duration::from_millis(20)), Err(Error::Timeout)));
+            let next = backend_pid(&lease.query(BACKEND, &[])?.rows);
+            assert_ne!(next, pid);
+            pid = next;
+            lease.release()?;
+        }
+        // A refusal before BEGIN also closes the session, without sending SQL.
+        let before = pool.checkout(TIMEOUT)?.release_with_stats()?;
+        stop.store(true, Ordering::Release);
+        let report = pool.checkout(TIMEOUT)?.settle_transaction(mode, TIMEOUT, &stop, |_|
+            -> Result<Settlement<(), ()>, StatementError> { panic!("must not run"); });
+        assert_eq!(report.outcome, TransactionOutcome::Cancelled);
+        assert_eq!((report.cleanup, report.disposition), (Ok(()), Disposition::Retired));
+        assert_eq!(report.stats, Some(before));
+        let mut lease = pool.checkout(TIMEOUT)?;
+        lease.begin()?;
+        stop.store(false, Ordering::Release);
+        let report = lease.settle_transaction(mode, TIMEOUT, &stop, |_|
+            -> Result<Settlement<(), ()>, StatementError> { panic!("must not run"); });
+        assert_eq!(report.outcome, TransactionOutcome::Failed(Error::TransactionState));
+        assert_eq!((report.cleanup, report.disposition), (Err(Error::TransactionState), Disposition::Retired));
+        assert_eq!(observer.query(SCOPED_COUNT, &[])?.rows, vec![vec![Field::I64(visible)]]);
+    }
+    observer.query("DROP TABLE public.scoped_items", &[])?;
+    Ok(())
+}
+
 fn atomic_insert_batch() -> Result<(), Error> {
     let mut conn = connect()?;
     conn.query("CREATE TEMP TABLE batch_items(n int PRIMARY KEY)", &[])?;
@@ -660,6 +786,7 @@ fn main() -> Result<(), Error> {
     audited_writes()?;
     scoped_writes()?;
     managed_transactions()?;
+    settled_leases()?;
     controlled_reads()?;
     changed_result_type_retires_cached_session()?;
     atomic_insert_batch()?;
