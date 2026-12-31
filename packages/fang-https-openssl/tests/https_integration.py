@@ -1049,6 +1049,59 @@ class Composed:
             self.final(last, 200, b"stored")
 
 
+def read_event(reader, buffer):
+    """Return the ID and data of one complete event, or None after the terminal chunk."""
+    while b"\n\n" not in buffer:
+        size = int(reader.readline(32), 16)
+        data = reader.read(size)
+        assert len(data) == size and reader.read(2) == b"\r\n", "truncated event stream"
+        if not size:
+            assert not buffer, "unfinished event before the terminal chunk"
+            return None
+        buffer += data
+    frame, _, rest = bytes(buffer).partition(b"\n\n")
+    buffer[:] = rest
+    event, lines = None, []
+    for line in frame.split(b"\n"):
+        name, _, value = line.partition(b":")
+        value = value.removeprefix(b" ")
+        if name == b"id":
+            event = value
+        else:
+            assert name == b"data", line
+            lines.append(value)
+    return event, b"\n".join(lines)
+
+
+def exercise_reconnect(connect, head):
+    def subscribe(stack, cursor=None):
+        sock = stack.enter_context(connect())
+        reader = stack.enter_context(sock.makefile("rb"))
+        field = b"" if cursor is None else b"Last-Event-ID: " + cursor + b"\r\n"
+        sock.sendall(b"GET /log HTTP/1.1\r\nHost:x\r\nConnection: close\r\n" + field + b"\r\n")
+        return reader
+
+    with contextlib.ExitStack() as stack:
+        reader = subscribe(stack)
+        assert reader.read(len(head)) == head
+        cursor, data = read_event(reader, bytearray())
+        assert (cursor, data) == (b"log-1", b"one\nid: log-9"), (cursor, data)
+    # The server queued two events. Everything after the last complete one is
+    # requested again, including the event that its full queue had refused.
+    with contextlib.ExitStack() as stack:
+        reader, buffer = subscribe(stack, cursor), bytearray()
+        assert reader.read(len(head)) == head
+        assert read_event(reader, buffer) == (b"log-2", b"")
+        cursor, data = read_event(reader, buffer)
+        assert (cursor, data) == (b"log-3", b"three"), (cursor, data)
+        assert read_event(reader, buffer) is None and reader.read(1) == b""
+    for cursor, status in ((cursor, b"HTTP/1.1 200 "), (b"log-4", b"HTTP/1.1 400 ")):
+        with contextlib.ExitStack() as stack:
+            reply = subscribe(stack, cursor).read()
+            assert reply.startswith(status), reply
+            assert b"id: " not in reply, reply
+
+
 def exercise_parked(f, port):
     read_checkpoint(f.process, "EVENT_BASELINE\n", 5)
     baseline = fd_count(f.process)
@@ -1076,6 +1129,7 @@ def exercise_parked(f, port):
         return sock, reader
 
     for connect in peers:
+        exercise_reconnect(connect, stream)
         exact(connect, b"HEAD /events" + tail, head + b"\r\n")
         exact(connect, b"GET /events HTTP/1.0\r\n\r\n", legacy)
         with contextlib.ExitStack() as stack:
@@ -1330,7 +1384,7 @@ def main(executable):
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
                             ("body-deadlines", 2), ("producer-results", 2), ("fixed", 7), ("ready", 11), ("binary", 29),
-                            ("composed", 63), ("parked", 16), ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
+                            ("composed", 63), ("parked", 20), ("cancel", 2), ("accept-cancel", 1), ("handshake-cancel", 4), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],

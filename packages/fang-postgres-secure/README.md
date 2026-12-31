@@ -19,7 +19,7 @@ The transport drains any pending plaintext first, without reading the clock. Wit
 Build `//:sync_probe` with the same provider as the secure backend test. Use the disposable TLS fixture on loopback port 15434. Pass the password file and CA file as paths. Select one operation and one reader per process.
 
 ```sh
-for mode in strict controlled strict-write scoped-write single batch; do
+for mode in strict controlled strict-write scoped-write prepared-write managed-write pipelined-write single batch; do
   for reader in direct buffered; do
     ./bazel-bin/sync_probe "$password_file" "$ca_file" "$mode" "$reader"
   done
@@ -32,9 +32,13 @@ Each invocation checks ten transactions on a single connection after authenticat
 | --- | --- |
 | `strict`, `controlled` | Stream and validate 100 integers with `query_each` |
 | `strict-write`, `scoped-write` | Insert a typed value, verify the count and commit through the same command interface |
+| `prepared-write` | `scoped-write` with one prepared insert per connection |
 | `single`, `batch` | Insert 100 rows individually or in a batch with the same temporary table, validation, commit and strict reset |
+| `managed-write`, `pipelined-write` | Read a count, insert a value and commit through `settle_transaction`, with BEGIN and the read in two exchanges or in one |
 
-Use only the disposable database. The typed write pair creates and drops `public.fang_scoped_probe` outside the timed interval. Run one probe at a time. The [Linux workflow](../../.github/workflows/fang-postgres-secure.yml) reverses reader order in the second round and saves `sync-probe.txt` for each OpenSSL provider. Use the paired counters for diagnostics. Shared runners and a single connection cannot establish application throughput.
+The scoped modes also print the parses, hits and request bytes of their registered insert to standard error.
+
+Use only the disposable database. The typed write modes create and drop `public.fang_scoped_probe` outside the timed interval. Run one probe at a time. The [Linux workflow](../../.github/workflows/fang-postgres-secure.yml) reverses reader order in the second round and saves `sync-probe.txt` for each OpenSSL provider. Use the paired counters for diagnostics. Shared runners and a single connection cannot establish application throughput.
 
 Run `strace -qq -c -e trace=read,write,recvfrom,sendto,recvmsg,sendmsg,poll,ppoll,setsockopt` on a separate invocation to count kernel calls. Process-wide counts include startup and teardown. Keep traced timings out of performance comparisons.
 
@@ -62,6 +66,26 @@ The fixed, read-only catalogue query selects the database and role identities, d
 The role needs `SELECT` on `pg_catalog.pg_database`, `pg_catalog.pg_roles`, `pg_catalog.pg_auth_members` and `pg_catalog.pg_stat_ssl`, plus execution of `pg_catalog.current_database()`, `pg_catalog.pg_backend_pid()` and the built-in operators and casts in the query. PostgreSQL normally permits these read-only observations, including the login's own TLS state. A permission error is a refusal, not evidence of an acceptable role. `TlsEvidence::Required` refuses missing or false server-side TLS evidence. `NotRequired` allows a false observation but still queries `pg_stat_ssl` and requires catalogue access. Neither option relaxes client-side TLS verification.
 
 The timeout, 1 nanosecond to 60 seconds, is a single monotonic budget shared by admission, secure connection startup (if needed), result query and final observation. Cancellation is cooperative at phase boundaries; it cannot interrupt a blocking checkout, TLS/SCRAM operation or query, and may not be observed before the original timeout or non-interruptible cleanup finishes. Every acquired lease is retired, including a successful one, so no additional reset query or independent reset deadline is required. Failed checkout reservations follow the existing pool refund path. The probe does not retry, warm the pool, create tables, change roles, run migrations or automatically open a listener. A `ProbeError` contains only sanitized refusal categories, not SQLSTATE, database names, role names, credentials or received rows.
+
+### Keep the observed session
+
+`probe` is a one-shot startup check. It takes its own checkout and retires the session on every exit. Use `readiness::verify_lease` when the application needs the checked session itself, for example to hold a known number of verified backends. It consumes a lease that you already hold, makes the same observation on it, and returns the same lease with its `Report`.
+
+```rust
+use fang_postgres_secure::Lease;
+use fang_postgres_secure::readiness::verify_lease;
+
+fn checkout_verified<'a>(pool: &'a Pool, expected: &Expectations<'_>, cancelled: &AtomicBool)
+    -> Result<(Lease<'a>, Report), ProbeError> {
+    let timeout = Duration::from_secs(5);
+    let lease = pool.checkout(timeout).map_err(|_| ProbeError::Checkout)?;
+    verify_lease(lease, expected, timeout, cancelled)
+}
+```
+
+The lease must be idle. Its timeout covers the observation and starts with this call. The caller sets the checkout timeout separately. Expectations, TLS evidence, cancellation and errors are those of `probe`. Every error, including an invalid timeout, drops the lease. This closes the session and frees the slot without a reset or another checkout.
+
+A successful lease stays exclusive and keeps its slot. `release` resets the session and returns the same backend to the pool. A drop closes it, and the next checkout opens another backend. The observation is not a [controlled read](../fang-postgres/README.md#controlled-reads-and-prepared-statements), so this lease can no longer start a scoped transaction, and its release always sends `DISCARD ALL`. The report covers this checkout only. Verify again after the next one if the policy requires it.
 
 The application owns the serving decision and must separately check its schema, migrations, grants and policies. A successful `Report` describes only one observed session, not all other connections, future sessions, a hard real-time deadline or protection against concurrent catalogue changes.
 

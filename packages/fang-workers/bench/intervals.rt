@@ -1,7 +1,8 @@
-//! Both arms run all phases on one pool. Only the harness retries contention.
+//! Every arm runs all phases on one pool. The harness retries contention, except
+//! in the waiting arm, where the executor does.
 //! Each job keeps the first attempt timestamp and the original ownership.
-use crate::{CAPACITY, Local, OFFERS, WORKERS};
-use fang_workers::{Executor, ExecutorConfig, Refusal, SubmissionError};
+use crate::{CAPACITY, Local, OFFERS, WORKERS, check_causes, submit};
+use fang_workers::{Executor, ExecutorConfig};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
@@ -177,7 +178,7 @@ where F: Fn(Job) -> Result<bool, Job> + Sync {
     reports
 }
 
-pub(super) fn run(local: bool, clients: usize) {
+pub(super) fn run(local: bool, waiting: bool, clients: usize) {
     let reports = if local {
         let fifo = Local {
             queue: Mutex::new(VecDeque::new()), ready: Condvar::new(), closed: AtomicBool::new(false),
@@ -192,26 +193,19 @@ pub(super) fn run(local: bool, clients: usize) {
         let owner = Executor::new(ExecutorConfig { workers: WORKERS, max_queued: CAPACITY, max_cost: 40 },
             |job, _| perform(job)).unwrap();
         let producer = owner.submitter();
-        let reports = measure(clients, |job| {
-            match producer.try_submit(job, 1, Duration::from_secs(30)) {
-                Ok(_) => Ok(true),
-                Err(SubmissionError::Contended(returned, _)) => Err(returned),
-                Err(SubmissionError::Refused(rejected)) => {
-                    assert_eq!(rejected.reason, Refusal::Full);
-                    Ok(false)
-                }
-                Err(_) => panic!("invalid benchmark timeout"),
-            }
-        });
+        let reports = measure(clients, |job| submit(&producer, waiting, job));
         let stats = owner.drain();
         let mut accepted = 0;
-        let mut failed = 0;
+        let mut refused = 0;
+        let mut retries = 0;
         for report in reports.iter() {
             accepted += report.offers - report.counts.refused;
-            failed += report.counts.refused + report.counts.retries;
+            refused += report.counts.refused;
+            retries += report.counts.retries;
         }
         assert_eq!(stats.accepted, accepted as u64);
-        assert_eq!(stats.refused, failed as u64);
+        assert_eq!(stats.refused, (refused + retries) as u64);
+        check_causes(producer.admission(), refused as u64, retries as u64);
         assert_eq!(stats.finished, stats.accepted);
         assert_eq!(stats.skipped, 0);
         assert_eq!(stats.queued + stats.running, 0);

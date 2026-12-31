@@ -1,5 +1,6 @@
 """Run all lifecycle scenarios with independent verified TLS and plain TCP clients."""
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import socket
@@ -9,7 +10,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from loopback import LARGE, MIB, consume, fixture, head, metadata, require, serve, single
+from loopback import CHECKSUMS, LARGE, MIB, consume, fixture, head, metadata, require, serve, single
 
 
 EXPECT = b"Expect: 100-continue\r\n"
@@ -116,9 +117,9 @@ def uploads(server):
     require(server.request("GET", "/private/memory", 200)[1] == many, "withdrawal changed prior object")
 
 
-def cancellation(server):
+def cancellation(server, prefix="/put/"):
     before = server.idle()
-    with server.open("POST", "/put/write", b"abc") as (conn, _):
+    with server.open("POST", prefix + "write", b"abc") as (conn, _):
         saturation(server, 1)
         # A reset is an unambiguous transport failure, unlike a half-close.
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -130,7 +131,7 @@ def cancellation(server):
             "disconnect while writing")
     for path in ("write", "seal", "lost"):
         before = server.idle()
-        with server.open("POST", "/put/" + path, b"abc") as (_, reader):
+        with server.open("POST", prefix + path, b"abc") as (_, reader):
             locked = saturation(server, 1)
             require(locked["published"] == before["published"] + int(path == "lost"), "wrong commit point")
             if path != "seal":
@@ -198,6 +199,98 @@ def ranges(server):
     require(data == b"new", "replacement snapshot")
 
 
+def existing_client(server, path, payload=None):
+    """The status and checksum rules of a client that predates the readiness adapter."""
+    if server.context:
+        conn = http.client.HTTPSConnection("127.0.0.1", server.port, context=server.context, timeout=12)
+    else:
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=12)
+    headers = {"X-Fixture-Access": "granted", "Connection": "close"}
+    try:
+        if payload is not None:
+            headers.update({"Content-Length": str(len(payload)), "Content-Type": "application/octet-stream",
+                            "X-RF-SHA256": hashlib.sha256(payload).hexdigest()})
+            conn.putrequest("POST", path)
+            for name, value in headers.items():
+                conn.putheader(name, value)
+            conn.endheaders()
+            conn.send(payload)
+            reply = conn.getresponse()
+            require(reply.status == 204 and not reply.read(), "Upload failed", reply.status)
+            return None
+        conn.request("GET", path, headers=headers)
+        reply = conn.getresponse()
+        require(reply.status == 200, "Download failed", reply.status)
+        data = reply.read()
+        require(hashlib.sha256(data).hexdigest() == reply.getheader("X-RF-SHA256"), "Invalid download digest")
+        return data
+    finally:
+        conn.close()
+
+
+def mapped(server):
+    path, stored = "/mapped/blob", server.root / "object-8"
+    payload = bytes(n % 251 for n in range(32771))
+    digest = hashlib.sha256(payload).hexdigest()
+
+    def declare(value):
+        return f"X-RF-SHA256: {value}\r\n".encode()
+
+    before = server.idle()
+    server.request("GET", path, 404)
+    for fields in (b"", declare(digest[1:]), declare("g" * 64), declare(digest) * 2):
+        server.request("POST", path, 400, b"abc", fields)
+    require(server.idle()["opened"] == before["opened"], "malformed declaration opened a draft")
+    # The size cap and an incomplete body never reach the digest decision.
+    server.request("POST", path, 400, payload + b"x", declare(digest))
+    with server.open("POST", path, payload[:-1], declare(digest), wire_length=len(payload)):
+        server.wait(uploads=1)
+    require(server.idle()["checks"] == before["checks"], "malformed body reached the digest decision")
+    server.request("POST", path, 422, payload[:-1] + b"x", declare(digest))
+    require(server.idle()["checks"] == before["checks"] + 1 and not stored.exists(), "digest mismatch published")
+
+    before = server.idle()
+    existing_client(server, path, payload)
+    require(stored.read_bytes() == payload, "acknowledged object")
+    require(existing_client(server, path) == payload, "retrieved object")
+    tag, interval = '"object-8"', b"Range: bytes=32768-\r\n"
+    size = len(payload)
+    for base, field in (("/mapped/", CHECKSUMS[1]), ("/private/", CHECKSUMS[0])):
+        for method, status, length, span, fields, body in (
+            ("GET", 200, size, None, b"", payload),
+            ("HEAD", 200, size, None, interval, b""),
+            ("GET", 206, 3, f"bytes 32768-32770/{size}", interval, payload[-3:]),
+            ("GET", 304, None, None, b'If-None-Match: "object-8"\r\n', b""),
+            ("GET", 416, 0, f"bytes */{size}", f"Range: bytes={size}-\r\n".encode(), b""),
+        ):
+            headers, data = server.request(method, base + "blob", status, fields=fields)
+            metadata(headers, tag, length, span, digest, field)
+            require(data == body, "representation", base, method, status)
+    after = server.idle()
+    require(after["hashed"] == before["hashed"] + size, "object hashed again")
+
+    # The immutable entry already exists, so this commit fails after a valid digest.
+    other = payload[::-1]
+    server.request("POST", path, 500, other, declare(hashlib.sha256(other).hexdigest()))
+    require(server.idle()["checks"] == after["checks"] + 1, "publication was not attempted")
+    require(existing_client(server, path) == payload, "failed commit changed the object")
+
+    before = server.idle()
+    for name, status, published, discarded in (("many", 204, 1, 0), ("discard", 204, 0, 1), ("fail-write", 500, 0, 1),
+                                               ("fail-seal", 500, 0, 1)):
+        headers, _ = server.request("POST", "/mapped/" + name, status, payload if name == "many" else b"abc")
+        after = server.idle()
+        if status == 204:
+            single(headers, "Content-Length", None)
+        require(after["published"] == before["published"] + published
+                and after["discarded"] == before["discarded"] + discarded, "configured outcome", name)
+        before = after
+    cancellation(server, "/mapped/")
+    before = server.idle()["published"]
+    server.request("POST", "/put/many", 201, payload)
+    require(server.idle()["published"] == before + 1, "default profile")
+
+
 def large(server):
     before = server.idle()["reads"]
     headers, _ = server.request("HEAD", "/private/5g", 200, fields=b"Range: bytes=-1\r\n")
@@ -227,6 +320,6 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     for mode in ("tcp", "tls"):
         with fixture() as files, serve(binary, "ready", mode, files) as server:
-            for check in (admission, uploads, cancellation, ranges, large):
+            for check in (admission, uploads, cancellation, ranges, mapped, large):
                 check(server)
                 print(mode, check.__name__, "passed", flush=True)

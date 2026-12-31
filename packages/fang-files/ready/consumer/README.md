@@ -52,6 +52,12 @@ All groups and both server exits must succeed.
   cache policy, router security fields, attachment and checksum. Retire a
   mapped version during a stalled transfer. Unlink the old name before
   continuing to read the pinned version.
+- Run an HTTP client that accepts only 204 after an upload and checks
+  `X-RF-SHA256` on the download against routes with a configured
+  `ResponsePolicy`. Compare the bytes, all checksum responses of both
+  profiles and the count of hashed bytes. Require 422 for a wrong digest,
+  400 for malformed input, 500 for a failed commit and 204 without
+  publication for a discard. Repeat the cancellation group on these routes.
 - Count backend reads around HEAD and conditional responses. Read all
   5 GiB through a fixed-size client buffer. Check a range above 4 GiB,
   pause a reader, disconnect early and confirm that capacity recovers.

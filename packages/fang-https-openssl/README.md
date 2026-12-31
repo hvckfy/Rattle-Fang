@@ -59,16 +59,20 @@ It can retry a busy or full queue outside the network callback. Dropping
 the publisher lets the owner drain accepted events before the terminal
 chunk. Explicit cancellation, timeout, reset and shutdown can truncate
 the response. A successful publication gives no delivery guarantee.
+Use `send_event` with an `EventId` to let a browser
+[resume after a disconnect](../../docs/DESIGN.md#resume-after-a-disconnect).
 
 The [parked fixture](tests/fixture.rt) runs one TCP owner and one TLS
 owner with six slots each. The [client](tests/https_integration.py) uses
-16 connections per transport. It checks HEAD and HTTP/1.0, idle expiry,
-two queued events of up to 17 encoded bytes, overflow, exact ordered
-chunks, eight ordinary requests alongside active and idle subscriptions,
-peer reset, cancellation and shutdown. It compares the server thread
-set while waiting and checks descriptor recovery before process exit.
-These are functional checks. The [mixed benchmark](bench/mixed/README.md)
-retains its separate binary and completion workloads.
+20 connections per transport. It parses event frames, disconnects after a
+complete event and resumes with its ID, including an event that a full queue
+refused. It checks HEAD and HTTP/1.0, idle expiry, two queued events of up to
+17 encoded bytes, overflow, exact ordered chunks, eight ordinary requests
+alongside active and idle subscriptions, peer reset, cancellation and
+shutdown. It compares the server thread set while waiting and checks
+descriptor recovery before process exit. These are functional checks. The
+[mixed benchmark](bench/mixed/README.md) retains its separate binary and
+completion workloads.
 
 ## Wakeable HTTPS workers
 
@@ -112,3 +116,9 @@ The [independent fixture](tests/fixture.rt) and [Python TLS client](tests/https_
 ## Hosted transfer measurements
 
 The [paired transport profile](bench/README.md) records ordinary requests, synchronous SSE, pending binary producers and completions, full uploads and downloads, fixed-length responses and actual process streams. It uses disposable Linux loopback clients over both HTTP and HTTPS and saves raw samples, paired summaries, binary hashes and provider evidence. The [smaller TLS diagnostic](../../docs/benchmarks.md#http1-readiness-comparison) remains available separately.
+
+The [Debian transfer results](../../benchmarks/optional/transport.md)
+include both the initial run and a repeat after the stream writer changed.
+The [mixed HTTP/1.1 results](../../benchmarks/optional/mixed-http.md)
+measure short requests alongside upload admission, typed downloads and
+delayed completion. Fresh TLS connections include the handshake.

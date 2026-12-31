@@ -299,7 +299,7 @@ Each accepted connection holds one of `workers + queue_capacity` slots until its
 
 The workers share one `epoll` instance. At most two of them wait for reports at a time, and the others rest. A worker that takes a report calls a resting one first if no other worker waits, so a report never waits for a handler while a worker rests. A worker that finds two others waiting first takes a report that is ready, and rests only if there is none. While more workers are busy than there are CPUs, a worker whose turn has lasted 100 microseconds, including its wait for a report, lets other threads run before it takes its next report, so the kernel rarely stops it in the middle of a request. A fixed pool with no surplus workers skips both the turn clock and the crowding check. Adaptive pools keep both checks because the worker count can change. A handler that computes for longer than a scheduler time slice can still be stopped. Calls to resting workers follow one another: in a burst, each further report waits until the called worker has woken. Each HTTP socket keeps one edge-triggered registration, which reports new bytes or a close to one worker. Arrivals that come before a worker takes the report can share it, so nothing depends on the number of reports. The worker that takes the connection from its slot owns the socket and answers every request that it has read, then closes the socket or returns it to its slot. A report that comes while a worker owns the connection serves nothing and leaves a mark in the slot. When the connection returns, the worker arms the registration again only if that mark is set, if its last receive filled the buffer, or if the report said that the peer has closed or the socket has failed. Arming reports everything that is still unread, so no request or close is lost. In all other cases a later arrival makes a new report, and the return needs no system call. Upgraded sessions and [owned continuations](ASYNC_HANDLERS.md) use one-shot registrations. A waiting connection has no buffered bytes, except for the unread suffix that a waiting continuation keeps. A report names the slot and its turn; a worker ignores a report whose turn has passed, so a late report cannot reach the next connection of a slot. The pinned [`epoll` contracts](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/std/src/os/linux.rt#L2020-L2237) do not relate a report to the token of a registration; Fang relies on Linux for that. Ready requests start in the order in which they become readable, not in the order in which connections were accepted. Requests on one connection never overlap, but different workers can serve them.
 
-Partially received requests, synchronous callbacks and blocked writes still occupy workers. The time from accept to the first byte, including any wait for a worker, counts against the first request's read budget. The flag-based acceptor checks the deadlines of waiting connections about every 10 ms. With wakeable shutdown the acceptor can arm a timer for a quiet connection’s next deadline. A connection that sends nothing within the idle timeout closes, even while every worker is busy. Each socket closes by dropping its [owned descriptor](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/os/fd/owned.rt).
+Partially received requests, synchronous callbacks and blocked writes still occupy workers. The time from accept to the first byte, including any wait for a worker, counts against the first request's read budget. The flag-based acceptor checks the deadlines of waiting connections about every 10 ms. With wakeable shutdown the acceptor can arm a timer for a quiet connection’s next deadline. A connection that sends nothing within the idle timeout closes, even while every worker is busy. Each socket closes by dropping its [owned descriptor](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/os/fd/owned.rt). A registered socket leaves `epoll` first. Otherwise the kernel, if it is looking at the socket for a worker that waits for reports, would close it only when that worker returns, and the client would wait for the end of the connection meanwhile.
 
 With `run_concurrent`, set the one-way stop flag to end admission. The idle acceptor polls about every 10 ms. Admission racing with either kind of stop can add one more socket. At the transition to draining, the acceptor lets no waiting request start, closes the listener and publishes a monotonic cutoff. Strictly before the cutoff, workers can start first requests and the follow-ups that have already arrived. Connections whose request has not started by then close without waiting for active handlers. A connection that is still silent after accept can therefore delay the return until the cutoff or its idle timeout; one that is silent after a response closes at once. Scheduling may delay disposal. Zero drain time permits no waiting request after the transition. A fatal accept excludes waiting requests before releasing the listener. Accept, `epoll` wait and worker startup failures skip drain, wake started workers, wait for them, and return the error. If the kernel refuses to watch an accepted connection, only that connection closes, without a response.
 
@@ -446,10 +446,10 @@ routes without Expect. Synchronous `Response::sse` retains its existing policy.
 
 Each listener slot holds one FIFO. Choose 1–256 pending events, 8–16,384
 encoded bytes per event and a product at most 1 MiB. The budget counts
-`data: ` prefixes, line normalization and final LFs. Provision space for
-metadata, the producer's one temporary frame and the transport buffers as
-well. One event can span several HTTP chunks. `send_data` never waits for
-queue capacity or network I/O.
+any ID line, `data: ` prefixes, line normalization and final LFs. Provision
+space for metadata, the producer's one temporary frame and the transport
+buffers as well. One event can span several HTTP chunks. `send_data` and
+`send_event` never wait for queue capacity or network I/O.
 `Busy` and `Full` leave the event with the caller. Reschedule it through
 bounded application logic or discard it according to the event policy.
 `TooLarge` requires a smaller event. `Closed` is terminal. A notification
@@ -471,6 +471,47 @@ The owner never starts the terminal zero-size chunk after observing such a failu
 A TCP FIN alone can leave a parked stream waiting for an event or deadline.
 Sender handles keep a weak reference to the queue and cannot publish to a
 later request.
+
+#### Resume after a disconnect
+
+`send_event(id, text)` writes one `id: ` line before the same data lines.
+A browser stores the ID when the final blank line arrives and returns it in
+`Last-Event-ID` when it reconnects. `send_data` writes no ID and leaves the
+stored one unchanged. Text that looks like an `id:` line stays data.
+
+`EventId::new` accepts 1–256 printable ASCII bytes without an edge space. It
+returns `None` for CR, LF and NUL, which would break the field, and for other
+bytes that Fang refuses or trims in the returned request field. It also
+returns `None` for an empty ID. An empty `id` field makes a browser forget its
+position and omit `Last-Event-ID`, so Fang offers no way to send one.
+
+Read the cursor in the route callback, before subscribing:
+
+```rust
+builder.add_pattern_with_binary(b"GET", b"/jobs/:job/log", body, move |request, _, signal| {
+    let cursor = request.unique_header(b"Last-Event-ID").map_err(|_| ApplicationError::BadRequest)?;
+    let next = logs.position_after(request, cursor)?;
+    let logs = logs.clone();
+    ReadyEvents::new(request, signal, limits, move |sender| logs.subscribe(next, sender))
+}, &[])?;
+```
+
+The coordinator behind `subscribe` publishes the stored events from that
+position:
+
+```rust
+let id = EventId::new(&entry.id).ok_or(ApplicationError::Internal)?;
+sender.send_event(id, &entry.text)
+```
+
+`logs` is application code. The application stores and expires the events,
+interprets the cursor and authorizes every reconnect. Treat the cursor as
+untrusted input. Fang keeps no event after its queue is gone, so publish again
+everything after the cursor, including events that an earlier queue accepted.
+A browser reconnects after the stream ends or breaks. A reply other than a 200
+with this media type, such as a 400 for an unknown cursor, ends its automatic
+reconnection. The [TLS fixture](../packages/fang-https-openssl/tests/fixture.rt)
+contains a complete log route.
 
 ### Nonblocking binary streams
 
@@ -673,13 +714,15 @@ Fang has no declarative validation. The handler checks lengths and ranges and re
 | `nullable()` | `None` only for `null` |
 | `items()` | The elements of an array, in order |
 | `string()`, `integer()`, `boolean()` | The conversions of [typed records](#typed-json-record-contract) |
+| `borrow_string()` | The bytes of a string without a copy, or `None` for a string that is written with an escape |
 | `number()` | The nearest `f64` |
 | `text()` | The original spelling as a `JsonText` |
 
-- **One parse:** A field or element is found through the index. `field()` compares the names of one object and skips the contents of its members. `string()` and `number()` scan only their own value.
+- **One parse:** A field or element is found through the index. `field()` compares the names of one object and skips the contents of its members. `string()`, `borrow_string()` and `number()` scan only their own value. The parser passes text that nobody asked for with a [proven byte scan](GUARANTEES.md#json-strings-that-nobody-reads) and decodes nothing.
+- **Strings without a copy:** `borrow_string()` returns the same bytes as `string()`, borrowed from the parsed document. Text outside ASCII needs no escape, so it is borrowed as well. One escape anywhere in the string, such as `\n` or a surrogate pair, returns `None`, and `string()` then decodes the value. The bytes cannot outlive the parsed body, so copy what a longer-lived record keeps.
 - **Bounds:** Input can have 65,536 bytes by default, 32 levels and 8,192 values. `json_tree_with_limits(limits)` changes only the byte limit, to [a ceiling](#bounded-json-implemented-hosted-verification-passed) from 2 bytes through 64 MiB, and the server must admit a body of that size. For example, the [large body example](../tests/consumer/large_body_example.rt) refuses a document above 64 KiB with the default call and reads and writes it with explicit limits. Every object, array and scalar counts, unknown members included. An object can have any number of members within that. The index takes 40 bytes per value on a 64-bit system, so at most 320 KiB, plus the spare capacity of a growing vector.
 - **Numbers:** `number()` rounds to the nearest `f64`, and a tie goes to the value with an even last bit. A number beyond the finite range is `OutOfRange`. A number too close to zero becomes zero. `integer()` still rejects `1.0` and `1e3`. An `f64` cannot hold most decimal fractions exactly; for money, send an integer of the smallest unit or convert the digits from `text()`.
-- **Errors:** `InputError` has a `kind()` and a `path()` such as `lines[2].price`. The path is empty only for the whole document. An empty name at the start of a path is written as `[""]`, so `{"":{"x":1}}` has the paths `[""]` and `[""].x`; a later empty name leaves nothing between its dots, as in `a..b`. The path contains only names that the application asked for and element positions, never submitted values. A name that contains `.` or `[` is not escaped. `invalid()` creates the error for a broken application rule. `response()` uses the body format and statuses of `JsonRecordError`, with the path in `field`. Every failure of `json_tree()` itself is `Document`.
+- **Errors:** `InputError` has a `kind()` and a `path()` such as `lines[2].price`. The path is empty only for the whole document. An empty name at the start of a path is written as `[""]`, so `{"":{"x":1}}` has the paths `[""]` and `[""].x`; a later empty name leaves nothing between its dots, as in `a..b`. The path contains only names that the application asked for and element positions, never submitted values. The index stores each position, so building a path takes no longer for a late element than for the first one. A name that contains `.` or `[` is not escaped. `invalid()` creates the error for a broken application rule. `response()` uses the body format and statuses of `JsonRecordError`, with the path in `field`. Every failure of `json_tree()` itself is `Document`.
 - **Writing:** `JsonWriter::object` and `JsonWriter::array` put a finished `JsonWriter` or `JsonArray` into an object, and `JsonArray` has the same calls without names. A nested value is always complete, so the document is always valid JSON. The default limits are 65,536 bytes and 32 levels for the complete document. `JsonWriter::with_limits(limits)` and `JsonArray::with_limits(limits)` opt into a different complete-document byte ceiling. Every appended child, key, escaped value, colon, comma and closing delimiter must fit the receiving container's limit, even if the child has a larger independent limit. Each level copies its contents once more. A writer escapes keys and strings into its output and can hold a completed child alongside it. Capacity growth, those simultaneous allocations and independent writers are not a single memory quota. The indexed tree's 8,192-value limit is distinct from the writer's encoded-byte and depth bounds. Use the matching explicit response helper and HTTP/1 server caps for larger finished documents; the old response constructors retain the default 64 KiB admission.
 - **Written numbers:** `number()` writes the shortest decimal that reads back as the same `f64`. It has no exponent, so `1e21` is written with 22 digits, and a whole number has no fraction. Infinities and NaN are `JsonError::Invalid`.
 
@@ -718,7 +761,7 @@ Path, query, form, header and JSON values can share one error type, `InputError`
 - **Repeated names:** `field` and `optional` return `Duplicate`; `all` returns every value in wire order. `header_values` returns every matching field, so an application that needs exactly one reports `Missing` for none and `Duplicate` for several, as `tenant` in the example does.
 - **Cost:** `query_values()` and `form_values()` decode all pairs, so call each once per request and pass the result on when several functions need it.
 - **Application rules:** `invalid()` rejects a value that was read. For a rule about several fields, choose the field to name, or use `InputError::new`.
-- **Several errors:** `InputErrors::keep(result)` returns the value as `Some`, or records the error. `response()` builds `{"errors":[{"error":"missing","field":"limit"}]}` with the objects of a single error, in call order. The status is 422 if every error is `Invalid` and 400 otherwise. It keeps the first 32 errors.
+- **Several errors:** `InputErrors::keep(result)` returns the value as `Some`, or records the error. `response()` builds `{"errors":[{"error":"missing","field":"limit"}]}` with the objects of a single error, in call order. The status is 422 if every error is `Invalid` and 400 otherwise. It keeps the first 32 errors. Paths can be long enough that even these exceed the 65,536 bytes of a response. The list then ends before the first error that does not fit, and `"truncated":true` follows it. The status still covers every kept error.
 - **Names:** The error names the field and not its source, so give the values of one endpoint different names.
 
 Fang has no trait for this. Without procedural macros, an implementation would still name and convert each field, and the trait would only shorten the call that starts the conversion.

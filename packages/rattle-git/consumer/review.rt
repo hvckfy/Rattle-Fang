@@ -3,6 +3,8 @@
 //! Public review API against disposable repositories. A one-byte handoff
 //! lets an independent client move a ref after preparing the immutable work.
 
+mod pages;
+
 use rattle_git::{CommitInfo, Edit, Error, Guard, InspectionLimits, MAX_LIST_BYTES, MAX_SNAPSHOT_ROWS,
     MAX_VISIBLE_REFS, MergeMode, Patch, Repository, Signature, Target, Tip, WriteError};
 use std::io::{self, Read, Write};
@@ -205,9 +207,14 @@ fn main() {
         handoff(path, &args[3], mode);
         return;
     }
+    if mode == "cancel-page" {
+        pages::cancel(path, &args[3], &args[4], &args[5]);
+        return;
+    }
     let repo = Repository::open(path).unwrap();
     let who = info().committer;
     match mode {
+        "page" => pages::run(&repo, &args[3..]),
         "unborn" => {
             let head = repo.symbolic_head().unwrap().unwrap();
             assert_eq!(head.branch.as_str(), "main");

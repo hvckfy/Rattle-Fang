@@ -23,9 +23,10 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clients import (BASE, CONFIG, ENV, FETCH, LIMIT, MIB, PUSH, READ, RECEIVE, UPLOAD, WRITE,
-                     basic, call, checks, child_usage, children, command, connect, eventually,
+                     basic, call, certificate, checks, child_usage, children, command, connect, eventually,
                      fixture, git, interrupted, packet, response, serve, small, upload)
 from loopback import Endpoint
+import lookup
 
 
 def temporary_files(root, server):
@@ -453,11 +454,7 @@ def receive_trace(binary, tls):
         args = ["strace", "-ff", "-qq", "-e", "trace=execve", "-s", "2048", "-o", trace, binary, root]
         cert = None
         if tls:
-            cert, key = root / "localhost.pem", root / "localhost.key"
-            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
-                            "-addext", "basicConstraints=critical,CA:FALSE", "-out", cert, "-keyout", key],
-                           check=True, timeout=15, stderr=subprocess.PIPE)
+            cert, key = certificate(root)
             args.extend((cert, key))
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True) as process:
             try:
@@ -484,7 +481,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--transport", choices=("http", "https", "both"), default="both")
-    parser.add_argument("--case", choices=("transfer", "shutdown", "timeout", "receive", "all"), default="all")
+    parser.add_argument("--case", choices=("transfer", "lookup", "shutdown", "timeout", "receive", "all"), default="all")
     args = parser.parse_args()
     if not __debug__:
         parser.error("keep Python assertions enabled")
@@ -492,11 +489,13 @@ def main():
         transport = "https" if tls else "http"
         if args.transport not in ("both", transport):
             continue
-        for case in ("transfer", "shutdown", "timeout", "receive"):
+        for case in ("transfer", "lookup", "shutdown", "timeout", "receive"):
             if args.case not in ("all", case):
                 continue
             if case == "transfer":
                 exercise(args.binary.resolve(), tls)
+            elif case == "lookup":
+                lookup.exercise(args.binary.resolve(), tls)
             elif case == "receive":
                 receive_trace(args.binary.resolve(), tls)
             else:
