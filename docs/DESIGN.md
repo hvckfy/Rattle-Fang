@@ -434,29 +434,45 @@ For mostly idle HTTP/1.1 connections use `ReadyEvents::new` inside
 coordinator. [The TLS fixture](../packages/fang-https-openssl/tests/fixture.rt)
 runs on the optional HTTPS readiness driver. Do not retain borrowed request
 data or block during subscription. HEAD sends the media type without opening
-a subscription. A nonempty body fails before registration. HTTP/1.0 receives
-501 on binary routes. Synchronous `Response::sse` retains its existing policy.
+a subscription. A positive Content-Length within the route limit fails with
+400 before any 100 Continue. Larger declared bodies already fail with 413.
+For chunked input, the decoded size is unknown at admission. A valid
+expectation can receive 100. The first decoded payload span fails with 400
+unless the decoder has already rejected the framing or size. None of these
+failures registers a publisher. HTTP/1.0 receives 501 on binary
+routes without Expect. Synchronous `Response::sse` retains its existing policy.
 
 Each listener slot holds one FIFO. Choose 1–256 pending events, 8–16,384
 encoded bytes per event and a product at most 1 MiB. The budget counts
 `data: ` prefixes, line normalization and final LFs. Provision space for
 metadata, the producer's one temporary frame and the transport buffers as
-well. One event can span several HTTP chunks. `send_data` returns immediately.
+well. One event can span several HTTP chunks. `send_data` never waits for
+queue capacity or network I/O.
 `Busy` and `Full` leave the event with the caller. Reschedule it through
 bounded application logic or discard it according to the event policy.
-`TooLarge` requires a smaller event. `Closed` is terminal.
+`TooLarge` requires a smaller event. `Closed` is terminal. A notification
+can fail after the FIFO has accepted the event. Fang retries an interrupted
+wake once without enqueueing again. A persistent failure requests
+cancellation, which the owner also checks between polling turns. The
+event may already be on the wire. Neither success nor failure confirms
+peer delivery.
 
 The reader parks between events without reserving a worker. Set both an
 idle write deadline and a total lifetime, each positive and at most one day.
+Both start before the first response head write. Only positive transport
+writes renew the idle deadline. Publishing an event renews neither deadline.
 Choose an idle interval longer than the application heartbeat period.
-Fang never inserts heartbeats or replays events. Dropping the sender drains
-the accepted FIFO. Cancellation, peer loss, expiry and shutdown discard
-unwritten output without a successful final chunk. Sender handles keep a weak
-reference to the queue and cannot publish to a later request.
+Fang never inserts heartbeats or replays events. Dropping the sender asks
+the owner to drain the FIFO and finish. Cancellation, a detected disconnect,
+expiry and shutdown stop further delivery and can leave a partial chunk.
+The owner never starts the terminal zero-size chunk after observing such a failure.
+A TCP FIN alone can leave a parked stream waiting for an event or deadline.
+Sender handles keep a weak reference to the queue and cannot publish to a
+later request.
 
 ### Nonblocking binary streams
 
-Register a dedicated HTTP/1.1 method and pattern with `RouterBuilder::add_pattern_with_binary`. The usual winning route supplies captures. Its global and local pre middleware run before the factory receives the parsed head, an empty body, request values and a `BinarySignal`. A response from a pre callback ends the exchange without calling the factory. Entered contextual post hooks prevent admission. This profile applies the router's security fields, CORS and request ID on a successful reply. It does not report a synchronous dispatch-log event or invoke a custom error renderer for the incremental callbacks.
+Register a dedicated HTTP/1.1 method and pattern with `RouterBuilder::add_pattern_with_binary`. The usual winning route supplies captures. Its global and local pre middleware run before the factory receives the parsed head, an empty body, request values and a `BinarySignal`. A response from a pre callback ends the exchange without calling the factory. Entered contextual post hooks prevent admission. This profile applies the router's security fields, CORS and request ID on a successful reply. Pre-head callback errors follow the route error policy described below. The profile emits no synchronous dispatch-log event.
 
 ```rust
 use fang::{ApplicationError, BinaryProgress, BinaryReply, BinaryStream, BodyLimits,

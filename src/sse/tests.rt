@@ -44,19 +44,42 @@ fn fixture<F: FnOnce(SocketAddr, &Slot, &AtomicBool)>(test: F) {
         builder.add_pattern_with_binary(method, b"/events", body, move |request, _, signal| {
             let mut limits = EventLimits { pending: 2, event_bytes: 17,
                 idle: Duration::from_secs(8), lifetime: Duration::from_secs(20) };
+            let failed_wake = request.raw_query() == Some(b"failed-wake".as_slice());
             let prefill = match request.raw_query() {
                 Some(b"idle") => { limits.idle = Duration::from_millis(180); false }
                 Some(b"total") => { limits.lifetime = Duration::from_millis(180); false }
+                Some(b"active") => { limits.lifetime = Duration::from_millis(1500); false }
                 Some(b"prefill") => true,
                 _ => false,
             };
             let target = issued.clone();
             ReadyEvents::new(request, signal, limits, move |mut sender| {
                 if prefill {
+                    let queue = sender.queue.upgrade().unwrap();
+                    let held = queue.events.lock().unwrap();
+                    assert_eq!(sender.send_data("busy"), Err(EventError::Busy));
+                    drop(held);
                     assert_eq!(sender.send_data("a\r\nb"), Ok(()));
                     assert_eq!(sender.send_data("a\nbc"), Err(EventError::TooLarge));
-                    assert_eq!(sender.send_data(""), Ok(()));
+                    let mut attempts = 0;
+                    assert_eq!(sender.enqueue("", |signal| {
+                        attempts += 1;
+                        if attempts == 1 { return Err(io::ErrorKind::Interrupted.into()); }
+                        signal.notify()
+                    }), Ok(()));
+                    assert_eq!(attempts, 2);
                     assert_eq!(sender.send_data("x"), Err(EventError::Full));
+                }
+                if failed_wake {
+                    // Fail after enqueue but before the owner can produce.
+                    let queue = sender.queue.upgrade().unwrap();
+                    let result = sender.enqueue("x", |_| {
+                        assert_eq!(queue.events.try_lock().unwrap().len(), 1);
+                        Err(io::ErrorKind::Other.into())
+                    });
+                    assert_eq!(result, Err(EventError::Closed));
+                    assert!(sender.is_closed() && sender.signal.is_cancelled());
+                    assert_eq!(sender.send_data("y"), Err(EventError::Closed));
                 }
                 let mut sink = target.lock().unwrap();
                 assert!(sink.is_none());
@@ -106,6 +129,12 @@ fn parked_events_share_one_driver_and_preserve_framing() {
             b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n");
         end(client(addr, b"GET /events HTTP/1.0\r\n\r\n"),
             b"HTTP/1.0 501 Not Implemented\r\nConnection: close\r\nContent-Length: 16\r\n\r\nNot Implemented\n");
+        end(client(addr, b"GET /events HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"),
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n");
+        end(client(addr, b"HEAD /events HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"),
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        end(client(addr, b"GET /events HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"),
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n");
         assert!(slot.lock().unwrap().is_none());
         let mut idle = Vec::new();
         for _ in 0..4 {
@@ -142,6 +171,26 @@ fn expiry_peer_loss_and_stop_retire_parked_publishers() {
             end(client(addr, request.as_bytes()), HEAD);
             wait_closed(&mut slot.lock().unwrap().take().unwrap());
         }
+        end(client(addr, b"GET /events?failed-wake HTTP/1.1\r\nHost:x\r\n\r\n"), b"");
+        wait_closed(&mut slot.lock().unwrap().take().unwrap());
+
+        // Successful writes cannot restart the absolute 1.5 s lifetime.
+        // The idle limit is eight seconds, well outside this observation.
+        let start = Instant::now();
+        let mut active = client(addr, b"GET /events?active HTTP/1.1\r\nHost:x\r\n\r\n");
+        exact(&mut active, HEAD);
+        let mut publisher = slot.lock().unwrap().take().unwrap();
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(publisher.send_data("ok"), Ok(()));
+            exact(&mut active, b"a\r\ndata: ok\n\n\r\n");
+        }
+        let last = Instant::now();
+        end(active, b"");
+        assert!(start.elapsed() >= Duration::from_millis(1400));
+        assert!(last.elapsed() < Duration::from_millis(1300));
+        wait_closed(&mut publisher);
+
         let mut cancelled = client(addr, GET);
         exact(&mut cancelled, HEAD);
         slot.lock().unwrap().take().unwrap().cancel();
