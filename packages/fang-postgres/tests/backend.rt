@@ -809,7 +809,8 @@ fn pipelined_reads() -> Result<(), Error> {
 
     // The same work with separate commands and with one combined exchange.
     let mut pid = 0;
-    let mut work = |tx: &mut Transaction<'_, '_, LoopbackTransport>, first: QueryResult, n: i32| {
+    let mut work = |tx: &mut Transaction<'_, '_, LoopbackTransport>, first: QueryResult, n: i32|
+        -> Result<u64, StatementError> {
         assert_eq!((first.command.as_slice(), first.rows), (b"SELECT 1".as_slice(), vec![vec![Field::I32(1)]]));
         // The first read already holds its row lock in this transaction.
         assert_eq!(observer.query("SELECT n FROM public.pipelined_items FOR UPDATE NOWAIT", &[]).err(),
@@ -848,8 +849,8 @@ fn pipelined_reads() -> Result<(), Error> {
     let used = pool.checkout(TIMEOUT)?.release_with_stats()?.exchanges;
 
     // Local refusals and an early cancellation send nothing and run nothing.
-    let skipped = |report: SettlementReport<(), ()>, error, exchanges| {
-        assert_eq!((report.outcome, report.cleanup), (error, Ok(())));
+    let skipped = |report: SettlementReport<(), ()>, outcome: TransactionOutcome<(), ()>, exchanges: u64| {
+        assert_eq!((report.outcome, report.cleanup), (outcome, Ok(())));
         assert_eq!((report.disposition, report.stats.unwrap().exchanges), (Disposition::Retired, exchanges));
     };
     stop.store(true, Ordering::Release);
@@ -1110,8 +1111,10 @@ fn prepared_inserts() -> Result<(), Error> {
     let mut observer = connect()?;
     observer.query("CREATE TABLE public.prepared_items(n int PRIMARY KEY)", &[])?;
     let stop = AtomicBool::new(false);
-    let scoped = |reads| Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
-        .with_controlled_reads(&[PREPARED, BACKEND], reads)?.with_scoped_inserts(&[ADD_ONCE, ADD_NEW, ADD_LATER]);
+    let scoped = |reads: usize| -> Result<Pool, Error> {
+        Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+            .with_controlled_reads(&[PREPARED, BACKEND], reads)?.with_scoped_inserts(&[ADD_ONCE, ADD_NEW, ADD_LATER])
+    };
     let control = scoped(0)?;
     let pool = scoped(0)?.with_prepared_inserts(2)?;
     let (one, two): (&[Parameter<'_>], &[Parameter<'_>]) = (&[Parameter::I32(1)], &[Parameter::I32(2)]);
