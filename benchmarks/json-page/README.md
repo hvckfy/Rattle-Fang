@@ -30,18 +30,32 @@ All **234** samples use 16 warmups and exactly 512 timed operations in fresh pro
 - The manifest binds the fixed source markers for the two current public writer files and the existing timing helper, harness source hashes, actual executable SHA-256, Linux kernel/architecture and common observed affinity. These marker checks are not complete source-tree or proof admission; the hosted job must independently bind the actual reviewed commit/tree, pinned toolchain and proof-enabled build. The ordinary comparison uses one executable for all arms, not two different checkout builds.
 - A failure or source/binary/mask change produces no completion record. Retain partial diagnostics but do not calculate comparative results from them. Require all 234 planned rows, all 25 byte-oracle receipts, the successful completion record, actual process exit zero, and exact independent replay before reporting medians and paired ratios. Compare the three page arms within each workload, show all paired results and their observed range; the A/A controls describe same-arm variation. No invented confidence interval or global framework ranking.
 
-## Hosted verification plan (not yet run)
+## Fresh borrowed pages
 
-Use the project's approved remote GitHub-hosted Linux runner, the pinned Rattle toolchain (`3237c1496bb7566637d2bacf51c67d8c984d4e56`) and Bazel 9.3.1, with the existing ordinary toolchain installation and actual proof-enabled native build. The independent [JSON page profile workflow](../../.github/workflows/json-page-profile.yml) runs only for pull requests affecting the fixture or its own workflow. The existing sync workflow builds its own fixed targets and does not execute this standalone target. The isolated job checks out the exact PR head, uses the pinned setup action without a proof cache or swap setup, and runs these fixed commands on approved CI, not a local machine:
+The buffer arm uses `JsonBuffer::write_array` for every page, with the same known row count and capacity hint as the fixed arm. The public builder returns the complete empty array directly for zero rows. The ordinary profile above continues to measure the incremental `array`, `end`, `finish` sequence.
+
+[parity.rt](parity.rt) adapts the [Fang-Atuin record writer](https://github.com/hvckfy/Fang-Atuin/blob/ca23ff34422712debc7572da6b75ee57f863b2ef/packages/atuin-record-codec/src/lib.rt#L257-L355). It keeps the field order, independent validation of four dynamic fields, nonnegative index and timestamp, manual decimal loop, plain flags and fallback quoting. All three arms receive the same preformatted UUIDs and the same synthetic byte slices. The fixed arm uses the current Fang fallback. The buffer arm passes checked borrows to `string_ref`. The nested arm composes `JsonWriter` and `JsonArray` after row validation. The application still owns its schema, field limits, NUL policy, UUID conversion and error mapping.
+
+[parity.py](parity.py) checks 18 complete documents against the independent byte oracle. It measures both payloads at 0, 1 and 100 rows in all six orders of the three writers. Each of the 108 samples includes 16 warmups followed by 512 timed operations. One operation writes 256 empty pages, 16 single-record pages or one 100-record page. Short pages sometimes produced zero elapsed time on the Debian VM. The two shorter workloads use fixed batches to keep timing windows above that resolution. Encoder selection runs before the timed loop. Report CPU and rate per document, but P99 for the entire measured operation. Each document includes validation, encoding, full byte comparison and disposal. No prepared field survives an operation. Database work, UUID formatting, HTTP and transport costs are outside the measurement.
+
+[replay_parity.py](replay_parity.py) checks the source markers, document receipts, order, CPU totals, timing windows, percentiles and completion record. Its CSV reports medians and the six paired CPU ratios against the fixed writer. A CPU ratio below one means less process time per document. Compare each payload and size separately. A median of sample P99 values describes these batches only.
+
+## Hosted verification
+
+The [JSON page workflow](../../.github/workflows/json-page-profile.yml) runs for pull requests affecting the fixture or workflow. It pins Rattle to `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel to 9.3.1 on Ubuntu 24.04. Use the measured checkout on the approved Linux runner with an empty output directory.
 
 ```sh
 cd benchmarks/json-page
 python3 -I -B test_run.py
+python3 -I -B test_quoted.py
+python3 -I -B test_parity.py
 bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-  --sandbox_default_allow_network=false //:json_page_profile
-python3 -I -B run.py > samples.jsonl
+  --sandbox_default_allow_network=false //:json_page_profile //:json_parity_profile
+python3 -I -B parity.py > "$OUT/parity.jsonl"
+python3 -I -B replay_parity.py "$OUT/parity.jsonl" > "$OUT/parity.csv"
+python3 -I -B run.py > "$OUT/samples.jsonl"
 ```
 
-Record the exact hosted run/attempt, current Fang and harness commit/tree, pinned compiler digest/version, proof/native build identity, runner model and CPU topology, executable SHA-256, pure test result, exit status, and complete raw `samples.jsonl`. Preserve the existing proof settings, no fallback, and run any ordinary applicable repo checks without altering their policy. The wrapper has a fixed 30-minute measured-run envelope checked before and after each sample; the reused sample timeout bounds an in-flight arm. The hosted job has a 180-minute total deadline, with 120 minutes for the build and 36 minutes for sampling and its in-flight timeout. The artifact `fang-json-page-<run-id>-<attempt>` retains only inputs, executable hash, raw synthetic observations with their checksum and measurement exit status when available. Pure-test and native build results are the ordinary job step conclusions; compiler and test output is not included in the artifact. Require a successful job and exact identity check before comparing samples; incomplete artifacts are diagnostics only. No database or network service is started; no remote target, input corpus, arbitrary executable path, or ref parameter is accepted. Do not retry incomplete data as a success or loosen admission thresholds to obtain a result.
+The artifact `fang-json-page-<run-id>-<attempt>` records checkout, toolchain, kernel, CPU topology, executable hashes and both raw series with checksums. The workflow verifies the borrowed series and runs [replay.py](replay.py) on the ordinary series. Each series has a separate 30-minute measurement envelope and a 36-minute step limit. Report only completed jobs with matching identities and successful replay. Incomplete artifacts are diagnostic only.
 
 Compare allocator traffic only after both calibrated control modes pass on the measured host. The original measurements predate the optional `JsonQuoted` path. Follow the [indexed request guidance](../../docs/DESIGN.md) to distinguish malformed input from a valid document too large to index. Application migration, semantic validation and error precedence remain the consumer's responsibility.

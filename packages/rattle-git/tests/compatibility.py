@@ -36,9 +36,10 @@ def matrix(upstream):
                                   .replace("hvckfy/rattle-process", "papaonlegs/rattle-process")
                                   .replace('name = "rattle_process", version = "0.1.0"',
                                            'name = "rattle_process", version = "0.2.0"'))
-        subprocess.run(["bazel", "build", "//:inventory", "//:fixture"], cwd=consumer, check=True)
+        subprocess.run(["bazel", "build", "//:inventory", "//:fixture", "//:review"], cwd=consumer, check=True)
         subprocess.run([sys.executable, PACKAGE / "tests/repositories.py",
                         consumer / "bazel-bin/fixture", consumer / "bazel-bin/inventory"], check=True)
+        subprocess.run([sys.executable, PACKAGE / "tests/review.py", consumer / "bazel-bin/review"], check=True)
 
 
 if __name__ == "__main__":

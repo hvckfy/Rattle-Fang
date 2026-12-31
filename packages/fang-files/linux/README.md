@@ -48,6 +48,14 @@ python3 -I tests/storage.py
 
 The [instrumented C test](tests/confinement.c) checks actual lookup flags, simulates ENOSYS and mount refusal, injects write and sync failure, swaps a selected entry for a symlink between metadata and data open, replaces the root name, and exercises FIFO, hard-link, directory, permission and collision rejection. It counts data opens and descriptor retention. EXDEV injection is a refusal test only. It creates no privileged mount. The [real foreign image](tests/storage.rt) covers interrupted, oversized, short, declined and competing publications, bounded downloads and early drop under a small descriptor limit.
 
+Two negative controls isolate descriptor revalidation. A substituted regular file
+has the expected size but a different inode. A retained writer truncates the same
+inode between the two metadata reads. Each failure must leave the size output
+untouched and release the temporary descriptors. A fresh snapshot observes the
+shorter length. Replacing the name after admission must leave the original reader
+on its selected bytes. The writer deliberately violates the deployment policy
+for this test. The adapter cannot detect arbitrary changes to file contents.
+
 ## Manual paired measurements for #744
 
 ```sh

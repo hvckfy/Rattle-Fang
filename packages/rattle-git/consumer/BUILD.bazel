@@ -49,3 +49,14 @@ rattle_binary(
     foreign_stack = 524288,
     fallback = False,
 )
+
+rattle_binary(
+    name = "review",
+    root = "review.rt",
+    srcs = ["review.rt"],
+    deps = ["@rattle_git//:rattle_git", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = PROCESS_AXIOMS,
+    foreign_stack = 524288,
+    fallback = False,
+)

@@ -3,6 +3,8 @@
 //! Optional bounded resilience policies. No transport, threads, sleeps, or
 //! default framework behavior. Each endpoint index is caller-defined.
 mod math;
+mod permit;
+pub use self::permit::{OwnedPermit, PermitPool};
 #[cfg(test)]
 mod tests;
 

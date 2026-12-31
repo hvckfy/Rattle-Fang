@@ -55,3 +55,24 @@ rattle_binary(
     o3 = True,
     fallback = False,
 )
+
+# Keep the ordinary payload generator, document bounds and measurement loop.
+genrule(
+    name = "parity_source",
+    srcs = ["main.rt", "parity.rt"],
+    outs = ["parity_profile.rt"],
+    cmd = """
+        sed 's/^fn main() -> io::Result<()> {/fn timing_main() -> io::Result<()> {/' $(location main.rt) > "$@"
+        cat $(location parity.rt) >> "$@"
+    """,
+)
+
+rattle_binary(
+    name = "json_parity_profile",
+    root = "parity_profile.rt",
+    srcs = ["parity_profile.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+)

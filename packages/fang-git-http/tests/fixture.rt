@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
-//! Local integration fixture. Role headers are test controls, never credentials.
+//! Local integration fixture. All credentials are public test labels.
 use fang::{App, ConcurrentConfig, Request, RequestError, RequestValues, Response, ServerConfig};
+use fang_auth::{BasicProfile, GIT_BASIC_BYTES, with_basic};
 use fang_git_http::{Access, CONTROL_BYTES, Denial, Limits, Repositories, mount};
 use fang_https_openssl::HttpsServer;
 use std::io::{self, Write};
@@ -11,6 +12,7 @@ use std::time::Duration;
 struct Fixture {
     revoked: Arc<AtomicBool>,
     notifications: Arc<AtomicUsize>,
+    checks: Arc<AtomicUsize>,
 }
 
 impl Repositories for Fixture {
@@ -21,14 +23,23 @@ impl Repositories for Fixture {
 
     fn authorize(&self, req: &Request, repository: &str, access: Access) -> Result<String, Denial> {
         if repository != "storage.git" { return Err(Denial::NotFound); }
-        let role = req.header_values(b"X-Fixture-Role");
-        if role.len() != 1 { return Err(Denial::Unauthorized); }
-        match role[0] {
-            b"reader" if matches!(access, Access::Read) => Ok("reader".to_string()),
-            b"reader" => Err(Denial::Forbidden),
-            b"writer" if !self.revoked.load(Ordering::Acquire) => Ok("writer".to_string()),
-            _ => Err(Denial::Unauthorized),
-        }
+        let mut scratch = [0; GIT_BASIC_BYTES];
+        let decision = with_basic(req, BasicProfile::Git, &mut scratch, |role, label| {
+            if label != b"fixture" { return Err(Denial::Unauthorized); }
+            match role {
+                b"reader" if matches!(access, Access::Read) => Ok("reader".to_string()),
+                b"reader" => Err(Denial::Forbidden),
+                b"outage" => Err(Denial::Unavailable),
+                b"writer" => {
+                    if matches!(access, Access::Write) { self.checks.fetch_add(1, Ordering::AcqRel); }
+                    if self.revoked.load(Ordering::Acquire) { return Err(Denial::Unauthorized); }
+                    Ok("writer".to_string())
+                }
+                _ => Err(Denial::Unauthorized),
+            }
+        });
+        assert!(scratch.iter().all(|byte| *byte == 0));
+        decision.map_err(|_| Denial::Unauthorized)?
     }
 
     fn post_push(&self, repository: &str, actor: &str, _: &[u8]) -> Result<(), RequestError> {
@@ -44,7 +55,8 @@ fn main() -> io::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let revoked = Arc::new(AtomicBool::new(false));
     let notifications = Arc::new(AtomicUsize::new(0));
-    let fixture = Fixture { revoked: revoked.clone(), notifications: notifications.clone() };
+    let checks = Arc::new(AtomicUsize::new(0));
+    let fixture = Fixture { revoked: revoked.clone(), notifications: notifications.clone(), checks: checks.clone() };
     let mut app = App::new();
     let timeout = Duration::from_secs(30);
     mount(&mut app, &args[1], fixture, Limits {
@@ -52,6 +64,9 @@ fn main() -> io::Result<()> {
     })?;
     app.get(b"/health", move |_: &Request, _: &mut RequestValues| {
         Response::text(&notifications.load(Ordering::Acquire).to_string())
+    })?;
+    app.get(b"/checks", move |_: &Request, _: &mut RequestValues| {
+        Response::text(&checks.load(Ordering::Acquire).to_string())
     })?;
     app.post(b"/revoke", move |_: &Request, _: &mut RequestValues| {
         revoked.store(true, Ordering::Release);

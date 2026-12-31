@@ -1,6 +1,122 @@
 #![dialect(Rust)]
 
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+fn require_transfer<T: Send + Sync + 'static>(item: T) -> T { item }
+
+fn handoff(slot: &mut Option<OwnedPermit>, permit: OwnedPermit) -> Result<(), OwnedPermit> {
+    if slot.is_some() { return Err(permit); }
+    *slot = Some(permit);
+    Ok(())
+}
+
+#[test]
+fn shared_pools_refuse_without_spending_another_routes_budget() {
+    assert!(PermitPool::new(0).is_none());
+    if usize::MAX > u32::MAX as usize {
+        assert!(PermitPool::new((u32::MAX as u64 + 1) as usize).is_none());
+    }
+    assert_eq!(PermitPool::new(u32::MAX as usize).unwrap().capacity(), u32::MAX as usize);
+    let git = PermitPool::new(1).unwrap();
+    let archives = git.clone();
+    let files = PermitPool::new(1).unwrap();
+    let transfer = require_transfer(git.try_acquire().unwrap());
+    drop(git);
+    let mut slot = None;
+    assert!(handoff(&mut slot, files.try_acquire().unwrap()).is_ok());
+    assert_eq!(archives.active(), 1);
+    assert!(archives.try_acquire().is_none());
+    // The full destination returns the incoming owner. Neither slot was lost.
+    let rejected = handoff(&mut slot, transfer);
+    assert!(rejected.is_err());
+    assert_eq!(files.active(), 1);
+    drop(slot);
+    assert_eq!(files.active(), 0);
+    assert_eq!(archives.active(), 1);
+    assert!(archives.try_acquire().is_none());
+    drop(rejected);
+    assert_eq!(archives.active(), 0);
+    // Destroying the last issuing handle cannot invalidate an outstanding permit.
+    let last = archives.try_acquire().unwrap();
+    drop(archives);
+    drop(last);
+}
+
+fn await_count(value: &AtomicUsize, expected: usize) {
+    let start = Instant::now();
+    while value.load(Ordering::Acquire) != expected {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn concurrent_owners_hold_the_limit_until_physical_cleanup() {
+    const CLIENTS: usize = 12;
+    let pool = PermitPool::new(3).unwrap();
+    for _ in 0..3 {
+        let ready = AtomicUsize::new(0);
+        let acquired = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        let release = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..CLIENTS {
+                workers.push(scope.spawn(|| {
+                    ready.fetch_add(1, Ordering::AcqRel);
+                    await_count(&ready, CLIENTS);
+                    let permit = pool.try_acquire();
+                    if permit.is_some() { acquired.fetch_add(1, Ordering::AcqRel); }
+                    completed.fetch_add(1, Ordering::AcqRel);
+                    await_count(&release, 1);
+                    drop(permit);
+                }));
+            }
+            await_count(&completed, CLIENTS);
+            assert_eq!(acquired.load(Ordering::Acquire), pool.capacity());
+            assert_eq!(pool.active(), pool.capacity());
+            assert!(pool.try_acquire().is_none());
+            release.store(1, Ordering::Release);
+            for worker in workers { worker.join().unwrap(); }
+        });
+        assert_eq!(pool.active(), 0);
+    }
+}
+
+#[test]
+fn cancellation_is_distinct_from_releasing_a_handed_off_charge() {
+    let pool = PermitPool::new(1).unwrap();
+    let cancel = AtomicBool::new(false);
+    let cleaning = AtomicUsize::new(0);
+    let release = AtomicUsize::new(0);
+    let permit = pool.try_acquire().unwrap();
+    thread::scope(|scope| {
+        let signal = &cancel;
+        let started = &cleaning;
+        let finish = &release;
+        let worker = scope.spawn(move || {
+            let start = Instant::now();
+            while !signal.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::yield_now();
+            }
+            started.store(1, Ordering::Release);
+            await_count(finish, 1);
+            drop(permit);
+        });
+        cancel.store(true, Ordering::Release);
+        await_count(&cleaning, 1);
+        assert_eq!(pool.active(), 1);
+        assert!(pool.try_acquire().is_none());
+        release.store(1, Ordering::Release);
+        worker.join().unwrap();
+    });
+    assert_eq!(pool.active(), 0);
+    assert!(pool.try_acquire().is_some());
+    assert_eq!(pool.active(), 0);
+}
 
 fn configured() -> Config {
     Config {

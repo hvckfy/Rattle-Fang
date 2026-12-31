@@ -1,5 +1,8 @@
 # Compare HTTP/1 transports on one hosted Linux runner
 
+For admission, response metadata and delayed redirects alongside short
+requests, use the [mixed TCP and TLS profile](mixed/README.md).
+
 Use the [transport profile](../../../.github/package-suite/transport-measure.sh) from the root of a full checkout on GitHub-hosted Ubuntu 24.04 x86-64 after the repository's pinned `setup-rattle` step. Supply the reviewed, full 40-character base commit and an absolute artifact directory. The candidate is the workflow's exact `GITHUB_SHA`. The base must be an ancestor with the same pinned upstream process dependency and provider source.
 
 ```sh

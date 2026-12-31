@@ -4,11 +4,9 @@
 mod upload;
 pub use upload::{stage_body, stage_part};
 
-use fang::{ApplicationError, Request, Response, Status, StreamOptions, StreamWriter, mime_type_for_name};
-use fang_files::{Download, Error, Request as Method, Snapshot};
-use fang_files::ranges::{select, Selection};
+use fang::{ApplicationError, ByteRange, Request, Response, Status, StreamOptions, StreamWriter, mime_type_for_name};
+use fang_files::{Download, Error, Request as Method, Snapshot, Window};
 use fang_files_linux::Root;
-use std::sync::Mutex;
 
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
 pub const MAX_STREAM_BYTES: usize = 1_099_511_627_776;
@@ -68,20 +66,17 @@ impl Asset {
             let response = Response::new(Status::NotModified, Vec::new()).ok_or(ApplicationError::Internal)?;
             return self.metadata(response, None);
         }
-        let ranges = request.header_values(b"Range");
-        let conditions = request.header_values(b"If-Range");
-        let selection = select(method, total, &ranges, &conditions, tag);
-        let (status, window, content_range) = match selection {
-            Selection::Unsatisfiable => {
+        let (status, window, content_range) = match request.byte_range(total, tag) {
+            ByteRange::Unsatisfiable => {
                 let status = Status::from_code(416).ok_or(ApplicationError::Internal)?;
                 let response = Response::new(status, Vec::new()).ok_or(ApplicationError::Internal)?;
                 return self.metadata(response, Some(format!("bytes */{}", total)));
             }
-            Selection::Partial(window) => {
-                let last = window.start + (window.bytes - 1);
-                (Status::PartialContent, Some(window), Some(format!("bytes {}-{}/{}", window.start, last, total)))
+            ByteRange::Partial { start, bytes } => {
+                let last = start + (bytes - 1);
+                (Status::PartialContent, Some(Window { start, bytes }), Some(format!("bytes {}-{}/{}", start, last, total)))
             }
-            Selection::Full => (Status::Ok, None, None),
+            ByteRange::Full => (Status::Ok, None, None),
         };
         let mut reader = Download::new(version, method, window, self.limit as u64)
             .map_err(|_| ApplicationError::NotFound)?;
@@ -90,11 +85,10 @@ impl Asset {
         if self.stream {
             if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
             let options = StreamOptions { content_length: Some(length), ..StreamOptions::default() };
-            // Drop the HEAD snapshot here. For GET move the reader exactly once
-            // out of Fang's Fn callback before performing any blocking I/O.
-            let pending = Mutex::new(if method == Method::Head { None } else { Some(reader) });
+            // HEAD uses the selected length but never needs the open snapshot.
+            let pending = if method == Method::Head { drop(reader); None } else { Some(reader) };
             let mut response = Response::stream_with(status, options, move |writer: &mut StreamWriter| {
-                let mut file = pending.lock().map_err(|_| "file unavailable")?.take().ok_or("file unavailable")?;
+                let mut file = pending.ok_or("file unavailable")?;
                 let mut block = [0u8; STREAM_BLOCK];
                 loop {
                     writer.flush()?;

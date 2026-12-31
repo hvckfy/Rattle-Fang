@@ -1,12 +1,17 @@
 use crate::{MAX_CHUNK_BYTES, ProcessStream};
 use rattle_process::{Child, Command, Group, Stdio};
+use std::cell::Cell;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::time::{Duration, Instant};
 
-struct Permit(Arc<AtomicUsize>);
+// Cell deliberately makes a permit Send but not Sync.
+struct Permit(Arc<AtomicUsize>, Cell<bool>);
 
 impl Drop for Permit {
-    fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+    fn drop(&mut self) {
+        assert!(self.1.get());
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 fn sleeper(stdout: Stdio, stderr: Stdio) -> Child {
@@ -18,7 +23,7 @@ fn sleeper(stdout: Stdio, stderr: Stdio) -> Child {
 fn task(count: &Arc<AtomicUsize>) -> ProcessStream<Permit> {
     let child = sleeper(Stdio::Pipe, Stdio::Null);
     let deadline = Instant::now().checked_add(Duration::from_secs(5)).unwrap();
-    ProcessStream::new(child, Permit(count.clone()), deadline, 3).unwrap()
+    ProcessStream::new(child, Permit(count.clone(), Cell::new(true)), deadline, 3).unwrap()
 }
 
 #[test]
@@ -26,10 +31,10 @@ fn rejection_and_unrun_drafts_release_each_permit_once() {
     let count = Arc::new(AtomicUsize::new(0));
     for (out, err) in [(Stdio::Null, Stdio::Null), (Stdio::Pipe, Stdio::Pipe)] {
         let deadline = Instant::now().checked_add(Duration::from_secs(5)).unwrap();
-        assert!(ProcessStream::new(sleeper(out, err), Permit(count.clone()), deadline, 3).is_err());
+        assert!(ProcessStream::new(sleeper(out, err), Permit(count.clone(), Cell::new(true)), deadline, 3).is_err());
     }
     let child = sleeper(Stdio::Pipe, Stdio::Null);
-    assert!(ProcessStream::new(child, Permit(count.clone()), Instant::now(), 3).is_err());
+    assert!(ProcessStream::new(child, Permit(count.clone(), Cell::new(true)), Instant::now(), 3).is_err());
     assert_eq!(count.load(Ordering::SeqCst), 3);
     assert!(task(&count).with_chunk_bytes(0).is_err());
     assert!(task(&count).with_chunk_bytes(MAX_CHUNK_BYTES + 1).is_err());

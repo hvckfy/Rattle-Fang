@@ -1,4 +1,5 @@
 """Fixed paired JsonBuffer and JsonQuoted profile. Run on the approved Linux runner."""
+import ast
 import importlib.util
 import itertools
 import os
@@ -51,7 +52,17 @@ def source_identity(revision, *, working_tree):
         if working_tree and source != (page.REPO / path).read_bytes():
             raise ValueError(f"uncommitted source difference in {path}")
         markers[path] = {"git_blob": page.git_blob(source), "sha256": page.sha256(source)}
-    for path, pin in page.SOURCE_PINS.items():
+    pins = page.SOURCE_PINS
+    if not working_tree:
+        # A recorded run must satisfy the pins from its own driver. Read the
+        # literal without importing or executing code from the old checkout.
+        driver = ast.parse(git("show", f"{revision}:benchmarks/json-page/run.py"))
+        assignment, = [node for node in driver.body if isinstance(node, ast.Assign)
+                       and any(isinstance(t, ast.Name) and t.id == "SOURCE_PINS" for t in node.targets)]
+        pins = ast.literal_eval(assignment.value)
+        if pins.keys() != page.SOURCE_PINS.keys():
+            raise ValueError("unexpected set of reviewed source markers")
+    for path, pin in pins.items():
         if markers[path]["git_blob"] != pin:
             raise ValueError(f"unexpected reviewed source marker for {path}")
     return markers
