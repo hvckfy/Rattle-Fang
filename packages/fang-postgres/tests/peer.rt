@@ -811,6 +811,17 @@ const BEGIN_WRITE: &[u8] = b"\0BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE\
 const BEGUN: &[u8] = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T";
 const ROLLED_BACK: &[u8] = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I";
 
+// The client must close without another statement. Bytes that it left unread turn
+// its close into a reset.
+fn finished(mut stream: TcpStream) -> io::Result<()> {
+    let mut byte = [0; 1];
+    match stream.shutdown(std::net::Shutdown::Write).and_then(|_| stream.read(&mut byte)) {
+        Ok(count) => { assert_eq!(count, 0); Ok(()) }
+        Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 // Answer each expected statement once. The peer then accepts no more SQL,
 // and a connector error proves that the only slot is free again.
 fn settle_with_peer<F>(scoped: bool, script: &[(&[u8], &[u8])], body: F)
@@ -835,10 +846,7 @@ where F: FnOnce(&mut Transaction<'_, '_, LoopbackTransport>) -> Result<Settlemen
                 consume_query(&mut stream, parse)?;
                 stream.write_all(reply)?;
             }
-            stream.shutdown(std::net::Shutdown::Write)?;
-            let mut byte = [0; 1];
-            assert_eq!(stream.read(&mut byte)?, 0);
-            Ok(())
+            finished(stream)
         });
         let report = pool.checkout(timeout).unwrap().settle_transaction(mode, timeout, &AtomicBool::new(false), body);
         assert_eq!(report.disposition, Disposition::Retired);
@@ -933,10 +941,7 @@ fn pipelined(reply: &[u8], cancel: bool, script: &[(&[u8], &[u8])]) -> io::Resul
                 consume_query(&mut stream, parse)?;
                 stream.write_all(reply)?;
             }
-            stream.shutdown(std::net::Shutdown::Write)?;
-            let mut byte = [0; 1];
-            assert_eq!(stream.read(&mut byte)?, 0);
-            Ok(())
+            finished(stream)
         });
         let report = pool.checkout(timeout).unwrap().settle_transaction_with_read("SELECT 1", &[], timeout, stop, |_, first| {
             assert_eq!(first.rows, vec![vec![Field::I32(7)]]);

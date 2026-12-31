@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Error, Field, Parameter, SessionOperations, TransactionStatus};
+use fang_postgres::{Disposition, Error, Field, Parameter, ReturningPolicy, SessionOperations, Settlement,
+    TransactionMode, TransactionOutcome, TransactionStatus, Type, WriteCommand};
 use fang_postgres_secure::{Config, Connection, Lease, Pool, connect, pool, pool_extended};
 use fang_postgres_secure::readiness::{Expectations, ProbeError, Report, TlsEvidence, probe, verify_lease};
 use std::fs;
@@ -142,6 +143,47 @@ fn secure_operations(ca: &str, password: &[u8]) -> Result<(), Error> {
     drop(pool);
     println!("Verified scoped typed repository on TLS/SCRAM session and lease, rollback, exact command commit, owned result, reset and failed-COMMIT retirement");
     Ok(())
+}
+
+fn tls_backend(rows: &[Vec<Field>]) -> i32 {
+    assert_eq!(rows[0][1], Field::Bool(true));
+    match &rows[0][0] { Field::I32(pid) => *pid, _ => panic!("expected backend pid") }
+}
+
+// Managed writes with returned rows on one TLS session: commit, refuse, then retire.
+fn managed_writes(ca: &str, password: &[u8]) -> Result<(), Error> {
+    const ADD: &str = "INSERT INTO public.secure_returned(name) VALUES($1) ON CONFLICT DO NOTHING RETURNING id, name";
+    const BACKEND: &str = "SELECT pg_backend_pid(), ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()";
+    let timeout = Duration::from_secs(5);
+    let mut observer = connect(&config(15434, "localhost", ca, password)?, timeout, timeout)?;
+    observer.query("CREATE TABLE public.secure_returned(id bigint GENERATED ALWAYS AS IDENTITY, name text UNIQUE)", &[])?;
+    let pool = pool(config(15434, "localhost", ca, password)?, 1, timeout)?;
+    let policy = ReturningPolicy { command: WriteCommand::Insert, columns: &[Type::I64, Type::Text], minimum: 0, maximum: 1 };
+    let stop = AtomicBool::new(false);
+    let mut first = None;
+    for (name, retire) in [("kept", false), ("kept", false), ("gone", true)] {
+        let report = pool.checkout(timeout)?.settle_transaction(TransactionMode::ReadCommittedWrite, timeout, &stop, |tx| {
+            let used = tls_backend(&tx.select(BACKEND, &[])?.rows);
+            assert_eq!(*first.get_or_insert(used), used);
+            let mut rows = tx.execute_returning(ADD, &[Parameter::Text(name)], policy)?.rows;
+            let Some(row) = rows.pop() else { return Ok(Settlement::Refuse("taken")); };
+            assert_eq!(row[1], Field::Text(name.as_bytes().to_vec()));
+            if retire { Ok(Settlement::Retire("policy")) } else { Ok(Settlement::Commit(())) }
+        });
+        let disposition = if retire { Disposition::Retired } else { Disposition::Returned };
+        assert_eq!((report.failure, report.cleanup, report.disposition), (None, Ok(()), disposition));
+        match report.outcome {
+            TransactionOutcome::Committed(()) => assert!(!retire),
+            outcome => assert_eq!(outcome, TransactionOutcome::Refused(if retire { "policy" } else { "taken" })),
+        }
+    }
+    let mut lease = pool.checkout(timeout)?;
+    assert_ne!(Some(tls_backend(&lease.query(BACKEND, &[])?.rows)), first);
+    lease.release()?;
+    assert_eq!(observer.query("SELECT name FROM public.secure_returned", &[])?.rows,
+        vec![vec![Field::Text(b"kept".to_vec())]]);
+    observer.query("DROP TABLE public.secure_returned", &[])?;
+    observer.close()
 }
 
 fn check_database(pool: &Pool, cancelled: &AtomicBool) -> Result<Report, ProbeError> {
@@ -400,6 +442,7 @@ fn main() -> Result<(), Error> {
     // Existing pool() is intentionally still compatible with the 1–32 profile.
     assert!(fang_postgres_secure::pool(config(15434, "localhost", &ca, &password)?, 33, timeout).is_err());
     secure_operations(&ca, &password)?;
+    managed_writes(&ca, &password)?;
     readiness_checks(&ca, &password)?;
     extended_capacity(&ca, &password, 100)?;
     extended_capacity(&ca, &password, 128)?;
