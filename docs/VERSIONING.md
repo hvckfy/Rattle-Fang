@@ -126,4 +126,4 @@ Pin a release tag or an exact commit, together with the archive digest, and use 
 
 ## Planned
 
-- Independently reproduce both published `v0.2.0` assets as tracked in [#255](https://github.com/hvckfy/Rattle-Fang/issues/255). The [release status](STATUS.md#release-and-installation) records publication and reproduction separately.
+- Independently reproduce the published assets of `v0.2.0`, as tracked in [#255](https://github.com/hvckfy/Rattle-Fang/issues/255), and of `v0.2.1`. The [release status](STATUS.md#release-and-installation) records publication and reproduction separately.
