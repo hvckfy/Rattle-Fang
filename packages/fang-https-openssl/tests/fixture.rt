@@ -564,8 +564,18 @@ fn expect_closed(mut sender: fang::EventSender) {
     assert_eq!(sender.send_data("late"), Err(fang::EventError::Closed));
 }
 
+// The application keeps this log and interprets the cursor. Fang does neither.
+const LOG: [(&str, &str); 3] = [("log-1", "one\r\nid: log-9"), ("log-2", ""), ("log-3", "three")];
+
+fn after_cursor(request: &Request) -> Result<usize, ApplicationError> {
+    let Some(cursor) = request.unique_header(b"Last-Event-ID").map_err(|_| ApplicationError::BadRequest)?
+        else { return Ok(0); };
+    let known = LOG.iter().position(|(id, _)| id.as_bytes() == cursor).ok_or(ApplicationError::BadRequest)?;
+    Ok(known + 1)
+}
+
 fn parked_events(server: &HttpsServer) -> io::Result<()> {
-    use fang::{EventError, EventLimits, ReadyEvents, ReadyHttpConfig, RouterBuilder, run_ready_http1};
+    use fang::{EventError, EventId, EventLimits, ReadyEvents, ReadyHttpConfig, RouterBuilder, run_ready_http1};
     use std::sync::Mutex;
     let slots = Arc::new(Mutex::new(Subscribers::default()));
     let mut builder = RouterBuilder::new(&[]);
@@ -601,6 +611,24 @@ fn parked_events(server: &HttpsServer) -> io::Result<()> {
             })
         }, &[]).unwrap();
     }
+    builder.add_pattern_with_binary(b"GET", b"/log", body, move |request, _, signal| {
+        let next = after_cursor(request)?;
+        // The first event encodes to exactly 37 bytes, including its ID line.
+        let limits = EventLimits { pending: 2, event_bytes: 37, idle: Duration::from_secs(20),
+            lifetime: Duration::from_secs(30) };
+        ReadyEvents::new(request, signal, limits, move |mut sender| {
+            for (index, (id, text)) in LOG[next..].iter().enumerate() {
+                let id = EventId::new(id).unwrap();
+                let mut long = String::from(LOG[0].1);
+                long.push('x');
+                // Neither refusal may leave a partial frame before the next event.
+                assert_eq!(sender.send_event(id, &long), Err(EventError::TooLarge));
+                let expected = if index < 2 { Ok(()) } else { Err(EventError::Full) };
+                assert_eq!(sender.send_event(id, text), expected);
+            }
+            Ok(())
+        })
+    }, &[]).unwrap();
     builder.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("healthy"), &[]).unwrap();
     let router = builder.build().unwrap();
     let stop = AtomicBool::new(false);

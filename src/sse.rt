@@ -14,7 +14,7 @@ use std::time::Duration;
 pub struct EventLimits {
     /// 1..=256 queued events, up to 1 MiB of encoded data in total.
     pub pending: usize,
-    /// 8..=16384 bytes per encoded event, including field prefixes and LFs.
+    /// 8..=16384 bytes per encoded event, including any ID line, field prefixes and LFs.
     pub event_bytes: usize,
     /// Renewed only by successful transport writes, including the response head.
     pub idle: Duration,
@@ -32,6 +32,22 @@ impl EventLimits {
         self.pending > 0 && self.pending <= 256 && self.event_bytes >= 8
             && self.event_bytes <= 16384 && self.pending * self.event_bytes <= 1048576
             && self.options().valid()
+    }
+}
+
+/// The value of an SSE `id` field, which a browser returns in `Last-Event-ID`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EventId<'a>(&'a str);
+
+impl<'a> EventId<'a> {
+    /// Accept 1..=256 printable ASCII bytes without a leading or trailing space.
+    /// CR, LF and NUL cannot occur in the field. Fang refuses or trims the other
+    /// excluded bytes in a request. An empty ID would erase the client's cursor.
+    pub fn new(id: &'a str) -> Option<Self> {
+        let bytes = id.as_bytes();
+        let valid = !bytes.is_empty() && bytes.len() <= 256 && bytes.iter().all(|b| *b >= 32 && *b <= 126)
+            && !bytes.starts_with(b" ") && !bytes.ends_with(b" ");
+        if valid { Some(Self(id)) } else { None }
     }
 }
 
@@ -58,16 +74,29 @@ impl EventSender {
 
     /// Enqueue one UTF-8 data event. Never wait for capacity or socket I/O.
     pub fn send_data(&mut self, text: &str) -> Result<(), EventError> {
-        self.enqueue(text, BinarySignal::notify)
+        self.enqueue(None, text, BinarySignal::notify)
     }
 
-    fn enqueue<F: FnMut(&BinarySignal) -> io::Result<bool>>(&mut self, text: &str, notify: F)
-        -> Result<(), EventError> {
+    /// Enqueue one data event that moves the client's cursor to `id` once its
+    /// final blank line arrives. The ID line counts against `event_bytes`.
+    pub fn send_event(&mut self, id: EventId<'_>, text: &str) -> Result<(), EventError> {
+        self.enqueue(Some(id), text, BinarySignal::notify)
+    }
+
+    fn enqueue<F: FnMut(&BinarySignal) -> io::Result<bool>>(&mut self, id: Option<EventId<'_>>, text: &str,
+        notify: F) -> Result<(), EventError> {
         if self.is_closed() { return Err(EventError::Closed); }
         let queue = self.queue.upgrade().ok_or(EventError::Closed)?;
         let mut rest = text.as_bytes();
-        let size = event_size(rest, queue.limits.event_bytes).ok_or(EventError::TooLarge)?;
-        let mut event = Vec::with_capacity(size);
+        let prefix = id.map_or(0, |id| b"id: ".len() + id.0.len() + 1);
+        let size = queue.limits.event_bytes.checked_sub(prefix).and_then(|left| event_size(rest, left))
+            .ok_or(EventError::TooLarge)?;
+        let mut event = Vec::with_capacity(prefix + size);
+        if let Some(id) = id {
+            event.extend_from_slice(b"id: ");
+            event.extend_from_slice(id.0.as_bytes());
+            event.push(b'\n');
+        }
         loop {
             let (line, next) = line_parts(rest);
             event.extend_from_slice(b"data: ");

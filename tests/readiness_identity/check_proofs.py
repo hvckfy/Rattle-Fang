@@ -446,6 +446,8 @@ NATIVE_NAMES = (
     "fang::server::teardown_serializes_listener_release_and_queued_dispatch",
     "fang::server::waits_share_one_count_and_hold_one_descriptor_each",
     "fang::server::websocket_upgrade_parks_sessions_and_preserves_http_capacity",
+    "fang::sse::tests::a_reconnect_resumes_after_the_last_event_id",
+    "fang::sse::tests::event_ids_are_bounded_and_charged_with_their_frame",
     "fang::sse::tests::expiry_peer_loss_and_stop_retire_parked_publishers",
     "fang::sse::tests::parked_events_share_one_driver_and_preserve_framing",
     "fang::stopped_idle_worker_does_not_start_a_followup_head_or_body_read",

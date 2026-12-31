@@ -52,6 +52,15 @@ fn fixture<F: FnOnce(SocketAddr, &Slot, &AtomicBool)>(test: F) {
                 Some(b"prefill") => true,
                 _ => false,
             };
+            let ids = request.raw_query() == Some(b"ids".as_slice());
+            let resume = if request.raw_query() == Some(b"resume".as_slice()) {
+                let cursor = request.unique_header(b"Last-Event-ID").map_err(|_| ApplicationError::BadRequest)?;
+                Some(match cursor {
+                    None => 1,
+                    Some(id) if id.len() == 1 && id[0] >= b'1' && id[0] <= b'7' => id[0] - b'0' + 1,
+                    Some(_) => return Err(ApplicationError::BadRequest),
+                })
+            } else { None };
             let target = issued.clone();
             ReadyEvents::new(request, signal, limits, move |mut sender| {
                 if prefill {
@@ -62,7 +71,7 @@ fn fixture<F: FnOnce(SocketAddr, &Slot, &AtomicBool)>(test: F) {
                     assert_eq!(sender.send_data("a\r\nb"), Ok(()));
                     assert_eq!(sender.send_data("a\nbc"), Err(EventError::TooLarge));
                     let mut attempts = 0;
-                    assert_eq!(sender.enqueue("", |signal| {
+                    assert_eq!(sender.enqueue(None, "", |signal| {
                         attempts += 1;
                         if attempts == 1 { return Err(io::ErrorKind::Interrupted.into()); }
                         signal.notify()
@@ -70,10 +79,27 @@ fn fixture<F: FnOnce(SocketAddr, &Slot, &AtomicBool)>(test: F) {
                     assert_eq!(attempts, 2);
                     assert_eq!(sender.send_data("x"), Err(EventError::Full));
                 }
+                if ids {
+                    let id = EventId::new("7").unwrap();
+                    let long = "x".repeat(256);
+                    assert_eq!(sender.send_event(EventId::new(&long).unwrap(), ""), Err(EventError::TooLarge));
+                    assert_eq!(sender.send_event(id, "abcd"), Err(EventError::TooLarge));
+                    assert_eq!(sender.send_event(id, "a\n"), Err(EventError::TooLarge));
+                    // Exactly 17 bytes, including the ID line and the blank line.
+                    assert_eq!(sender.send_event(id, "abc"), Ok(()));
+                    assert_eq!(sender.send_data("id: 9"), Ok(()));
+                    assert_eq!(sender.send_event(id, ""), Err(EventError::Full));
+                }
+                if let Some(first) = resume {
+                    for event in first..first + 2 {
+                        let id = event.to_string();
+                        assert_eq!(sender.send_event(EventId::new(&id).unwrap(), "ok"), Ok(()));
+                    }
+                }
                 if failed_wake {
                     // Fail after enqueue but before the owner can produce.
                     let queue = sender.queue.upgrade().unwrap();
-                    let result = sender.enqueue("x", |_| {
+                    let result = sender.enqueue(None, "x", |_| {
                         assert_eq!(queue.events.try_lock().unwrap().len(), 1);
                         Err(io::ErrorKind::Other.into())
                     });
@@ -160,6 +186,46 @@ fn parked_events_share_one_driver_and_preserve_framing() {
             drop(source);
             end(socket, b"b\r\ndata: end\n\n\r\n0\r\n\r\n");
         }
+    });
+}
+
+#[test]
+fn event_ids_are_bounded_and_charged_with_their_frame() {
+    let long = "x".repeat(257);
+    for good in ["0", "id: 9", "a b", "~", &long[1..]] { assert!(EventId::new(good).is_some()); }
+    for bad in ["", "\r", "a\nid: 9", "a\0", " a", "a ", " ", "\ta", "a\u{7f}", "\u{e9}", &long] {
+        assert!(EventId::new(bad).is_none());
+    }
+    fixture(|addr, slot, _| {
+        let mut socket = client(addr, b"GET /events?ids HTTP/1.1\r\nHost:x\r\n\r\n");
+        exact(&mut socket, HEAD);
+        exact(&mut socket, b"c\r\nid: 7\ndata: \r\n5\r\nabc\n\n\r\nc\r\ndata: id: 9\n\r\n1\r\n\n\r\n");
+        drop(slot.lock().unwrap().take().unwrap());
+        end(socket, b"0\r\n\r\n");
+    });
+}
+
+#[test]
+fn a_reconnect_resumes_after_the_last_event_id() {
+    fixture(|addr, slot, _| {
+        let mut first = client(addr, b"GET /events?resume HTTP/1.1\r\nHost:x\r\n\r\n");
+        exact(&mut first, HEAD);
+        exact(&mut first, b"c\r\nid: 1\ndata: \r\n4\r\nok\n\n\r\n");
+        drop(first);
+        slot.lock().unwrap().take().unwrap().cancel();
+
+        let mut second = client(addr, b"GET /events?resume HTTP/1.1\r\nHost:x\r\nLast-Event-ID: 1\r\n\r\n");
+        exact(&mut second, HEAD);
+        exact(&mut second, b"c\r\nid: 2\ndata: \r\n4\r\nok\n\n\r\nc\r\nid: 3\ndata: \r\n4\r\nok\n\n\r\n");
+        drop(slot.lock().unwrap().take().unwrap());
+        end(second, b"0\r\n\r\n");
+
+        for cursor in ["Last-Event-ID: 1\r\nLast-Event-ID: 1", "Last-Event-ID: later"] {
+            let request = format!("GET /events?resume HTTP/1.1\r\nHost:x\r\n{}\r\n\r\n", cursor);
+            end(client(addr, request.as_bytes()),
+                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n");
+        }
+        assert!(slot.lock().unwrap().is_none());
     });
 }
 

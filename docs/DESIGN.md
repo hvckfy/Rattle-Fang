@@ -446,10 +446,10 @@ routes without Expect. Synchronous `Response::sse` retains its existing policy.
 
 Each listener slot holds one FIFO. Choose 1–256 pending events, 8–16,384
 encoded bytes per event and a product at most 1 MiB. The budget counts
-`data: ` prefixes, line normalization and final LFs. Provision space for
-metadata, the producer's one temporary frame and the transport buffers as
-well. One event can span several HTTP chunks. `send_data` never waits for
-queue capacity or network I/O.
+any ID line, `data: ` prefixes, line normalization and final LFs. Provision
+space for metadata, the producer's one temporary frame and the transport
+buffers as well. One event can span several HTTP chunks. `send_data` and
+`send_event` never wait for queue capacity or network I/O.
 `Busy` and `Full` leave the event with the caller. Reschedule it through
 bounded application logic or discard it according to the event policy.
 `TooLarge` requires a smaller event. `Closed` is terminal. A notification
@@ -471,6 +471,47 @@ The owner never starts the terminal zero-size chunk after observing such a failu
 A TCP FIN alone can leave a parked stream waiting for an event or deadline.
 Sender handles keep a weak reference to the queue and cannot publish to a
 later request.
+
+#### Resume after a disconnect
+
+`send_event(id, text)` writes one `id: ` line before the same data lines.
+A browser stores the ID when the final blank line arrives and returns it in
+`Last-Event-ID` when it reconnects. `send_data` writes no ID and leaves the
+stored one unchanged. Text that looks like an `id:` line stays data.
+
+`EventId::new` accepts 1–256 printable ASCII bytes without an edge space. It
+returns `None` for CR, LF and NUL, which would break the field, and for other
+bytes that Fang refuses or trims in the returned request field. It also
+returns `None` for an empty ID. An empty `id` field makes a browser forget its
+position and omit `Last-Event-ID`, so Fang offers no way to send one.
+
+Read the cursor in the route callback, before subscribing:
+
+```rust
+builder.add_pattern_with_binary(b"GET", b"/jobs/:job/log", body, move |request, _, signal| {
+    let cursor = request.unique_header(b"Last-Event-ID").map_err(|_| ApplicationError::BadRequest)?;
+    let next = logs.position_after(request, cursor)?;
+    let logs = logs.clone();
+    ReadyEvents::new(request, signal, limits, move |sender| logs.subscribe(next, sender))
+}, &[])?;
+```
+
+The coordinator behind `subscribe` publishes the stored events from that
+position:
+
+```rust
+let id = EventId::new(&entry.id).ok_or(ApplicationError::Internal)?;
+sender.send_event(id, &entry.text)
+```
+
+`logs` is application code. The application stores and expires the events,
+interprets the cursor and authorizes every reconnect. Treat the cursor as
+untrusted input. Fang keeps no event after its queue is gone, so publish again
+everything after the cursor, including events that an earlier queue accepted.
+A browser reconnects after the stream ends or breaks. A reply other than a 200
+with this media type, such as a 400 for an unknown cursor, ends its automatic
+reconnection. The [TLS fixture](../packages/fang-https-openssl/tests/fixture.rt)
+contains a complete log route.
 
 ### Nonblocking binary streams
 
