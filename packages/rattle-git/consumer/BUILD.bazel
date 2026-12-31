@@ -53,7 +53,7 @@ rattle_binary(
 rattle_binary(
     name = "review",
     root = "review.rt",
-    srcs = ["review.rt"],
+    srcs = ["review.rt", "pages.rt"],
     deps = ["@rattle_git//:rattle_git", "@rattle//library/std"],
     cc_deps = [],
     axioms = PROCESS_AXIOMS,

@@ -1,6 +1,7 @@
 """Disposable Linux review fixtures for the public rattle-git consumer."""
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -314,6 +315,202 @@ def merges(binary, repo):
         assert ref(repo) == base and ref(repo, "topic") == chain[3]
 
 
+GRAPH = "--format=%H%x00%P%x00%at%x00%an%x00%s"
+MAX_BYTES = 1 << 20
+
+
+def dated(seconds, name="Archivist"):
+    env = dict(ENV, GIT_AUTHOR_NAME=name)
+    for identity in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{identity}_DATE"] = f"{seconds} +0000"
+    return env
+
+
+def check_page(binary, repo, kind, args, listing):
+    """Compare with a plain command. listing(count) returns at most count records."""
+    def page(rows, size=MAX_BYTES):
+        return run(binary, repo, "page", kind, str(rows), str(size), *args)
+
+    total = len(listing(100_000))
+    assert total > 2, kind
+    for rows in (1, total - 1, total, total + 1):
+        marker = b"more\n" if rows < total else b"last\n"
+        assert page(rows) == marker + b"".join(listing(rows)), (kind, rows)
+    return page
+
+
+def check_history(binary, repo, kind, args, *command):
+    def listing(count):
+        return raw(repo, "log", "--no-patch", f"-{count}", GRAPH, *command).splitlines(keepends=True)
+
+    page = check_page(binary, repo, kind, args, listing)
+    # The budget covers the page and the extra record, not the whole history.
+    size = len(b"".join(listing(2)))
+    assert size < len(b"".join(listing(100_000)))
+    assert page(1, size) == b"more\n" + listing(1)[0], kind
+    assert page(1, size - 1) == b"Truncated\n", kind
+
+
+def check_tags(binary, repo):
+    # Git reads the peeled ID from the captured raw ID, whatever the nesting.
+    def listing(count):
+        rows = raw(repo, "for-each-ref", "--sort=-creatordate", f"--count={count}",
+                   "--format=%(refname:strip=2)%00%(objectname)%00%(creatordate:unix)%00%(subject)",
+                   "refs/tags/").splitlines(keepends=True)
+        result = []
+        for row in rows:
+            name, oid, rest = row.split(b"\0", 2)
+            target = git(repo, "rev-parse", oid.decode() + "^{}")
+            if git(repo, "cat-file", "-t", target) != "commit":
+                target = ""
+            result.append(b"\0".join((name, oid, target.encode(), rest)))
+        return result
+
+    page = check_page(binary, repo, "tags", [], listing)
+    assert len(b"".join(listing(100_000))) > 1024
+    assert page(1, 1024) == b"more\n" + listing(1)[0]
+    assert page(1, 16) == b"Truncated\n"
+    return {row.split(b"\0")[0].decode(): row.rstrip(b"\n").split(b"\0")[1:] for row in listing(100_000)}
+
+
+def check_blame(binary, repo, tip, path):
+    expected = b""
+    for line in raw(repo, "blame", "--root", "--line-porcelain", tip, "--", path).split(b"\n")[:-1]:
+        if line.startswith(b"\t"):
+            expected += b"\0".join((position, author, summary, line[1:])) + b"\n"
+        elif line.startswith(b"author "):
+            author = line[7:]
+        elif line.startswith(b"summary "):
+            summary = line[8:]
+        elif len(line.split(b" ")[0]) == len(tip):
+            position = b" ".join(line.split(b" ")[:3])
+    count = expected.count(b"\n")
+    assert len({line.split(b" ")[0] for line in expected.splitlines()}) >= 3
+    assert run(binary, repo, "page", "blame", str(count), str(MAX_BYTES), tip, path) == expected
+    assert run(binary, repo, "page", "blame", str(count - 1), str(MAX_BYTES), tip, path) == b"Limit\n"
+    assert run(binary, repo, "page", "blame", str(count), "64", tip, path) == b"Truncated\n"
+
+
+def damaged(repo, oid, old, new):
+    # commit-tree converts invalid UTF-8 and refuses absent parents.
+    data = raw(repo, "cat-file", "commit", oid)
+    assert old in data
+    return git(repo, "hash-object", "-t", "commit", "-w", "--stdin", data=data.replace(old, new, 1))
+
+
+def cancel_pages(binary, repo, tip, folder):
+    # Git opens the repository configuration first. A FIFO without a writer
+    # holds each operation until the stop.
+    config, saved = repo / "config", repo / "saved"
+    for name in ("graph", "file", "line", "tags", "blame"):
+        flag = folder / f"stop {name}"
+        with writer(binary, repo, "cancel-page", name, tip, flag) as child:
+            assert ready(child) == tip
+            config.rename(saved)
+            os.mkfifo(config)
+            try:
+                child.stdin.write(b"y")
+                child.stdin.flush()
+                children = Path(f"/proc/{child.pid}/task/{child.pid}/children")
+                deadline = time.monotonic() + 5
+                while not (pid := children.read_text().strip()):
+                    if time.monotonic() >= deadline or child.poll() is not None:
+                        raise AssertionError("Git did not start")
+                    time.sleep(0.005)
+                flag.touch()
+                assert finish(child) == ""
+                assert not Path("/proc", pid).exists()
+            finally:
+                config.unlink()
+                saved.rename(config)
+
+
+def pages(binary, folder, algorithm):
+    folder.mkdir()
+    repo = repository(folder, algorithm)
+    for kind in ("visible", "tags", "graph"):
+        assert run(binary, repo, "page", kind, "1", str(MAX_BYTES)) == b"last\n"
+
+    body = [f"line {number}\n".encode() for number in range(8)]
+    long = "Long subject " + "x" * 200
+    tip = commit(repo, {"old": b"".join(body), "other": b"0\n"}, b"Initial\n", env=dated(1700000000))
+    for step in range(1, 6):
+        body[step] = f"changed {step}\n".encode()
+        tip = commit(repo, {"old": b"".join(body), "other": b"0\n"}, f"{long} {step}\n\nBody\n".encode(), tip,
+                     env=dated(1700000000 + step, f"Author {step}"))
+    before = tip
+    tip = commit(repo, {"new": b"".join(body), "other": b"0\n"}, b"Rename\n", tip, env=dated(1700000010))
+    side = commit(repo, {"new": b"".join(body), "other": b"1\n"}, b"Side\n", tip, env=dated(1700000011))
+    body[0] = b"first\n"
+    tip = commit(repo, {"new": b"".join(body), "other": b"0\n"}, b"Main\n", tip, env=dated(1700000012))
+    body[1] = b"changed again\n"
+    tip = commit(repo, {"new": b"".join(body), "other": b"1\n"}, b"Merge\n", tip, side, env=dated(1700000013))
+    body[0] = b"last\n"
+    tip = commit(repo, {"new": b"".join(body), "other": b"1\n"}, b"", tip, env=dated(1700000014))
+    branch(repo, "main", tip)
+
+    check_history(binary, repo, "graph", [tip], "--topo-order", tip)
+    check_history(binary, repo, "file", [tip, "new"], "--follow", tip, "--", "new")
+    followed = raw(repo, "log", "--no-patch", "--follow", "--format=%H", tip, "--", "new").decode().split()
+    assert before in followed and side not in followed
+    for first, last in ((1, 1), (2, 6)):
+        check_history(binary, repo, "line", [tip, "new", str(first), str(last)],
+                      "-L", f"{first},{last}:new", tip)
+    assert run(binary, repo, "page", "file", "1", str(MAX_BYTES), tip, "absent") == b"last\n"
+    check_blame(binary, repo, tip, "new")
+
+    # 40 branches and 40 annotated tags end in separate commits. The order
+    # of the tips must not matter, so give every commit its own date.
+    for number in range(40):
+        for offset, prefix in enumerate(("branch", "tag")):
+            seconds = 1700001000 + 2 * number + offset
+            leaf = commit(repo, {"leaf": f"{prefix} {number}\n".encode()}, f"{prefix} {number}\n".encode(),
+                          tip, env=dated(seconds))
+            if prefix == "branch":
+                branch(repo, f"topic/{number}", leaf)
+            else:
+                raw(repo, "tag", "-a", f"v{number}", "-m", f"Release {number}\nsecond line\n\nNotes", leaf,
+                    env=dated(1800000000 - number))
+    raw(repo, "tag", "-a", "nested", "-m", "Nested", "refs/tags/v0", env=dated(1800000001))
+    git(repo, "tag", "light", before)
+    raw(repo, "tag", "-a", "note", "-m", "On a blob", tip + ":new", env=dated(1800000002))
+    git(repo, "tag", "blob", tip + ":new")
+    git(repo, "pack-refs", "--all", "--prune")
+    git(repo, "tag", "same", before)
+
+    tags = check_tags(binary, repo)
+    leaf = git(repo, "rev-parse", "v3^{}").encode()
+    assert tags["v3"][0] != leaf and tags["v3"][1:] == [leaf, b"1799999997", b"Release 3 second line"]
+    assert git(repo, "show", "-s", "--format=%ct %s", "v3^{}") == "1700001007 tag 3"
+    assert tags["nested"][1] == git(repo, "rev-parse", "v0^{}").encode()
+    assert tags["light"] == tags["same"] == [before.encode()] * 2 + [b"1700000005", f"{long} 5".encode()]
+    assert tags["note"][1:] == [b"", b"1800000002", b"On a blob"]
+    assert tags["blob"][1:] == [b"", b"", b""]
+    check_history(binary, repo, "visible", [], "--topo-order", "--branches", "--tags")
+    check_history(binary, repo, "visible", ["branches"], "--topo-order", "--branches")
+    assert run(binary, repo, "page", "boundaries", tip, tags["v3"][0].decode()) == b""
+    cancel_pages(binary, repo, tip, folder)
+    git(repo, "fsck", "--strict", "--no-dangling")
+
+    # The extra record belongs to the output. Never report success without it.
+    broken = damaged(repo, commit(repo, {"new": b"0\n"}, b"Invalid\n", env=dated(1700000000)),
+                     b"Invalid", b"Invalid \xff")
+    for step in range(1, 4):
+        broken = commit(repo, {"new": f"{step}\n".encode()}, b"Valid\n", broken, env=dated(1700000000 + step))
+    for kind, args in (("graph", [broken]), ("file", [broken, "new"]), ("line", [broken, "new", "1", "1"])):
+        assert run(binary, repo, "page", kind, "2", str(MAX_BYTES), *args).startswith(b"more\n")
+        assert run(binary, repo, "page", kind, "3", str(MAX_BYTES), *args) == b"InvalidData\n"
+    assert run(binary, repo, "page", "blame", "1", str(MAX_BYTES), broken, "new").count(b"Valid") == 1
+    git(repo, "tag", "invalid", broken + "~3")
+    assert run(binary, repo, "page", "tags", "100", str(MAX_BYTES)) == b"InvalidData\n"
+    assert run(binary, repo, "page", "tags", "1", str(MAX_BYTES)).startswith(b"more\n")
+
+    orphan = damaged(repo, tip, b"parent ", b"parent " + b"e" * len(tip) + b"\nparent ")
+    for kind, args in (("graph", [orphan]), ("file", [orphan, "new"]), ("line", [orphan, "new", "1", "1"]),
+                       ("blame", [tip, "absent"])):
+        assert run(binary, repo, "page", kind, "16384", str(MAX_BYTES), *args) == b"Git\n", kind
+
+
 def main(binary):
     if not __debug__:
         raise RuntimeError("fixture assertions must stay enabled")
@@ -328,6 +525,7 @@ def main(binary):
             assert not (repo / "index").exists()
             assert not list(repo.rglob("*.lock"))
             git(repo, "fsck", "--strict", "--no-dangling")
+            pages(binary, Path(folder).resolve() / f"pages {algorithm}", algorithm)
             print(f"review fixtures passed for {algorithm}")
 
 

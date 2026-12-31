@@ -162,6 +162,10 @@ of any web server, worker pool or database.
 | `file_history` | Commit, path, limits | Git history following detected renames of one literal path. |
 | `line_history` | Commit, path, first, last, limits | Git line history over an inclusive one-based range. |
 | `blame` | Commit, path, optional range, limits | Commit ID, author, original and final line numbers and text per source line. |
+| `blame_with_summary` | As `blame` | The same lines, each with the summary of its commit. Both values come from one Git output. |
+| `topological_page` | Up to 16,384 commit IDs, limits | First rows of `topological` and `has_more`. |
+| `file_history_page`, `line_history_page` | As the history without `_page` | First rows of that history and `has_more`. |
+| `newest_tags` | Limits | First tags by descending creator date and `has_more`. |
 
 `InspectionLimits { rows, bytes }` accepts 1–16,384 rows and 1–1,048,576
 bytes. These are limits on the complete response, including framing and
@@ -172,6 +176,72 @@ EOF. Text operations require UTF-8. Missing matches and empty listings
 return empty vectors. Row overflow gives `Error::Limit` and byte overflow
 gives `Error::Truncated`, without partial rows. A failed Git command gives
 `Error::Git`. Patches use the independent raw byte result described above.
+Only the [first pages](#show-the-first-page-of-a-longer-result) accept a
+result with more rows than the limit.
+
+### Show the first page of a longer result
+
+A view that shows the first 100 changes of a file can use the page
+operations. They return `Page { rows, has_more }` instead of refusing a
+longer result.
+
+```rust
+use rattle_git::{Error, InspectionLimits, MAX_LIST_BYTES, MAX_REFS, MAX_SNAPSHOT_ROWS, Repository, Target};
+
+fn repository_graph(repo: &Repository<'_>, visible: fn(Target<'_>) -> bool) -> Result<(), Error> {
+    let all = InspectionLimits { rows: MAX_SNAPSHOT_ROWS, bytes: MAX_LIST_BYTES };
+    let mut tips = Vec::new();
+    let mut branches = repo.branch_pages()?;
+    while branches.remaining() != 0 {
+        for branch in branches.next_page(MAX_REFS)? {
+            if visible(Target::Branch(&branch.name)) { tips.push(branch.oid.clone()); }
+        }
+    }
+    let tags = repo.newest_tags(all)?;
+    if tags.has_more { return Err(Error::Limit); }
+    for tag in tags.rows {
+        if !visible(Target::Tag(&tag.name)) { continue; }
+        if let Some(commit) = tag.commit { tips.push(commit); }
+    }
+    let ids: Vec<&str> = tips.iter().map(|id| id.as_str()).collect();
+    let graph = repo.topological_page(&ids, InspectionLimits { rows: 150, bytes: 65536 })?;
+    for row in &graph.rows { println!("{} {}", row.commit.oid, row.commit.subject); }
+    if graph.has_more { println!("Older commits exist"); }
+    Ok(())
+}
+```
+
+* Each operation asks Git for one entry beyond `rows`. That entry sets
+  `has_more` and is not returned. The adapter never captures the entries
+  after it. Git itself can still read the whole history to order or filter
+  it, within the ten-second deadline.
+* The order, parent IDs and rename detection are those of the strict
+  operation. A history that fits has the same rows in both. To show more
+  entries, repeat the call with a larger `rows` value.
+* `bytes` and the limit of 16,384 parent edges include the extra entry.
+  Byte overflow gives `Truncated`. A malformed entry gives `InvalidData`
+  even when it is the extra one. Cancellation, timeouts and Git failures
+  keep their own errors. No page is returned with any of them.
+* `topological_page` checks all tips in one Git process and sends them to
+  the log over standard input. It accepts `MAX_GRAPH_TIPS` (16,384) IDs,
+  including duplicates. More give `Limit`. It never omits a tip. A tag
+  object ID gives `InvalidInput`, so pass the peeled commit. Commits with
+  equal dates can follow the order of the tips.
+* `newest_tags` reads all fields of a tag except a nested target from the
+  same ref record. `oid` is the raw ref target. For an annotated tag
+  `created` and `subject` describe the annotation. For a lightweight tag
+  they come from the commit. `commit` is the recursively peeled commit, or
+  `None` for a tag on a tree or blob. A lightweight tag on a tree or blob
+  has no date and an empty subject. `created` is in Unix seconds and omits
+  the timezone. Tags with equal dates are in refname order and tags without
+  a date come last. Symbolic refs appear with the object they resolve to,
+  as in `tags()`.
+* The histories and `blame_with_summary` use two Git processes after
+  opening, whatever the number of rows. `topological_page` also uses two.
+  `newest_tags` uses one, and a second one when a nested tag needs further
+  peeling.
+
+### Visibility and concurrent changes
 
 HEAD and its named branch are observed in sequence. A witness walks only
 the requested names, skips missing choices and checks ancestry against each
@@ -484,7 +554,11 @@ holds a source or surviving ref until the consumer starts `update-ref`.
 The tests then change or delete that ref and require a stale result.
 Additional cases cover publication timeout, all merge modes, a 32-commit
 replay with an empty step, exact author and message bytes, a configured
-limit and a 33rd commit. The tests use Linux `/proc` and the files ref
+limit and a 33rd commit. The page cases compare histories, graphs, tags
+and blame with plain Git commands at exactly N and N+1 entries. They cover
+a rename, a merge, 80 branch and tag tips, an annotation that differs from
+its commit, exact byte budgets, a malformed extra entry, a missing parent
+and live cancellation. The tests use Linux `/proc` and the files ref
 backend. To run just these scenarios from `consumer/`, build `//:review`
 and run `python3 -IB ../tests/review.py bazel-bin/review`.
 

@@ -15,10 +15,10 @@ mod validate;
 
 pub use crate::compare::{Change, Delta, Diff, MAX_ARCHIVE_BYTES, Patch};
 pub use crate::edit::{Edit, MAX_EDITS, MAX_REPLAY_COMMITS, MergeMode, PreparedEdit, Tip};
-pub use crate::inspect::{BlameLine, GraphCommit, InspectionLimits, Revision, SearchHit};
-pub use crate::pages::{Listing, MAX_SNAPSHOT_ROWS};
+pub use crate::inspect::{BlameEntry, BlameLine, GraphCommit, InspectionLimits, MAX_GRAPH_TIPS, Revision, SearchHit};
+pub use crate::pages::{Listing, MAX_SNAPSHOT_ROWS, Page};
 pub use crate::publish::{CommitInfo, ObjectFormat, Signature, Target, WriteError};
-pub use crate::snapshot::{Guard, Head, MAX_VISIBLE_REFS, TagSnapshot, Witness};
+pub use crate::snapshot::{Guard, Head, MAX_VISIBLE_REFS, TagSnapshot, TagSummary, Witness};
 
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
