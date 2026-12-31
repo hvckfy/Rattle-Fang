@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+// Synthetic grants for an isolated loopback process only.
+use fang::{App, ConcurrentConfig, Request, RequestValues, Response};
+use fang_mcp::Budget;
+use fang_mcp::tools::{Application, Arguments, Failure, Field, Grant, Manual, Profile, Server, Tool, Type};
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+const ISSUE: &[Field] = &[
+    Field { name: "owner", kind: Type::Text, required: true },
+    Field { name: "repo", kind: Type::Text, required: true },
+    Field { name: "number", kind: Type::Integer(1), required: true },
+    Field { name: "page", kind: Type::Integer(0), required: false },
+    Field { name: "comment", kind: Type::Text, required: false },
+];
+const INPUT: &[Field] = &[Field { name: "input", kind: Type::Text, required: true }];
+const TOOLS: &[Tool] = &[
+    Tool { name: "issue", description: "Test issue", fields: ISSUE, read_only: true },
+    Tool { name: "repositories", description: "Test repositories", fields: &[], read_only: true },
+    Tool { name: "repository", description: "Test repository", fields: &[], read_only: true },
+    Tool { name: "tree", description: "Test tree", fields: &[], read_only: true },
+    Tool { name: "pull", description: "Test pull", fields: &[], read_only: true },
+    Tool { name: "runs", description: "Test runs", fields: &[], read_only: true },
+    Tool { name: "manual_help", description: "Test manual_help", fields: &[], read_only: true },
+    Tool { name: "board", description: "Test board", fields: &[], read_only: true },
+    Tool { name: "echo", description: "Test echo", fields: INPUT, read_only: true },
+    Tool { name: "health", description: "Test health", fields: &[], read_only: true },
+    Tool { name: "identity", description: "Test identity", fields: &[], read_only: true },
+    Tool { name: "pause", description: "Test pause", fields: &[], read_only: true },
+    Tool { name: "fail", description: "Test fail", fields: &[], read_only: true },
+    Tool { name: "public", description: "Test public", fields: &[], read_only: true },
+    Tool { name: "too_long", description: "Test too_long", fields: &[], read_only: true },
+    Tool { name: "output", description: "Test output", fields: INPUT, read_only: true },
+    Tool { name: "readme", description: "Test readme", fields: &[], read_only: true },
+    Tool { name: "list_files", description: "Test list_files", fields: &[], read_only: true },
+    Tool { name: "get_branch", description: "Test get_branch", fields: &[], read_only: true },
+    Tool { name: "compare", description: "Test compare", fields: &[], read_only: true },
+    Tool { name: "list_issues", description: "Test list_issues", fields: &[], read_only: true },
+    Tool { name: "tags", description: "Test tags", fields: &[], read_only: true },
+    Tool { name: "comments", description: "Test comments", fields: &[], read_only: true },
+    Tool { name: "read_pull", description: "Test read_pull", fields: &[], read_only: true },
+    Tool { name: "profile", description: "Test profile", fields: &[], read_only: true },
+    Tool { name: "status", description: "Test status", fields: &[], read_only: true },
+    Tool { name: "list_actions", description: "Test list_actions", fields: &[], read_only: true },
+    Tool { name: "release", description: "Test release", fields: &[], read_only: true },
+    Tool { name: "inspect", description: "Test inspect", fields: &[], read_only: true },
+    Tool { name: "diff", description: "Test diff", fields: &[], read_only: true },
+    Tool { name: "create_issue", description: "Test create_issue", fields: ISSUE, read_only: false },
+    Tool { name: "update_issue", description: "Test update_issue", fields: &[], read_only: false },
+    Tool { name: "create_branch", description: "Test create_branch", fields: &[], read_only: false },
+    Tool { name: "create_tag", description: "Test create_tag", fields: &[], read_only: false },
+    Tool { name: "comment", description: "Test comment", fields: &[], read_only: false },
+    Tool { name: "approve", description: "Test approve", fields: &[], read_only: false },
+    Tool { name: "close", description: "Test close", fields: &[], read_only: false },
+    Tool { name: "merge", description: "Test merge", fields: &[], read_only: false },
+    Tool { name: "update_file", description: "Test update_file", fields: &[], read_only: false },
+    Tool { name: "delete_branch", description: "Test delete_branch", fields: &[], read_only: false },
+    Tool { name: "upload", description: "Test upload", fields: &[], read_only: false },
+    Tool { name: "run", description: "Test run", fields: &[], read_only: false },
+    Tool { name: "retry", description: "Test retry", fields: &[], read_only: false },
+    Tool { name: "edit", description: "Test edit", fields: &[], read_only: false },
+    Tool { name: "set_profile", description: "Test set_profile", fields: &[], read_only: false },
+    Tool { name: "pin", description: "Test pin", fields: &[], read_only: false },
+    Tool { name: "unpin", description: "Test unpin", fields: &[], read_only: false },
+    Tool { name: "create_pull", description: "Test create_pull", fields: &[], read_only: false },
+    Tool { name: "edit_pull", description: "Test edit_pull", fields: &[], read_only: false },
+    Tool { name: "review", description: "Test review", fields: &[], read_only: false },
+    Tool { name: "publish", description: "Test publish", fields: &[], read_only: false },
+    Tool { name: "rename", description: "Test rename", fields: &[], read_only: false },
+    Tool { name: "assign", description: "Test assign", fields: &[], read_only: false },
+    Tool { name: "label", description: "Test label", fields: &[], read_only: false },
+    Tool { name: "mark", description: "Test mark", fields: &[], read_only: false },
+];
+const MANUAL: &[Manual] = &[Manual { name: "delete_issue", guidance: "Open the issue settings in the browser." }];
+
+struct State {
+    revoked: AtomicBool,
+    writes: AtomicUsize,
+    waiting: AtomicBool,
+}
+
+struct Demo(Arc<State>);
+
+impl Application for Demo {
+    fn verify(&self, req: &Request) -> Option<Grant> {
+        let header = req.unique_header(b"Authorization").ok()??;
+        let credential = if header == b"Bearer reader" { 1 }
+            else if header == b"Bearer writer" && !self.0.revoked.load(Ordering::Acquire) { 2 }
+            else { return None; };
+        Some(Grant { viewer: 7, credential })
+    }
+
+    fn allows(&self, grant: Grant, tool: &Tool) -> bool {
+        grant.viewer == 7 && (tool.read_only ||
+            (grant.credential == 2 && !self.0.revoked.load(Ordering::Acquire)))
+    }
+
+    fn invoke(&self, grant: Grant, tool: &Tool, args: &Arguments,
+        budget: &Budget<'_>) -> Result<String, Failure> {
+        if budget.stopped() || !self.allows(grant, tool) { return Err(Failure::Internal); }
+        if !tool.read_only { self.0.writes.fetch_add(1, Ordering::SeqCst); }
+        match tool.name {
+            "issue" | "create_issue" => Ok(format!("{}/{}/{}:{}:{}",
+                args.text("owner").ok_or(Failure::Internal)?, args.text("repo").ok_or(Failure::Internal)?,
+                args.integer("number").ok_or(Failure::Internal)?, args.integer("page").unwrap_or(0),
+                args.text("comment").unwrap_or(""))),
+            "echo" => Ok(args.text("input").ok_or(Failure::Internal)?.to_string()),
+            "identity" => Ok(format!("{}-{}", grant.viewer, grant.credential)),
+            "health" => Ok(self.0.writes.load(Ordering::SeqCst).to_string()),
+            "pause" => {
+                self.0.waiting.store(true, Ordering::Release);
+                while !self.0.revoked.load(Ordering::Acquire) && !budget.stopped() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok("withdrawn".to_string())
+            }
+            "fail" => Err(Failure::Internal),
+            "public" => Err(Failure::Public("Review the \"ref\".\n".to_string())),
+            "too_long" => Err(Failure::Public("private".repeat(300))),
+            "output" => match args.text("input") {
+                Some("near") => Ok("\"".repeat(524224)),
+                Some("over") => Ok("\"".repeat(524288)),
+                _ => Err(Failure::Internal),
+            },
+            _ => Ok("done".to_string()),
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
+    let state = Arc::new(State { revoked: AtomicBool::new(false), writes: AtomicUsize::new(0),
+        waiting: AtomicBool::new(false) });
+    let count = if std::env::args().nth(1).as_deref() == Some("small") { 8 } else { TOOLS.len() };
+    let mcp = Server::new(Demo(Arc::clone(&state)), Profile {
+        name: "Forge demo", version: "0.1.0", instructions: "Review before writing. Never repeat a lost write.",
+        tools: &TOOLS[..count], manual: MANUAL, origin: "", concurrency: 4,
+        timeout: Duration::from_secs(8), value_bytes: 49152, response_bytes: 1048576,
+    }).unwrap();
+    let mut app = App::new();
+    let cancelled = AtomicBool::new(false);
+    app.post(b"/mcp", move |req: &Request, _: &mut RequestValues| mcp.post(req, &cancelled))?;
+    let probe = Arc::clone(&state);
+    app.get(b"/waiting", move |_: &Request, _: &mut RequestValues| {
+        Response::text(if probe.waiting.load(Ordering::Acquire) { "yes" } else { "no" })
+    })?;
+    app.post(b"/revoke", move |_: &Request, _: &mut RequestValues| {
+        state.revoked.store(true, Ordering::Release);
+        Response::text("ok")
+    })?;
+    let listener = app.bind("127.0.0.1:0")?;
+    println!("{}", listener.local_addr()?.port());
+    io::stdout().flush()?;
+    listener.run_concurrent(&AtomicBool::new(false), ConcurrentConfig {
+        workers: 4, queue_capacity: 8, drain_timeout: Duration::from_secs(1),
+    })
+}

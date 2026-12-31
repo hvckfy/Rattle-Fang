@@ -2,6 +2,7 @@
 
 //! Stateless JSON-only MCP over HTTP. The application owns all grants.
 mod wire;
+pub mod tools;
 #[cfg(test)]
 mod tests;
 
@@ -95,6 +96,20 @@ pub struct Server<A> {
 }
 
 struct Permit<'a>(&'a AtomicUsize);
+impl<'a> Permit<'a> {
+    fn enter(active: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut count = active.load(Ordering::Acquire);
+        loop {
+            if count >= limit { return None; }
+            match active.compare_exchange(count, count+1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => count = now,
+            }
+        }
+        Some(Self(active))
+    }
+}
+
 impl Drop for Permit<'_> {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
 }
@@ -121,15 +136,9 @@ impl<A: Application> Server<A> {
         }
         if req.method() != b"POST" || req.raw_query().is_some() ||
             req.unique_header(b"Authorization").is_err() { return Err(ApplicationError::BadRequest); }
-        let mut count = self.active.load(Ordering::Acquire);
-        loop {
-            if count >= self.limit { return wire::empty(Status::TooManyRequests); }
-            match self.active.compare_exchange(count, count+1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(now) => count = now,
-            }
-        }
-        let _permit = Permit(&self.active);
+        let Some(_permit) = Permit::enter(&self.active, self.limit) else {
+            return wire::empty(Status::TooManyRequests);
+        };
         let Ok(started) = Instant::try_now() else { return wire::empty(Status::ServiceUnavailable); };
         let budget = Budget { request: req, started, timeout: self.timeout, cancelled };
         if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
