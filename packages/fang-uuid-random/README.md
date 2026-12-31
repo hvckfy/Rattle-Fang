@@ -228,13 +228,47 @@ Moving the provider draw alone did little there. Both effects together
 leave part of the gap unexplained. Avoiding the indexed copy and using
 a bounded local draw reduced the measured Rattle heap
 requests from two per batch to one at all three sizes. Requested bytes
-fell from 26 to 16 per ID. These measurements predate the aggregate
-timestamp scan.
+fell from 26 to 16 per ID. Each reference used one allocation per batch
+and 16 bytes per ID. The local draw reserves 1,280 stack bytes even for
+a single ID. The heap observation covers neither that space nor the
+provider's internal storage.
 
-| IDs | CPU/ID vs base | IDs/s vs base | CPU/ID vs Atuin in same build |
-| ---: | ---: | ---: | ---: |
-| 100 | −13.59% | +15.75% | +8.32% |
-| 128 | −15.66% | +18.59% | +10.01% |
+The [paired measurements](../../benchmarks/optional/uuid-batch.jsonl)
+and [diagnostic controls](../../benchmarks/optional/uuid-controls.jsonl)
+used the same Debian 13 VM, eight logical CPUs on an AMD Ryzen 7 5825U,
+glibc 2.41, Bazel 9.3.1, system OpenSSL 3.5.10 and Rattle `3237c1496`.
+The candidate uses one aggregate high-bit check of the timestamps before
+the provider call. Both records include the complete source revisions and
+binary SHA-256 digests. The main run contains 108 timed samples and 36
+allocation measurements.
+
+| IDs | Arm | CPU ns/ID, base → candidate | IDs/s, base → candidate |
+| ---: | --- | ---: | ---: |
+| 1 | Repeated | 720.94 → 726.10 | 1,386,183 → 1,376,466 |
+| 1 | Atuin | 750.06 → 738.12 | 1,332,417 → 1,353,937 |
+| 1 | Batch | 755.62 → 771.37 | 1,322,682 → 1,295,757 |
+| 100 | Repeated | 708.52 → 720.64 | 1,410,697 → 1,386,855 |
+| 100 | Atuin | 19.38 → 19.33 | 51,062,295 → 51,287,833 |
+| 100 | Batch | 23.75 → 20.67 | 41,834,598 → 47,989,203 |
+| 128 | Repeated | 703.30 → 701.43 | 1,420,959 → 1,424,895 |
+| 128 | Atuin | 17.16 → 17.00 | 57,608,041 → 58,273,488 |
+| 128 | Batch | 21.80 → 18.60 | 45,549,491 → 53,145,028 |
+
+Each percentage is the median of six paired changes. The two references
+use the candidate executable. The base column compares batch implementations.
+
+| IDs | CPU/ID vs base | IDs/s vs base | CPU/ID vs Atuin | IDs/s vs Atuin | CPU/ID vs repeated |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | +2.75% | −2.67% | +4.97% | −4.72% | +4.40% |
+| 100 | −14.03% | +16.24% | +7.14% | −6.76% | −97.13% |
+| 128 | −15.09% | +17.38% | +8.27% | −7.87% | −97.37% |
+
+At 100 and 128 IDs the candidate used less CPU than the base in every
+pair. The specialized reference still used less CPU in five of six
+100-ID pairs and all six 128-ID pairs. One-ID batches used more CPU
+than the base in four of six pairs. Prefer `generate_at` for one timestamp.
+The general batch still validates every timestamp and performs the
+checked projection. The comparison cannot isolate each remaining cost.
 
 ### Real provider failure in CI only
 

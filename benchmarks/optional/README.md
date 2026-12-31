@@ -54,6 +54,12 @@ Each profile specifies its own comparison. Shared hosted hardware introduces
 noise. These observations cannot establish application parity, production
 latency or a general advantage across workloads.
 
+## HTTP components
+
+[Paired input and admission results](http-components.md) cover header
+lookup, Basic extraction, multipart, stream ownership, byte ranges
+and permit contention on Debian.
+
 ## HTTP/1 transport
 
 See [paired HTTP and HTTPS measurements](transport.md) for ordinary requests, deferred completion, fixed lengths and binary streams. The [driver](../../.github/package-suite/transport-measure.sh) builds a separate baseline and candidate.

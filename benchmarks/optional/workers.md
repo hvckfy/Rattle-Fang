@@ -78,6 +78,12 @@ revisions. Each executable runs both the local FIFO and the executor.
 | Base at `ad0d2d16` | `718f682cad7ee44824ce46891f3d00187402df96b52c628de056c18dca18ad3e` |
 | With early full refusal | `371d7ae56c542ea35c7062c60642ce4f81a3357a7f000052a94799ba533fe96f` |
 
+The [first run](worker-intervals.jsonl) and the [repeat](worker-repeat.jsonl)
+keep each phase sample, medians and paired changes
+for all client counts. Both omit individual job arrays. The SHA-256 of
+the first full `workers-profile.jsonl` including those arrays is
+`e8bdfdcdeb7f993fec3e679e9da61615fc2d0ac1e48787a586f92d42bbb07877`.
+
 These are medians over six rounds for the three cases that test the
 throughput and latency questions. Every accepted job completed. Counts can
 have half units because the median averages the middle two observations.
@@ -133,6 +139,27 @@ three pairs and fell in three. The early refusal cannot help this case
 because four outstanding jobs never fill the queue. Recovery reached the
 offered rate, although synchronized waves still
 contended for the lock.
+
+### Independent repeat
+
+The same two executables ran another six balanced rounds per case on
+the same VM. The full second file has SHA-256
+`a3ed0b1bb2eda556f3d8046201f7352c4e3d88e793742c57d5445917ccc7a6ef`.
+Both runs used Bazel 9.3.1 with the VM's eight CPUs and no additional
+user-slice CPU quota. Each run contributed 288 phase samples.
+
+At 16 sustained clients the candidate executor again reduced retries
+relative to the base in every pair (median −32.22%). Active throughput
+changed by +0.11% and CPU per completion by −3.29%. Drain fell by 1.00%,
+with three increases and three decreases. The first run's longer drain
+did not repeat. The local FIFO still delivered 0.46% more active work
+per second on the paired comparison.
+
+At four steady clients the candidate executor's p99 was 19.45% higher
+than the matching FIFO in the repeat and higher in every pair. Against
+the base executor its p99 fell by 6.92% in the repeat. The direction
+varied in the first run. Full-queue rejection reduces retries under load
+but cannot explain the four-client gap.
 
 Use early refusal to limit wasted work under saturation. Budget separately
 for drain and measure handler-entry latency with the application's actual
