@@ -140,9 +140,12 @@ def main():
     parser.add_argument("--baseline", nargs=2, metavar=("SHA", "BINARY"), required=True)
     parser.add_argument("--candidate", nargs=2, metavar=("SHA", "BINARY"))
     parser.add_argument("--rounds", type=int, default=6)
+    parser.add_argument("--waiting", action="store_true",
+                        help="also run producers that wait for a busy lock inside the executor")
     args = parser.parse_args()
     if args.rounds < 6 or args.rounds % 2:
         parser.error("at least six balanced pairs required")
+    arms = ARMS + ("waiting",) if args.waiting else ARMS
     sources = {"baseline": args.baseline}
     if args.candidate:
         if args.candidate[0] == args.baseline[0]:
@@ -160,8 +163,8 @@ def main():
     samples = {}
     for i in range(args.rounds):
         for clients in CLIENTS[i % 3:] + CLIENTS[:i % 3]:
-            # Reverse all four positions for the second member of each pair.
-            order = [(s, a) for s in sources for a in ARMS]
+            # Reverse all positions for the second member of each pair.
+            order = [(s, a) for s in sources for a in arms]
             for position, (label, arm) in enumerate(order[::-1] if i % 2 else order):
                 for row in trial(sources[label][1], arm, clients):
                     emit("sample", source=label, arm=arm, clients=clients, pair=i,
@@ -170,13 +173,15 @@ def main():
     for clients in CLIENTS:
         for phase in PHASES:
             for label in sources:
-                for arm in ARMS:
+                for arm in arms:
                     medians = {k: statistics.median(samples[clients, phase, (label, arm), i][k]
                                for i in range(args.rounds)) for k in METRICS}
                     emit("median", clients=clients, phase=phase, source=label, arm=arm, **medians)
                     if label == "candidate":
                         comparison(samples, clients, phase, ("baseline", arm), (label, arm), args.rounds)
                 comparison(samples, clients, phase, (label, "local"), (label, "executor"), args.rounds)
+                if args.waiting:
+                    comparison(samples, clients, phase, (label, "executor"), (label, "waiting"), args.rounds)
     if identities != {label: identity(spec) for label, spec in sources.items()}:
         raise ValueError("executable changed during measurement")
     emit("complete", sources=identities)

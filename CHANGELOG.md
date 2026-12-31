@@ -6,6 +6,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [`JsonValue::borrow_string`](docs/DESIGN.md#nested-json) returns the bytes of a string from the parsed document without a copy, or `None` for a string that is written with an escape. `string()` is unchanged. See [#796](https://github.com/hvckfy/Rattle-Fang/issues/796).
 - [Parked SSE](docs/DESIGN.md#parked-event-streams) exposes a bounded publisher on the TCP and HTTPS readiness drivers. [Binary handlers](docs/DESIGN.md#nonblocking-binary-streams) may borrow the request head again before accepting and after staging input.
 - Optional [file](packages/fang-files/ready/README.md), [child process](packages/fang-process-stream/README.md) and [Git](packages/fang-git-http/README.md) handlers use binary streams. [Repository operations](packages/rattle-git/README.md) support revision-pinned review and edits.
 - [MCP applications](packages/fang-mcp/README.md#tools-only-application-profile) can filter up to 64 tools by credential and validate closed argument objects using `JsonValue::member_count`.
@@ -94,6 +95,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Fixed
 
+- `InputErrors::response` no longer fails with an internal error when long paths make the list exceed 65,536 bytes. The body keeps the first errors that fit, followed by `"truncated":true`, and the status covers every kept error. An error for a late array element no longer counts all earlier elements to build its path. See [#591](https://github.com/hvckfy/Rattle-Fang/issues/591).
 - The concurrent and adaptive servers now end a connection for its client as soon as a worker closes the socket. Before, if a request arrived in more than one part, a client that waits for the close could get the whole response and then see the end only when another connection had traffic. This was possible with a server from `Server::bind`, after a request with `Connection: close`, and at the end of a WebSocket. See [#780](https://github.com/hvckfy/Rattle-Fang/issues/780).
 - [UUID projection verification](packages/fang-uuid-random/README.md) checks the exact ten-test inventory including UUIDv4 on both positive controls and rejects missing or repeated results. See [#771](https://github.com/hvckfy/Rattle-Fang/issues/771).
 
@@ -107,6 +109,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - `Http2Server` now avoids resetting a connection that it ends while bytes from the client are unread, for example a PING that follows the client's GOAWAY, when those bytes fit its limits. It ends its write side and then discards up to 64 KiB for about 100 ms, as the HTTP/1 servers do. It can still close with unread bytes, and so reset, when the byte or time limit is used up, a new connection takes the slot or the server's drain ends. The server compares the time limit at times it samples, so 100 ms is not a hard wall-clock bound. See [the listener's design](docs/DESIGN.md#experimental-cleartext-http2-listener) and [#497](https://github.com/hvckfy/Rattle-Fang/issues/497).
 
 ### Optional packages and tools
+
+- `fang_workers` 0.1.0 adds [`Submitter::submit_within`](packages/fang-workers/README.md#wait-for-a-busy-lock), which waits a bounded time for a busy admission lock and never retries a real refusal, and `admission()`, which counts refusals by cause and expired jobs. `try_submit` still makes one attempt. See [#793](https://github.com/hvckfy/Rattle-Fang/issues/793).
 
 - [`fang_config` 0.1.0](packages/fang-config/README.md#resolve-deployment-settings) adds a closed scalar schema, fixed precedence for supplied defaults, file, environment and explicit values, configurable environment naming and an opt-in secret reader callback. See [#465](https://github.com/hvckfy/Rattle-Fang/issues/465).
 
