@@ -30,10 +30,10 @@ fn main() {
         calibrate();
     } else {
         let mode = args.next_bytes().unwrap();
-        let document = page(&shape, number(args.next_bytes().unwrap()));
-        let expected = read(&document, &mode);
+        let document = page(shape, number(args.next_bytes().unwrap()));
+        let expected = read(&document, mode);
         snapshot();
-        let size = read(&document, &mode);
+        let size = read(&document, mode);
         snapshot();
         assert_eq!(size, expected);
         println!("READ {}", size);

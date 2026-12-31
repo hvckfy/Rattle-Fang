@@ -19,7 +19,7 @@ The transport drains any pending plaintext first, without reading the clock. Wit
 Build `//:sync_probe` with the same provider as the secure backend test. Use the disposable TLS fixture on loopback port 15434. Pass the password file and CA file as paths. Select one operation and one reader per process.
 
 ```sh
-for mode in strict controlled strict-write scoped-write single batch; do
+for mode in strict controlled strict-write scoped-write prepared-write managed-write pipelined-write single batch; do
   for reader in direct buffered; do
     ./bazel-bin/sync_probe "$password_file" "$ca_file" "$mode" "$reader"
   done

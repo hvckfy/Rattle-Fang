@@ -47,3 +47,26 @@ The artifact `measurements-postgres-52787448966-1` contains per-transaction
 latencies, runner inputs and binary hash. SHA-256 of `samples.jsonl` is
 `024e7ee9361f8923b01349b3855d2c2f9ce5b9b1295b8a709694bc79b1690ae3`.
 Hosted artifacts expire after 30 days.
+
+## Opt-in variants
+
+The `postgres-variants` profile measures the two opt-ins of
+[#809](https://github.com/hvckfy/Rattle-Fang/issues/809) separately. There is
+no result yet. The baseline is the managed scoped transaction. One arm adds
+[prepared inserts](../../packages/fang-postgres/README.md#keep-registered-inserts-prepared),
+the other sends
+[BEGIN with the first read](../../packages/fang-postgres/README.md#start-a-transaction-with-its-first-read).
+A control repeats the baseline in both arms. Six pairs alternate the order for
+pools of 1 and 100. The driver checks the exchanges, resets, read hits, insert
+parses and insert reuses of every sample. It records each latency, the CPU time
+of the client and of the whole PostgreSQL container, the request bytes of the
+inserts and the peak client memory.
+
+The rule is fixed before the first run. An opt-in **gains** in a cell if
+throughput rises, or client and server CPU together fall, in all six pairs with
+a median beyond the largest change of the control. It **regresses** if
+throughput falls or P99 rises by more than 3% in the median and in at least
+five pairs, again beyond the control. An opt-in without a gain in any cell
+is removed. A combined arm follows only if both gain. The
+[TLS probe](../../packages/fang-postgres-secure/README.md#measure-synchronization)
+counts TLS reads for the same variants on a real server.
