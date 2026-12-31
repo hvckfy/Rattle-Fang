@@ -23,5 +23,7 @@ elif mode in ("silent", "wait", "cancel"):
 elif mode == "large":
     for _ in range(2048):
         sys.stdout.buffer.write(b"x" * 65536)
+    sys.stdout.buffer.flush()
+    Path("drained").touch()
 else:
     assert mode == "empty"

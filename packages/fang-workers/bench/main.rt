@@ -3,6 +3,8 @@
 //! Fixed-work comparison against a count-only application FIFO matching
 //! Fang-Atuin's admission and wakeup pattern, with a finite drain.
 
+mod intervals;
+
 use fang_workers::{Executor, ExecutorConfig, Refusal, SubmissionError};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,14 +30,14 @@ fn perform(job: Job) {
     job.done.1.notify_one();
 }
 
-struct Local {
-    queue: Mutex<VecDeque<Job>>,
+struct Local<J> {
+    queue: Mutex<VecDeque<J>>,
     ready: Condvar,
     closed: AtomicBool,
 }
 
-impl Local {
-    fn offer(&self, job: Job) -> Result<bool, Job> {
+impl<J> Local<J> {
+    fn offer(&self, job: J) -> Result<bool, J> {
         let Ok(mut queue) = self.queue.try_lock() else { return Err(job); };
         if queue.len() >= CAPACITY { return Ok(false); }
         queue.push_back(job);
@@ -44,7 +46,7 @@ impl Local {
         Ok(true)
     }
 
-    fn work(&self) {
+    fn work(&self, run: fn(J)) {
         loop {
             let mut queue = self.queue.lock().unwrap();
             while queue.is_empty() {
@@ -53,7 +55,7 @@ impl Local {
             }
             let job = queue.pop_front().unwrap();
             drop(queue);
-            perform(job);
+            run(job);
         }
     }
 
@@ -111,17 +113,22 @@ where F: Fn(Job) -> Result<bool, Job> + Sync {
 }
 
 fn main() {
-    let local = std::env::args().nth(1).unwrap() == "local";
+    let arm = std::env::args().nth(1).unwrap();
+    assert!(arm == "local" || arm == "executor");
+    let local = arm == "local";
     let clients = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
-    let flood = std::env::args().nth(3).unwrap() == "saturated";
+    let load = std::env::args().nth(3).unwrap();
     assert!(matches!(clients, 1 | 4 | 16));
+    if load == "intervals" { return intervals::run(local, clients); }
+    assert!(load == "steady" || load == "saturated");
+    let flood = load == "saturated";
     let samples = Arc::new(Mutex::new(Vec::with_capacity(clients * OFFERS)));
     let (start, refused, contended) = if local {
         let fifo = Local {
             queue: Mutex::new(VecDeque::new()), ready: Condvar::new(), closed: AtomicBool::new(false),
         };
         thread::scope(|scope| {
-            for _ in 0..WORKERS { scope.spawn(|| fifo.work()); }
+            for _ in 0..WORKERS { scope.spawn(|| fifo.work(perform)); }
             let result = produce(clients, flood, samples.clone(), |job| fifo.offer(job));
             fifo.close();
             result

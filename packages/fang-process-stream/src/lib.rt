@@ -1,9 +1,13 @@
 #![dialect(Rust)]
 
-//! Synchronous, bounded forwarding of one prepared child's stdout into Fang.
+//! Bounded forwarding of one prepared child to a synchronous or binary route.
+mod ready;
+pub use ready::{ProcessOutput, ProcessProducer, process_output};
+
+use core::sync::TakeOnce;
 use fang::{Request, RequestError, Response, StreamWriter};
 use rattle_process::{Child, Fd, Progress, child, signal, status};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,7 +29,9 @@ pub struct ProcessStream<P> {
     chunk_bytes: usize,
     preflight_left: Option<usize>,
     cancel: Option<Arc<AtomicBool>>,
-    _permit: P,
+    // Keep Send-only permits behind a Sync owner for Response. Never take
+    // the permit out. Its destructor runs after the child has been handled.
+    _permit: TakeOnce<P>,
 }
 
 impl<P> Drop for ProcessStream<P> {
@@ -51,7 +57,7 @@ impl<P: Send + 'static> ProcessStream<P> {
         let stdout = child.take_stdout();
         let mut stream = Self {
             child, stdout, deadline, max_bytes, chunk_bytes: MAX_CHUNK_BYTES,
-            preflight_left: Some(MAX_CHUNK_BYTES), cancel: None, _permit: permit,
+            preflight_left: Some(MAX_CHUNK_BYTES), cancel: None, _permit: TakeOnce::new(permit),
         };
         if stream.child.take_stderr().is_some() || stream.stdout.is_none() || stream.child.status().is_some() {
             return Err("invalid process stream pipes or status");
@@ -95,34 +101,40 @@ impl<P: Send + 'static> ProcessStream<P> {
     /// Return zero only at EOF. Pass any over-read body bytes back to response().
     /// An error permanently prevents a successful response.
     pub fn read(&mut self, request: &Request, bytes: &mut [u8]) -> Result<usize, RequestError> {
+        self.preflight(bytes, || request.interruption().is_none())
+    }
+
+    fn preflight<F: Fn() -> bool>(&mut self, bytes: &mut [u8], live: F) -> Result<usize, RequestError> {
         let left = self.preflight_left.take().ok_or(FAILED)?;
         let limit = left.min(bytes.len());
         if limit == 0 { return Err("process preflight buffer exhausted"); }
         loop {
-            if request.interruption().is_some() { return Err(FAILED); }
+            if !live() { return Err(FAILED); }
             if let Some(n) = self.read_once(&mut bytes[..limit])? {
-                if request.interruption().is_some() { return Err(FAILED); }
+                if !live() { return Err(FAILED); }
                 self.preflight_left = Some(left - n);
                 return Ok(n);
             }
         }
     }
 
-    /// Move the job into a terminal 200 draft. The optional exact length includes
-    /// initial bytes, as does max_bytes. Neither changes Fang's chunked framing.
-    pub fn response(self, initial: Vec<u8>, expected: Option<usize>) -> Result<Response, RequestError> {
+    fn output_limit(&self, initial: &Vec<u8>, expected: Option<usize>) -> Result<usize, RequestError> {
         let limit = expected.unwrap_or(self.max_bytes);
         if self.preflight_left.is_none() || initial.capacity() > MAX_CHUNK_BYTES
             || initial.len() > limit || limit > self.max_bytes {
             return Err("invalid process stream bounds");
         }
         self.budget()?;
-        // Fang accepts an Fn. Move the only job out before blocking, or let the
-        // uncalled draft drop it on HEAD, middleware replacement or failed head.
-        let pending = Mutex::new(Some((self, initial)));
+        Ok(limit)
+    }
+
+    /// Move the job into a terminal 200 draft. The optional exact length includes
+    /// initial bytes, as does max_bytes. Neither changes Fang's chunked framing.
+    pub fn response(self, initial: Vec<u8>, expected: Option<usize>) -> Result<Response, RequestError> {
+        let limit = self.output_limit(&initial, expected)?;
         Ok(Response::stream(move |writer: &mut StreamWriter| {
-            let (mut task, prefix) = pending.lock().map_err(|_| FAILED)?.take().ok_or(FAILED)?;
-            task.run(writer, &prefix, limit, expected.is_some())
+            let mut task = self;
+            task.run(writer, &initial, limit, expected.is_some())
         }))
     }
 
@@ -146,12 +158,13 @@ impl<P: Send + 'static> ProcessStream<P> {
         }
         drop(self.stdout.take());
         if exact && remaining != 0 { return Err(FAILED); }
-        self.wait_for_success(writer)
+        self.wait_for_success(|| writer.flush())
     }
 
-    fn wait_for_success(&mut self, writer: &mut StreamWriter) -> Result<(), RequestError> {
+    fn wait_for_success<F: FnMut() -> Result<(), RequestError>>(&mut self, mut check: F)
+        -> Result<(), RequestError> {
         loop {
-            writer.flush()?;
+            check()?;
             self.budget()?;
             let now = Instant::try_now().map_err(|_| FAILED)?;
             let next = now.checked_add(Duration::from_millis(POLL_MS as u64)).unwrap_or(self.deadline);
@@ -160,7 +173,7 @@ impl<P: Send + 'static> ProcessStream<P> {
                 Progress::TimedOut => continue,
                 Progress::Exited(code) if status::success(code) => {
                     self.budget()?;
-                    return writer.flush();
+                    return check();
                 }
                 _ => return Err(FAILED),
             }

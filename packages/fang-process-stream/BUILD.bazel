@@ -33,3 +33,22 @@ rattle_binary(
     fallback = False,
     tags = ["manual"],
 )
+
+rattle_binary(
+    name = "ready_fixture",
+    root = "tests/ready.rt",
+    srcs = ["tests/ready.rt"],
+    proofs = [],
+    deps = [
+        ":fang_process_stream",
+        "@fang//:fang",
+        "@fang_https_openssl//:fang_https_openssl",
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+    cc_deps = [],
+    axioms = ["fang_https_openssl::ffi::*", "rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+    tags = ["manual"],
+)

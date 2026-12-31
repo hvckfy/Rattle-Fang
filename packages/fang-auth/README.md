@@ -79,9 +79,48 @@ a response. The application owns the behavior of its callbacks.
   at the first colon. The username is 1–128 bytes and the password is
   1–256 bytes. Additional colons and spaces belong to the password. Reject
   controls, non-ASCII input and empty parts. There is no normalization.
-* Credentials are borrowed for one synchronous check. The original request
-  and temporary decoding storage can retain plaintext bytes. There is no
-  whole-process erasure guarantee.
+* Credentials are borrowed for one synchronous check. The original
+  Authorization field remains in the request throughout its lifetime.
+
+## Extract Basic credentials before a transfer
+
+`with_basic` accepts a complete Fang request without a context slot.
+The [application example](example/roles.rt) uses the same verifier in
+`authenticate` and a standalone callback. Pass an owned decision out of
+the callback and choose the response in the application.
+
+```rust
+use fang_auth::{BasicProfile, Credentials, GIT_BASIC_BYTES, with_basic};
+
+let mut scratch = [0; GIT_BASIC_BYTES];
+let decision = with_basic(request, BasicProfile::Git, &mut scratch, |username, password| {
+    check(Credentials::Basic { username, password })
+});
+```
+
+The application profile uses `BASIC_BYTES` (385) and the existing Basic
+limits. The Git profile uses `GIT_BASIC_BYTES` (96), one ASCII space and
+at most 128 encoded bytes. Both require the printable credentials described
+above. The outer result distinguishes `Missing`, `Repeated`, `Malformed`
+and `ScratchTooSmall`. The latter signals an application configuration
+error. An `Ok` contains the verifier's own decision, including refusals
+and outages. The extractor sets no challenge and grants no permissions.
+
+Use fresh scratch for each check. Only the profile-sized prefix is used.
+The extractor overwrites that prefix with zeros on ordinary return,
+including partial decoding, verification failure and short storage (in
+which case it clears the available bytes). This is an observable buffer
+postcondition. It provides no guarantee about compiler temporaries,
+registers or process termination. The caller can apply its own approved
+cleansing primitive immediately after the call. Avoid copying credentials
+or retaining them while waiting for an upload.
+
+The [Git consumer](../fang-git-http/tests/fixture.rt) checks the request
+before staging and checks it again before starting Git. It selects a
+Git-specific 401 challenge for invalid credentials, 403 for insufficient
+rights and 503 for verifier outages. Its role labels are synthetic. See
+the [measurement protocol](../../benchmarks/request-input/README.md) for
+CPU and allocation comparisons of valid and rejected headers.
 
 ## Deployment boundary
 

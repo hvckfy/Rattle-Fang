@@ -53,35 +53,55 @@ fn storage_error(_: io::Error) -> Status {
 pub(super) fn read(req: &Request, reader: &mut BodyReader, root: &str, max: usize)
     -> Result<Input, Status> {
     let mut block = vec![0u8; 65536];
-    let mut prefix = Vec::with_capacity(PIPE_BYTES);
-    let mut staging: Option<File> = None;
-    let mut len = 0;
+    let mut stage = Stage::new();
     loop {
         if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
         let n = reader.read(&mut block).map_err(|_| Status::BadRequest)?;
         if n == 0 { break; }
-        if n > block.len() || n > max - len { return Err(Status::BadRequest); }
-        len += n;
-        if len <= PIPE_BYTES {
-            prefix.extend_from_slice(&block[..n]);
-            continue;
+        if n > block.len() { return Err(Status::BadRequest); }
+        stage.append(root, &block[..n], max)?;
+    }
+    stage.finish()
+}
+
+pub(super) struct Stage {
+    prefix: Vec<u8>,
+    staging: Option<File>,
+    len: usize,
+}
+
+impl Stage {
+    pub(super) fn new() -> Self {
+        Self { prefix: Vec::with_capacity(PIPE_BYTES), staging: None, len: 0 }
+    }
+
+    pub(super) fn append(&mut self, root: &str, data: &[u8], max: usize) -> Result<(), Status> {
+        if self.len > max || data.len() > max - self.len { return Err(Status::BadRequest); }
+        self.len += data.len();
+        if self.len <= PIPE_BYTES {
+            self.prefix.extend_from_slice(data);
+            return Ok(());
         }
-        if staging.is_none() {
+        if self.staging.is_none() {
             let mut file = OpenOptions::new().read(true).write(true).mode(0o600)
                 .custom_flags(O_TMPFILE).open(root).map_err(storage_error)?;
-            file.write_all(&prefix).map_err(storage_error)?;
-            staging = Some(file);
+            file.write_all(&self.prefix).map_err(storage_error)?;
+            self.staging = Some(file);
         }
-        staging.as_mut().ok_or(Status::ServiceUnavailable)?.write_all(&block[..n]).map_err(storage_error)?;
+        self.staging.as_mut().ok_or(Status::ServiceUnavailable)?.write_all(data).map_err(storage_error)
     }
-    if let Some(mut file) = staging {
-        file.rewind().map_err(storage_error)?;
-        return Ok(Input { source: Source::File(file), len, probe: false });
+
+    pub(super) fn finish(self) -> Result<Input, Status> {
+        let Self { prefix, staging, len } = self;
+        if let Some(mut file) = staging {
+            file.rewind().map_err(storage_error)?;
+            return Ok(Input { source: Source::File(file), len, probe: false });
+        }
+        if len == 0 { return Ok(Input::empty()); }
+        // A single write of at most PIPE_BUF fits a fresh Linux pipe.
+        let (read, write) = fd::pipe().map_err(|_| Status::ServiceUnavailable)?;
+        write.write_all(&prefix).map_err(|_| Status::ServiceUnavailable)?;
+        drop(write);
+        Ok(Input { source: Source::Pipe(read), len, probe: prefix.as_slice() == b"0000" })
     }
-    if len == 0 { return Ok(Input::empty()); }
-    // A single write of at most PIPE_BUF fits a fresh Linux pipe.
-    let (read, write) = fd::pipe().map_err(|_| Status::ServiceUnavailable)?;
-    write.write_all(&prefix).map_err(|_| Status::ServiceUnavailable)?;
-    drop(write);
-    Ok(Input { source: Source::Pipe(read), len, probe: prefix.as_slice() == b"0000" })
 }

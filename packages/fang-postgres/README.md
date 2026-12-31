@@ -99,7 +99,11 @@ refusal with same-PID reuse and missing final synchronization. The
 available backend slots. It holds waves of 1 or 100 leases and executes
 them serially. Each mode warms one wave and records 1,000 transactions.
 P99 spans BEGIN through release. Client CPU includes setup, checkout, warmup
-and output, excluding the server. No hosted results or measurements yet.
+and output, excluding the server. The [PostgreSQL package job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934517)
+passed at `138d5383fe201a5f723e470c9daa3877cbd1a5bf`. The separate
+[paired measurements](../../benchmarks/optional/postgres.md) report
+six rounds of direct and managed transactions per case on PostgreSQL 17.6.
+Even the 100-connection case has only one active client.
 
 ## Session synchronization
 
