@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+//! Borrowed positional decoding of one materialized SQLite result row.
+use crate::{Value, MAX_COLUMNS};
+
+/// Positions are zero-based. No variant retains SQL or cell data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowError {
+    InvalidExpectedWidth,
+    WidthMismatch { expected: usize, actual: usize },
+    MissingColumn { column: usize },
+    UnexpectedNull { column: usize },
+    TypeMismatch { column: usize },
+}
+
+/// A borrowed row of exactly the width declared by the consumer.
+/// Accessors use SQLite storage classes, not declared column affinities.
+pub struct Row<'a> {
+    cells: &'a [Value],
+}
+
+impl<'a> Row<'a> {
+    /// Accept 1..=MAX_COLUMNS expected cells. Check width before reading any cell.
+    pub fn new(cells: &'a [Value], expected: usize) -> Result<Self, RowError> {
+        if expected == 0 || expected > MAX_COLUMNS {
+            return Err(RowError::InvalidExpectedWidth);
+        }
+        let actual = cells.len();
+        if actual != expected {
+            return Err(RowError::WidthMismatch { expected, actual });
+        }
+        Ok(Self { cells })
+    }
+
+    fn cell(&self, column: usize) -> Result<&'a Value, RowError> {
+        self.cells.get(column).ok_or(RowError::MissingColumn { column })
+    }
+
+    pub fn integer(&self, column: usize) -> Result<i64, RowError> {
+        self.nullable_integer(column)?.ok_or(RowError::UnexpectedNull { column })
+    }
+
+    pub fn nullable_integer(&self, column: usize) -> Result<Option<i64>, RowError> {
+        match self.cell(column)? {
+            Value::Null => Ok(None),
+            Value::Integer(value) => Ok(Some(*value)),
+            _ => Err(RowError::TypeMismatch { column }),
+        }
+    }
+
+    pub fn real(&self, column: usize) -> Result<f64, RowError> {
+        self.nullable_real(column)?.ok_or(RowError::UnexpectedNull { column })
+    }
+
+    pub fn nullable_real(&self, column: usize) -> Result<Option<f64>, RowError> {
+        match self.cell(column)? {
+            Value::Null => Ok(None),
+            Value::Real(value) => Ok(Some(*value)),
+            _ => Err(RowError::TypeMismatch { column }),
+        }
+    }
+
+    pub fn text(&self, column: usize) -> Result<&'a str, RowError> {
+        self.nullable_text(column)?.ok_or(RowError::UnexpectedNull { column })
+    }
+
+    pub fn nullable_text(&self, column: usize) -> Result<Option<&'a str>, RowError> {
+        match self.cell(column)? {
+            Value::Null => Ok(None),
+            Value::Text(value) => Ok(Some(value.as_str())),
+            _ => Err(RowError::TypeMismatch { column }),
+        }
+    }
+
+    pub fn blob(&self, column: usize) -> Result<&'a [u8], RowError> {
+        self.nullable_blob(column)?.ok_or(RowError::UnexpectedNull { column })
+    }
+
+    pub fn nullable_blob(&self, column: usize) -> Result<Option<&'a [u8]>, RowError> {
+        match self.cell(column)? {
+            Value::Null => Ok(None),
+            Value::Blob(value) => Ok(Some(value.as_slice())),
+            _ => Err(RowError::TypeMismatch { column }),
+        }
+    }
+}

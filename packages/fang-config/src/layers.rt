@@ -1,0 +1,53 @@
+#![dialect(Rust)]
+
+//! Pure typed precedence over complete, already parsed Config layers.
+use crate::{bounds, layer_bounds, Config, Entry, Value};
+
+/// Static merge failures, without keys, values or layer contents.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MergeError {
+    LayerLimit,
+    EntryLimit,
+    TypeConflict,
+}
+
+fn same_kind(left: Value<'_>, right: Value<'_>) -> bool {
+    match (left, right) {
+        (Value::Text(_), Value::Text(_)) => true,
+        (Value::Boolean(_), Value::Boolean(_)) => true,
+        (Value::Integer(_), Value::Integer(_)) => true,
+        _ => false,
+    }
+}
+
+/// Merge caller-supplied complete parsed layers from lowest to highest
+/// precedence. The first occurrence determines a key's output position;
+/// a later value of the same kind replaces the value in that slot.
+/// Absent keys do not override, and empty text, false and zero are values.
+/// Cross-layer type conflicts refuse the whole merge. No I/O or defaults.
+///
+/// Every input Config is already bounded and unique by construction.
+/// The merged result borrows the key/value source bytes, not the layer
+/// containers, and has at most the ordinary effective entry bound.
+pub fn merge<'a>(layers: &[&Config<'a>]) -> Result<Config<'a>, MergeError> {
+    if !layer_bounds::admitted(layers.len()) { return Err(MergeError::LayerLimit); }
+    let mut entries: Vec<Entry<'a>> = Vec::new();
+    for layer in layers {
+        for candidate in layer.entries() {
+            let key = candidate.key();
+            let value = candidate.value();
+            let mut index = 0usize;
+            while index < entries.len() && entries[index].key != key {
+                index += 1;
+            }
+            if index < entries.len() {
+                if !same_kind(entries[index].value, value) { return Err(MergeError::TypeConflict); }
+                entries[index].value = value;
+            } else {
+                if !bounds::entry_slot(entries.len()) { return Err(MergeError::EntryLimit); }
+                entries.push(Entry { key, value });
+            }
+        }
+    }
+    Ok(Config { entries })
+}

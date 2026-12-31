@@ -6,6 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+use fang_postgres::{Decision, TransactionMode, TransactionOutcome};
 
 const AUTHENTICATED_IDLE: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
 
@@ -740,20 +741,24 @@ fn leased_commit_without_ready() -> io::Result<()> {
     Ok(())
 }
 
-fn dml_commit_through_scope<S: CountedSessionOperations>(db: &mut S, timeout: Duration) -> Result<CommandResult, Error> {
-    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+fn dml_commit_through_scope<S: CountedSessionOperations>(db: &mut S, timeout: Duration, begin: &str) -> Result<CommandResult, Error> {
+    db.query_command_with_timeout(begin, &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
     let result = db.query_dml_with_timeout("INSERT INTO items VALUES(1) ON CONFLICT DO NOTHING", &[], DmlPolicy::InsertOne,
         TransactionStatus::InTransaction, timeout)?;
     assert_eq!(result.affected_rows, 1);
     db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, timeout)
 }
 
-fn leased_dml_lost_commit() -> io::Result<()> {
+fn leased_dml_lost_commit(scoped: bool, managed: bool) -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let t = thread::spawn(move || -> io::Result<()> {
         let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
-        consume_query(&mut stream, b"\0BEGIN\0\0\0")?;
+        if scoped || managed {
+            consume_query(&mut stream, b"\0BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE\0\0\0")?;
+        } else {
+            consume_query(&mut stream, b"\0BEGIN\0\0\0")?;
+        }
         stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T")?;
         consume_query(&mut stream, b"\0INSERT INTO items VALUES(1) ON CONFLICT DO NOTHING\0\0\0")?;
         stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T")?;
@@ -770,9 +775,29 @@ fn leased_dml_lost_commit() -> io::Result<()> {
         if !first.swap(false, Ordering::SeqCst) { return Err(Error::AuthenticationRequired); }
         Connection::connect_loopback_trust(port, "fang", "fang", remaining)
     }).unwrap();
+    let pool = if scoped {
+        pool.with_controlled_reads(&["SELECT 1"], 1).unwrap()
+            .with_scoped_inserts(&["INSERT INTO items VALUES(1) ON CONFLICT DO NOTHING"]).unwrap()
+    } else { pool };
+    let begin = if scoped { "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE" } else { "BEGIN" };
     let mut lease = pool.checkout(timeout).unwrap();
-    assert_eq!(dml_commit_through_scope(&mut lease, timeout), Err(Error::Io));
+    if managed {
+        let mode = if scoped { TransactionMode::ScopedReadCommittedWrite } else { TransactionMode::ReadCommittedWrite };
+        let stop = AtomicBool::new(false);
+        let report = lease.transaction(mode, timeout, &stop, |tx| {
+            let rows = tx.execute("INSERT INTO items VALUES(1) ON CONFLICT DO NOTHING", &[], DmlPolicy::InsertOne)?;
+            Ok(Decision::<u64, ()>::Commit(rows))
+        });
+        assert_eq!(report.outcome, TransactionOutcome::CommitUnknown(Error::Io));
+        assert_eq!(report.release, Err(Error::TransactionState));
+        assert_eq!(report.stats.unwrap().exchanges, 3);
+        assert!(matches!(pool.checkout(timeout), Err(Error::AuthenticationRequired)));
+        t.join().unwrap()?;
+        return Ok(());
+    }
+    assert_eq!(dml_commit_through_scope(&mut lease, timeout, begin), Err(Error::Io));
     assert_eq!(lease.transaction_status(), None);
+    assert_eq!(lease.stats().unwrap().exchanges, 3);
     assert_eq!(lease.query("SELECT 1", &[]), Err(Error::Closed));
     assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
     assert_eq!(lease.release(), Err(Error::TransactionState));
@@ -794,7 +819,10 @@ fn main() -> io::Result<()> {
     partial_header()?;
     reset_replies()?;
     leased_commit_without_ready()?;
-    leased_dml_lost_commit()?;
+    leased_dml_lost_commit(false, false)?;
+    leased_dml_lost_commit(true, false)?;
+    leased_dml_lost_commit(false, true)?;
+    leased_dml_lost_commit(true, true)?;
     println!("Malformed peer, deadline and pool reset tests passed");
     Ok(())
 }

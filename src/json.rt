@@ -83,7 +83,7 @@ impl<'a> JsonText<'a> {
     pub fn parse_with_limits(bytes: &'a [u8], limits: JsonLimits) -> Result<Self, JsonError> {
         if !json_bounds::admits(bytes.len(), limits.max_bytes()) { return Err(JsonError::TooLarge); }
         std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
-        Cursor { bytes, pos: 0 }.document(None)?;
+        Cursor { bytes, pos: 0 }.document(None, false)?;
         Ok(Self { bytes })
     }
 
@@ -106,7 +106,7 @@ impl<'a> JsonText<'a> {
             let matched = c.member(Some(name.as_bytes())).map_err(|_| JsonFieldError::Invalid)?;
             c.space();
             let start = c.pos;
-            c.value(DEPTH_LIMIT - 1, None).map_err(|_| JsonFieldError::Invalid)?;
+            c.value(DEPTH_LIMIT - 1, None, false).map_err(|_| JsonFieldError::Invalid)?;
             if matched {
                 if found.is_some() { duplicate = true; }
                 else { found = Some((start, c.pos)); }
@@ -164,30 +164,109 @@ pub fn quote_json_string(bytes: &[u8]) -> Result<Vec<u8>, JsonError> {
 
 /// Quote one string with an explicit encoded-byte ceiling, including both quotes and every escape.
 pub fn quote_json_string_with_limits(bytes: &[u8], limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
-    let maximum = limits.max_bytes();
-    if !json_bounds::fits_append(maximum, 0, 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
-    std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
-    let digits = b"0123456789abcdef";
-    let mut out = vec![b'"'];
-    // Both quotes have already been admitted. Debit only the bytes emitted
-    // inside them: remaining is always maximum - 1 - out.len().
-    let mut remaining = maximum - 2;
-    for &b in bytes {
-        let size = match b { b'"' | b'\\' => 2, 0..=31 => 6, _ => 1 };
-        if !json_bounds::admits(size, remaining) { return Err(JsonError::TooLarge); }
-        remaining -= size;
-        match b {
-            b'"' | b'\\' => { out.push(b'\\'); out.push(b); }
-            0..=31 => {
-                out.extend_from_slice(b"\\u00");
-                out.push(digits[(b / 16) as usize]);
-                out.push(digits[(b % 16) as usize]);
-            }
-            _ => out.push(b),
-        }
-    }
-    out.push(b'"');
+    let mut out = Vec::new();
+    quote_into(&mut out, bytes, limits.max_bytes())?;
     Ok(out)
+}
+
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+// Each lane has its high bit set before subtraction, so no borrow can
+// cross a byte boundary. A low result flags a control or an exact match.
+fn plain_ascii(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while bytes.len() - i >= 8 {
+        let word = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        if word & HIGH_BITS != 0 { return false; }
+        let lanes = word | HIGH_BITS;
+        let printable = lanes - ONES * 32;
+        let not_quote = (lanes ^ (ONES * b'"' as u64)) - ONES;
+        let not_slash = (lanes ^ (ONES * b'\\' as u64)) - ONES;
+        if printable & not_quote & not_slash & HIGH_BITS != HIGH_BITS { return false; }
+        i += 8;
+    }
+    for &byte in &bytes[i..] {
+        if byte < 32 || byte >= 128 || byte == b'"' || byte == b'\\' { return false; }
+    }
+    true
+}
+
+/// A checked borrow of raw UTF-8. Only Fang can classify the bytes.
+/// The borrow holds no encoded copy and cannot outlive its input.
+pub struct JsonStringRef<'a> {
+    bytes: &'a [u8],
+    plain: bool,
+}
+
+impl<'a> JsonStringRef<'a> {
+    /// Bound the scan by the minimum quoted size. Escapes and surrounding
+    /// structure are charged against the destination when writing.
+    pub fn new(bytes: &'a [u8], limits: JsonLimits) -> Result<Self, JsonError> {
+        Self::checked(bytes, 0, limits.max_bytes())
+    }
+
+    fn checked(bytes: &'a [u8], used: usize, maximum: usize) -> Result<Self, JsonError> {
+        if !json_bounds::fits_append(maximum, used, 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
+        let plain = plain_ascii(bytes);
+        if !plain { std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?; }
+        Ok(Self { bytes, plain })
+    }
+
+    /// True for ASCII needing no JSON escapes, including DEL. In particular
+    /// this excludes NUL. False does not imply the string contains NUL.
+    pub fn is_plain_ascii(&self) -> bool { self.plain }
+
+    pub(crate) fn append(&self, out: &mut Vec<u8>, maximum: usize) -> Result<(), JsonError> {
+        if !json_bounds::fits_append(maximum, out.len(), 0, self.bytes.len(), 1) {
+            return Err(JsonError::TooLarge);
+        }
+        self.write_checked(out, maximum)
+    }
+
+    fn write_checked(&self, out: &mut Vec<u8>, maximum: usize) -> Result<(), JsonError> {
+        if !self.plain { return quote_escaped(out, self.bytes, maximum); }
+        out.push(b'"');
+        out.extend_from_slice(self.bytes);
+        out.push(b'"');
+        Ok(())
+    }
+}
+
+// Private callers consume the writer on failure. The ceiling excludes all
+// pending delimiters of the enclosing document.
+pub(crate) fn quote_into(out: &mut Vec<u8>, bytes: &[u8], maximum: usize) -> Result<(), JsonError> {
+    JsonStringRef::checked(bytes, out.len(), maximum)?.write_checked(out, maximum)
+}
+
+fn quote_escaped(out: &mut Vec<u8>, bytes: &[u8], maximum: usize) -> Result<(), JsonError> {
+    let digits = b"0123456789abcdef";
+    let mut extra = maximum - out.len() - 2 - bytes.len();
+    out.push(b'"');
+    // Charge only the expansion over the raw UTF-8 length. Copy runs of
+    // unescaped bytes together, including the common whole-string case.
+    let mut start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let cost = match byte { b'"' | b'\\' => 1, 0..=31 => 5, _ => continue };
+        if !json_bounds::admits(cost, extra) { return Err(JsonError::TooLarge); }
+        extra -= cost;
+        if start < i { out.extend_from_slice(&bytes[start..i]); }
+        if byte <= 31 {
+            out.extend_from_slice(b"\\u00");
+            out.push(digits[(byte / 16) as usize]);
+            out.push(digits[(byte % 16) as usize]);
+        } else {
+            out.push(b'\\');
+            out.push(byte);
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() { out.extend_from_slice(&bytes[start..]); }
+    out.push(b'"');
+    Ok(())
 }
 
 pub(crate) struct Cursor<'a> {
@@ -300,14 +379,19 @@ impl<'a> Cursor<'a> {
         if self.take(b':') { Ok(matched) } else { Err(JsonError::Invalid) }
     }
 
-    pub(crate) fn document(&mut self, nodes: Option<&mut Vec<JsonNode>>) -> Result<(), JsonError> {
-        self.value(DEPTH_LIMIT, nodes)?;
+    /// Return true only if a syntactically valid document exhausted the index.
+    /// The caller discards the partial index in that case.
+    pub(crate) fn document(&mut self, nodes: Option<&mut Vec<JsonNode>>,
+        validate_tail: bool) -> Result<bool, JsonError> {
+        let full = self.value(DEPTH_LIMIT, nodes, validate_tail)?;
         self.space();
-        if self.pos == self.bytes.len() { Ok(()) } else { Err(JsonError::Invalid) }
+        if self.pos == self.bytes.len() { Ok(full) } else { Err(JsonError::Invalid) }
     }
 
     /// Consume one value. With `nodes`, also append it and its descendants to the index.
-    fn value(&mut self, limit: usize, mut nodes: Option<&mut Vec<JsonNode>>) -> Result<(), JsonError> {
+    fn value(&mut self, limit: usize, mut nodes: Option<&mut Vec<JsonNode>>,
+        validate_tail: bool) -> Result<bool, JsonError> {
+        let mut full = false;
         // Each pending container stores only its expected closing delimiter.
         let mut end = [0u8; DEPTH_LIMIT];
         let mut depth = 0;
@@ -316,8 +400,15 @@ impl<'a> Cursor<'a> {
         loop {
             self.space();
             if let Some(list) = &mut nodes {
-                if list.len() == VALUE_LIMIT { return Err(JsonError::TooLarge); }
-                list.push(JsonNode { start: self.pos, end: self.pos, next: 0, parent, key });
+                if list.len() == VALUE_LIMIT {
+                    if !validate_tail { return Err(JsonError::TooLarge); }
+                    // The delimiter stack still validates the remaining input.
+                    // Drop the index borrow permanently before closing any nodes.
+                    nodes = None;
+                    full = true;
+                } else {
+                    list.push(JsonNode { start: self.pos, end: self.pos, next: 0, parent, key });
+                }
             }
             match self.peek() {
                 b'[' | b'{' => {
@@ -351,7 +442,7 @@ impl<'a> Cursor<'a> {
             }
             // A complete value either ends its parent or requires another element.
             loop {
-                if depth == 0 { return Ok(()); }
+                if depth == 0 { return Ok(full); }
                 self.space();
                 let close = end[depth - 1];
                 if self.take(close) {
@@ -639,22 +730,55 @@ fn admission_arithmetic_never_wraps_or_spends_the_closer() {
 }
 
 #[test]
+fn plain_ascii_matches_scalar_rule_in_words_and_tail() {
+    let mut bytes = [b'a'; 23];
+    for pos in 0..bytes.len() {
+        for value in 0..256 {
+            let byte = value as u8;
+            bytes[pos] = byte;
+            let expected = byte >= 32 && byte < 128 && byte != b'"' && byte != b'\\';
+            assert_eq!(plain_ascii(&bytes), expected);
+        }
+        bytes[pos] = b'a';
+    }
+    for len in 0..=bytes.len() { assert!(plain_ascii(&bytes[..len])); }
+    assert!(!plain_ascii(b"   !\"\\\x7f "));
+    assert!(plain_ascii(b"   !#[]\x7f"));
+}
+
+#[test]
 fn quote_credit_matches_all_escape_widths_and_closer() {
-    let cases: [(&[u8], &[u8]); 6] = [
+    let cases: [(&[u8], &[u8]); 9] = [
         (b"", b"\"\""),
         (b"x", b"\"x\""),
         (b"\"", b"\"\\\"\""),
         (b"\\", b"\"\\\\\""),
         (b"\x00\x1f", b"\"\\u0000\\u001f\""),
         (b"x\"\\\x01\xf4\x8f\xbf\xbf", b"\"x\\\"\\\\\\u0001\xf4\x8f\xbf\xbf\""),
+        (b"\"\\\x00", b"\"\\\"\\\\\\u0000\""),
+        (b"\xc3\xa9\"\\\n\t\x01\x7f", b"\"\xc3\xa9\\\"\\\\\\u000a\\u0009\\u0001\x7f\""),
+        (b"\x1f\xc3\xa9\\\x00", b"\"\\u001f\xc3\xa9\\\\\\u0000\""),
     ];
     for (raw, expected) in cases {
         let exact = JsonLimits::new(expected.len()).unwrap();
         assert_eq!(quote_json_string_with_limits(raw, exact).unwrap().as_slice(), expected);
         assert_eq!(quote_json_string(raw).unwrap().as_slice(), expected);
+        let mut prefixed = b"[".to_vec();
+        quote_into(&mut prefixed, raw, expected.len() + 1).unwrap();
+        assert_eq!(prefixed[0], b'[');
+        assert_eq!(&prefixed[1..], expected);
+        let mut short_prefixed = b"[".to_vec();
+        assert!(matches!(quote_into(&mut short_prefixed, raw, expected.len()), Err(JsonError::TooLarge)));
         if expected.len() > 2 {
             let short = JsonLimits::new(expected.len() - 1).unwrap();
             assert!(matches!(quote_json_string_with_limits(raw, short), Err(JsonError::TooLarge)));
         }
     }
+
+    // Reject the known minimum byte cost before attempting UTF-8 validation.
+    let mut invalid = Vec::new();
+    assert!(matches!(quote_into(&mut invalid, b"\xff", 2), Err(JsonError::TooLarge)));
+    assert!(invalid.is_empty());
+    assert!(matches!(quote_into(&mut invalid, b"\xff", 3), Err(JsonError::Invalid)));
+    assert!(invalid.is_empty());
 }

@@ -1,0 +1,23 @@
+#![dialect(Rattle)]
+
+use crate::Outcome;
+
+/// Why a connection ends before its first HTTP request, or `None` to start HTTP.
+///
+/// `in_time` means that the TLS handshake completed before its deadline. An observed stop comes
+/// first, so a stopped call reports `Cancelled` whether TLS completed, failed or ran out of time.
+#[total]
+pub(crate) fn refusal(in_time: bool, stopped: bool) -> Option<Outcome>
+    ensures {
+        result ≡ cond stopped (Some types.Outcome.Cancelled)
+          (cond in_time None (Some types.Outcome.HandshakeRejected))
+    }
+{
+    if stopped {
+        Some(Outcome::Cancelled)
+    } else if in_time {
+        None
+    } else {
+        Some(Outcome::HandshakeRejected)
+    }
+}

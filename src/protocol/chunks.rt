@@ -5,8 +5,8 @@
 
 use std::vec::Vec;
 use super::chunk_data;
-use super::edges::ows;
 use super::line_bytes::token;
+use super::whitespace::ows;
 use super::{ChunkError, ChunkState, Chunks};
 use crate::chunk_size::{self, hex};
 

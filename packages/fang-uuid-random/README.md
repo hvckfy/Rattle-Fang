@@ -1,10 +1,22 @@
-# Optional random UUIDv7 adapter
+# Optional UUIDv4 and UUIDv7 generation
 
 This optional module is a follow-up to the pure `fang_uuid` value
 package. It depends only on that package, the already-available
 `fang_tls_openssl` public `random_fill` API, and its existing
 canonical OpenSSL backend/toolchain selection. It adds no production FFI or new
 provider. Do not select it in default Fang builds.
+
+## Generate UUIDv4
+
+Call `fang_uuid_random::generate_v4()` for a random identifier with no
+clock input. One successful provider fill supplies 16 octets. The layout
+sets version 4 and the RFC variant while preserving 122 random bits.
+Failure returns `Error::EntropyUnavailable` without a partial value or a
+fallback. Enforce uniqueness at the storage boundary where necessary.
+UUIDs carry no access rights. This candidate needs independent verification.
+The existing evidence for UUIDv7 covers a separate code path.
+
+## UUIDv7
 
 The reusable pure UUID value codec is merged via [#474](https://github.com/hvckfy/Rattle-Fang/pull/474)
 at `e2577c1e10220dd829b68f4d5c889ea4f6fe5eea`.
@@ -23,7 +35,7 @@ pinned Rust toolchain, including the existing nightly-channel build
 setting. Consumers select `isolated` (the established default provider
 selection) or `system` explicitly as a consuming-root build setting,
 never both. There is no implicit provider dependency in the pure value
-module and no v4 generation here.
+module.
 
 Use the separate `fang_uuid_random` 0.1.0 module only where generation is
 needed. It is an unreleased checkout-based package, not a bundled Fang
@@ -81,7 +93,72 @@ actions and ELF
 artifacts in both provider modes. The same eight isolated source mutations
 target exact projection math and field ordering and must reject both
 actual production and test theorem owners; equivalent and restored-original
-sources must prove and execute all four native groups in system mode.
+sources must prove and execute all eight native groups in system mode.
+
+### Bounded batches
+
+`generate_batch_at(timestamps: &[u64]) -> Result<Vec<Uuid>, BatchError>`
+generates one value for each caller-owned timestamp, in the same order.
+Timestamps may repeat or decrease; application timestamp acquisition and
+database collision handling remain outside this package. The public
+`generate_at` behavior and `Error` enum are unchanged.
+
+```rattle
+use fang_uuid_random::generate_batch_at;
+
+let timestamps = [1_645_557_742_000u64, 1_645_557_742_001];
+let ids = generate_batch_at(&timestamps).unwrap();
+assert!(ids[0].v7_timestamp_ms() == Some(timestamps[0]));
+assert!(ids[1].v7_timestamp_ms() == Some(timestamps[1]));
+```
+
+- The public `MAX_BATCH_UUIDS` is 104,857, bounded by the existing
+  1,048,576-byte provider limit and ten entropy bytes per UUID, independent
+  of any smaller application request cap. Oversize input is rejected with
+  `BatchTooLarge` before allocation or provider access.
+- Every timestamp must be at most `V7_MAX_UNIX_MS`. Validate all timestamps
+  before any draw, including the last record. Empty input returns an empty
+  vector with zero draws. One successful provider fill of exactly ten
+  bytes per value is required for a nonempty accepted batch.
+- At most 10 × count logical temporary entropy bytes and 16 × count result
+  payload bytes, plus a ten-byte projection sample, scalar/Vec metadata
+  and provider/allocator overhead. The caller owns the timestamp slice.
+  This accounts for logical storage, not peak heap allocation or RSS.
+  At the ceiling the entropy and result payload sum to 2,726,282 bytes.
+- A provider refusal, including a partial fill, returns
+  `EntropyUnavailable` without any published UUIDs. A checked-layout
+  refusal returns `Layout` and drops any internal partial vector.
+  No retry, truncation or fallback. Allocator exhaustion retains the
+  existing allocation-failure behavior; the cap is not a memory quota.
+  No provider/test entropy access or raw error details are exported.
+- Existing retained-bit projection and provider trust assumptions remain
+  the same. The native tests also check exactly one fill via a private
+  one-shot callback, deterministic per-record mapping, empty and
+  excessive inputs, timestamp limits, late invalid timestamp and
+  partial-fill failure, plus real provider results and the exact cap.
+  Both independent consumers exercise the new API; the disposable
+  provider-failure consumer also checks a nonempty batch refusal and
+  zero/invalid inputs. Existing single-value assertions remain.
+
+### Batch comparison
+
+The private strict optimized `batch_benchmark` target is built in the
+existing pinned system-provider job. `consumer/bench_batch.py` measures
+six balanced process orders per size (1, 100, 128 IDs) and arm:
+repeated single-value generation, the fixed 128-record stack draw and
+projection from [Atuin's pinned generation kernel](https://github.com/hvckfy/Fang-Atuin/blob/ca23ff34422712debc7572da6b75ee57f863b2ef/cmd/store.rt#L8-L23)
+and its [bounded fill](https://github.com/hvckfy/Fang-Atuin/blob/ca23ff34422712debc7572da6b75ee57f863b2ef/cmd/store.rt#L60-L67),
+and the new API. The reference reproduces only this generation kernel
+with the same supplied timestamps as the other arms; application clocks,
+database/HTTP I/O, and record preparation are intentionally not timed.
+Each sample uses at least 1,048,500 IDs with common field-validation
+and result cleanup. CPU is child-process user plus system time divided by
+the actual identifier count; wall time and per-sample values are kept
+separately. The report lists source-level provider-call counts and logical
+temporary/result bytes, not instrumented production counts or measured
+RSS. No random identifiers are recorded. The pinned hosted artifact
+contains the exact head, compiler, binary digest, runner and individual
+sample results; no performance claim is made before these exist.
 
 ### Real provider failure in CI only
 

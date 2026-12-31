@@ -1,0 +1,129 @@
+name: Fang JSON page profile
+
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/json-page/**'
+      - '.github/workflows/json-page-profile.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: json-page-profile-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 216
+    env:
+      CANDIDATE: ${{ github.event.pull_request.head.sha }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Record exact inputs
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          OUT="$RUNNER_TEMP/json-page-results"
+          mkdir "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          {
+            echo "$CANDIDATE"
+            echo "Base $BASE"
+            echo "Tree $(git rev-parse HEAD^{tree})"
+            echo "Workflow $GITHUB_WORKFLOW_REF $GITHUB_WORKFLOW_SHA"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            uname -a
+            lscpu
+            python3 --version
+            sha256sum .github/workflows/json-page-profile.yml \
+              benchmarks/json-page/{.bazelversion,MODULE.bazel,BUILD.bazel,main.rt,run.py,test_run.py,README.md} \
+              benchmarks/json-page/{parity.rt,parity.py,test_parity.py,replay.py,replay_parity.py} \
+              benchmarks/sync/measure.py src/lib.rt src/json_record.rt src/json.rt
+          } > "$OUT/inputs.txt"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '0'
+          cache-proofs: 'false'
+      - name: Verify toolchain and synthetic observation fixtures
+        timeout-minutes: 10
+        working-directory: benchmarks/json-page
+        run: |
+          set -euo pipefail
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(git -C "$RATTLE_WORKSPACE" rev-parse HEAD)" = "$RATTLE_COMMIT"
+          test "$(bazel --version)" = "bazel 9.3.1"
+          {
+            echo "Rattle $RATTLE_COMMIT"
+            compiler="$(command -v rattle)"
+            compiler_sha="$(sha256sum "$compiler" | cut -d ' ' -f1)"
+            test "$compiler_sha" = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+            echo "Compiler SHA-256 $compiler_sha"
+            bazel --version
+          } >> "$OUT/inputs.txt"
+          python3 -I -B test_run.py
+          python3 -I -B test_quoted.py
+          python3 -I -B test_parity.py
+      - name: Build exact proof-enabled page target
+        timeout-minutes: 120
+        working-directory: benchmarks/json-page
+        run: |
+          set -euo pipefail
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:json_page_profile //:json_parity_profile
+          sha256sum bazel-bin/json_page_profile > "$OUT/binary.sha256"
+          sha256sum bazel-bin/json_parity_profile > "$OUT/parity-binary.sha256"
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Compare borrowed pages and verify every sample
+        timeout-minutes: 36
+        working-directory: benchmarks/json-page
+        run: |
+          set -euo pipefail
+          python3 -I -B parity.py > "$OUT/parity.jsonl"
+          (cd "$OUT" && sha256sum parity.jsonl > parity.sha256)
+          sha256sum -c "$OUT/parity-binary.sha256"
+          python3 -I -B replay_parity.py "$OUT/parity.jsonl" \
+            --binary-sha256 "$(cut -d ' ' -f1 "$OUT/parity-binary.sha256")" \
+            --samples-sha256 "$(cut -d ' ' -f1 "$OUT/parity.sha256")" > "$OUT/parity.csv"
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Measure fixed paired page schedule
+        timeout-minutes: 36
+        working-directory: benchmarks/json-page
+        run: |
+          set -euo pipefail
+          result=0
+          python3 -I -B run.py > "$OUT/samples.jsonl" || result=$?
+          printf '%s\n' "$result" > "$OUT/measurement-exit.txt"
+          (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
+          test "$result" -eq 0
+          sha256sum -c "$OUT/binary.sha256"
+          python3 -I -B replay.py "$OUT" "$CANDIDATE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: fang-json-page-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/json-page-results/inputs.txt
+            ${{ runner.temp }}/json-page-results/binary.sha256
+            ${{ runner.temp }}/json-page-results/samples.jsonl
+            ${{ runner.temp }}/json-page-results/samples.sha256
+            ${{ runner.temp }}/json-page-results/measurement-exit.txt
+            ${{ runner.temp }}/json-page-results/parity-binary.sha256
+            ${{ runner.temp }}/json-page-results/parity.jsonl
+            ${{ runner.temp }}/json-page-results/parity.sha256
+            ${{ runner.temp }}/json-page-results/parity.csv
+          retention-days: 30
+          if-no-files-found: error

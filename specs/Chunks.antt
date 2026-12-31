@@ -1,7 +1,7 @@
 -- The HTTP/1 chunked coding: what a chunk line says, and what the decoder does with each byte of a body.
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌/◌, ◌≤◌
-from Rattle.fang.specs.Edges use ows
 from Rattle.fang.specs.LineBytes use token
+from Rattle.fang.specs.Whitespace use is_ows as ows
 from Rattle.fang.types use protocol-ChunkError as Error, protocol-ChunkState as State, protocol-Chunks as Chunks,
     protocol-chunks-Place as Place
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some

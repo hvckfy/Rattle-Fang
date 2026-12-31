@@ -36,6 +36,81 @@ fn run(router: &crate::Router, input: &[u8], config: &ServerConfig) -> io::Resul
 }
 
 #[test]
+fn chunked_fills_preserve_the_body_and_following_request_at_the_limit() {
+    check_chunked_fills(2048, b"401", 0);
+    // An odd first span must not determine later capacity doublings.
+    check_chunked_fills(2051, b"404", 913);
+}
+
+fn check_chunked_fills(limit: usize, second: &[u8], first: usize) {
+    use crate::{read_body, read_head, BodyBudget, Input, Progress, Reservation};
+
+    let mut payload = Vec::new();
+    for i in 0..limit { payload.push((i % 251) as u8); }
+    let mut wire = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3ff\r\n".to_vec();
+    wire.extend_from_slice(&payload[..1023]);
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(second);
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(&payload[1023..]);
+    wire.extend_from_slice(b"\r\n0\r\n\r\nGET /next HTTP/1.0\r\n\r\n");
+    let mut stream = Fragmented { input: &wire, offset: 0, output: Vec::new() };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
+    input.bytes[..first].copy_from_slice(&wire[..first]);
+    input.end = first;
+    stream.offset = first;
+    let mut start = None;
+    let config = ServerConfig { request_body_limit: payload.len(), ..ServerConfig::default() };
+    let budget = BodyBudget::new(payload.len());
+    let mut held = Reservation::new(Some(&budget));
+    let (head, decision) = read_head(&mut stream, &mut input, &mut start, true, &config, || true, false).unwrap();
+    let Some(Progress::Complete(_, request)) =
+        read_body(&mut stream, &mut input, &mut start, &config, &mut held, || true, &head, decision)
+        else { panic!("missing chunked request") };
+    assert_eq!(request.body(), payload.as_slice());
+    assert_eq!(request.body.capacity(), payload.len());
+    assert_eq!(budget.left(), 0);
+    drop(held);
+    assert_eq!(budget.left(), payload.len());
+    let (_, next) = read_head(&mut stream, &mut input, &mut start, true, &config, || true, false).unwrap();
+    assert!(matches!(next, Progress::Complete(_, request) if request.target() == b"/next"));
+}
+
+#[test]
+fn chunked_reservation_stops_before_the_first_unfunded_byte() {
+    use crate::{read_body, read_head, BodyBudget, Input, Progress, Reservation};
+
+    // The second reservation is refused inside a fill, both for a payload byte
+    // and for an invalid delimiter that would otherwise yield 400.
+    for (size, next) in [(b"401", b'y'), (b"400", b'!')] {
+        let mut wire = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        wire.extend_from_slice(size);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(&[b'x'; 1024]);
+        let boundary = wire.len();
+        wire.push(next);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut stream = Fragmented { input: &wire, offset: 0, output: Vec::new() };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
+        let mut start = None;
+        let config = ServerConfig { request_body_limit: 2048, ..ServerConfig::default() };
+        let budget = BodyBudget::new(2048);
+        let mut other = Reservation::new(Some(&budget));
+        assert!(other.hold(1));
+        let mut held = Reservation::new(Some(&budget));
+        let (head, decision) = read_head(&mut stream, &mut input, &mut start, true, &config, || true, false).unwrap();
+        let result = read_body(&mut stream, &mut input, &mut start, &config, &mut held, || true, &head, decision);
+        assert!(matches!(result, Some(Progress::Busy(false))));
+        assert_eq!(stream.offset - (input.end - input.next), boundary);
+        assert!(input.next < input.end);
+        assert_eq!(input.bytes[input.next], next);
+        assert_eq!(budget.left(), 1023);
+        drop(held);
+        assert_eq!(budget.left(), 2047);
+    }
+}
+
+#[test]
 fn buffered_transport_preserves_router_body_and_head_semantics() {
     let mut app = App::new();
     app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
@@ -83,6 +158,96 @@ fn buffered_transport_does_not_invoke_streaming_callbacks() {
     }
     let config = ServerConfig { request_body_budget: Some(65536), ..ServerConfig::default() };
     assert!(run(&router, b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n", &config).is_err());
+    check_registered_response_version_policy();
+}
+
+fn check_registered_response_version_policy() {
+    use crate::{serve_streaming_http1_repeated, StreamWriter};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let produced = Arc::new(AtomicUsize::new(0));
+    let mut app = App::new();
+    for method in [&b"GET"[..], &b"HEAD"[..]] {
+        let calls = entered.clone();
+        app.route(method, b"/plain", move |_: &Request, _: &mut RequestValues| {
+            calls.fetch_add(1, Ordering::Release);
+            Response::text("ok")
+        }).unwrap();
+        let calls = entered.clone();
+        let producers = produced.clone();
+        app.route(method, b"/stream", move |_: &Request, _: &mut RequestValues| {
+            calls.fetch_add(1, Ordering::Release);
+            let producers = producers.clone();
+            Ok(Response::stream(move |writer: &mut StreamWriter| {
+                producers.fetch_add(1, Ordering::Release);
+                writer.write(b"ok")
+            }))
+        }).unwrap();
+        let calls = entered.clone();
+        let producers = produced.clone();
+        app.route(method, b"/events", move |_: &Request, _: &mut RequestValues| {
+            calls.fetch_add(1, Ordering::Release);
+            let producers = producers.clone();
+            Ok(Response::sse(move |writer: &mut StreamWriter| {
+                producers.fetch_add(1, Ordering::Release);
+                writer.send_data("x")
+            }))
+        }).unwrap();
+    }
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+
+    let plain_get_10 = &b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok"[..];
+    let plain_get_11 = &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok"[..];
+    let plain_head_10 = &b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"[..];
+    let plain_head_11 = &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"[..];
+    let legacy_stream = &b"HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n"[..];
+    let refused_get = &b"HTTP/1.0 501 Not Implemented\r\nConnection: close\r\nContent-Length: 16\r\n\r\nNot Implemented\n"[..];
+    let refused_head = &b"HTTP/1.0 501 Not Implemented\r\nConnection: close\r\n\r\n"[..];
+    let stream_get = &b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"[..];
+    let stream_head_10 = &b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n"[..];
+    let stream_head_11 = &b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"[..];
+    let events_get = &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: x\n\n\r\n0\r\n\r\n"[..];
+    let events_head_10 = &b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n"[..];
+    let events_head_11 = &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n"[..];
+
+    // Compare the same registered handler drafts on both buffered drivers and
+    // the streaming driver used by HTTPS, with one normal closed exchange.
+    let cases: [(&[u8], &[u8], &[u8], usize); 12] = [
+        (b"GET /plain HTTP/1.0\r\nHost:x\r\nConnection: close\r\n\r\n", plain_get_10, plain_get_10, 0),
+        (b"GET /plain HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", plain_get_11, plain_get_11, 0),
+        (b"HEAD /plain HTTP/1.0\r\nHost:x\r\nConnection: close\r\n\r\n", plain_head_10, plain_head_10, 0),
+        (b"HEAD /plain HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", plain_head_11, plain_head_11, 0),
+        (b"GET /stream HTTP/1.0\r\nHost:x\r\nConnection: close\r\n\r\n", legacy_stream, legacy_stream, 0),
+        (b"GET /stream HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", refused_get, stream_get, 1),
+        (b"HEAD /stream HTTP/1.0\r\nHost:x\r\nConnection: close\r\n\r\n", refused_head, stream_head_10, 0),
+        (b"HEAD /stream HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", refused_head, stream_head_11, 0),
+        (b"GET /events HTTP/1.0\r\nHost:x\r\nConnection: close\r\n\r\n", legacy_stream, legacy_stream, 0),
+        (b"GET /events HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", refused_get, events_get, 1),
+        (b"HEAD /events HTTP/1.0\r\nHost:x\r\nConnection: close\r\n\r\n", refused_head, events_head_10, 0),
+        (b"HEAD /events HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", refused_head, events_head_11, 0),
+    ];
+    for (request, buffered, streaming, expected_producers) in cases {
+        for (repeated, streaming_enabled) in [(false, false), (true, false), (true, true)] {
+            let previous_entered = entered.load(Ordering::Acquire);
+            let previous_produced = produced.load(Ordering::Acquire);
+            let mut transport = Fragmented { input: request, offset: 0, output: Vec::new() };
+            if streaming_enabled {
+                serve_streaming_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
+            } else if repeated {
+                serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
+            } else {
+                serve_buffered_http1(&mut transport, &router, peer, &config).unwrap();
+            }
+            assert_eq!(entered.load(Ordering::Acquire), previous_entered + 1);
+            let expected = if streaming_enabled { streaming } else { buffered };
+            let count = if streaming_enabled { expected_producers } else { 0 };
+            assert_eq!(produced.load(Ordering::Acquire), previous_produced + count);
+            assert_eq!(transport.output.as_slice(), expected);
+        }
+    }
 }
 
 
@@ -226,4 +391,103 @@ fn repeated_transport_gives_each_exchange_its_own_deadline() {
     let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
     serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
     assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin timeHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin time");
+}
+
+#[test]
+fn repeated_transport_gives_each_exchange_empty_request_values() {
+    struct Seen(usize);
+    let mut app = App::new();
+    app.get(b"/seen", |_: &Request, values: &mut RequestValues| {
+        let kept = values.get::<Seen>().is_some();
+        values.insert(Seen(1)).unwrap();
+        values.insert(Seen(2)).unwrap();
+        assert_eq!(values.get::<Seen>().unwrap().0, 2);
+        Response::text(if kept { "kept" } else { "none" })
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let input = b"GET /seen HTTP/1.1\r\nHost:x\r\n\r\nGET /seen HTTP/1.1\r\nHost:x\r\n\r\nGET /seen HTTP/1.1\r\nHost:x\r\n\r\n";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1_repeated(&mut transport, &router, peer, &ServerConfig::default(), 3, || true).unwrap();
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n\r\nnoneHTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n\r\nnoneHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n\r\nnone");
+}
+
+#[test]
+fn streaming_transport_handles_partial_io_and_a_terminal_producer() {
+    use crate::{serve_streaming_http1_repeated, StreamWriter};
+    let mut app = App::new();
+    app.route_with_reader(b"POST", b"/read", BodyLimits { bytes: 16, time: Duration::from_secs(2) },
+        |_: &Request, _: &mut RequestValues, reader: &mut BodyReader| {
+            let mut input = [0; 16];
+            let mut total = 0;
+            while total < input.len() {
+                let count = reader.read(&mut input[total..]).unwrap();
+                assert!(count > 0);
+                total += count;
+            }
+            assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+            assert_eq!(&input, b"0123456789abcdef");
+            Ok(Response::no_content())
+        }).unwrap();
+    app.get(b"/stream", |_: &Request, _: &mut RequestValues| {
+        Ok(Response::stream(|writer: &mut StreamWriter| writer.write(b"01234567")))
+    }).unwrap();
+    app.get(b"/never", |_: &Request, _: &mut RequestValues| panic!("dispatch after stream")).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig { request_body_limit: 1, response_body_limit: 8, ..ServerConfig::default() };
+    for framing in [
+        &b"Content-Length: 16\r\n\r\n0123456789abcdef"[..],
+        &b"Transfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n"[..],
+    ] {
+        let mut input = b"POST /read HTTP/1.1\r\nHost:x\r\n".to_vec();
+        input.extend_from_slice(framing);
+        input.extend_from_slice(b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n");
+        let mut transport = Fragmented { input: &input, offset: 0, output: Vec::new() };
+        serve_streaming_http1_repeated(&mut transport, &router, peer, &config, 3, || true).unwrap();
+        assert_eq!(transport.output.as_slice(), b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n01234567\r\n0\r\n\r\n");
+    }
+}
+
+#[test]
+fn streaming_transport_rejects_bad_writes_and_never_terminates_a_failed_stream() {
+    use crate::{serve_streaming_http1_repeated, StreamWriter};
+    let mut app = App::new();
+    app.get(b"/health", |_: &Request, _: &mut RequestValues| {
+        Ok(Response::stream(|writer: &mut StreamWriter| {
+            writer.write(b"ok")?;
+            assert!(writer.write(b"oversized").is_err());
+            assert!(writer.write(b"ok").is_err());
+            Ok(())
+        }))
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig { response_body_limit: 2, ..ServerConfig::default() };
+    for write_bad in [0, 1] {
+        let mut bad = InvalidCounts { read_bad: false, write_bad, sent: false };
+        assert!(serve_streaming_http1_repeated(&mut bad, &router, peer, &config, 1, || true).is_err());
+    }
+    let input = b"GET /health HTTP/1.1\r\nHost:x\r\n\r\n";
+    let mut failed = Fragmented { input, offset: 0, output: Vec::new() };
+    assert!(serve_streaming_http1_repeated(&mut failed, &router, peer, &config, 1, || true).is_err());
+    assert_eq!(failed.output.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n");
+}
+
+#[test]
+fn fixed_stream_counts_payload_across_fragmented_writes() {
+    let mut app = App::new();
+    app.get(b"/", |_: &Request, _: &mut RequestValues| {
+        let options = crate::StreamOptions { content_length: Some(10), ..crate::StreamOptions::default() };
+        Response::stream_with(Status::from_code(451).unwrap(), options, |w: &mut crate::StreamWriter| {
+            w.write(b"\0\xff123")?;
+            w.write(b"45678")
+        }).map_err(|_| crate::ApplicationError::Internal)
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let mut io = Fragmented { input: b"GET / HTTP/1.1\r\nHost:x\r\n\r\n", offset: 0, output: Vec::new() };
+    crate::serve_streaming_http1_repeated(&mut io, &router, peer, &ServerConfig::default(), 1, || true).unwrap();
+    assert_eq!(io.output.as_slice(),
+        b"HTTP/1.1 451 Unavailable For Legal Reasons\r\nConnection: close\r\nContent-Length: 10\r\n\r\n\0\xff12345678");
 }

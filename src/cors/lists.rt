@@ -1,0 +1,45 @@
+#![dialect(Rattle)]
+
+//! Membership in a policy's lists.
+
+use std::vec::Vec;
+
+/// Whether one of `items` has exactly the bytes of `item`.
+#[total]
+pub(super) fn has(items: &[Vec<u8>], item: &[u8]) -> bool
+    ensures { result ≡ specs.cors.has items.now item.now }
+{
+    items.iter().any(|known| known.as_slice() == item)
+}
+
+/// Whether one of `items` spells `name` in any ASCII letter case.
+#[total]
+pub(super) fn has_name(items: &[Vec<u8>], name: &[u8]) -> bool
+    ensures { result ≡ specs.cors.has_name items.now name.now }
+{
+    items.iter().any(|known| known.as_slice().eq_ignore_ascii_case(name))
+}
+
+/// Whether a request sent a field exactly once, with exactly the bytes of one of `items`.
+#[total]
+pub(super) fn has_sole(items: &[Vec<u8>], fields: &[&[u8]]) -> bool
+    ensures { result ≡ specs.cors.has_sole items.now fields.now }
+{
+    fields.len() == 1 && has(items, fields[0])
+}
+
+/// How many bytes a comma-separated list has before its first comma.
+#[total]
+pub(super) fn member_length(list: &[u8]) -> usize
+    ensures { result ≤ length list.now }
+    ensures members {
+        specs.cors.members list.now ≡ take result list.now ∷ specs.cors.members_after (drop result list.now)
+    }
+{
+    let mut count = 0;
+    for &byte in list {
+        if byte == b',' { return count; }
+        count += 1;
+    }
+    count
+}

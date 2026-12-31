@@ -1,0 +1,65 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Literal routes", "version": "1"},
+  "paths": {
+    "/z": {
+      "get": {
+        "operationId": "Zed",
+        "responses": {"200": {
+          "description": "Last state",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/State"}
+          }}
+        }}
+      }
+    },
+    "/a/part": {
+      "get": {
+        "operationId": "Part",
+        "responses": {"200": {
+          "description": "Part label",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Label"}
+          }}
+        }}
+      }
+    },
+    "/A": {
+      "get": {
+        "operationId": "Label",
+        "responses": {"200": {
+          "description": "Uppercase path",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Label"}
+          }}
+        }}
+      }
+    },
+    "/a": {
+      "get": {
+        "operationId": "label",
+        "responses": {"200": {
+          "description": "Lowercase path",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/State"}
+          }}
+        }}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "State": {
+        "type": "object",
+        "properties": {"detail": {"type": "string"}},
+        "additionalProperties": false
+      },
+      "Label": {
+        "type": "object",
+        "properties": {"enabled": {"type": "boolean"}},
+        "required": ["enabled"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
