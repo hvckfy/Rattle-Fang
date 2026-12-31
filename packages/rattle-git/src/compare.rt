@@ -106,7 +106,7 @@ impl<'a> Repository<'a> {
 
     pub(crate) fn ancestor_pair(&self, left: &str, right: &str) -> Result<bool, Error> {
         let args = ["merge-base", "--is-ancestor", left, right];
-        match process::outcome(self.path, self.stop, &args, 0)?.0 {
+        match process::outcome(self.path, self.control, &args, 0)?.0 {
             ExitStatus::Exited(0) => Ok(true),
             ExitStatus::Exited(1) => Ok(false),
             _ => Err(Error::Git),
@@ -164,7 +164,8 @@ impl<'a> Repository<'a> {
         let args = ["rev-parse", "--is-bare-repository", "--show-object-format",
             "--revs-only", first.as_str(), second.as_str(), "--"];
         let max_output = b"false\nsha256\n".len() + 2 * (64 + 1);
-        let data = match process::run(path, stop, &args, max_output) {
+        let control = process::Control::new(stop);
+        let data = match process::run(path, control, &args, max_output) {
             Ok(data) => data,
             Err(Error::Git) => {
                 // A failed resolution can suppress the repository preamble
@@ -185,7 +186,7 @@ impl<'a> Repository<'a> {
         };
         // A 40-digit argument can resolve as an abbreviation in SHA-256 storage.
         if width != base.len() { return Err(Error::InvalidInput); }
-        let repo = Self { path, stop, width };
+        let repo = Self { path, control, width };
         let (left, right) = repo.checked_pair(base, head, pair_records(ids, width))?;
         Ok((repo, left, right))
     }

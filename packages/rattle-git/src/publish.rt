@@ -80,7 +80,7 @@ impl From<Error> for WriteError {
 #[derive(Clone, Copy)]
 pub enum ObjectFormat { Sha1, Sha256 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target<'a> {
     Branch(&'a str),
     Tag(&'a str),
@@ -105,7 +105,7 @@ pub struct Signature<'a> {
 }
 
 impl Signature<'_> {
-    fn check(&self) -> Result<(), Error> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         for field in [self.name, self.email] {
             if field.is_empty() || field.len() > MAX_SIGNATURE_BYTES || field.trim() != field
                 || field.bytes().any(|b| b < 32 || b == 127 || b == b'<' || b == b'>') {
@@ -180,7 +180,7 @@ impl<'a> Repository<'a> {
     // ambiguous listing. Do not infer directness from an absent row.
     fn probe_ref(&self, full: &str, expected: Option<&str>) -> Result<(), WriteError> {
         let args = ["symbolic-ref", "--quiet", "--no-recurse", full];
-        match process::outcome(self.path, self.stop, &args, MAX_REF_RECORD)?.0 {
+        match process::outcome(self.path, self.control, &args, MAX_REF_RECORD)?.0 {
             ExitStatus::Exited(0) => return Err(Error::InvalidInput.into()),
             ExitStatus::Exited(1) => {}
             _ => return Err(Error::Git.into()),
@@ -209,6 +209,25 @@ impl<'a> Repository<'a> {
             }
         }
         self.probe_ref(full, expected)
+    }
+
+    pub(crate) fn direct_id(&self, full: &str) -> Result<Option<String>, Error> {
+        let data = self.git(&["for-each-ref", "--count=1", "--sort=refname", DIRECT_REF, full],
+            MAX_FLAGGED_RECORD)?;
+        if !data.is_empty() {
+            let line = decode::line(&data)?;
+            if let Some(oid) = direct(line, full, self.width) { return Ok(Some(oid.to_string())); }
+            if line.split_once("\0").ok_or(Error::InvalidData)?.0 == full {
+                return Err(Error::InvalidData);
+            }
+        }
+        // A missing row could instead be a dangling symbolic alias.
+        let args = ["symbolic-ref", "--quiet", "--no-recurse", full];
+        match process::outcome(self.path, self.control, &args, MAX_REF_RECORD)?.0 {
+            ExitStatus::Exited(1) => Ok(None),
+            ExitStatus::Exited(0) => Err(Error::InvalidData),
+            _ => Err(Error::Git),
+        }
     }
 
     // The unpeeled object type, full OID and flags come from the same
@@ -283,23 +302,20 @@ impl<'a> Repository<'a> {
         input.push_str("prepare\0commit\0");
         let mut cmd = process::command(self.path, &["update-ref", "--stdin", "-z", "--no-deref"]);
         who.committer(&mut cmd);
-        match process::publish(cmd, self.stop, input.as_bytes()) {
-            Ok((ExitStatus::Exited(0), bytes)) => {
+        match process::publish(cmd, self.control, input.as_bytes())? {
+            (ExitStatus::Exited(0), bytes) => {
                 if bytes.as_slice() != b"start: ok\nprepare: ok\ncommit: ok\n" {
                     return Err(WriteError::Unconfirmed(Error::InvalidData));
                 }
                 Ok(())
             }
-            Ok((ExitStatus::Exited(_), bytes)) if bytes.is_empty() || bytes.as_slice() == b"start: ok\n" => {
+            (ExitStatus::Exited(_), bytes) if bytes.is_empty() || bytes.as_slice() == b"start: ok\n" => {
                 // Refuse to call lock contention or a storage fault a stale
                 // tip without observing that a reviewed value changed.
                 self.expect_review(target, old, source)?;
                 Err(Error::Git.into())
             }
-            Ok(_) => Err(WriteError::Unconfirmed(Error::Git)),
-            Err(Error::Cancelled) => Err(Error::Cancelled.into()),
-            Err(Error::Spawn) => Err(Error::Spawn.into()),
-            Err(error) => Err(WriteError::Unconfirmed(error)),
+            _ => Err(WriteError::Unconfirmed(Error::Git)),
         }
     }
 }
