@@ -197,8 +197,8 @@ A second run repeats three `2+2` keep-alive cells and adds a second copy of each
 - **Requests per second:** Fang serves 5% to 12% fewer, although its server CPU per request is 17% to 20% lower. Three of the six intervals include zero. The first run, in the table above, shows a clear difference only with 16 clients and none with 1,024.
 - **The server is not the limit:** Fang uses 49% to 58% of its two CPUs and Axum 65% to 79%.
 - **The load generator is the probable limit:** a request to Fang costs the client process 7% to 16% more CPU time. The client load is nearly the same for both servers, so fewer requests fit into it. With 64 clients it is above 90%, which marks a [client-limited sample](#fixed-rate-matrix) in the fixed-rate matrix. With 16 and 256 clients it is 75% to 89%.
-- **Reason:** not proven. The workers of Fang sleep more often, with 0.62 to 0.83 context switches per request against 0.22 to 0.31, so a send of the client has to wake a worker more often. [Hosted traces](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174283089) with 16 clients at a fixed rate of 65% show 0.69 such wakes per request with Fang and 0.19 with Axum, and 6.1 against 5.2 µs for the send. The client itself does not wake more often there: it sleeps 28% less often with Fang.
-- **P99:** no clear difference. Every interval of Fang includes zero, and the second copy of Axum is 33% above the first with 64 clients. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) tracks P99 with two CPUs each. Hosted runs at a fixed rate show a higher P99 of Fang [in the tested 65% and 80% cells](#16-clients-with-two-cpus-each).
+- **Reason:** not proven. The workers of Fang sleep more often, with 0.62 to 0.83 context switches per request against 0.22 to 0.31, so a send of the client has to wake a worker more often. [Hosted traces](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174283089) with 16 clients at a fixed rate of 65% show 0.69 such wakes per request with Fang and 0.19 with Axum, and 6.1 against 5.2 µs for the send. The client itself does not wake more often there: it sleeps 28% less often with Fang. With 64 clients such wakes [do not explain the slow requests](#64-clients-with-two-cpus-each).
+- **P99:** no clear difference. Every interval of Fang includes zero, and the second copy of Axum is 33% above the first with 64 clients. [Issue #800](https://github.com/hvckfy/Rattle-Fang/issues/800) tracks P99 with two CPUs each. Hosted runs at a fixed rate show a higher P99 of Fang [in the tested 65% and 80% cells](#16-clients-with-two-cpus-each).
 
 ### Handlers that wait 1 ms
 
@@ -998,7 +998,7 @@ The comparisons below pair the samples of Fang and Axum in each repetition:
 
 - **Shared CPUs:** P99 of Fang is lower than that of Axum in all 108 pairs, by 18% to 54% at the median of each cell.
 - **Split:** no clear difference at 50% and 65%. At 80%, P99 of Fang is higher with 64 clients (+25%, in 11 of 12 pairs) and 256 clients (+12%, in 9 of 12).
-- **Single, 1,024 clients:** P99 of Fang is higher than that of Axum: +31% at 65% and +44% at 80%, in 23 of 24 pairs. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) tracks the cause.
+- **Single, 1,024 clients:** P99 of Fang is higher than that of Axum: +31% at 65% and +44% at 80%, in 23 of 24 pairs. [Issue #800](https://github.com/hvckfy/Rattle-Fang/issues/800) tracks the cause.
 - **Single, 64 and 256 clients:** at 80%, P99 of Fang is lower by 8% and 11%, in 20 of 24 pairs.
 - **Client limits:** only the `single` placement has client-limited samples: 19 of 72 for Fang and Axum at 50%, and 6 of 72 at 65%. Do not rank the servers at the 50% rate there. The numbers above leave these samples out.
 
@@ -1077,7 +1077,7 @@ The Go client shortened the first connections, so that the clients did not all r
 
 #### 16 clients with two CPUs each
 
-**In the tested 35% and 50% cells, P99 of Fang is not clearly higher than that of Axum. In the tested 65% and 80% cells it is 35% and 22% higher.** In sampled traces, the slow tail is mostly the wait until the client reads the response. Why this queue is longer with Fang remains unresolved, and [issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) stays open for it.
+**In the tested 35% and 50% cells, P99 of Fang is not clearly higher than that of Axum. In the tested 65% and 80% cells it is 35% and 22% higher.** In sampled traces, the slow tail is mostly the wait until the client reads the response. Why this queue is longer with Fang remains unresolved, and [issue #800](https://github.com/hvckfy/Rattle-Fang/issues/800) tracks it.
 
 These are hosted runs in a fork: [52427805069](https://github.com/yusuff84/Rattle-Fang/actions/runs/52427805069) for the two fixed rates, [52433728334](https://github.com/yusuff84/Rattle-Fang/actions/runs/52433728334) and [52438710662](https://github.com/yusuff84/Rattle-Fang/actions/runs/52438710662) for the shares. They compare Fang [`3ff181b`](https://github.com/hvckfy/Rattle-Fang/commit/3ff181b) with Axum 0.8.9. The servers, the client and its schedule are those of the fixed-rate matrix, but there are 16 clients. The server has one physical core with two threads, the client the other one. A share refers to the closed-loop throughput of the slower server on the same runner, 95,000 to 202,000 requests per second. There are 12 runners for the fixed rates, 8 at 35% and 16 at the other shares, with ten rounds each. Changes are medians over the rounds with 95% intervals over the runners. The exchange of a reused connection leaves out late sends and the wait for the previous response. The server CPU times, client-limited shares and missed rates in this section are author-reported from the retained data below.
 
@@ -1116,6 +1116,26 @@ The tables above use the historical Go generator. Two questions remain open.
 - **Latency at low load:** offer a low rate, and leave out samples that the client limits.
 
 **Limits:** no request failed. In the 80% cell, 3 of 160 Axum samples and no sample of this Fang revision miss the offered rate. A second method, the mean over the runners with Student's t, gives +23% (+6 to +43) for P99 at 65% and +7% (-9 to +27) at 80%, which is not clear. For reused connections at 80%, both methods give +11%. The [report](https://github.com/hvckfy/Rattle-Fang/issues/425#issuecomment-8174283089) has more cells and a second copy of Fang that shows the noise. The [retained data](https://github.com/yusuff84/Rattle-Fang/actions/runs/52447491822/artifacts/18114626691) of run [52447491822](https://github.com/yusuff84/Rattle-Fang/actions/runs/52447491822) has every sample and the script that makes the tables, until 2027-03-29.
+
+#### 64 clients with two CPUs each
+
+**P99 of the server time is 42% and 30% lower with Fang than with Axum in the two cells that pass all limits, both at 50% load. It is higher in no cell.** The [worker wake-up diagnostic](../benchmarks/worker-wakeups/README.md) asks why some of these requests are slow. It has the rules that were fixed before the runs, all tables, the machines and the values of each sample.
+
+The servers, the CPUs and the native client are those of [`matrix=apart`](#server-and-client-on-different-cores) with at most 64 requests per connection. 24 hosted runners with eight repetitions each compare Fang [`106a7ee`](https://github.com/hvckfy/Rattle-Fang/commit/106a7ee) with Axum 0.8.9. The server time leaves out late sends and the wait until the client reads the response, so do not compare it with the P99 of the 16 clients above. These are open connections, without their first request. The CPU time covers all requests:
+
+| Load | Client | Fang / Axum P99 µs | P99 change | Two copies of Fang | Server CPU per request | Result |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 50% | Sleeps | 53 / 93 | -42% (-49 to -34) | +1% (-2 to +4) | -6% (-7 to -5) | Passed |
+| 65% | Sleeps | 104 / 207 | -38% (-47 to -28) | -2% (-13 to +11) | -15% (-15 to -14) | Open |
+| 80% | Sleeps | 245 / 317 | -24% (-33 to -14) | -2% (-12 to +9) | -15% (-16 to -13) | Open |
+| 50% | Polls | 55 / 88 | -30% (-42 to -17) | +1% (-3 to +4) | +1% (-3 to +6) | Passed |
+| 65% | Polls | 77 / 252 | -55% (-62 to -46) | +2% (-8 to +13) | -12% (-14 to -11) | Open |
+| 80% | Polls | 212 / 304 | -33% (-43 to -21) | -9% (-22 to +7) | -14% (-16 to -12) | Open |
+
+- **Open cells:** the interval of the two copies is wider than ±10 points there, so the change is not confirmed.
+- **Wakes by the client:** requests that wake a worker are rarer among the slowest 1% than among all. They do not explain the slow requests.
+- **Placement of the threads:** at 80% load with the sleeping client, P99 of Fang falls by 24% (-32 to -14) when Linux always looks for a free CPU for a woken thread. Its server CPU per request rises by 10% then. This is a diagnostic setting of the whole system, not a recommendation.
+- **New connections, an observation:** at 80% with the sleeping client, P99 of the first request is 1,227 µs with Fang and 392 µs with Axum. P99.9 of the server time over all requests is 30% higher (+10 to +53) with Fang there. This was not in the rules and needs its own confirmation.
 
 ### Server and client on different cores
 
