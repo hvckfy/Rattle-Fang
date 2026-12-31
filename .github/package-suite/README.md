@@ -11,22 +11,22 @@ not replace the trusted PR review. [The runner](next.sh) lists the targets.
 
 | Profile | Coverage |
 | --- | --- |
-| core | Native protocol and loopback exchange |
+| core | Native protocol, loopback exchange and [Atuin 18.29.0 status on deferred HTTP responses](../../tests/completion-atuin/README.md) |
 | https | System OpenSSL, native tests and independent TLS connections |
-| git | Local bare repositories and both process revisions |
+| git | Review, edits and reference operations on local repositories with both process revisions |
 | config | Flat and structured settings, including a Python TOML oracle |
 | discovery | Weighted distribution, health changes and selection cost |
 | auth | Credential parsing and application role checks |
-| mcp | Catalog, notifications and a separate loopback client |
+| mcp | Default and tools-only catalogs, typed arguments, revocation and independent clients |
 | mysql | SQL plans with MySQL and MariaDB, including parameterized controls |
-| files | Linux descriptor ownership, staging, uploads and HTTP ranges |
+| files | Linux descriptor ownership, staging, uploads and ranges on synchronous and readiness routes |
 | jobs | SQLite leases, eligible worker selection and restart recovery |
-| resilience | Circuit policy, timeout, outage and recovery against a loopback peer |
+| resilience | Circuit policy and loopback recovery, transfer limits through cancellation and child cleanup |
 | workers | Bounded queue and completion consumer |
 | secrets | Buffers, private files and import ledger |
 | postgres | Transaction driver, protocol peer and PostgreSQL sessions |
-| process-stream | Child process streaming over HTTP and HTTPS |
-| git-http | Git Smart HTTP and HTTPS with real clients |
+| process-stream | Synchronous and demand-driven child output on HTTP and HTTPS |
+| git-http | Git Smart HTTP and HTTPS with real clients, concurrent pushes, ZIP, shutdown and process tracing |
 
 Use the separate [measurement workflow](../../benchmarks/optional/README.md)
 for the paired profiles, including SQLite leases and resilience policies.

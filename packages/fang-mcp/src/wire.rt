@@ -73,8 +73,7 @@ fn legacy_params(params: &JsonText<'_>) -> bool {
 }
 
 fn matches_header(req: &Request, name: &[u8], expected: &str) -> bool {
-    let values = req.header_values(name);
-    values.len() == 1 && values[0] == expected.as_bytes()
+    req.unique_header(name) == Ok(Some(expected.as_bytes()))
 }
 
 fn header_error(id: &str) -> Reply {
@@ -166,15 +165,15 @@ impl<A: Application> Server<A> {
             return invalid_request();
         }
         let method = text(&body, "method", 64)?;
-        let versions = req.header_values(b"MCP-Protocol-Version");
+        let version = req.unique_header(b"MCP-Protocol-Version");
         let Some(id) = field(&body, "id")? else {
             let valid_params = match field(&body, "params") {
                 Ok(None) => true,
                 Ok(Some(p)) => legacy_params(&p),
                 Err(_) => false,
             };
-            if method == "notifications/initialized" && valid_params && versions.len() <= 1 &&
-                versions.iter().all(|v| *v == LEGACY.as_bytes()) { return empty(Status::Accepted); }
+            if method == "notifications/initialized" && valid_params &&
+                (version == Ok(None) || version == Ok(Some(LEGACY.as_bytes()))) { return empty(Status::Accepted); }
             return empty(Status::BadRequest);
         };
         if id.as_bytes().len() > 512 || (id.decode_string().is_err() &&
@@ -182,13 +181,13 @@ impl<A: Application> Server<A> {
             return failure(Status::BadRequest, "null", -32600, "Invalid id");
         }
         let id = std::str::from_utf8(id.as_bytes()).map_err(|_| Error::BadRequest)?;
-        if versions.len() > 1 { return header_error(id); }
+        let Ok(version) = version else { return header_error(id); };
         let params = match field(&body, "params")? {
             Some(p) if p.as_bytes().first() == Some(&b'{') => p,
             None => JsonText::parse(b"{}").map_err(|_| Error::Internal)?,
             _ => return failure(Status::Ok, id, -32602, "Expected params object"),
         };
-        let modern = matches_header(req, b"MCP-Protocol-Version", MODERN);
+        let modern = version == Some(MODERN.as_bytes());
         if modern {
             let Ok(meta) = object(&params, "_meta") else { return header_error(id); };
             if text(&meta, "io.modelcontextprotocol/protocolVersion", 32).ok().as_deref() != Some(MODERN)
@@ -196,10 +195,10 @@ impl<A: Application> Server<A> {
             if !valid_client(&meta, "io.modelcontextprotocol/clientInfo", "io.modelcontextprotocol/clientCapabilities") {
                 return failure(Status::Ok, id, -32602, "Invalid client metadata");
             }
-        } else if !versions.is_empty() && versions[0] != LEGACY.as_bytes() {
+        } else if version.is_some() && version != Some(LEGACY.as_bytes()) {
             return send(Status::BadRequest, id, "error",
                 r#"{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28","2025-11-25"]}}"#);
-        } else if method != "initialize" && versions.is_empty() {
+        } else if method != "initialize" && version.is_none() {
             return header_error(id);
         } else if !legacy_params(&params) {
             return header_error(id);
@@ -215,7 +214,7 @@ impl<A: Application> Server<A> {
             if modern && !matches_header(req, b"Mcp-Name", &name) { return header_error(id); }
             return self.call(user, id, kind, &name, &params, budget, disclosed);
         }
-        if modern && !req.header_values(b"Mcp-Name").is_empty() { return header_error(id); }
+        if modern && req.has_header(b"Mcp-Name") { return header_error(id); }
         match method.as_str() {
             "initialize" if !modern => {
                 if text(&params, "protocolVersion", 32).is_err() ||

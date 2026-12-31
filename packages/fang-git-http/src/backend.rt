@@ -13,7 +13,7 @@ fn default_config(bytes: &[u8]) -> bool {
         || bytes == b"[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = true\n"
 }
 
-fn direct(path: &str) -> bool {
+pub(super) fn direct(path: &str) -> bool {
     let path = format!("{}/config", path);
     let Ok(meta) = symlink_metadata(path.as_str()) else { return false; };
     if !meta.is_file() || meta.is_symlink() || meta.len() > 128 { return false; }
@@ -22,7 +22,7 @@ fn direct(path: &str) -> bool {
     file.take(129).read_to_end(&mut bytes).is_ok() && default_config(&bytes)
 }
 
-fn command(input: &Input) -> Command {
+pub(super) fn command(input: &Input) -> Command {
     let mut cmd = Command::new(b"/usr/bin/git");
     cmd.cwd(b"/").env(b"PATH", b"/usr/bin:/bin").env(b"LC_ALL", b"C")
         .env(b"GIT_CONFIG_GLOBAL", b"/dev/null").env(b"GIT_CONFIG_NOSYSTEM", b"1")
@@ -32,12 +32,13 @@ fn command(input: &Input) -> Command {
     cmd
 }
 
-fn configure_cgi(cmd: &mut Command, root: &str, grant: &Grant, op: Operation, input: &Input) {
+pub(super) fn configure_cgi(cmd: &mut Command, root: &str, grant: &Grant, op: Operation, input: &Input) {
     let (method, suffix, query): (&[u8], &str, &[u8]) = match op {
         Operation::Discover(Access::Read) => (b"GET", "/info/refs", b"service=git-upload-pack"),
         Operation::Discover(Access::Write) => (b"GET", "/info/refs", b"service=git-receive-pack"),
         Operation::Fetch => (b"POST", "/git-upload-pack", b""),
         Operation::Push => (b"POST", "/git-receive-pack", b""),
+        Operation::Archive => return,
     };
     cmd.env(b"GIT_HTTP_EXPORT_ALL", b"1").env(b"GIT_PROJECT_ROOT", root.as_bytes())
         .env(b"GIT_HTTP_MAX_REQUEST_BUFFER", CONTROL_BYTES.to_string().as_bytes())

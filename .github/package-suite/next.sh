@@ -3,7 +3,15 @@ set -euo pipefail
 source .github/package-suite/common.sh
 case "$1" in
     core)
-        suite_test //:protocol_test //tests:exchange_loopback_test ;;
+        suite_test //:protocol_test //tests:exchange_loopback_test
+        cd tests/completion-atuin
+        suite_build //:completion_atuin
+        archive="$RUNNER_TEMP/atuin-18.29.0-x86_64-unknown-linux-gnu.tar.gz"
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --max-time 120 --max-filesize 67108864 --output "$archive" \
+            https://github.com/atuinsh/atuin/releases/download/v18.29.0/atuin-x86_64-unknown-linux-gnu.tar.gz
+        # The oracle checks the archive digest before extracting its one ELF member.
+        timeout --kill-after=5s 120s python3 -I oracle.py ./bazel-bin/completion_atuin --client-archive "$archive" ;;
     https)
         cd packages/fang-https-openssl
         suite_build --@fang_openssl_backend//:mode=system //:https_fixture
@@ -21,7 +29,11 @@ case "$1" in
         suite_test //:policy_test
         cd example
         suite_build //:resilience_example
-        timeout 50s python3 -I -B ../tests/peer.py ./bazel-bin/resilience_example ;;
+        timeout 50s python3 -I -B ../tests/peer.py ./bazel-bin/resilience_example
+        cd ../transfer
+        suite_build //:transfer
+        grep -F 'axiom rattle_process::ffi::' bazel-bin/transfer.verdict.axioms
+        timeout --kill-after=10s 90s python3 -I -B client.py ./bazel-bin/transfer ;;
     files)
         cd packages/fang-files
         suite_test //:transfer_test
@@ -31,9 +43,19 @@ case "$1" in
         bash check-imports.sh bazel-bin/storage.verdict.axioms
         timeout 90s python3 -I -B tests/storage.py
         cd ../http
-        suite_build //:routes
+        suite_build //:routes //bench:memory
         bash ../linux/check-imports.sh bazel-bin/routes.verdict.axioms
-        timeout 90s python3 -I -B tests/routes.py ;;
+        timeout 30s python3 -I -B bench/memory.py
+        timeout 90s python3 -I -B tests/routes.py
+        cd ../ready
+        suite_test //:ready_test
+        cd consumer
+        suite_build --@fang_openssl_backend//:mode=system //:transfers
+        ledger=bazel-bin/transfers.verdict.axioms
+        grep -F 'axiom fang_https_openssl::ffi::' "$ledger"
+        grep -v '^axiom fang_https_openssl::ffi::' "$ledger" > "$RUNNER_TEMP/transfers.storage"
+        bash ../../linux/check-imports.sh "$RUNNER_TEMP/transfers.storage"
+        timeout --kill-after=10s 12m python3 -IB integration.py ./bazel-bin/transfers ;;
     config)
         cd packages/fang-config
         suite_test //:config_test
@@ -53,6 +75,8 @@ case "$1" in
     mcp)
         cd packages/fang-mcp
         suite_test //:mcp_test
+        suite_build //:forge_fixture
+        timeout 90s python3 -IB tests/forge.py ./bazel-bin/forge_fixture
         cd ../../tools/fang-dev-mcp
         suite_build //:dev_mcp
         timeout 90 python3 -I client.py ./bazel-bin/dev_mcp ;;

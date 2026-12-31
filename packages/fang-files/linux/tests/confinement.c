@@ -17,6 +17,7 @@
 
 /* All knobs belong exclusively to this single-threaded test process. */
 static int fail_lookup, fail_write, fail_seal, replace_before_read, data_opens;
+static int substitute_file, resize_fd = -1;
 
 static long checked_lookup(long nr, int dir, const char *path, struct open_how *how, size_t size) {
     assert(nr == SYS_openat2 && size == sizeof(*how));
@@ -36,6 +37,16 @@ static int counted_open(int dir, const char *name, int flags) {
         assert(rename("store/object-1", "store/saved") == 0);
         assert(symlink("../other", "store/object-1") == 0);
         replace_before_read = 0;
+    }
+    if (substitute_file) {
+        /* Simulate a bad reopen. The second file passes every check except inode. */
+        substitute_file = 0;
+        return open("store/object-7", flags);
+    }
+    if (resize_fd >= 0) {
+        /* Deliberately keep a writer across sealing to exercise size revalidation. */
+        assert(ftruncate(resize_fd, 2) == 0);
+        resize_fd = -1;
     }
     return openat(dir, name, flags);
 }
@@ -126,10 +137,31 @@ int main(void) {
     fang_files_close(second);
     expect(snapshot(root, 1), "one");
 
+    int writer = draft(root, "two");
+    assert(fang_files_publish(root, writer, 7) == 0);
+    int admitted = descriptors();
+    uint64_t size = UINT64_MAX;
+    substitute_file = 1;
+    assert(fang_files_snapshot(root, 1, &size) < 0);
+    assert(!substitute_file && size == UINT64_MAX && descriptors() == admitted);
+    resize_fd = writer;
+    assert(fang_files_snapshot(root, 7, &size) < 0);
+    assert(resize_fd == -1 && size == UINT64_MAX && descriptors() == admitted);
+    fang_files_close(writer);
+    int resized = fang_files_snapshot(root, 7, &size);
+    assert(resized >= 0 && size == 2);
+    uint8_t bytes[3];
+    assert(fang_files_read(resized, 0, bytes, sizeof(bytes)) == 2);
+    assert(memcmp(bytes, "tw", 2) == 0);
+    fang_files_close(resized);
+
     replace_before_read = 1;
     int held = snapshot(root, 1);
     assert(!replace_before_read && snapshot(root, 1) < 0);
     assert(unlink("store/saved") == 0);
+    /* A new regular entry with a different size cannot change an admitted read. */
+    assert(unlink("store/object-1") == 0);
+    assert(rename("store/object-7", "store/object-1") == 0);
     expect(held, "one");
     assert(unlink("store/object-1") == 0);
 

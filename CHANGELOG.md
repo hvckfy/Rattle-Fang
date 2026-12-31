@@ -6,6 +6,15 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [Parked SSE](docs/DESIGN.md#parked-event-streams) exposes a bounded publisher on the TCP and HTTPS readiness drivers. [Binary handlers](docs/DESIGN.md#nonblocking-binary-streams) may borrow the request head again before accepting and after staging input.
+- Optional [file](packages/fang-files/ready/README.md), [child process](packages/fang-process-stream/README.md) and [Git](packages/fang-git-http/README.md) handlers use binary streams. [Repository operations](packages/rattle-git/README.md) support revision-pinned review and edits.
+- [MCP applications](packages/fang-mcp/README.md#tools-only-application-profile) can filter up to 64 tools by credential and validate closed argument objects using `JsonValue::member_count`.
+- [UUID generation](packages/fang-uuid-random/README.md) uses bounded local storage for small batches. [Workers](packages/fang-workers/README.md) can reject a full queue before acquiring the admission mutex. [Deployment checks](packages/fang-secrets/deployment/README.md) exercise synthetic private files.
+
+- Request headers support borrowed first, unique and presence queries. [Incremental multipart](docs/DESIGN.md#multipart-form-data) emits bounded part events. [Single ranges](docs/DESIGN.md#select-a-single-byte-range) work with an application-supplied size and validator. See [#774](https://github.com/hvckfy/Rattle-Fang/issues/774), [#775](https://github.com/hvckfy/Rattle-Fang/issues/775) and [#776](https://github.com/hvckfy/Rattle-Fang/issues/776).
+- [Readiness routes](docs/DESIGN.md#nonblocking-binary-streams) support pending admission, separate work deadlines, validated representation headers and HTTP/1.1 upload preflight. [Owned completions](docs/ASYNC_HANDLERS.md#route-owned-application-fields) support protected fields, 401 profiles, local redirects and cookies. See [#765](https://github.com/hvckfy/Rattle-Fang/issues/765), [#140](https://github.com/hvckfy/Rattle-Fang/issues/140) and [#508](https://github.com/hvckfy/Rattle-Fang/issues/508).
+- Optional packages expose [bounded Basic extraction](packages/fang-auth/README.md) and [owned concurrency permits](packages/fang-resilience/ADMISSION.md). See [#763](https://github.com/hvckfy/Rattle-Fang/issues/763) and [#764](https://github.com/hvckfy/Rattle-Fang/issues/764).
+
 - [HTTP authentication and roles](packages/fang-auth/README.md) accept application verifiers for Basic and Bearer credentials. [Resilience policies](packages/fang-resilience/README.md) support explicit circuit breaking, retry admission and concurrency limits. See [#215](https://github.com/hvckfy/Rattle-Fang/issues/215) and [#384](https://github.com/hvckfy/Rattle-Fang/issues/384).
 
 - The optional [MCP package](packages/fang-mcp/README.md) serves a bounded stateless HTTP catalog. The [developer example](tools/fang-dev-mcp/README.md) exposes read-only metadata on loopback. See [#472](https://github.com/hvckfy/Rattle-Fang/issues/472).
@@ -67,6 +76,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Changed
 
+- [Stream and SSE producers](docs/DESIGN.md#streaming-and-server-sent-events) accept move-only `FnOnce` closures. Existing `Fn` producers still work. The file and process adapters move their resources into the producer directly. See [#773](https://github.com/hvckfy/Rattle-Fang/issues/773).
+
 - The [HTTP/1 benchmarks](docs/benchmarks.md#fixed-rate-matrix) use one Linux C generator with epoll and built-in JSON POST support. Fixed-rate results separate kernel arrival from client processing and avoid forced closes on partial final connections. Compare measurements only within the same generator and schedule.
 
 - The [PostgreSQL driver](packages/fang-postgres/README.md) reads the clock only where a read can wait and after every 16 rows. Before, each result row cost four clock system calls. A transport that keeps received bytes can offer them through the new provided method `Transport::read_buffered`; the secure transport does. An operation still checks its deadline before it reports success. Up to 16 `query_each` callbacks can run after the deadline. See [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
@@ -82,6 +93,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - `Request::multipart` checks each part inside the buffered request body and copies its content once, after its limits pass. It no longer keeps a second assembly buffer, and content above a limit is not copied. Accepted input, results and error priority are unchanged. See [multipart form data](docs/DESIGN.md#multipart-form-data) and [#592](https://github.com/hvckfy/Rattle-Fang/issues/592).
 
 ### Fixed
+
+- [UUID projection verification](packages/fang-uuid-random/README.md) checks the exact ten-test inventory including UUIDv4 on both positive controls and rejects missing or repeated results. See [#771](https://github.com/hvckfy/Rattle-Fang/issues/771).
 
 - An error for a JSON member with an empty name now has the path `[""]` instead of an empty path, and a value below it has a path such as `[""].x` instead of `x`. `InputError::response()` therefore reports the field instead of omitting it. All other paths are unchanged. See [nested JSON](docs/DESIGN.md#nested-json) and [#591](https://github.com/hvckfy/Rattle-Fang/issues/591).
 - [`fang-password`](packages/fang-password/README.md#memory-between-operations) returns the 19 MiB Argon2 work area to the kernel after each operation when it runs with glibc. Before, every thread that hashed or verified a password could keep one work area resident. The package now sets the `malloc` mapping and trim thresholds of the process. See [#662](https://github.com/hvckfy/Rattle-Fang/issues/662).

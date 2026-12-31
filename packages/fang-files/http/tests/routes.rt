@@ -32,8 +32,9 @@ fn releases(app: &mut App, root: &Arc<Root>) -> io::Result<()> {
         let original = Asset::streamed(path, 8, 1_048_576).unwrap();
         let replacement = Asset::streamed(path, 9, 1_048_576).unwrap();
         app.route(method, path, move |request: &Request, _: &mut RequestValues| {
-            let access = request.header_values(b"X-Fixture-Access");
-            if access.len() != 1 || access[0] != b"granted" { return Err(ApplicationError::NotFound); }
+            if !matches!(request.unique_header(b"X-Fixture-Access"), Ok(Some(b"granted"))) {
+                return Err(ApplicationError::NotFound);
+            }
             let asset = if current.load(Ordering::Acquire) { &replacement } else { &original };
             asset.respond(&directory, request)
         })?;
@@ -63,6 +64,9 @@ fn main() -> io::Result<()> {
     register(&mut app, &root, b"/static/hard", 5, 16)?;
     register(&mut app, &root, b"/static/large", 6, 8)?;
     register(&mut app, &root, b"/static/empty", 7, 0)?;
+    register(&mut app, &root, b"/static/directory", 10, 16)?;
+    register(&mut app, &root, b"/static/writable", 11, 16)?;
+    register(&mut app, &root, b"/static/plain.unknownext", 12, 16)?;
     releases(&mut app, &root)?;
     let limits = BodyLimits { bytes: 16384, time: Duration::from_secs(5) };
     let destination = root.clone();

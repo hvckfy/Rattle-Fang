@@ -114,9 +114,12 @@ class Server:
         self.address = ("127.0.0.1", int(ready.split()[1]))
 
     @contextmanager
-    def connect(self, small=False):
+    def connect(self, small=False, *, nodelay=False):
         with ExitStack() as stack:
             raw = stack.enter_context(socket.socket())
+            if nodelay:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                assert raw.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
             if small:
                 raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
             raw.settimeout(10)
