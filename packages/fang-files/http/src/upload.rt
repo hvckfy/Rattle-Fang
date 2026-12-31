@@ -3,11 +3,10 @@
 //! A bounded raw body and a strict single-file multipart/form-data profile.
 //! The caller decides whether to commit only after parsing reaches body EOF.
 use fang::{ApplicationError, BodyReader, MultipartEvent, MultipartLimits, MultipartStreamError, Request};
-use fang_files::{Error, Staged, Uploads};
+use fang_files::{Error, SingleFile, Staged, Uploads};
 use fang_files_linux::{Draft, Root};
 
 const BUFFER: usize = 8192;
-const PART_HEADER: usize = 1024;
 
 fn failure(error: Error) -> ApplicationError {
     match error {
@@ -41,39 +40,12 @@ pub fn stage_body<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Requ
     }
 }
 
-fn boundary_size(request: &Request) -> Result<usize, ApplicationError> {
-    let Ok(Some(field)) = request.unique_header(b"Content-Type") else { return Err(ApplicationError::BadRequest); };
-    let prefix = b"multipart/form-data; boundary=";
-    let value = field.strip_prefix(prefix).ok_or(ApplicationError::BadRequest)?;
-    if value.is_empty() || value.len() > 70 ||
-        !value.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
-        return Err(ApplicationError::BadRequest);
-    }
-    Ok(value.len())
-}
-
-fn header(head: &[u8], boundary: usize) -> Result<(), ApplicationError> {
-    // Include the opening delimiter, its CRLF and the final CRLF pair.
-    if head.len() + boundary + 8 > PART_HEADER { return Err(ApplicationError::BadRequest); }
-    let prefix = b"Content-Disposition: form-data; name=\"file\"; filename=\"";
-    let rest = head.strip_prefix(prefix).ok_or(ApplicationError::BadRequest)?;
-    let end = rest.iter().position(|b| *b == b'"').ok_or(ApplicationError::BadRequest)?;
-    // Untrusted display text is validated and discarded. No storage lookup uses it.
-    if end == 0 || end > 256 || !rest[..end].iter().all(|b| *b >= 32 && *b <= 126 && *b != b'\\') {
-        return Err(ApplicationError::BadRequest);
-    }
-    let tail = &rest[end + 1..];
-    if !tail.is_empty() && tail != b"\r\nContent-Type: application/octet-stream" {
-        return Err(ApplicationError::BadRequest);
-    }
-    Ok(())
-}
-
 /// Admit exactly one file field and its final CRLF. Any extra part, malformed
 /// closing boundary, epilogue or read failure drops the anonymous inode.
 pub fn stage_part<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Request, body: &mut BodyReader)
     -> Result<Staged<Draft<'a>>, ApplicationError> {
-    let boundary = boundary_size(request)?;
+    let Ok(Some(field)) = request.unique_header(b"Content-Type") else { return Err(ApplicationError::BadRequest); };
+    let profile = SingleFile::new(field).map_err(failure)?;
     let limits = MultipartLimits { fields: 0, files: 1, field_bytes: 0,
         file_bytes: crate::MAX_STREAM_BYTES, total_bytes: crate::MAX_STREAM_BYTES };
     let mut parser = request.multipart_stream(&limits).map_err(|_| ApplicationError::BadRequest)?;
@@ -86,7 +58,7 @@ pub fn stage_part<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Requ
         parser.push(&block[..n], &mut |event: MultipartEvent<'_>| {
             if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
             match event {
-                MultipartEvent::Begin { headers, .. } => header(headers, boundary)?,
+                MultipartEvent::Begin { headers, .. } => profile.check(headers).map_err(failure)?,
                 MultipartEvent::Data(bytes) => {
                     let current = item.take().ok_or(ApplicationError::Internal)?;
                     item = Some(current.append(bytes).map_err(failure)?);

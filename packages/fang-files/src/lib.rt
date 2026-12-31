@@ -2,6 +2,8 @@
 
 //! Bound the lifetime of an application-owned unpublished object.
 mod download;
+mod single_file;
+pub use self::single_file::SingleFile;
 pub mod ranges;
 pub use self::download::{Download, Request, Snapshot, Window};
 #[cfg(test)]
