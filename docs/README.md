@@ -78,6 +78,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | --- | --- |
 | [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool, cooperative cancellation and pure bounded query-pair encoding; separate HTTPS/HTTP/2 work remains open. |
 | [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoints, circuit breaking, [owned permit lifetimes](../packages/fang-resilience/ADMISSION.md), deadline and retry budgets. |
+| [Application error logging](../packages/fang-log/README.md) | Caller-selected writers, level filters and bounded causal context with explicit source locations. |
 | [Bounded configuration](../packages/fang-config/README.md) | Flat TOML parsing, typed defaults, file, environment and explicit overrides with an opt-in caller-supplied secret reader. |
 | [Git Smart HTTP](../packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. Hosted transport evidence pending. |
 | [Process response streams](../packages/fang-process-stream/README.md) | Optional synchronous adapter for prepared child stdout with admission ownership, a deadline and total byte limits. HTTP and HTTPS qualification pending. |
