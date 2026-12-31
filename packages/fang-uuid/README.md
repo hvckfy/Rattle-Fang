@@ -205,8 +205,9 @@ passed their equivalent and restored-original positive controls.
 
 The actual entropy acquisition stage for [#470](https://github.com/hvckfy/Rattle-Fang/issues/470)
 is separate in the optional [fang_uuid_random adapter](../fang-uuid-random/README.md).
-Its production projection, two provider modes and real-provider failure
-checks require fresh hosted verification. The value module remains
+See its [verification by revision](../fang-uuid-random/README.md#verification-by-revision)
+for provider and projection checks. New revisions require their own
+verification. The value module remains
 independent of provider acquisition. There is deliberately no UUIDv4 generator, clock
 source, CSPRNG, crypto/FFI, JSON/HTTP integration, database binding or
 automatic storage normalization in this value module. Those are distinct
@@ -217,8 +218,10 @@ Do not treat this as a complete UUID ecosystem.
 
 Choose dependencies explicitly in a consuming root. These experimental
 modules keep the pure value codec independent of transport, database and
-provider dependencies. Their checks are pending. The historical results
-above cover the value codec only.
+provider dependencies. The historical results above cover the value
+codec only. The [UUIDv7 batch comparison](../fang-uuid-random/README.md#cost-of-the-entropy-buffer)
+measures generation with supplied timestamps and excludes database and
+HTTP work.
 
 | Need | Select | Representation |
 | --- | --- | --- |
