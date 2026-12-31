@@ -175,6 +175,11 @@ def main():
             shutil.copyfile(PACKAGE / file, root / file)
         for tree in ("src", "proofs"):
             shutil.copytree(PACKAGE / tree, root / tree)
+        if "FANG_PROF_STDLIB_CACHE" in os.environ:
+            subprocess.run(
+                ["bash", PACKAGE / "prepare_stdlib.sh", "--override_module=fang=" + str(PACKAGE.parents[1])],
+                cwd=root, check=True, timeout=600,
+            )
         source = root / "src/accumulator.rt"
         original = source.read_text()
         try:

@@ -78,9 +78,14 @@ jobs:
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Let Bazel reuse restored proofs
-        if: github.event_name == 'pull_request'
-        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Select the standard library cache for this job
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            cache="$HOME/.cache/rattle-proofs"
+          else
+            cache=$(mktemp -d "$RUNNER_TEMP/profiler-stdlib.XXXXXXXX")
+          fi
+          echo "FANG_PROF_STDLIB_CACHE=$cache" >> "$GITHUB_ENV"
       - name: Check profiler parsers and bounds
         run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py'
       - name: Build the proof-enabled profiling fixture
@@ -88,6 +93,7 @@ jobs:
         run: |
           test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bash prepare_stdlib.sh
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:profile_fixture
       - name: Exercise native meter ownership, saturation and proof rejection
@@ -126,11 +132,13 @@ jobs:
       - name: Check proofs and semantics of isolated core instrumentation
         run: |
           cd "$RUNNER_TEMP/fang-prof-core"
+          bash "$GITHUB_WORKSPACE/tools/fang-prof/prepare_stdlib.sh"
           bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:protocol_test //tests:exchange_loopback_test
       - name: Build isolated proof-enabled core profile fixture
         run: |
           cd "$RUNNER_TEMP/fang-prof-core/tools/fang-prof"
+          bash "$GITHUB_WORKSPACE/tools/fang-prof/prepare_stdlib.sh"
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:profile_fixture
       - name: Profile matched known workloads
@@ -153,9 +161,11 @@ jobs:
       - name: Build canonical proof-enabled HTTP/2 fixture and isolated copy
         run: |
           cd "$GITHUB_WORKSPACE/tests/consumer"
+          bash "$GITHUB_WORKSPACE/tools/fang-prof/prepare_stdlib.sh"
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:http2_fixture
           cd "$RUNNER_TEMP/fang-prof-core/tests/consumer"
+          bash "$GITHUB_WORKSPACE/tools/fang-prof/prepare_stdlib.sh"
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:http2_fixture
       - name: Profile matched HTTP/2 streams and targeted raw/curl scenarios
@@ -173,11 +183,13 @@ jobs:
             flag="--@fang_openssl_backend//:mode=$provider"
             cd "$GITHUB_WORKSPACE/packages/fang-https-openssl"
             test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+            bash "$GITHUB_WORKSPACE/tools/fang-prof/prepare_stdlib.sh" "$flag"
             bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" "$flag" --sandbox_default_allow_network=false //:https_fixture
             test -s bazel-bin/https_fixture.verdict.axioms
             cat bazel-bin/https_fixture.verdict.axioms
             bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" "$flag" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
             cd "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl"
+            bash "$GITHUB_WORKSPACE/tools/fang-prof/prepare_stdlib.sh" "$flag"
             bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" "$flag" --sandbox_default_allow_network=false //:https_fixture
             test -s bazel-bin/https_fixture.verdict.axioms
             cmp bazel-bin/https_fixture.verdict.axioms "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture.verdict.axioms"
@@ -193,8 +205,10 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE/packages/fang-grpc/server"
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bash "$GITHUB_WORKSPACE/tools/fang-prof/prepare_stdlib.sh"
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fixture
           cd "$RUNNER_TEMP/fang-prof-core/packages/fang-grpc/server"
+          bash "$GITHUB_WORKSPACE/tools/fang-prof/prepare_stdlib.sh"
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fixture
       - name: Profile matched unary RPCs and targeted existing raw/curl cases
         working-directory: tools/fang-prof
