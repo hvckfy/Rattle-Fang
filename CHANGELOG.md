@@ -83,6 +83,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Fixed
 
+- The concurrent and adaptive servers now end a connection for its client as soon as a worker closes the socket. Before, if a request arrived in more than one part, a client that waits for the close could get the whole response and then see the end only when another connection had traffic. This was possible with a server from `Server::bind`, after a request with `Connection: close`, and at the end of a WebSocket. See [#780](https://github.com/hvckfy/Rattle-Fang/issues/780).
 - An error for a JSON member with an empty name now has the path `[""]` instead of an empty path, and a value below it has a path such as `[""].x` instead of `x`. `InputError::response()` therefore reports the field instead of omitting it. All other paths are unchanged. See [nested JSON](docs/DESIGN.md#nested-json) and [#591](https://github.com/hvckfy/Rattle-Fang/issues/591).
 - [`fang-password`](packages/fang-password/README.md#memory-between-operations) returns the 19 MiB Argon2 work area to the kernel after each operation when it runs with glibc. Before, every thread that hashed or verified a password could keep one work area resident. The package now sets the `malloc` mapping and trim thresholds of the process. See [#662](https://github.com/hvckfy/Rattle-Fang/issues/662).
 
