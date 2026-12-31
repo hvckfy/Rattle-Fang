@@ -80,9 +80,9 @@ fn check_chunked_fills(limit: usize, second: &[u8], first: usize) {
 fn chunked_reservation_stops_before_the_first_unfunded_byte() {
     use crate::{read_body, read_head, BodyBudget, Input, Progress, Reservation};
 
-    // The second reservation is refused inside a fill, both for a payload byte
-    // and for an invalid delimiter that would otherwise yield 400.
-    for (size, next) in [(b"401", b'y'), (b"400", b'!')] {
+    // The second reservation is refused inside a fill, before the payload byte that needs it.
+    // An invalid delimiter at the same place needs no room and yields 400.
+    for (size, next, busy) in [(b"401", b'y', true), (b"400", b'!', false)] {
         let mut wire = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         wire.extend_from_slice(size);
         wire.extend_from_slice(b"\r\n");
@@ -100,10 +100,16 @@ fn chunked_reservation_stops_before_the_first_unfunded_byte() {
         let mut held = Reservation::new(Some(&budget));
         let (head, decision) = read_head(&mut stream, &mut input, &mut start, true, &config, || true, false).unwrap();
         let result = read_body(&mut stream, &mut input, &mut start, &config, &mut held, || true, &head, decision);
-        assert!(matches!(result, Some(Progress::Busy(false))));
-        assert_eq!(stream.offset - (input.end - input.next), boundary);
-        assert!(input.next < input.end);
-        assert_eq!(input.bytes[input.next], next);
+        let consumed = stream.offset - (input.end - input.next);
+        if busy {
+            assert!(matches!(result, Some(Progress::Busy(false))));
+            assert_eq!(consumed, boundary);
+            assert!(input.next < input.end);
+            assert_eq!(input.bytes[input.next], next);
+        } else {
+            assert!(matches!(result, Some(Progress::Reject(false))));
+            assert_eq!(consumed, boundary + 1);
+        }
         assert_eq!(budget.left(), 1023);
         drop(held);
         assert_eq!(budget.left(), 2047);
