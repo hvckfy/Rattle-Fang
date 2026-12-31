@@ -441,6 +441,8 @@ NATIVE_NAMES = (
     "fang::server::teardown_serializes_listener_release_and_queued_dispatch",
     "fang::server::waits_share_one_count_and_hold_one_descriptor_each",
     "fang::server::websocket_upgrade_parks_sessions_and_preserves_http_capacity",
+    "fang::sse::tests::expiry_peer_loss_and_stop_retire_parked_publishers",
+    "fang::sse::tests::parked_events_share_one_driver_and_preserve_framing",
     "fang::stopped_idle_worker_does_not_start_a_followup_head_or_body_read",
     "fang::stream::nonreading_peer_fills_socket_then_releases_only_worker",
     "fang::stream_tests::client_observes_first_chunk_while_producer_is_gated",
@@ -1046,6 +1048,7 @@ FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS
                      "src/protocol/header_tests.rt", "src/protocol/multipart.rt",
                      "src/protocol/multipart/stream.rt", "src/protocol/multipart/stream_tests.rt",
                      "src/protocol/ranges.rt", "src/stream.rt", "src/stream_tests.rt",
+                     "src/sse.rt", "src/sse/tests.rt",
                      "src/routing.rt", "src/cors.rt", "src/server.rt",
                      "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt",
                      "src/protocol/whitespace.rt", "src/trusted_proxies.rt", "src/trusted_proxies/policy.rt")

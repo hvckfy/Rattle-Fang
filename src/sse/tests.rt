@@ -1,0 +1,163 @@
+use super::*;
+use crate::{BodyLimits, ReadyHttpConfig, Response, RouterBuilder, ServerConfig, run_ready_http1};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::thread;
+use std::time::Instant;
+
+const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+const GET: &[u8] = b"GET /events HTTP/1.1\r\nHost:x\r\n\r\n";
+
+struct Stop<'a>(&'a AtomicBool);
+impl Drop for Stop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+}
+
+type Slot = Arc<Mutex<Option<EventSender>>>;
+
+fn client(addr: SocketAddr, request: &[u8]) -> TcpStream {
+    let time = Duration::from_secs(5);
+    let mut socket = TcpStream::connect_timeout(&addr, time).unwrap();
+    socket.set_read_timeout(Some(time)).unwrap();
+    socket.set_write_timeout(Some(time)).unwrap();
+    socket.write_all(request).unwrap();
+    socket
+}
+
+fn exact(socket: &mut TcpStream, expected: &[u8]) {
+    let mut data = vec![0; expected.len()];
+    socket.read_exact(&mut data).unwrap();
+    assert_eq!(data.as_slice(), expected);
+}
+
+fn end(mut socket: TcpStream, expected: &[u8]) {
+    exact(&mut socket, expected);
+    assert_eq!(socket.read(&mut [0u8; 1]).unwrap(), 0);
+}
+
+fn fixture<F: FnOnce(SocketAddr, &Slot, &AtomicBool)>(test: F) {
+    let slot: Slot = Arc::new(Mutex::new(None));
+    let mut builder = RouterBuilder::new(&[]);
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        let issued = slot.clone();
+        let body = BodyLimits { bytes: 8, time: Duration::from_secs(1) };
+        builder.add_pattern_with_binary(method, b"/events", body, move |request, _, signal| {
+            let mut limits = EventLimits { pending: 2, event_bytes: 17,
+                idle: Duration::from_secs(8), lifetime: Duration::from_secs(20) };
+            let prefill = match request.raw_query() {
+                Some(b"idle") => { limits.idle = Duration::from_millis(180); false }
+                Some(b"total") => { limits.lifetime = Duration::from_millis(180); false }
+                Some(b"prefill") => true,
+                _ => false,
+            };
+            let target = issued.clone();
+            ReadyEvents::new(request, signal, limits, move |mut sender| {
+                if prefill {
+                    assert_eq!(sender.send_data("a\r\nb"), Ok(()));
+                    assert_eq!(sender.send_data("a\nbc"), Err(EventError::TooLarge));
+                    assert_eq!(sender.send_data(""), Ok(()));
+                    assert_eq!(sender.send_data("x"), Err(EventError::Full));
+                }
+                let mut sink = target.lock().unwrap();
+                assert!(sink.is_none());
+                *sink = Some(sender);
+                Ok(())
+            })
+        }, &[]).unwrap();
+    }
+    builder.add_pattern(b"GET", b"/fast", |_| Ok(Response::no_content()), &[]).unwrap();
+    let router = builder.build().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let guard = Stop(&stop);
+        let owner = scope.spawn(|| {
+            let profile = ReadyHttpConfig { connections: 8, max_requests: 1,
+                handshake_timeout: Duration::from_secs(2), completion: None };
+            run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), profile, |s| Ok(s))
+        });
+        test(addr, &slot, &stop);
+        drop(guard);
+        owner.join().unwrap().unwrap();
+    });
+}
+
+fn wait_closed(sender: &mut EventSender) {
+    let start = Instant::now();
+    while !sender.is_closed() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(sender.send_data("late"), Err(EventError::Closed));
+}
+
+#[test]
+fn parked_events_share_one_driver_and_preserve_framing() {
+    let limits = EventLimits { pending: 64, event_bytes: 16384, idle: Duration::from_secs(1),
+        lifetime: Duration::from_secs(86400) };
+    assert!(limits.valid());
+    assert!(!(EventLimits { pending: 65, ..limits }).valid());
+    assert!(!(EventLimits { event_bytes: 7, ..limits }).valid());
+    assert!(!(EventLimits { lifetime: Duration::from_secs(86401), ..limits }).valid());
+    fixture(|addr, slot, _| {
+        end(client(addr, b"HEAD /events HTTP/1.1\r\nHost:x\r\n\r\n"),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n");
+        end(client(addr, b"GET /events HTTP/1.0\r\n\r\n"),
+            b"HTTP/1.0 501 Not Implemented\r\nConnection: close\r\nContent-Length: 16\r\n\r\nNot Implemented\n");
+        assert!(slot.lock().unwrap().is_none());
+        let mut idle = Vec::new();
+        for _ in 0..4 {
+            let mut socket = client(addr, GET);
+            exact(&mut socket, HEAD);
+            idle.push((socket, slot.lock().unwrap().take().unwrap()));
+        }
+        let mut active = client(addr, b"GET /events?prefill HTTP/1.1\r\nHost:x\r\n\r\n");
+        exact(&mut active, HEAD);
+        exact(&mut active, b"11\r\ndata: a\ndata: b\n\n\r\n8\r\ndata: \n\n\r\n");
+        let mut sender = slot.lock().unwrap().take().unwrap();
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(20));
+            end(client(addr, b"GET /fast HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"),
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            assert_eq!(sender.send_data("ok"), Ok(()));
+            exact(&mut active, b"a\r\ndata: ok\n\n\r\n");
+        }
+        drop(sender);
+        end(active, b"0\r\n\r\n");
+        for (socket, mut source) in idle {
+            assert_eq!(source.send_data("end"), Ok(()));
+            drop(source);
+            end(socket, b"b\r\ndata: end\n\n\r\n0\r\n\r\n");
+        }
+    });
+}
+
+#[test]
+fn expiry_peer_loss_and_stop_retire_parked_publishers() {
+    fixture(|addr, slot, stop| {
+        for query in ["idle", "total"] {
+            let request = format!("GET /events?{} HTTP/1.1\r\nHost:x\r\n\r\n", query);
+            end(client(addr, request.as_bytes()), HEAD);
+            wait_closed(&mut slot.lock().unwrap().take().unwrap());
+        }
+        let mut cancelled = client(addr, GET);
+        exact(&mut cancelled, HEAD);
+        slot.lock().unwrap().take().unwrap().cancel();
+        end(cancelled, b"");
+
+        // Close with unread response bytes so the socket reports a reset.
+        let peer = client(addr, GET);
+        assert_eq!(peer.peek(&mut [0u8; 1]).unwrap(), 1);
+        let mut old = slot.lock().unwrap().take().unwrap();
+        drop(peer);
+        wait_closed(&mut old);
+
+        let mut parked = client(addr, GET);
+        exact(&mut parked, HEAD);
+        let mut sender = slot.lock().unwrap().take().unwrap();
+        stop.store(true, Ordering::Release);
+        end(parked, b"");
+        wait_closed(&mut sender);
+    });
+}

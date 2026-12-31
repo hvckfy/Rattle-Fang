@@ -194,19 +194,9 @@ impl<'a> StreamWriter<'a> {
     pub fn send_data(&mut self, text: &str) -> Result<(), RequestError> {
         self.flush()?;
         let data = text.as_bytes();
-        if data.len() > self.limit { return self.fail(); }
-        // Every input separator becomes a LF plus a new field prefix, so encoded
-        // size always exceeds input size. The initial check bounds both scans.
-        let mut size = 1;
-        let mut rest = data;
-        loop {
-            let (line, next) = line_parts(rest);
-            size += b"data: ".len() + line.len() + 1;
-            if size > self.limit { return self.fail(); }
-            match next { Some(tail) => rest = tail, None => break }
-        }
+        let Some(size) = event_size(data, self.limit) else { return self.fail(); };
         self.prefix(size)?;
-        rest = data;
+        let mut rest = data;
         loop {
             let (line, next) = line_parts(rest);
             self.bytes(b"data: ")?;
@@ -219,7 +209,20 @@ impl<'a> StreamWriter<'a> {
     }
 }
 
-fn line_parts(data: &[u8]) -> (&[u8], Option<&[u8]>) {
+// Every separator starts another field. Bound the scan before encoding.
+pub(crate) fn event_size(data: &[u8], limit: usize) -> Option<usize> {
+    if data.len() > limit { return None; }
+    let mut size = 1;
+    let mut rest = data;
+    loop {
+        let (line, next) = line_parts(rest);
+        size += b"data: ".len() + line.len() + 1;
+        if size > limit { return None; }
+        match next { Some(tail) => rest = tail, None => return Some(size) }
+    }
+}
+
+pub(crate) fn line_parts(data: &[u8]) -> (&[u8], Option<&[u8]>) {
     let Some(i) = data.iter().position(|b| *b == b'\r' || *b == b'\n') else { return (data, None) };
     let n = if data[i..].starts_with(b"\r\n") { 2 } else { 1 };
     (&data[..i], Some(&data[i + n..]))

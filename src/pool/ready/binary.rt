@@ -64,6 +64,10 @@ pub trait BinaryStream {
     /// for the signal or cancellation. No additional socket read is made.
     fn admit(&mut self) -> Result<BinaryAdmission, ApplicationError> { Ok(BinaryAdmission::Accept) }
 
+    /// Inspect the same validated head after a pending admission wakes.
+    /// No payload has been offered. The default preserves admit implementations.
+    fn admit_request(&mut self, _: &Request) -> Result<BinaryAdmission, ApplicationError> { self.admit() }
+
     /// Populate the stream head once after selecting Stream in reply.
     fn headers(&mut self, _: &mut BinaryHeaders) -> Result<(), ApplicationError> { Ok(()) }
 
@@ -303,7 +307,7 @@ impl<T: ReadyHttpTransport> Connection<T> {
 
     fn admit_upload(&mut self, owner: &Owner) -> io::Result<Wait> {
         let Phase::Upload(state) = &mut self.phase else { return Err(io::ErrorKind::Other.into()) };
-        let decision = state.app.admit();
+        let decision = state.app.admit_request(&state.request);
         let now = Instant::try_now()?;
         if owner.stopped() || state.lease.cancelled() || now >= self.total
             || self.idle.map_or(false, |end| now >= end) { return Ok(Wait::Done); }
