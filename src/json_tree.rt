@@ -170,21 +170,15 @@ impl<'a> JsonValue<'a> {
         let mut path = Vec::new();
         while let Some(step) = steps.pop() {
             let node = &self.nodes[step];
-            if node.key != NO_NODE {
+            if self.bytes[self.nodes[node.parent].start] == b'{' {
                 let mut name = Vec::new();
                 let mut cursor = Cursor { bytes: self.bytes, pos: node.key };
                 // The parser accepted this name, so decoding it again cannot fail.
                 if cursor.string(Some(&mut name), None).is_ok() { join(&mut path, &name); }
                 continue;
             }
-            let mut position = 0;
-            let mut before = node.parent + 1;
-            while before < step {
-                before = self.nodes[before].next;
-                position += 1;
-            }
             path.push(b'[');
-            path.extend_from_slice(position.to_string().as_bytes());
+            path.extend_from_slice(node.key.to_string().as_bytes());
             path.push(b']');
         }
         path
@@ -268,6 +262,35 @@ fn nested_errors_carry_the_path() {
     assert_eq!(list[1].invalid().path(), b"a[1]");
     let rows = JsonTree::parse(b"[[1,2],[3,null]]").unwrap();
     rejects(rows.root().items().unwrap()[1].items().unwrap()[1].boolean(), InputErrorKind::WrongType, b"[1][1]");
+}
+
+#[test]
+fn element_positions_survive_nested_and_empty_siblings() {
+    let tree = JsonTree::parse(
+        b" [ [] , {} , [ [ 1 , {\"a\":[ [ ] , 2 , {\"b\":[3]} , 4 ],\"c\":5} ] , 6 ] , {\"d\":[7,8]} , 9 ] ").unwrap();
+    let items = tree.root().items().unwrap();
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item.path(), format!("[{}]", index).into_bytes());
+    }
+    let third = items[2].items().unwrap();
+    assert_eq!(third[1].path(), b"[2][1]");
+    let object = third[0].items().unwrap()[1];
+    assert_eq!(object.path(), b"[2][0][1]");
+    assert_eq!(object.field("c").unwrap().path(), b"[2][0][1].c");
+    let inner = object.field("a").unwrap().items().unwrap();
+    for (index, item) in inner.iter().enumerate() {
+        assert_eq!(item.path(), format!("[2][0][1].a[{}]", index).into_bytes());
+    }
+    assert_eq!(inner[2].field("b").unwrap().items().unwrap()[0].path(), b"[2][0][1].a[2].b[0]");
+    assert_eq!(items[3].field("d").unwrap().items().unwrap()[1].path(), b"[3].d[1]");
+    // The longest array that an index holds.
+    let mut bytes = b"[0".to_vec();
+    for _ in 1..8191 { bytes.extend_from_slice(b",0"); }
+    bytes.push(b']');
+    let tree = JsonTree::parse(&bytes).unwrap();
+    for (index, item) in tree.root().items().unwrap().iter().enumerate() {
+        assert_eq!(item.path(), format!("[{}]", index).into_bytes());
+    }
 }
 
 #[test]

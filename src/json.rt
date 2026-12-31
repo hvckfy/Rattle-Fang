@@ -4,7 +4,7 @@ use crate::json_bounds;
 pub(crate) const DEPTH_LIMIT: usize = 32;
 const FIELD_LIMIT: usize = 32;
 const VALUE_LIMIT: usize = 8192;
-/// Marks a node without a parent or a name.
+/// Marks the root, which has neither a parent nor a key.
 pub(crate) const NO_NODE: usize = usize::MAX;
 
 /// One value of an indexed document. Nodes are in document order, so the first child
@@ -14,7 +14,8 @@ pub(crate) struct JsonNode {
     pub(crate) end: usize,
     pub(crate) next: usize,
     pub(crate) parent: usize,
-    /// Position of the quoted member name.
+    /// Position of the quoted member name, or the position of an array element
+    /// among its siblings. The opening byte of the parent tells which one.
     pub(crate) key: usize,
 }
 
@@ -397,6 +398,8 @@ impl<'a> Cursor<'a> {
         let mut depth = 0;
         let mut parent = NO_NODE;
         let mut key = NO_NODE;
+        // The node of the value that was completed last.
+        let mut last = 0;
         loop {
             self.space();
             if let Some(list) = &mut nodes {
@@ -420,7 +423,7 @@ impl<'a> Cursor<'a> {
                         end[depth] = close;
                         depth += 1;
                         if let Some(list) = &nodes { parent = list.len() - 1; }
-                        key = NO_NODE;
+                        key = 0;
                         if close == b'}' {
                             key = self.pos;
                             self.member(None)?;
@@ -436,7 +439,7 @@ impl<'a> Cursor<'a> {
                 _ => return Err(JsonError::Invalid),
             }
             if let Some(list) = &mut nodes {
-                let last = list.len() - 1;
+                last = list.len() - 1;
                 list[last].end = self.pos;
                 list[last].next = last + 1;
             }
@@ -451,16 +454,18 @@ impl<'a> Cursor<'a> {
                         let next = list.len();
                         list[parent].end = self.pos;
                         list[parent].next = next;
-                        parent = list[parent].parent;
+                        last = parent;
+                        parent = list[last].parent;
                     }
                     continue;
                 }
                 if !self.take(b',') { return Err(JsonError::Invalid); }
                 self.space();
-                key = NO_NODE;
                 if close == b'}' {
                     key = self.pos;
                     self.member(None)?;
+                } else if let Some(list) = &nodes {
+                    key = list[last].key + 1;
                 }
                 break;
             }
