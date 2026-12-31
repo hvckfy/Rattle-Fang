@@ -259,7 +259,7 @@ tracer.
   is `limited` with the default limit and `free` without it. `first_p99_us` and
   `last_p99_us` exist for run 2 only. `valid` is 0 for the 15 samples that missed
   the rate or sent late. Every table without traced samples follows from this
-  file, except the one of the slow requests.
+  file, except those of the slow requests and of the runners.
 - [traces.csv](traces.csv) has the medians of the traced samples of each runner,
   without the control servers.
 
