@@ -1,6 +1,6 @@
 //! Bounded inspection at immutable commit IDs. No implicit live branch or tag.
 
-use crate::{Commit, Error, MAX_LIST_BYTES, MAX_SNAPSHOT_ROWS, MAX_VISIBLE_REFS, Patch, Repository,
+use crate::{Commit, Error, MAX_LIST_BYTES, MAX_SNAPSHOT_ROWS, MAX_VISIBLE_REFS, Patch, Repository, Reviewed,
     decode, process, validate};
 use rattle_process::ExitStatus;
 
@@ -152,6 +152,14 @@ fn porcelain(data: &[u8], width: usize, limit: usize) -> Result<Vec<BlameLine>, 
     Ok(rows)
 }
 
+impl Reviewed<'_> {
+    /// Reuse object validation, but always read the complete bounded listing.
+    pub fn files(&self, limits: InspectionLimits) -> Result<Vec<String>, Error> {
+        limits.check()?;
+        self.repository.files_at(&self.commit, limits)
+    }
+}
+
 impl Repository<'_> {
     pub(crate) fn revision_at(&self, oid: &str, limits: InspectionLimits) -> Result<Revision, Error> {
         let data = self.git(&["cat-file", "commit", oid], limits.bytes)?;
@@ -199,7 +207,11 @@ impl Repository<'_> {
     pub fn files(&self, oid: &str, limits: InspectionLimits) -> Result<Vec<String>, Error> {
         limits.check()?;
         let id = self.verify_commit(oid)?;
-        let data = self.git(&["ls-tree", "--name-only", "-r", "-z", &id], limits.bytes)?;
+        self.files_at(&id, limits)
+    }
+
+    fn files_at(&self, id: &str, limits: InspectionLimits) -> Result<Vec<String>, Error> {
+        let data = self.git(&["ls-tree", "--name-only", "-r", "-z", id], limits.bytes)?;
         let mut raw = decode::text(&data)?;
         let mut paths = Vec::new();
         while !raw.is_empty() {

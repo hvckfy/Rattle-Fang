@@ -1,7 +1,7 @@
 //! Build trees from object records. No worktree, path expansion or index.
 
 use crate::{CommitInfo, Entry, Error, InspectionLimits, MAX_BLOB_BYTES, MAX_ENTRIES, MAX_LIST_BYTES,
-    Repository, Signature, Target, WriteError, decode, process, validate};
+    Repository, Reviewed, Signature, Target, WriteError, decode, process, validate};
 use rattle_process::ExitStatus;
 
 pub const MAX_EDITS: usize = 16;
@@ -91,6 +91,15 @@ fn admit(edits: &[Edit<'_>]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+impl Reviewed<'_> {
+    /// Reuse only the immutable tree and parent. Check the named branch
+    /// afresh on every attempt and again in the publication transaction.
+    pub fn prepare_edit(&self, branch: &str, edits: &[Edit<'_>], info: &CommitInfo<'_>)
+        -> Result<PreparedEdit, WriteError> {
+        self.repository.prepare_from(branch, Some(&self.commit), Some(&self.tree), edits, info)
+    }
 }
 
 impl Repository<'_> {
@@ -185,13 +194,21 @@ impl Repository<'_> {
 
     pub fn prepare_edit(&self, branch: &str, expected: Option<&str>, edits: &[Edit<'_>], info: &CommitInfo<'_>)
         -> Result<PreparedEdit, WriteError> {
+        self.prepare_from(branch, expected, None, edits, info)
+    }
+
+    fn prepare_from(&self, branch: &str, expected: Option<&str>, reviewed_tree: Option<&str>,
+        edits: &[Edit<'_>], info: &CommitInfo<'_>) -> Result<PreparedEdit, WriteError> {
         let target = Target::Branch(branch).full()?;
         info.check()?;
         admit(edits)?;
         let mut root = String::new();
         if let Some(tip) = expected {
             if edits.is_empty() { return Err(Error::InvalidInput.into()); }
-            root = self.verified_tree(tip)?;
+            root = match reviewed_tree {
+                Some(id) => id.to_string(),
+                None => self.verified_commit_tree(tip)?.1,
+            };
         }
         self.expect_ref(&target, expected)?;
         let mut tree = root.clone();

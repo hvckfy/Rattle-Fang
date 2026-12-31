@@ -79,6 +79,20 @@ pub struct Repository<'a> {
     control: process::Control<'a>,
 }
 
+/// One verified immutable commit and its tree, bound to the repository's
+/// original cancellation and deadline. No live ref or access decision is kept.
+pub struct Reviewed<'a> {
+    repository: Repository<'a>,
+    commit: String,
+    tree: String,
+}
+
+impl<'a> Reviewed<'a> {
+    pub fn oid(&self) -> &str { self.commit.as_str() }
+
+    pub fn repository(&self) -> &Repository<'a> { &self.repository }
+}
+
 impl<'a> Repository<'a> {
     /// The owner must keep the directory hierarchy stable throughout the borrow.
     pub fn open(path: &'a str) -> Result<Self, Error> {

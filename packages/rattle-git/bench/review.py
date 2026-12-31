@@ -22,7 +22,7 @@ from repositories import populate
 SIDES = ("forge", "package")
 
 
-def cases(root, algorithm):
+def cases(root, algorithm, reuse):
     repo = repository(root, algorithm)
     base, tip, tag, _ = populate(repo)
     git(repo, "update-ref", "refs/heads/bench", base)
@@ -36,11 +36,14 @@ def cases(root, algorithm):
     }
     for operation, output in expected.items():
         yield repo, algorithm, operation, base, tip, output
+    if reuse:
+        for operation in ("tag", "files", "stale"):
+            yield repo, algorithm, operation + "-x8", base, tip, expected[operation] * 8
 
 
 def sample(binary, case, side, trace):
     repo, _, operation, base, tip, output = case
-    if operation != "stale":
+    if operation not in ("stale", "stale-x8"):
         return invoke(binary, repo, side, operation, base, tip, output, trace)
     # Even rejected writes get private copies. Verify all refs afterwards.
     with tempfile.TemporaryDirectory(dir=repo.parent) as temp:
@@ -52,10 +55,10 @@ def sample(binary, case, side, trace):
         return result
 
 
-def collect(binary, root, samples, raw):
+def collect(binary, root, samples, raw, reuse):
     jobs = []
     for algorithm in ("sha1", "sha256"):
-        for case in cases(root, algorithm):
+        for case in cases(root, algorithm, reuse):
             traces = {side: sample(binary, case, side, True) for side in SIDES}
             if traces["forge"][1] != traces["package"][1]:
                 raise RuntimeError("prepared edit trees differ")
@@ -85,6 +88,7 @@ def main():
     parser.add_argument("forge", type=Path, help=f"local RattleForge checkout containing {REV}")
     parser.add_argument("--process", type=Path, help="local checkout at a supported process pin")
     parser.add_argument("--samples", type=int, default=100)
+    parser.add_argument("--reuse", action="store_true", help="also measure eight-call batches including setup")
     parser.add_argument("--raw", type=Path, required=True)
     args = parser.parse_args()
     if not __debug__ or not 1 <= args.samples <= 200:
@@ -104,13 +108,13 @@ def main():
             "fang_head": revision(PACKAGE), "forge": REV, "process": pin, "rattle": RATTLE,
             "git": subprocess.check_output(["git", "--version"], env=ENV, text=True).strip(),
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-            "platform": platform.platform(), "samples": args.samples,
+            "platform": platform.platform(), "samples": args.samples, "reuse": args.reuse,
         }, sort_keys=True), file=sys.stderr)
         with args.raw.open("x", newline="") as output:
             raw = csv.writer(output)
             raw.writerow(["format", "base", "tip", "operation", "pair", "position",
                           "implementation", "git_execs", "wall_ms", "cpu_ms", "peak_rss_kib"])
-            collect(binary, root, args.samples, raw)
+            collect(binary, root, args.samples, raw, args.reuse)
 
 
 if __name__ == "__main__":

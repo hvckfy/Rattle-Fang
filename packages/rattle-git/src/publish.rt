@@ -17,7 +17,7 @@ const BRANCH_TIPS: &str = "--format=%(objecttype)%00%(refname)%00%(objectname)%0
 // A ref pattern can also select descendants. Accept only the complete
 // requested name and a direct loose or packed record. In particular,
 // %(objectname) alone would silently follow a symbolic ref.
-fn direct<'a>(line: &'a str, full: &str, width: usize) -> Option<&'a str> {
+pub(crate) fn direct<'a>(line: &'a str, full: &str, width: usize) -> Option<&'a str> {
     let (name, rest) = line.split_once("\0")?;
     let (oid, flags) = rest.split_once("\0")?;
     if name != full || !matches!(flags, "" | "packed") || !validate::oid(oid, width) { return None; }
@@ -221,10 +221,15 @@ impl<'a> Repository<'a> {
                 return Err(Error::InvalidData);
             }
         }
-        // A missing row could instead be a dangling symbolic alias.
+        self.check_missing(full)?;
+        Ok(None)
+    }
+
+    // A missing row could instead be a dangling symbolic alias.
+    pub(crate) fn check_missing(&self, full: &str) -> Result<(), Error> {
         let args = ["symbolic-ref", "--quiet", "--no-recurse", full];
         match process::outcome(self.path, self.control, &args, MAX_REF_RECORD)?.0 {
-            ExitStatus::Exited(1) => Ok(None),
+            ExitStatus::Exited(1) => Ok(()),
             ExitStatus::Exited(0) => Err(Error::InvalidData),
             _ => Err(Error::Git),
         }

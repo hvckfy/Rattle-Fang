@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-//! Both adapters in the same optimized image. Print complete read results,
-//! and accept only the expected, typed reason for rejecting a stale edit.
+//! Both adapters in the same optimized image. All setup, including verification
+//! of the reviewed object, happens inside the timed process even in a batch.
 
 use rattle_git::{CommitInfo, Edit, InspectionLimits, MAX_LIST_BYTES, MAX_SNAPSHOT_ROWS, Repository,
     Signature, WriteError};
@@ -33,36 +33,44 @@ fn forge(path: &str, operation: &str, tip: &str, base: &str) {
     }
 }
 
-fn package(path: &str, operation: &str, tip: &str, base: &str) {
-    let repo = Repository::open(path).unwrap();
+fn package(path: &str, operation: &str, tip: &str, base: &str, count: usize) {
     match operation {
         "tag" => {
-            let tag = repo.tag_snapshot("main").unwrap();
-            println!("{} {}", tag.raw, tag.commit.unwrap());
+            let repo = Repository::open(path).unwrap();
+            for _ in 0..count {
+                let tag = repo.tag_snapshot("main").unwrap();
+                println!("{} {}", tag.raw, tag.commit.unwrap());
+            }
         }
         "files" => {
+            let reviewed = Repository::open_reviewed(path, None, tip).unwrap();
             let limits = InspectionLimits { rows: MAX_SNAPSHOT_ROWS, bytes: MAX_LIST_BYTES };
-            let mut files = Vec::new();
-            for name in repo.files(tip, limits).unwrap() {
-                files.extend_from_slice(name.as_bytes());
-                files.push(0);
+            for _ in 0..count {
+                let mut files = Vec::new();
+                for name in reviewed.files(limits).unwrap() {
+                    files.extend_from_slice(name.as_bytes());
+                    files.push(0);
+                }
+                io::stdout().write_all(&files).unwrap();
             }
-            io::stdout().write_all(&files).unwrap();
         }
         "edit" | "stale" => {
             let expected = if operation == "edit" { base } else { tip };
+            let reviewed = Repository::open_reviewed(path, None, expected).unwrap();
             let signer = Signature {
                 name: "example", email: "example@users.rattleforge.invalid", unix_seconds: 1700000000,
             };
             let info = CommitInfo { author: signer, committer: signer, message: "Edit payload" };
             let edits = [Edit::Replace { path: "payload", data: b"updated\n" }];
-            let change = repo.prepare_edit("bench", Some(expected), &edits, &info);
-            if operation == "edit" {
-                repo.publish_edit(change.unwrap(), "bench", signer).unwrap();
-                println!("1");
-            } else {
-                assert!(matches!(change, Err(WriteError::Stale)));
-                println!("stale");
+            for _ in 0..count {
+                let change = reviewed.prepare_edit("bench", &edits, &info);
+                if operation == "edit" {
+                    reviewed.repository().publish_edit(change.unwrap(), "bench", signer).unwrap();
+                    println!("1");
+                } else {
+                    assert!(matches!(change, Err(WriteError::Stale)));
+                    println!("stale");
+                }
             }
         }
         _ => panic!("unknown operation"),
@@ -71,9 +79,16 @@ fn package(path: &str, operation: &str, tip: &str, base: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let (method, count) = match args[2].strip_suffix("-x8") {
+        Some(method) => (method, 8),
+        None => (args[2].as_str(), 1),
+    };
+    assert!(method != "edit" || count == 1);
     match args[1].as_str() {
-        "forge" => forge(&args[3], &args[2], &args[4], &args[5]),
-        "package" => package(&args[3], &args[2], &args[4], &args[5]),
+        "forge" => {
+            for _ in 0..count { forge(&args[3], method, &args[4], &args[5]); }
+        }
+        "package" => package(&args[3], method, &args[4], &args[5], count),
         _ => panic!("unknown implementation"),
     }
 }

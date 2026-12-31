@@ -182,6 +182,12 @@ symbolic ref conversions, repository replacement and pruning of objects
 still in use. A guard compares the current raw ID and cannot detect a ref
 moving away and back to the same ID.
 
+`tag_snapshot` asks `for-each-ref` for the raw object, direct-ref flags
+and first dereference in one record. A lightweight tag or a tag directly
+on a commit, tree or blob takes one Git command after opening. A nested
+tag continues peeling from its captured object ID. A missing row requires
+a separate check for a dangling symbolic ref.
+
 ```rust
 use rattle_git::{Repository, Signature, Target, WriteError};
 
@@ -199,6 +205,39 @@ particular, changing an annotation while keeping the same commit invalidates
 a tag witness. `delete_ref_guarded` verifies a different surviving branch
 or tag while deleting the target. Both operations check the guard under
 Git's ref locks in the same transaction as the change.
+
+### Reuse a verified commit
+
+When browsing and editing the same known commit, keep a `Reviewed`
+value. `Repository::open_reviewed` checks the path, bare status, storage
+format, full commit ID and tree. On the ordinary path the Git checks share
+one `rev-parse` command. To use an already open repository or a caller
+deadline, call `repo.review(id)`. Both forms reject an annotated tag ID
+even if it peels to a valid commit.
+
+```rust
+use rattle_git::{CommitInfo, Edit, InspectionLimits, Repository, WriteError};
+
+fn update_note(path: &str, id: &str, info: &CommitInfo<'_>,
+    still_allowed: fn(&str) -> bool) -> Result<Option<String>, WriteError> {
+    let reviewed = Repository::open_reviewed(path, None, id)?;
+    let files = reviewed.files(InspectionLimits { rows: 500, bytes: 65536 })?;
+    if !files.iter().any(|name| name.as_str() == "note") { return Ok(None); }
+    let changes = [Edit::Replace { path: "note", data: b"Updated\n" }];
+    let prepared = reviewed.prepare_edit("main", &changes, info)?;
+    if !still_allowed(prepared.oid()) { return Ok(None); }
+    let next = reviewed.repository().publish_edit(prepared, "main", info.committer)?;
+    Ok(Some(next))
+}
+```
+
+The handle retains the repository path, format, stop flag and deadline
+alongside the immutable IDs. Each listing executes a fresh bounded
+`ls-tree`. Each edit checks the exact direct branch again before object
+work and compares its ID under Git's locks at publication. A moved branch
+can leave the original files readable while causing a stale edit. Keep
+the storage stable and exclude pruning while using the handle. Application
+authorization and ref visibility still apply on every use.
 
 ## Publish a reviewed change
 

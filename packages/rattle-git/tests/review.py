@@ -148,10 +148,23 @@ def inspection(binary, repo):
     git(repo, "tag", "-a", "file", "-m", "File", tip + ":note")
     git(repo, "tag", "-a", "release", "-m", "Release", tip)
     git(repo, "tag", "light", first)
+    git(repo, "tag", "light-tree", tip + "^{tree}")
+    git(repo, "tag", "prefix/child", first)
+    git(repo, "tag", "-a", "nested", "-m", "Nested", "refs/tags/release")
+    git(repo, "tag", "-a", "nested-file", "-m", "Nested blob", "refs/tags/file")
     raw_tag = git(repo, "rev-parse", "refs/tags/release")
     git(repo, "pack-refs", "--all", "--prune")
+    git(repo, "symbolic-ref", "refs/tags/alias", "refs/tags/release")
     git(repo, "replace", tip, first)
     assert run(binary, repo, "inspect", first, tip, raw_tag, orphan) == b""
+    git(repo, "symbolic-ref", "--delete", "refs/tags/alias")
+    wrong = tip[:40] if len(tip) == 64 else tip + "f" * 24
+    with writer(binary, repo, "reuse", tip, tip.upper(), raw_tag, wrong) as child:
+        assert ready(child) == tip
+        branch(repo, "main", first)
+        assert finish(child, b"y") == ""
+        assert ref(repo) == first
+        branch(repo, "main", tip)
     git(repo, "replace", "-d", tip)
     git(repo, "update-ref", "--no-deref", "HEAD", tip)
     assert run(binary, repo, "detached") == b""
