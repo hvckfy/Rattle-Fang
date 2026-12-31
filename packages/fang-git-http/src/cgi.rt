@@ -5,12 +5,12 @@ use fang_process_stream::ProcessStream;
 
 pub(super) const HEADER_BYTES: usize = 16384;
 
-fn boundary(raw: &[u8], start: usize) -> Option<usize> {
+pub(super) fn boundary(raw: &[u8], start: usize) -> Option<usize> {
     let end = raw.len().min(HEADER_BYTES);
     (start..end).find(|i| raw[*i..end].starts_with(b"\r\n\r\n"))
 }
 
-fn metadata(head: &[u8], expected: &[u8]) -> Result<Option<usize>, Status> {
+pub(super) fn metadata(head: &[u8], expected: &[u8]) -> Result<Option<usize>, Status> {
     let text = std::str::from_utf8(head).map_err(|_| Status::BadGateway)?;
     let mut media = false;
     let mut status = false;

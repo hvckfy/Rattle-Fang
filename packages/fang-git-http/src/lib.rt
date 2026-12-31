@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 
-//! Synchronous Git Smart HTTP with application-owned authorization and storage.
+//! Synchronous and readiness-driven Git Smart HTTP with application-owned authorization and storage.
 mod backend;
 mod cgi;
 mod staging;
+pub mod ready;
 
 use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, RequestError, Response, Routes, Status};
 use std::io;
@@ -74,13 +75,13 @@ struct Server<R> {
 struct Grant { repository: String, actor: String }
 
 #[derive(Clone, Copy)]
-enum Operation { Discover(Access), Fetch, Push }
+enum Operation { Discover(Access), Fetch, Push, Archive }
 
 impl Operation {
     fn access(self) -> Access {
         match self {
             Self::Discover(access) => access,
-            Self::Fetch => Access::Read,
+            Self::Fetch | Self::Archive => Access::Read,
             Self::Push => Access::Write,
         }
     }
@@ -91,6 +92,7 @@ impl Operation {
             Self::Discover(Access::Write) => b"application/x-git-receive-pack-advertisement",
             Self::Fetch => b"application/x-git-upload-pack-result",
             Self::Push => b"application/x-git-receive-pack-result",
+            Self::Archive => b"application/zip",
         }
     }
 }
@@ -120,13 +122,17 @@ fn protocol(req: &Request) -> Result<Option<&[u8]>, Status> {
 type Reply = Result<Response, ApplicationError>;
 
 fn private(result: Result<Response, Status>) -> Reply {
+    private_with(result, b"Basic realm=\"Git\"")
+}
+
+fn private_with(result: Result<Response, Status>, challenge_value: &[u8]) -> Reply {
     let mut response = match result {
         Ok(response) => response,
         Err(status) => {
             let challenge = matches!(&status, Status::Unauthorized);
             let mut error = Response::binary(status, b"text/plain", b"Git request failed\n".to_vec())?;
             if challenge {
-                error.add_header(b"WWW-Authenticate", b"Basic realm=\"Git\"")
+                error.add_header(b"WWW-Authenticate", challenge_value)
                     .map_err(|_| ApplicationError::Internal)?;
             }
             error

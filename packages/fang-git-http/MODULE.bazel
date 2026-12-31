@@ -6,7 +6,11 @@ local_path_override(module_name = "fang", path = "../..")
 bazel_dep(name = "rattle_process", version = "0.2.0")
 local_path_override(module_name = "rattle_process", path = "../rattle-process")
 
-# Only the standalone transport fixture needs the auth and HTTPS adapters.
+# The two standalone fixtures own their policy and executor dependencies.
+bazel_dep(name = "fang_resilience", version = "0.1.0", dev_dependency = True)
+local_path_override(module_name = "fang_resilience", path = "../fang-resilience")
+bazel_dep(name = "fang_workers", version = "0.1.0", dev_dependency = True)
+local_path_override(module_name = "fang_workers", path = "../fang-workers")
 bazel_dep(name = "fang_auth", version = "0.1.0", dev_dependency = True)
 local_path_override(module_name = "fang_auth", path = "../fang-auth")
 bazel_dep(name = "fang_https_openssl", version = "0.1.0", dev_dependency = True)

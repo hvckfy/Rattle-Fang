@@ -73,6 +73,10 @@ pub trait BinaryStream {
 
     fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError>;
     fn reply(&mut self) -> Result<BinaryReply, ApplicationError>;
+
+    /// Borrow the original head again after the full body was staged. The
+    /// handler can recheck a credential without storing it between polls.
+    fn reply_request(&mut self, _: &Request) -> Result<BinaryReply, ApplicationError> { self.reply() }
     fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError>;
 }
 
@@ -444,7 +448,10 @@ impl<T: ReadyHttpTransport> Connection<T> {
                 self.idle = None;
             }
         }
-        let result = state.app.reply();
+        let result = {
+            let Upload { app, request, .. } = &mut **state;
+            app.reply_request(request)
+        };
         if self.expired(Instant::try_now()?) || owner.stopped() { return Ok(Wait::Done); }
         if matches!(result, Ok(BinaryReply::Pending)) { return Ok(Wait::Source); }
         let Phase::Upload(upload) = std::mem::replace(&mut self.phase, Phase::Shutdown)
