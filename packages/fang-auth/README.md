@@ -118,9 +118,11 @@ or retaining them while waiting for an upload.
 The [Git consumer](../fang-git-http/tests/fixture.rt) checks the request
 before staging and checks it again before starting Git. It selects a
 Git-specific 401 challenge for invalid credentials, 403 for insufficient
-rights and 503 for verifier outages. Its role labels are synthetic. See
-the [measurement protocol](../../benchmarks/request-input/README.md) for
-CPU and allocation comparisons of valid and rejected headers.
+rights and 503 for verifier outages. Its role labels are synthetic. The
+[Debian measurements](../../benchmarks/optional/http-components.md#headers-and-basic-authentication)
+compare CPU and heap requests for both Basic profiles on valid and rejected
+headers. The [fixture](../../benchmarks/request-input/README.md) starts
+after HTTP parsing and excludes account lookup and challenge generation.
 
 ## Deployment boundary
 

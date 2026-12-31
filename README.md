@@ -35,22 +35,20 @@ fn main() -> io::Result<()> {
 
 ## Performance
 
-When the server is the limit, Fang serves 10% to 34% more keep-alive requests per second than Axum 0.8.9 and uses 11% to 23% less server CPU per request. Axum serves more when server and load generator have [two CPUs each](docs/benchmarks.md#where-axum-leads-two-cpus-each), and when [more handlers block](docs/benchmarks.md#handlers-that-wait-1-ms) than Fang has workers. More workers or a deferred reply remove the second difference. The [full comparison](docs/benchmarks.md#comparison-with-axum-on-a-separate-machine) has every cell, the probable reasons and the limits.
+With 16 concurrent clients on [`82df164`](https://github.com/hvckfy/Rattle-Fang/commit/82df164e85b5ba38fdbbea3dfb8491f161a3c9f0), Fang served 34.6% more plaintext requests per second than Axum with keep-alive. Its P99 was 0.335 ms against 0.671 ms. With a new connection per request Fang served 40,848 requests/s. In the [extended run](docs/benchmarks.md#extended-scaling-matrix) at 64 keep-alive clients, Fang led Axum by 2.6% in plaintext throughput but had 47.8% higher P99.
 
-| CPUs | Load | Clients | Fang / Axum req/s | Req/s change | Server CPU per request | Fang / Axum P99 ms | Fang / Axum peak MiB |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 server + 6 client | Keep-alive | 16 | 110,831 / 81,222 | +34% (+21 to +47) | -23% | 0.42 / 0.54 | 3.9 / 3.8 |
-| 2 server + 6 client | Keep-alive | 64 | 110,277 / 97,692 | +12% (+5 to +20) | -11% | 2.50 / 2.25 | 3.9 / 4.8 |
-| 2 server + 6 client | Keep-alive | 256 | 106,166 / 96,444 | +10% (+4 to +17) | -14% | 9.60 / 6.42 | 3.9 / 8.1 |
-| 2 server + 6 client | Keep-alive | 1,024 | 94,815 / 84,676 | +10% (-2 to +25) | -14% | 32.32 / 51.50 | 3.9 / 20.3 |
-| 4 shared | Keep-alive | 64 | 86,850 / 76,385 | +14% (+12 to +17) | -18% | 3.75 / 3.23 | 3.9 / 6.2 |
-| 2 server + 6 client | New TCP | 64 | 31,722 / 32,418 | -1% (-6 to +5) | -8% | 9.91 / 8.48 | 3.9 / 4.5 |
-| 2 server + 2 client | Keep-alive | 16 | 58,079 / 63,241 | -12% (-23 to -0.1) | -17% | 1.02 / 0.99 | 3.9 / 3.8 |
-| 4 server + 4 client | Keep-alive, handler waits 1 ms | 256 | 45,667 / 62,376 | -27% (-34 to -19) | +54% | 19.63 / 17.51 | 3.9 / 9.2 |
+| Server | Plaintext req/s | Plaintext P99 ms | Static JSON req/s | JSON P99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fang | 141,785 | 0.335 | 142,236 | 0.321 |
+| Gin | 81,393 | 1.861 | 84,531 | 1.509 |
+| Axum | 105,368 | 0.671 | 110,816 | 0.659 |
+| Keratine | 100,688 | 0.711 | 97,298 | 0.978 |
 
-This is `GET /plaintext` over loopback on one separate virtual machine with 8 vCPUs, not a hosted run. Fang is a revision of `master` newer than `v0.2.0`, with 64 workers. Values are medians of four repetitions, and changes are paired means with 95% intervals in parentheses. An interval that includes zero shows no clear difference.
+The table shows **16 keep-alive clients** in [hosted run 52932317189, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52932317189). Server and client shared four logical CPUs on an AMD EPYC 9V74 over loopback. Each value is the median of two samples of 4,096 requests. Static JSON measures pre-encoded responses. Short runs give limited evidence about tail latency.
 
-[Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. Separate diagnostics cover [WebSockets](benchmarks/websocket/README.md) and [sync operations](benchmarks/sync/README.md). Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
+- See [all four servers](docs/benchmarks.md#latest-verified-results), [64 to 1,024 clients](docs/benchmarks.md#extended-scaling-matrix) and [CPU and memory use](docs/benchmarks.md#server-resources).
+- For changes to Fang itself, see [ten paired trials](docs/benchmarks.md#controlled-core-comparison). An earlier [VM comparison with Axum](docs/benchmarks.md#comparison-with-axum-on-a-separate-machine) shows how CPU placement and waiting handlers affect throughput.
+- Separate reports cover [optional packages](benchmarks/optional/README.md#find-a-comparison), [deferred replies](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [WebSockets](benchmarks/websocket/README.md#verified-matched-result) and [sync operations](benchmarks/sync/README.md).
 
 ## Built with Fang
 

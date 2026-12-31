@@ -112,3 +112,9 @@ The [independent fixture](tests/fixture.rt) and [Python TLS client](tests/https_
 ## Hosted transfer measurements
 
 The [paired transport profile](bench/README.md) records ordinary requests, synchronous SSE, pending binary producers and completions, full uploads and downloads, fixed-length responses and actual process streams. It uses disposable Linux loopback clients over both HTTP and HTTPS and saves raw samples, paired summaries, binary hashes and provider evidence. The [smaller TLS diagnostic](../../docs/benchmarks.md#http1-readiness-comparison) remains available separately.
+
+The [Debian transfer results](../../benchmarks/optional/transport.md)
+include both the initial run and a repeat after the stream writer changed.
+The [mixed HTTP/1.1 results](../../benchmarks/optional/mixed-http.md)
+measure short requests alongside upload admission, typed downloads and
+delayed completion. Fresh TLS connections include the handshake.
