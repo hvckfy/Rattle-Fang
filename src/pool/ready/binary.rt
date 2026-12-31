@@ -307,7 +307,10 @@ impl<T: ReadyHttpTransport> Connection<T> {
 
     fn admit_upload(&mut self, owner: &Owner) -> io::Result<Wait> {
         let Phase::Upload(state) = &mut self.phase else { return Err(io::ErrorKind::Other.into()) };
-        let decision = state.app.admit_request(&state.request);
+        let decision = {
+            let Upload { app, request, .. } = &mut **state;
+            app.admit_request(request)
+        };
         let now = Instant::try_now()?;
         if owner.stopped() || state.lease.cancelled() || now >= self.total
             || self.idle.map_or(false, |end| now >= end) { return Ok(Wait::Done); }
