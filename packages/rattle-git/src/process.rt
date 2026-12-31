@@ -1,12 +1,35 @@
 //! Synchronous process ownership. Only this module starts or signals Git.
 
-use crate::Error;
+use crate::{Error, WriteError};
 use rattle_process::{Buffer, Child, Command, ExitStatus, Group, Keep, Progress, Stdio, signal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const CHILD_TIMEOUT_SECS: u64 = 10;
 const POLL_MS: u64 = 25;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Control<'a> {
+    pub(crate) stop: Option<&'a AtomicBool>,
+    pub(crate) deadline: Option<Instant>,
+}
+
+impl<'a> Control<'a> {
+    pub(crate) fn new(stop: Option<&'a AtomicBool>) -> Self {
+        Self { stop, deadline: None }
+    }
+
+    fn child_deadline(self) -> Result<Instant, Error> {
+        check_stop(self.stop)?;
+        let current = now()?;
+        let limit = current.checked_add(Duration::from_secs(CHILD_TIMEOUT_SECS)).ok_or(Error::Io)?;
+        if let Some(end) = self.deadline {
+            if current >= end { return Err(Error::Timeout); }
+            if end < limit { return Ok(end); }
+        }
+        Ok(limit)
+    }
+}
 
 fn git() -> Command {
     let mut command = Command::new(b"git");
@@ -40,7 +63,7 @@ pub(crate) fn init(path: &str, hash: &str, initial: &str, stop: Option<&AtomicBo
     let mut command = git();
     command.arg(b"init").arg(b"--bare").arg(b"--quiet").arg(b"--template=")
         .arg(hash.as_bytes()).arg(initial.as_bytes()).arg(path.as_bytes());
-    match capture(&command, stop, &[], 0, false)?.0 {
+    match capture(&command, Control::new(stop), &[], 0)?.0 {
         ExitStatus::Exited(0) => Ok(()),
         _ => Err(Error::Git),
     }
@@ -90,23 +113,23 @@ fn abort(child: &mut Child) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn run(path: &str, stop: Option<&AtomicBool>, args: &[&str], limit: usize)
+pub(crate) fn run(path: &str, control: Control<'_>, args: &[&str], limit: usize)
     -> Result<Vec<u8>, Error> {
-    match outcome(path, stop, args, limit)? {
+    match outcome(path, control, args, limit)? {
         (ExitStatus::Exited(0), data) => Ok(data),
         _ => Err(Error::Git),
     }
 }
 
-pub(crate) fn outcome(path: &str, stop: Option<&AtomicBool>, args: &[&str], limit: usize)
+pub(crate) fn outcome(path: &str, control: Control<'_>, args: &[&str], limit: usize)
     -> Result<(ExitStatus, Vec<u8>), Error> {
-    capture(&command(path, args), stop, &[], limit, false)
+    capture(&command(path, args), control, &[], limit)
 }
 
-pub(crate) fn input(mut cmd: Command, stop: Option<&AtomicBool>, data: &[u8], limit: usize)
+pub(crate) fn input(mut cmd: Command, control: Control<'_>, data: &[u8], limit: usize)
     -> Result<Vec<u8>, Error> {
     cmd.stdin(Stdio::Pipe);
-    match capture(&cmd, stop, data, limit, false)? {
+    match capture(&cmd, control, data, limit)? {
         (ExitStatus::Exited(0), bytes) => Ok(bytes),
         _ => Err(Error::Git),
     }
@@ -114,30 +137,34 @@ pub(crate) fn input(mut cmd: Command, stop: Option<&AtomicBool>, data: &[u8], li
 
 // Spawning the single ref transaction is the final cancellation point.
 // Killing it in response to a late stop could lose a successful acknowledgement.
-pub(crate) fn publish(mut cmd: Command, stop: Option<&AtomicBool>, transaction: &[u8])
-    -> Result<(ExitStatus, Vec<u8>), Error> {
+pub(crate) fn publish(mut cmd: Command, control: Control<'_>, transaction: &[u8])
+    -> Result<(ExitStatus, Vec<u8>), WriteError> {
     cmd.stdin(Stdio::Pipe);
-    capture(&cmd, stop, transaction, 128, true)
+    let deadline = control.child_deadline()?;
+    let child = cmd.spawn().map_err(|_| Error::Spawn)?;
+    finish(child, None, deadline, transaction, 128).map_err(WriteError::Unconfirmed)
 }
 
-fn capture(cmd: &Command, stop: Option<&AtomicBool>, input: &[u8], limit: usize, publishing: bool)
+fn capture(cmd: &Command, control: Control<'_>, input: &[u8], limit: usize)
     -> Result<(ExitStatus, Vec<u8>), Error> {
-    check_stop(stop)?;
-    let deadline = now()?.checked_add(Duration::from_secs(CHILD_TIMEOUT_SECS)).ok_or(Error::Io)?;
+    let deadline = control.child_deadline()?;
+    let child = cmd.spawn().map_err(|_| Error::Spawn)?;
+    let result = finish(child, control.stop, deadline, input, limit)?;
+    check_stop(control.stop)?;
+    if now()? >= deadline { return Err(Error::Timeout); }
+    Ok(result)
+}
+
+fn finish(mut child: Child, stop: Option<&AtomicBool>, deadline: Instant, input: &[u8], limit: usize)
+    -> Result<(ExitStatus, Vec<u8>), Error> {
     let mut output = Buffer::new(Keep::Head(limit));
-    let mut child = cmd.spawn().map_err(|_| Error::Spawn)?;
-    let interrupt = if publishing { None } else { stop };
-    let status = match drain(&mut child, input, &mut output, deadline, interrupt) {
+    let status = match drain(&mut child, input, &mut output, deadline, stop) {
         Ok(code) => code,
         Err(error) => {
             abort(&mut child)?;
             return Err(error);
         }
     };
-    if !publishing {
-        check_stop(stop)?;
-        if now()? >= deadline { return Err(Error::Timeout); }
-    }
     if output.total() > output.bytes().len() as u64 { return Err(Error::Truncated); }
     Ok((status, output.into_bytes()))
 }

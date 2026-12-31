@@ -1,0 +1,292 @@
+//! Bounded inspection at immutable commit IDs. No implicit live branch or tag.
+
+use crate::{Commit, Error, MAX_LIST_BYTES, MAX_SNAPSHOT_ROWS, MAX_VISIBLE_REFS, Patch, Repository, Reviewed,
+    decode, process, validate};
+use rattle_process::ExitStatus;
+
+const MAX_LINE: usize = 1_048_576;
+const MAX_QUERY_BYTES: usize = 200;
+const GRAPH_FORMAT: &str = "--format=tformat:%H%x00%P%x00%at%x00%an%x00%s";
+
+#[derive(Clone, Copy)]
+pub struct InspectionLimits {
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+impl InspectionLimits {
+    fn check(self) -> Result<(), Error> {
+        if self.rows == 0 || self.bytes == 0 { return Err(Error::InvalidInput); }
+        if self.rows > MAX_SNAPSHOT_ROWS || self.bytes > MAX_LIST_BYTES { return Err(Error::Limit); }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revision {
+    pub parents: Vec<String>,
+    /// Full original name, email, timestamp and timezone.
+    pub author: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphCommit {
+    pub commit: Commit,
+    pub parents: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameLine {
+    pub oid: String,
+    pub original_line: usize,
+    pub line: usize,
+    pub author: String,
+    pub text: String,
+}
+
+fn number(value: &str) -> Result<usize, Error> {
+    let n = value.parse::<usize>().map_err(|_| Error::InvalidData)?;
+    if n == 0 { return Err(Error::InvalidData); }
+    Ok(n)
+}
+
+fn line_range(first: usize, last: usize) -> Result<String, Error> {
+    if first == 0 || last < first || last > MAX_LINE { return Err(Error::InvalidInput); }
+    Ok(format!("{},{}", first, last))
+}
+
+fn revision(data: &[u8], width: usize, limit: usize) -> Result<Revision, Error> {
+    let raw = decode::text(data)?;
+    if raw.contains("\0") { return Err(Error::InvalidData); }
+    let (headers, message) = raw.split_once("\n\n").ok_or(Error::InvalidData)?;
+    let mut parents = Vec::new();
+    let mut author = None;
+    for header in headers.split("\n") {
+        if let Some(value) = header.strip_prefix("parent ") {
+            if parents.len() == limit { return Err(Error::Limit); }
+            parents.push(decode::oid(value, width)?);
+        }
+        if let Some(value) = header.strip_prefix("author ") {
+            if author.is_some() || value.is_empty() || value.contains("\r") { return Err(Error::InvalidData); }
+            author = Some(value.to_string());
+        }
+        if let Some(value) = header.strip_prefix("encoding ") {
+            if !value.eq_ignore_ascii_case("UTF-8") { return Err(Error::InvalidData); }
+        }
+    }
+    Ok(Revision { parents, author: author.ok_or(Error::InvalidData)?, message: message.to_string() })
+}
+
+fn graph(data: &[u8], width: usize, limit: usize) -> Result<Vec<GraphCommit>, Error> {
+    let mut raw = decode::text(data)?;
+    let mut rows = Vec::new();
+    let mut edges = 0;
+    while !raw.is_empty() {
+        if rows.len() == limit { return Err(Error::Limit); }
+        let oid = decode::oid(decode::take(&mut raw, "\0")?, width)?;
+        let mut parents = Vec::new();
+        let ids = decode::take(&mut raw, "\0")?;
+        if !ids.is_empty() {
+            for id in ids.split(" ") {
+                if edges == MAX_SNAPSHOT_ROWS { return Err(Error::Limit); }
+                parents.push(decode::oid(id, width)?);
+                edges += 1;
+            }
+        }
+        let timestamp = decode::take(&mut raw, "\0")?.parse::<i64>().map_err(|_| Error::InvalidData)?;
+        let author = decode::take(&mut raw, "\0")?.to_string();
+        let subject = decode::take(&mut raw, "\0")?.to_string();
+        rows.push(GraphCommit { commit: Commit { oid, timestamp, author, subject }, parents });
+    }
+    Ok(rows)
+}
+
+fn matches(data: &[u8], oid: &str, limit: usize) -> Result<Vec<SearchHit>, Error> {
+    let mut raw = decode::text(data)?;
+    let mut rows = Vec::new();
+    let prefix = format!("{}:", oid);
+    while !raw.is_empty() {
+        if rows.len() == limit { return Err(Error::Limit); }
+        let source = decode::take(&mut raw, "\0")?;
+        let path = source.strip_prefix(prefix.as_str()).ok_or(Error::InvalidData)?;
+        if !validate::path(path) { return Err(Error::InvalidData); }
+        let line = number(decode::take(&mut raw, "\0")?)?;
+        let text = decode::take(&mut raw, "\n")?;
+        if text.contains("\0") { return Err(Error::InvalidData); }
+        rows.push(SearchHit { path: path.to_string(), line, text: text.to_string() });
+    }
+    if rows.is_empty() { return Err(Error::InvalidData); }
+    Ok(rows)
+}
+
+fn porcelain(data: &[u8], width: usize, limit: usize) -> Result<Vec<BlameLine>, Error> {
+    let mut raw = decode::text(data)?;
+    let mut rows = Vec::new();
+    while !raw.is_empty() {
+        if rows.len() == limit { return Err(Error::Limit); }
+        let mut header = decode::take(&mut raw, "\n")?.split(" ");
+        let oid = decode::oid(header.next().ok_or(Error::InvalidData)?, width)?;
+        let original_line = number(header.next().ok_or(Error::InvalidData)?)?;
+        let line = number(header.next().ok_or(Error::InvalidData)?)?;
+        if let Some(group) = header.next() { number(group)?; }
+        if header.next().is_some() { return Err(Error::InvalidData); }
+        let mut author = None;
+        loop {
+            let field = decode::take(&mut raw, "\n")?;
+            if let Some(name) = field.strip_prefix("author ") { author = Some(name.to_string()); }
+            if let Some(text) = field.strip_prefix("\t") {
+                rows.push(BlameLine { oid, original_line, line, author: author.ok_or(Error::InvalidData)?,
+                    text: text.to_string() });
+                break;
+            }
+        }
+    }
+    Ok(rows)
+}
+
+impl Reviewed<'_> {
+    /// Reuse object validation, but always read the complete bounded listing.
+    pub fn files(&self, limits: InspectionLimits) -> Result<Vec<String>, Error> {
+        limits.check()?;
+        self.repository.files_at(&self.commit, limits)
+    }
+}
+
+impl Repository<'_> {
+    pub(crate) fn revision_at(&self, oid: &str, limits: InspectionLimits) -> Result<Revision, Error> {
+        let data = self.git(&["cat-file", "commit", oid], limits.bytes)?;
+        revision(&data, self.width, limits.rows)
+    }
+
+    pub fn revision(&self, oid: &str, limits: InspectionLimits) -> Result<Revision, Error> {
+        limits.check()?;
+        let id = self.verify_commit(oid)?;
+        self.revision_at(&id, limits)
+    }
+
+    pub fn commit_patch(&self, oid: &str, bytes: usize) -> Result<Patch, Error> {
+        if bytes > MAX_LIST_BYTES { return Err(Error::Limit); }
+        let id = self.verify_commit(oid)?;
+        let args = ["show", "--format=", "--root", "--diff-merges=first-parent", "--patch",
+            "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", id.as_str(), "--"];
+        match self.git(&args, bytes) {
+            Ok(data) => Ok(Patch::Complete(data)),
+            Err(Error::Truncated) => Ok(Patch::Truncated),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn graph_log(&self, tail: &[&str], limits: InspectionLimits) -> Result<Vec<GraphCommit>, Error> {
+        let count = format!("--max-count={}", limits.rows + 1);
+        let mut args = vec!["--literal-pathspecs", "log", "--no-patch", "--no-notes", "--no-show-signature",
+            "--encoding=UTF-8", "-z", GRAPH_FORMAT, count.as_str()];
+        args.extend_from_slice(tail);
+        graph(&self.git(&args, limits.bytes)?, self.width, limits.rows)
+    }
+
+    pub fn topological(&self, tips: &[&str], limits: InspectionLimits) -> Result<Vec<GraphCommit>, Error> {
+        limits.check()?;
+        if tips.len() > MAX_VISIBLE_REFS { return Err(Error::Limit); }
+        if tips.is_empty() { return Ok(Vec::new()); }
+        let mut commits = Vec::new();
+        for tip in tips { commits.push(self.verify_commit(tip)?); }
+        let mut args = vec!["--topo-order"];
+        for id in &commits { args.push(id.as_str()); }
+        args.push("--");
+        self.graph_log(&args, limits)
+    }
+
+    pub fn files(&self, oid: &str, limits: InspectionLimits) -> Result<Vec<String>, Error> {
+        limits.check()?;
+        let id = self.verify_commit(oid)?;
+        self.files_at(&id, limits)
+    }
+
+    fn files_at(&self, id: &str, limits: InspectionLimits) -> Result<Vec<String>, Error> {
+        let data = self.git(&["ls-tree", "--name-only", "-r", "-z", id], limits.bytes)?;
+        let mut raw = decode::text(&data)?;
+        let mut paths = Vec::new();
+        while !raw.is_empty() {
+            if paths.len() == limits.rows { return Err(Error::Limit); }
+            let path = decode::take(&mut raw, "\0")?;
+            if !validate::path(path) { return Err(Error::InvalidData); }
+            paths.push(path.to_string());
+        }
+        Ok(paths)
+    }
+
+    pub fn search(&self, oid: &str, query: &str, limits: InspectionLimits) -> Result<Vec<SearchHit>, Error> {
+        limits.check()?;
+        if query.is_empty() || query.len() > MAX_QUERY_BYTES || query.contains("\0") || query.contains("\n") {
+            return Err(Error::InvalidInput);
+        }
+        let id = self.verify_commit(oid)?;
+        let args = ["grep", "--no-color", "--no-textconv", "-I", "-n", "-i", "-F", "-z", "-e",
+            query, id.as_str(), "--"];
+        match process::outcome(self.path, self.control, &args, limits.bytes)? {
+            (ExitStatus::Exited(0), data) => matches(&data, &id, limits.rows),
+            (ExitStatus::Exited(1), data) if data.is_empty() => Ok(Vec::new()),
+            _ => Err(Error::Git),
+        }
+    }
+
+    pub fn file_history(&self, oid: &str, path: &str, limits: InspectionLimits)
+        -> Result<Vec<GraphCommit>, Error> {
+        limits.check()?;
+        if !validate::path(path) { return Err(Error::InvalidInput); }
+        let id = self.verify_commit(oid)?;
+        self.graph_log(&["--follow", &id, "--", path], limits)
+    }
+
+    pub fn line_history(&self, oid: &str, path: &str, first: usize, last: usize, limits: InspectionLimits)
+        -> Result<Vec<GraphCommit>, Error> {
+        limits.check()?;
+        if !validate::path(path) { return Err(Error::InvalidInput); }
+        let range = format!("{}:{}", line_range(first, last)?, path);
+        let id = self.verify_commit(oid)?;
+        self.graph_log(&["-L", &range, &id], limits)
+    }
+
+    pub fn blame(&self, oid: &str, path: &str, lines: Option<(usize, usize)>, limits: InspectionLimits)
+        -> Result<Vec<BlameLine>, Error> {
+        limits.check()?;
+        if !validate::path(path) { return Err(Error::InvalidInput); }
+        let range = match lines {
+            Some((first, last)) => Some(line_range(first, last)?),
+            None => None,
+        };
+        let id = self.verify_commit(oid)?;
+        let mut args = vec!["--literal-pathspecs", "blame", "--no-textconv", "--root", "--line-porcelain"];
+        if let Some(value) = &range {
+            args.push("-L");
+            args.push(value.as_str());
+        }
+        args.push(id.as_str());
+        args.push("--");
+        args.push(path);
+        porcelain(&self.git(&args, limits.bytes)?, self.width, limits.rows)
+    }
+}
+
+#[test]
+fn inspection_rejects_partial_or_wrong_object_records() {
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let found = format!("{}:a\nb\0{}\0line\n", id, 2);
+    assert_eq!(matches(found.as_bytes(), id, 1).unwrap()[0].path.as_str(), "a\nb");
+    assert_eq!(matches(found.as_bytes(), "b", 1), Err(Error::InvalidData));
+    assert_eq!(matches(&found.as_bytes()[..found.len() - 1], id, 1), Err(Error::InvalidData));
+    let blame = format!("{} 1 1 1\nauthor Sam\n", id);
+    assert_eq!(porcelain(blame.as_bytes(), 40, 1), Err(Error::InvalidData));
+    let row = format!("{}\0\0{}\0Sam\0subject", id, 1);
+    assert_eq!(graph(row.as_bytes(), 40, 1), Err(Error::InvalidData));
+    assert_eq!(revision(b"author X\nauthor Y\n\nmessage", 40, 1), Err(Error::InvalidData));
+    assert_eq!(revision(b"author X\n\nline\n\n", 40, 1).unwrap().message.as_str(), "line\n\n");
+}

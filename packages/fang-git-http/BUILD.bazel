@@ -28,7 +28,29 @@ rattle_binary(
     deps = [
         ":fang_git_http",
         "@fang//:fang",
+        "@fang_auth//:fang_auth",
         "@fang_https_openssl//:fang_https_openssl",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    axioms = ["fang_https_openssl::ffi::*", "rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+    tags = ["manual"],
+)
+
+rattle_binary(
+    name = "ready_fixture",
+    root = "tests/ready.rt",
+    srcs = ["tests/ready.rt"],
+    proofs = [],
+    deps = [
+        ":fang_git_http",
+        "@fang//:fang",
+        "@fang_auth//:fang_auth",
+        "@fang_https_openssl//:fang_https_openssl",
+        "@fang_resilience//:fang_resilience",
+        "@fang_workers//:fang_workers",
         "@rattle//library/std",
     ],
     cc_deps = [],

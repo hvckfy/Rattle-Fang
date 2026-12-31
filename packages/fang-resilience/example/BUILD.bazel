@@ -18,3 +18,25 @@ rattle_binary(
     o3 = True,
     tags = ["manual"],
 )
+
+rattle_binary(
+    name = "permit_bench",
+    root = "bench.rt",
+    srcs = ["bench.rt", "guards.rt"],
+    deps = ["@fang_resilience//:fang_resilience", "@rattle//library/std"],
+    fallback = False,
+    o3 = True,
+    tags = ["manual"],
+)
+
+# The allocation probe resolves sync_allocations::snapshot in this build.
+rattle_binary(
+    name = "sync_allocations",
+    root = "counted.rt",
+    srcs = ["counted.rt", "guards.rt"],
+    deps = ["@fang_resilience//:fang_resilience", "@rattle//library/std"],
+    fallback = False,
+    fuel = 0,
+    const_eval = True,
+    tags = ["manual"],
+)
