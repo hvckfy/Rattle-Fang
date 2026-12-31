@@ -61,6 +61,19 @@ Fang had the highest median throughput in all 12 cases at 64 to 1,024 clients. L
 
 **Variation between repetitions.** At 256 keep-alive clients with plaintext, Fang's P99 went from 12.348 to 26.112 ms and Axum's from 14.166 to 26.694 ms. Fang served 140,279 and 95,728 requests/s. Axum served 130,021 and 92,093. Both servers slowed in the second repetition. These samples alone cannot identify the cause.
 
+#### Why Gin had a lower P99 at 256 plaintext clients
+
+The client opened 256 connections and sent 16 requests on each. The [timer](https://github.com/hvckfy/Rattle-Fang/blob/82df164e85b5ba38fdbbea3dfb8491f161a3c9f0/benchmarks/client/main.c#L236-L285) starts before connecting on the first request. For both Fang and Gin, all 41 slowest requests in each repetition were first requests. In the second repetition, 61 of Fang's first requests took over 20 ms. None of Gin's did.
+
+| Server | Repetition | All 4,096 requests, P99 ms | First request on each of 256 sockets, P99 ms | Remaining 3,840 requests, P99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fang | 1 | 12.348 | 18.967 | 2.561 |
+| Gin | 1 | 12.859 | 20.301 | 6.976 |
+| Fang | 2 | 26.112 | 27.339 | 1.289 |
+| Gin | 2 | 13.645 | 14.768 | 5.326 |
+
+To reproduce the breakdown, read `latency_ns` in each [extended run artifact](https://github.com/hvckfy/Rattle-Fang/actions/runs/52942545289/artifacts/18323085176) sample for plaintext keep-alive at 256 clients. The [client writes values in client order](https://github.com/hvckfy/Rattle-Fang/blob/82df164e85b5ba38fdbbea3dfb8491f161a3c9f0/benchmarks/client/main.c#L487-L508). Take the first of every 16 values starting at index zero, then compute the nearest-rank P99 separately for that group and the rest. The headline includes both groups. The samples do not separate connection setup, server processing and client scheduling.
+
 #### Lower client counts on the extended runner
 
 Use these rows to study scaling on the same host. For example, with 16 clients and plaintext keep-alive, Fang served 202,802 requests/s here and 141,785 on the routine runner at the same revision. With one such client, Keratine had the highest throughput and lowest P99 on the extended runner.
