@@ -34,6 +34,7 @@ Each invocation checks ten transactions on a single connection after authenticat
 | `strict-write`, `scoped-write` | Insert a typed value, verify the count and commit through the same command interface |
 | `prepared-write` | `scoped-write` with one prepared insert per connection |
 | `single`, `batch` | Insert 100 rows individually or in a batch with the same temporary table, validation, commit and strict reset |
+| `managed-write`, `pipelined-write` | Read a count, insert a value and commit through `settle_transaction`, with BEGIN and the read in two exchanges or in one |
 
 The scoped modes also print the parses, hits and request bytes of their registered insert to standard error.
 

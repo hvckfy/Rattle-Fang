@@ -226,6 +226,17 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         Ok(self.pool.operation_timeout)
     }
 
+    // The scoped BEGIN and its first registered read in one exchange. The
+    // caller has prepared a scoped transaction.
+    pub(crate) fn begin_with_read(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error> {
+        let template = self.registered(sql).ok_or(Error::InvalidInput)?;
+        let answer = self.connection.as_mut().ok_or(Error::Closed)?
+            .controlled(Some(SCOPED_BEGIN), template, parameters, timeout, self.pool.cache_slots, collect_row)?;
+        self.mode = Mode::Scoped;
+        Ok(answer)
+    }
+
     fn connection(&mut self) -> Result<&mut Session<T>, Error> {
         // Every operation outside the controlled path requires strict reset
         // for the rest of the lease, including failed local validation.
@@ -261,7 +272,7 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         -> Result<QueryResult, Error> {
         if let Some(template) = self.registered(sql) {
             let session = self.connection.as_mut().ok_or(Error::Closed)?;
-            return session.controlled(template, parameters, timeout, self.pool.cache_slots, collect_row);
+            return session.controlled(None, template, parameters, timeout, self.pool.cache_slots, collect_row);
         }
         self.connection()?.query_with_timeout(sql, parameters, timeout)
     }
@@ -271,7 +282,7 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     ) -> Result<QueryResult, Error> {
         if let Some(template) = self.registered(sql) {
             let session = self.connection.as_mut().ok_or(Error::Closed)?;
-            return session.controlled(template, parameters, timeout, self.pool.cache_slots,
+            return session.controlled(None, template, parameters, timeout, self.pool.cache_slots,
                 |body, result| wire::visit_row(body, &result.columns, &mut visit));
         }
         self.connection()?.query_each(sql, parameters, timeout, visit)

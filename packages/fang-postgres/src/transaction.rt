@@ -279,10 +279,16 @@ impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
             .map(|_| ())
     }
 
+    fn start(&mut self, mode: TransactionMode, timeout: Duration) -> Result<(), Error> {
+        self.query_command_with_timeout(mode.begin(), &[], b"BEGIN", TransactionStatus::InTransaction, timeout)
+            .map(|_| ())
+    }
+
     // At most one BEGIN, one callback and one COMMIT. Nothing is replayed.
-    fn attempt<V, R, F>(&mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool, body: F)
+    fn attempt<S, V, R, B, F>(&mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool, begin: B, body: F)
         -> Attempt<V, R>
-    where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Settlement<V, R>, StatementError> {
+    where B: FnOnce(&mut Self, Duration) -> Result<S, Error>,
+        F: FnOnce(&mut Transaction<'_, 'pool, T>, S) -> Result<Settlement<V, R>, StatementError> {
         let operation = match self.prepare_transaction(mode == TransactionMode::ScopedReadCommittedWrite) {
             Ok(limit) => limit,
             Err(error) => return Attempt::failed(StatementError::Driver(error), None),
@@ -297,10 +303,10 @@ impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
             Err(error) => return Attempt::failed(StatementError::Driver(error), None),
         };
         let rollback = Some(operation);
-        if let Err(error) = self.query_command_with_timeout(mode.begin(), &[], b"BEGIN",
-            TransactionStatus::InTransaction, begin_time) {
-            return Attempt::failed(StatementError::Driver(error), rollback);
-        }
+        let started = match begin(self, begin_time) {
+            Ok(value) => value,
+            Err(error) => return Attempt::failed(StatementError::Driver(error), rollback),
+        };
         if stop.load(Ordering::Acquire) { return Attempt::failed(StatementError::Cancelled, rollback); }
         if let Err(error) = deadline.remaining() {
             return Attempt::failed(StatementError::Driver(error), rollback);
@@ -309,7 +315,7 @@ impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
             lease: &mut *self, stop, deadline: &deadline, operation, read_only: mode.read_only(),
             remaining: MAX_TRANSACTION_STATEMENTS, failure: None,
         };
-        let decision = body(&mut tx);
+        let decision = body(&mut tx, started);
         let failure = tx.failure;
         let value = match decision {
             Err(error) => return Attempt::failed(failure.unwrap_or(error), rollback),
@@ -346,7 +352,7 @@ impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
     pub fn transaction<V, R, F>(mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool, body: F)
         -> TransactionReport<V, R>
     where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Decision<V, R>, StatementError> {
-        let work = self.attempt(mode, timeout, stop, |tx| Ok(match body(tx)? {
+        let work = self.attempt(mode, timeout, stop, |lease, left| lease.start(mode, left), |tx, ()| Ok(match body(tx)? {
             Decision::Commit(value) => Settlement::Commit(value),
             Decision::Refuse(reason) => Settlement::Refuse(reason),
         }));
@@ -384,7 +390,23 @@ impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
     pub fn settle_transaction<V, R, F>(mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool,
         body: F) -> SettlementReport<V, R>
     where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Settlement<V, R>, StatementError> {
-        let work = self.attempt(mode, timeout, stop, body);
+        let work = self.attempt(mode, timeout, stop, |lease, left| lease.start(mode, left), |tx, ()| body(tx));
+        self.conclude(work)
+    }
+
+    /// Like `settle_transaction` in the scoped mode, but BEGIN and the first
+    /// registered read share one exchange. The callback runs only after both
+    /// replies and the transaction state are valid. The read counts as one
+    /// execution. An error in either statement closes the session.
+    pub fn settle_transaction_with_read<V, R, F>(mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration,
+        stop: &AtomicBool, body: F) -> SettlementReport<V, R>
+    where F: FnOnce(&mut Transaction<'_, 'pool, T>, QueryResult) -> Result<Settlement<V, R>, StatementError> {
+        let work = self.attempt(TransactionMode::ScopedReadCommittedWrite, timeout, stop,
+            |lease, left| lease.begin_with_read(sql, parameters, left),
+            |tx, first| {
+                tx.remaining -= 1;
+                body(tx, first)
+            });
         self.conclude(work)
     }
 }

@@ -196,6 +196,41 @@ passed at `138d5383fe201a5f723e470c9daa3877cbd1a5bf`. The separate
 six rounds of direct and managed transactions per case on PostgreSQL 17.6.
 Even the 100-connection case has only one active client.
 
+### Start a transaction with its first read
+
+A scoped transaction that begins with a registered read can send both in one
+exchange. This opt-in saves one round trip. No measurement supports a gain in
+latency or CPU yet. `settle_transaction` stays the default and the control.
+
+```rust
+let report = scoped.checkout(wait)?.settle_transaction_with_read(COUNT, &[], wait, &stop, |tx, first| {
+    if first.rows != vec![vec![Field::I64(0)]] { return Ok(Settlement::Refuse("not empty")); }
+    Ok(Settlement::Commit(tx.execute(INSERT, &[Parameter::I32(45)], DmlPolicy::InsertOne)?))
+});
+```
+
+* The request holds the fixed BEGIN of `ScopedReadCommittedWrite`, then the
+  read, then one Sync. These are two separate extended-protocol statements.
+  PostgreSQL skips everything up to Sync after an error, so a failed BEGIN
+  never runs the read outside a transaction.
+* The callback receives the rows only after both command tags, the row count
+  and the final transaction state are valid. No write is sent before that.
+* The read uses the prepared reads and spends one of the 1,024 executions.
+  BEGIN and the read share one operation limit and the transaction deadline.
+* An error in BEGIN or in the read, a partial reply, a changed setting or an
+  expired deadline closes the session. PostgreSQL then rolls back. `cleanup` is
+  `Err(Error::Closed)`. Nothing is replayed.
+* A cancellation during the exchange takes effect after the complete reply:
+  the driver rolls back and retires the session.
+* A pool without `with_scoped_inserts`, a lease that ran a strict statement
+  and an unregistered read fail with `Error::InvalidInput` before any SQL.
+  The rest follows the [retirement policy](#retire-a-session-on-refusal-or-failure).
+
+[`transaction_bench.py`](tests/transaction_bench.py) compares both paths with
+the arguments `pipelined mixed mixed-batch` after the executable. The
+[secure probe](../fang-postgres-secure/README.md#measure-synchronization) has
+the modes `managed-write` and `pipelined-write`.
+
 ## Session synchronization
 
 Startup accepts AuthenticationOk only when its body is exactly four zero bytes and the authenticator reports completion. ParameterStatus and the optional eight-byte BackendKeyData require authentication. A second key fails. The session starts only at an idle ReadyForQuery. The caller still owns security policy and mechanism-specific stage checks.

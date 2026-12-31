@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-use fang_postgres::{Decision, Disposition, LoopbackTransport, ReturningPolicy, Settlement, SettlementReport, StatementError, Transaction, TransactionMode, TransactionOutcome, Type, WriteCommand};
+use fang_postgres::{Decision, Disposition, Field, LoopbackTransport, ReturningPolicy, Settlement, SettlementReport, StatementError, Transaction, TransactionMode, TransactionOutcome, Type, WriteCommand};
 
 const AUTHENTICATED_IDLE: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
 
@@ -898,6 +898,88 @@ fn settled_retirement() -> io::Result<()> {
     Ok(())
 }
 
+// One combined exchange, then the scripted ones. The peer can request the
+// cancellation while the reply is on its way.
+fn pipelined(reply: &[u8], cancel: bool, script: &[(&[u8], &[u8])]) -> io::Result<SettlementReport<(), ()>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let timeout = Duration::from_secs(2);
+    let first = AtomicBool::new(true);
+    let pool = Pool::with_connector(1, timeout, move |remaining| {
+        if !first.swap(false, Ordering::SeqCst) { return Err(Error::AuthenticationRequired); }
+        Connection::connect_loopback_trust(port, "fang", "fang", remaining)
+    }).unwrap().with_controlled_reads(&["SELECT 1"], 0).unwrap()
+        .with_scoped_inserts(&["INSERT INTO items VALUES(1)"]).unwrap();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let stop = &stop;
+        let t = scope.spawn(move || -> io::Result<()> {
+            let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+            let mut parses = 0;
+            for tag in b"PBDEPBDES" {
+                let mut header = [0; 5];
+                stream.read_exact(&mut header)?;
+                assert_eq!(header[0], *tag);
+                let mut body = vec![0; u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize - 4];
+                stream.read_exact(&mut body)?;
+                if *tag == b'P' {
+                    assert_eq!(body.as_slice(), if parses == 0 { BEGIN_WRITE } else { b"\0SELECT 1\0\0\0".as_slice() });
+                    parses += 1;
+                }
+            }
+            if cancel { stop.store(true, Ordering::Release); }
+            stream.write_all(reply)?;
+            for (parse, reply) in script {
+                consume_query(&mut stream, parse)?;
+                stream.write_all(reply)?;
+            }
+            stream.shutdown(std::net::Shutdown::Write)?;
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte)?, 0);
+            Ok(())
+        });
+        let report = pool.checkout(timeout).unwrap().settle_transaction_with_read("SELECT 1", &[], timeout, stop, |_, first| {
+            assert_eq!(first.rows, vec![vec![Field::I32(7)]]);
+            Ok(Settlement::Commit(()))
+        });
+        assert_eq!(report.disposition, Disposition::Retired);
+        assert_eq!(report.stats.unwrap().exchanges, 1 + script.len() as u64);
+        assert!(matches!(pool.checkout(timeout), Err(Error::AuthenticationRequired)));
+        t.join().unwrap()?;
+        Ok(report)
+    })
+}
+
+fn pipelined_replies() -> io::Result<()> {
+    const BEGIN_ONLY: &[u8] = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0";
+    const SEVEN: &[u8] = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x01D\0\0\0\x0e\0\x01\0\0\0\x04\0\0\0\x07C\0\0\0\x0dSELECT 1\0";
+    const REFUSED: &[u8] = b"E\0\0\0\x16SERROR\0C25001\0Mx\0\0";
+    let joined = |parts: &[&[u8]]| {
+        let mut out = Vec::new();
+        for part in parts { out.extend_from_slice(part); }
+        out
+    };
+    let refused = Error::Database(*b"25001");
+    for (parts, error) in [
+        ([REFUSED, b"Z\0\0\0\x05I".as_slice(), b"".as_slice()], refused),
+        ([BEGIN_ONLY, REFUSED, b"Z\0\0\0\x05E".as_slice()], refused),
+        ([BEGIN_ONLY, SEVEN, b"".as_slice()], Error::Io),
+        ([BEGIN_ONLY, b"1\0\0".as_slice(), b"".as_slice()], Error::Io),
+        ([BEGIN_ONLY, SEVEN, b"Z\0\0\0\x05I".as_slice()], Error::Protocol),
+    ] {
+        let report = pipelined(&joined(&parts), false, &[])?;
+        assert_eq!((report.outcome, report.cleanup), (TransactionOutcome::Failed(error), Err(Error::Closed)));
+    }
+    let complete = joined(&[BEGIN_ONLY, SEVEN, b"Z\0\0\0\x05T"]);
+    let report = pipelined(&complete, true, &[(b"\0ROLLBACK\0\0\0", ROLLED_BACK)])?;
+    assert_eq!((report.outcome, report.cleanup), (TransactionOutcome::Cancelled, Ok(())));
+    let report = pipelined(&complete, false, &[(b"\0COMMIT\0\0\0",
+        b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bCOMMIT\0")])?;
+    assert_eq!((report.outcome, report.cleanup), (TransactionOutcome::CommitUnknown(Error::Io), Err(Error::Closed)));
+    println!("BEGIN and the first read need both replies and one final status");
+    Ok(())
+}
+
 // One int4 row, then the given end of the response.
 fn returned_row(end: &[u8], expected: Error) -> io::Result<()> {
     let mut reply = b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x01D\0\0\0\x0e\0\x01\0\0\0\x04\0\0\0\x07".to_vec();
@@ -1005,6 +1087,7 @@ fn main() -> io::Result<()> {
     leased_dml_lost_commit(false, true)?;
     leased_dml_lost_commit(true, true)?;
     settled_retirement()?;
+    pipelined_replies()?;
     returned_rows()?;
     prepared_lost_commit()?;
     println!("Malformed peer, deadline and pool reset tests passed");

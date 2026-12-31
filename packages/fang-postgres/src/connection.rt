@@ -534,12 +534,17 @@ impl<T: Transport> Session<T> {
     // Only the controlled pool supplies the static SQL and cache limit.
     // On any server error retire both the named statements and transport.
     // Never replay the operation after schema changes or uncertain replies.
+    // With a BEGIN, the same rules cover both statements of the exchange.
     pub(crate) fn controlled<F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
-        &mut self, sql: &'static str, params: &[Parameter<'_>], timeout: Duration, capacity: usize, row: F,
+        &mut self, begin: Option<&str>, sql: &'static str, params: &[Parameter<'_>], timeout: Duration,
+        capacity: usize, row: F,
     ) -> Result<QueryResult, Error> {
         let deadline = Deadline::new(timeout)?;
-        let expected = self.transaction_status().ok_or(Error::Closed)?;
-        if expected == TransactionStatus::Failed { return Err(Error::TransactionState); }
+        let current = self.transaction_status().ok_or(Error::Closed)?;
+        if current == TransactionStatus::Failed || (begin.is_some() && current != TransactionStatus::Idle) {
+            return Err(Error::TransactionState);
+        }
+        let expected = if begin.is_some() { TransactionStatus::InTransaction } else { current };
         let hit = self.statements.iter().position(|entry| entry.matches(sql, params));
         let replace = capacity > 0 && hit.is_none() && self.statements.len() == capacity;
         let slot = match hit {
@@ -549,12 +554,19 @@ impl<T: Transport> Session<T> {
         };
         let name = [b'f', b'a', b'n', b'g', b'_', b'A' + slot as u8];
         let id = if capacity == 0 { b"".as_slice() } else { name.as_slice() };
-        let request = wire::statement(sql, params, id, hit.is_some(), replace)?;
+        let request = match begin {
+            Some(begin) => wire::begin_statement(begin, sql, params, id, hit.is_some(), replace)?,
+            None => wire::statement(sql, params, id, hit.is_some(), replace)?,
+        };
         let start = if replace { Start::Replace } else if hit.is_some() { Start::Bind } else { Start::Controlled };
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
         if hit.is_some() { self.stats.cache_hits = self.stats.cache_hits.saturating_add(1); }
         let start_time = Instant::now();
-        let response = cycle(&mut stream, &deadline, &request, None, start, row);
+        let response = if begin.is_some() {
+            begin_cycle(&mut stream, &deadline, &request, start, row)
+        } else {
+            cycle(&mut stream, &deadline, &request, None, start, row)
+        };
         self.stats.record(start_time, stream.tls_reads());
         let (answer, complete) = response?;
         deadline.remaining()?;
@@ -892,13 +904,51 @@ pub(crate) fn collect_row(body: &[u8], result: &mut QueryResult) -> Result<(), E
 
 fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
     stream: &mut T, deadline: &Deadline, request: &[u8], expected_command: Option<CommandCheck<'_>>,
-    start: Start, mut row: F,
+    start: Start, row: F,
 ) -> Result<(QueryResult, Complete), Error> {
     deadline.write(stream, request)?;
+    replies(stream, deadline, Budget::query(), expected_command, start, row)
+}
+
+// BEGIN and one read before a single Sync, with one shared budget. If BEGIN
+// fails, the server skips the read, and the only other reply is ReadyForQuery.
+fn begin_cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
+    stream: &mut T, deadline: &Deadline, request: &[u8], start: Start, row: F,
+) -> Result<(QueryResult, Complete), Error> {
+    deadline.write(stream, request)?;
+    let mut budget = Budget::query();
+    let mut phase = Phase::Parse;
+    let mut storage = Vec::new();
+    loop {
+        let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
+        match tag {
+            b'N' => wire::notice(&body)?,
+            b'E' => {
+                let (code, fatal) = wire::error_response(&body)?;
+                if fatal { return Err(Error::Protocol); }
+                phase = phase.fail(code)?;
+            }
+            b'Z' => return Ok((QueryResult::new(), phase.finish(&body)?)),
+            b'1' | b'2' | b'n' | b'C' => {
+                phase = phase.next(tag, body.len())?;
+                if tag == b'C' {
+                    if wire::command(&body)? != b"BEGIN" { return Err(Error::Protocol); }
+                    return replies(stream, deadline, budget, None, start, row);
+                }
+            }
+            _ => return Err(Error::Protocol),
+        }
+        storage = body;
+    }
+}
+
+fn replies<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
+    stream: &mut T, deadline: &Deadline, mut budget: Budget, expected_command: Option<CommandCheck<'_>>,
+    start: Start, mut row: F,
+) -> Result<(QueryResult, Complete), Error> {
     let mut result = QueryResult::new();
     let mut phase = if matches!(start, Start::Bind) { Phase::Bind } else { Phase::Parse };
     let mut closing = matches!(start, Start::Replace);
-    let mut budget = Budget::query();
     let mut rows = 0;
     let mut storage = Vec::new();
     loop {
@@ -1306,6 +1356,57 @@ fn inconsistent_transaction_reply_discards_the_stream() {
     assert_eq!(conn.begin(), Err(Error::Protocol));
     assert_eq!(conn.transaction_status(), None);
     assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Closed));
+}
+
+#[test]
+fn begin_with_a_read_needs_both_replies() {
+    const BEGUN: &[u8] = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0";
+    let failure = b"E\0\0\0\x16SERROR\0C42601\0Mx\0\0".as_slice();
+    let page = response(&[7]);
+    // The complete read without its final status.
+    let read = &page[..page.len() - 6];
+    let run = |parts: &[&[u8]], capacity| {
+        let mut input = Vec::new();
+        for part in parts { input.extend_from_slice(part); }
+        let mut conn = BufferedTransport::session(&[], 0);
+        conn.stream.as_mut().unwrap().input = input;
+        let result = conn.controlled(Some("BEGIN"), "SELECT n FROM t", &[], Duration::from_secs(2), capacity, collect_row);
+        assert_eq!(conn.stats().exchanges, 1);
+        (result, conn.transaction_status(), conn.statements.len())
+    };
+    let ready = b"Z\0\0\0\x05T".as_slice();
+    for capacity in [0, 1] {
+        let (result, status, cached) = run(&[BEGUN, read, ready], capacity);
+        assert_eq!(result.unwrap().rows, vec![vec![crate::Field::I32(7)]]);
+        assert_eq!((status, cached), (Some(TransactionStatus::InTransaction), capacity));
+    }
+    let failed = Error::Database(*b"42601");
+    let begin = &BEGUN[..15];
+    for (parts, error) in [
+        (vec![failure, b"Z\0\0\0\x05I"], failed),
+        (vec![begin, failure, b"Z\0\0\0\x05I"], failed),
+        (vec![BEGUN, failure, b"Z\0\0\0\x05E"], failed),
+        // Rows after a failed BEGIN are a protocol error.
+        (vec![failure, read, ready], Error::Protocol),
+        (vec![BEGUN, read, b"Z\0\0\0\x05I"], Error::Protocol),
+        (vec![BEGUN, read, b"Z\0\0\0\x05E"], Error::Protocol),
+        (vec![BEGUN, ready, read, ready], Error::Protocol),
+        (vec![BEGUN, ready], Error::Protocol),
+        (vec![ready], Error::Protocol),
+        (vec![read, ready], Error::Protocol),
+        (vec![BEGUN, BEGUN, ready], Error::Protocol),
+        (vec![begin, b"C\0\0\0\x0bCOMMIT\0", read, ready], Error::Protocol),
+        (vec![begin, b"I\0\0\0\x04", read, ready], Error::Protocol),
+        (vec![b"S\0\0\0\x08a\0b\0".as_slice(), BEGUN, read, ready], Error::Protocol),
+        (vec![BEGUN, b"S\0\0\0\x08a\0b\0", read, ready], Error::Protocol),
+        (vec![BEGUN, read], Error::Io),
+        (vec![BEGUN], Error::Io),
+        (vec![begin], Error::Io),
+    ] {
+        let (result, status, cached) = run(&parts, 1);
+        assert_eq!(result, Err(error));
+        assert_eq!((status, cached), (None, 0));
+    }
 }
 
 #[test]

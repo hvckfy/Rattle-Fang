@@ -209,6 +209,19 @@ fn bind_execute(out: &mut Vec<u8>, parameters: &[Parameter<'_>], name: &[u8]) ->
     append_frame(out, b'E', &execute)
 }
 
+// BEGIN and one statement before a single Sync. After an error in the first,
+// PostgreSQL skips the second.
+pub(crate) fn begin_statement(begin: &str, sql: &str, parameters: &[Parameter<'_>], name: &[u8], hit: bool,
+    replace: bool) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    parse_statement(&mut out, begin, &[], b"")?;
+    bind_execute(&mut out, &[], b"")?;
+    let rest = statement(sql, parameters, name, hit, replace)?;
+    if rest.len() > MAX_REQUEST_BYTES - out.len() { return Err(Error::Limit); }
+    out.extend_from_slice(&rest);
+    Ok(out)
+}
+
 pub const MAX_BATCH: usize = 100;
 
 pub(crate) fn batch(sql: &str, rows: &[&[Parameter<'_>]]) -> Result<Vec<u8>, Error> {
@@ -527,6 +540,19 @@ fn exact_extended_request() {
     assert_eq!(c.u32(), Ok(4));
     assert_eq!(c.finish(), Ok(()));
     assert_eq!(request("SELECT\0", &[]), Err(Error::InvalidInput));
+}
+
+#[test]
+fn begin_and_statement_share_the_only_sync() {
+    let mut expected = request("BEGIN", &[]).unwrap();
+    expected.truncate(expected.len() - 5);
+    let params = &[Parameter::I32(1)];
+    for (hit, replace) in [(false, false), (true, false), (false, true)] {
+        let mut both = expected.clone();
+        both.extend_from_slice(&statement("SELECT $1", params, b"fang_A", hit, replace).unwrap());
+        assert_eq!(begin_statement("BEGIN", "SELECT $1", params, b"fang_A", hit, replace), Ok(both));
+    }
+    assert_eq!(begin_statement("BEGIN", "SELECT\0", &[], b"", false, false), Err(Error::InvalidInput));
 }
 
 #[test]

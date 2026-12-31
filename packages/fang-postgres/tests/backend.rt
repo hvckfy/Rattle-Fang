@@ -4,6 +4,9 @@ use fang_postgres::{Connection, CountedSessionOperations, DmlPolicy, DmlResult, 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use fang_postgres::{AuthResponse, Authenticator, QueryResult, Session, Transaction, Transport};
 use fang_postgres::{Decision, Disposition, ReturningPolicy, Settlement, SettlementReport, StatementError, TransactionMode, TransactionOutcome, WriteCommand, MAX_TRANSACTION_STATEMENTS};
 
 const PORT: u16 = 15432;
@@ -751,6 +754,157 @@ fn settled_leases() -> Result<(), Error> {
     Ok(())
 }
 
+// Spoils the text of BEGIN while armed, so that the server rejects it.
+struct SpoiledBegin {
+    stream: TcpStream,
+    armed: Arc<AtomicBool>,
+}
+
+impl Transport for SpoiledBegin {
+    fn read_with_timeout(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.read(buffer)
+    }
+
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(timeout))?;
+        let mut bytes = bytes.to_vec();
+        if self.armed.load(Ordering::Acquire) {
+            for i in 0..bytes.len() {
+                if bytes[i..].starts_with(BEGIN_WRITE.as_bytes()) { bytes[i] = b'X'; }
+            }
+        }
+        self.stream.write_all(&bytes)?;
+        Ok(bytes.len())
+    }
+}
+
+struct Trusted;
+impl Authenticator for Trusted {
+    fn respond(&mut self, body: &[u8]) -> Result<AuthResponse, Error> {
+        if body == &[0; 4] { Ok(AuthResponse::Complete) } else { Err(Error::AuthenticationFailed) }
+    }
+}
+
+const HOLD: &str = "SELECT n FROM public.pipelined_items WHERE n = $1 FOR UPDATE";
+const RATIO: &str = "SELECT 1 / $1::int4";
+const TAKE: &str = "SELECT nextval('public.pipelined_seq')";
+const PIPELINED: &str = "INSERT INTO public.pipelined_items VALUES ($1)";
+
+fn unused(_: &mut Transaction<'_, '_, LoopbackTransport>, _: QueryResult) -> Result<Settlement<(), ()>, StatementError> {
+    panic!("the callback must not run")
+}
+
+fn pipelined_reads() -> Result<(), Error> {
+    let mode = TransactionMode::ScopedReadCommittedWrite;
+    let mut observer = connect()?;
+    observer.query("CREATE TABLE public.pipelined_items(n int PRIMARY KEY)", &[])?;
+    observer.query("INSERT INTO public.pipelined_items VALUES (1)", &[])?;
+    observer.query("CREATE SEQUENCE public.pipelined_seq", &[])?;
+    let stop = AtomicBool::new(false);
+    let strict = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?;
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+        .with_controlled_reads(&[HOLD, BACKEND, RATIO], 2)?.with_scoped_inserts(&[PIPELINED])?;
+    let key: &[Parameter<'_>] = &[Parameter::I32(1)];
+
+    // The same work with separate commands and with one combined exchange.
+    let mut pid = 0;
+    let mut work = |tx: &mut Transaction<'_, '_, LoopbackTransport>, first: QueryResult, n: i32| {
+        assert_eq!((first.command.as_slice(), first.rows), (b"SELECT 1".as_slice(), vec![vec![Field::I32(1)]]));
+        // The first read already holds its row lock in this transaction.
+        assert_eq!(observer.query("SELECT n FROM public.pipelined_items FOR UPDATE NOWAIT", &[]).err(),
+            Some(Error::Database(*b"55P03")));
+        pid = backend_pid(&tx.select(BACKEND, &[])?.rows);
+        tx.execute(PIPELINED, &[Parameter::I32(n)], DmlPolicy::InsertOne)
+    };
+    let mut before = pool.checkout(TIMEOUT)?.release_with_stats()?;
+    for (combined, n, hits) in [(false, 2, 0), (true, 3, 2), (true, 4, 2), (false, 5, 2)] {
+        let lease = pool.checkout(TIMEOUT)?;
+        let report = if combined {
+            lease.settle_transaction_with_read(HOLD, key, TIMEOUT, &stop, |tx, first|
+                Ok(Settlement::<u64, ()>::Commit(work(tx, first, n)?)))
+        } else {
+            lease.settle_transaction(mode, TIMEOUT, &stop, |tx| {
+                let first = tx.select(HOLD, key)?;
+                Ok(Settlement::<u64, ()>::Commit(work(tx, first, n)?))
+            })
+        };
+        assert_eq!((report.outcome, report.failure), (TransactionOutcome::Committed(1), None));
+        assert_eq!((report.cleanup, report.disposition), (Ok(()), Disposition::Returned));
+        let after = report.stats.unwrap();
+        assert_eq!(after.exchanges - before.exchanges, if combined { 4 } else { 5 });
+        assert_eq!((after.cache_hits - before.cache_hits, after.resets), (hits, 0));
+        before = after;
+    }
+    assert_eq!(observer.query("SELECT count(*) FROM public.pipelined_items", &[])?.rows, vec![vec![Field::I64(5)]]);
+
+    // The callback decides on the first result before any write is sent.
+    let report = pool.checkout(TIMEOUT)?.settle_transaction_with_read(HOLD, &[Parameter::I32(9)], TIMEOUT, &stop, |tx, first| {
+        assert!(first.rows.is_empty());
+        assert_eq!(backend_pid(&tx.select(BACKEND, &[])?.rows), pid);
+        Ok(Settlement::<(), &str>::Refuse("no such item"))
+    });
+    assert_eq!((report.outcome, report.disposition), (TransactionOutcome::Refused("no such item"), Disposition::Returned));
+    let used = pool.checkout(TIMEOUT)?.release_with_stats()?.exchanges;
+
+    // Local refusals and an early cancellation send nothing and run nothing.
+    let skipped = |report: SettlementReport<(), ()>, error, exchanges| {
+        assert_eq!((report.outcome, report.cleanup), (error, Ok(())));
+        assert_eq!((report.disposition, report.stats.unwrap().exchanges), (Disposition::Retired, exchanges));
+    };
+    stop.store(true, Ordering::Release);
+    skipped(pool.checkout(TIMEOUT)?.settle_transaction_with_read(HOLD, key, TIMEOUT, &stop, unused),
+        TransactionOutcome::Cancelled, used);
+    stop.store(false, Ordering::Release);
+    for (pool, sql) in [(&pool, "SELECT 1"), (&pool, PIPELINED), (&strict, HOLD)] {
+        skipped(pool.checkout(TIMEOUT)?.settle_transaction_with_read(sql, key, TIMEOUT, &stop, unused),
+            TransactionOutcome::Failed(Error::InvalidInput), 0);
+    }
+
+    // A failed read and an expired lock wait close the session after one exchange.
+    observer.begin()?;
+    observer.query(HOLD, key)?;
+    for (sql, n, limit, error) in [(RATIO, 0, TIMEOUT, Error::Database(*b"22012")),
+        (HOLD, 1, Duration::from_millis(200), Error::Timeout)] {
+        let report = pool.checkout(TIMEOUT)?.settle_transaction_with_read(sql, &[Parameter::I32(n)], limit, &stop, unused);
+        assert_eq!((report.outcome, report.failure), (TransactionOutcome::Failed(error), Some(StatementError::Driver(error))));
+        assert_eq!((report.cleanup, report.disposition), (Err(Error::Closed), Disposition::Retired));
+        assert_eq!(report.stats.unwrap().exchanges, 1);
+    }
+    observer.rollback()?;
+
+    // The read spends one execution of the transaction.
+    let report = pool.checkout(TIMEOUT)?.settle_transaction_with_read(BACKEND, &[], TIMEOUT, &stop, |tx, first| {
+        assert_ne!(backend_pid(&first.rows), pid);
+        for _ in 1..MAX_TRANSACTION_STATEMENTS { tx.select(BACKEND, &[])?; }
+        assert_eq!(tx.select(BACKEND, &[]).err(), Some(StatementError::Driver(Error::Limit)));
+        Ok(Settlement::<(), ()>::Commit(()))
+    });
+    assert_eq!((report.outcome, report.cleanup), (TransactionOutcome::Failed(Error::Limit), Ok(())));
+
+    // A rejected BEGIN must not run the read, which would advance the sequence.
+    let armed = Arc::new(AtomicBool::new(true));
+    let spoil = armed.clone();
+    let spoiled = SessionPool::with_connector(1, TIMEOUT, move |left| {
+        let stream = TcpStream::connect(format!("127.0.0.1:{}", PORT)).map_err(|_| Error::Io)?;
+        Session::authenticate(SpoiledBegin { stream, armed: spoil.clone() }, "fang", "fang", &mut Trusted, left, TIMEOUT)
+    })?.with_controlled_reads(&[TAKE], 1)?.with_scoped_inserts(&[PIPELINED])?;
+    let called = |observer: &mut Connection| observer.query("SELECT is_called FROM public.pipelined_seq", &[]);
+    let report = spoiled.checkout(TIMEOUT)?.settle_transaction_with_read(TAKE, &[], TIMEOUT, &stop, |_, _|
+        -> Result<Settlement<(), ()>, StatementError> { panic!("must not run") });
+    assert_eq!(report.outcome, TransactionOutcome::Failed(Error::Database(*b"42601")));
+    assert_eq!((report.cleanup, report.disposition), (Err(Error::Closed), Disposition::Retired));
+    assert_eq!(called(&mut observer)?.rows, vec![vec![Field::Bool(false)]]);
+    armed.store(false, Ordering::Release);
+    let report = spoiled.checkout(TIMEOUT)?.settle_transaction_with_read(TAKE, &[], TIMEOUT, &stop, |_, first|
+        Ok(Settlement::<_, ()>::Commit(first.rows)));
+    assert_eq!(report.outcome, TransactionOutcome::Committed(vec![vec![Field::I64(1)]]));
+    assert_eq!(called(&mut observer)?.rows, vec![vec![Field::Bool(true)]]);
+    observer.query("DROP TABLE public.pipelined_items", &[])?;
+    observer.query("DROP SEQUENCE public.pipelined_seq", &[])?;
+    Ok(())
+}
+
 const ADD_USER: &str = "INSERT INTO public.return_users(name) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id, name";
 const USERS: &str = "SELECT count(*) FROM public.return_users";
 
@@ -1061,6 +1215,7 @@ fn main() -> Result<(), Error> {
     scoped_writes()?;
     managed_transactions()?;
     settled_leases()?;
+    pipelined_reads()?;
     returning_writes()?;
     prepared_inserts()?;
     controlled_reads()?;
