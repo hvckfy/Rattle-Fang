@@ -70,9 +70,11 @@ fn generate_batch_with<F: FnOnce(&mut [u8]) -> io::Result<()> + Drop>(
     let count = timestamps.len();
     if count > MAX_BATCH_UUIDS { return Err(BatchError::BatchTooLarge); }
     if count == 0 { return Ok(Vec::new()); }
-    for i in 0..count {
-        if timestamps[i] > V7_MAX_UNIX_MS { return Err(BatchError::TimestampOutOfRange); }
-    }
+    // The limit is exactly 48 low bits. OR preserves every out-of-range
+    // bit without a branch per timestamp. Bound this scan by count first.
+    let mut combined = 0u64;
+    for i in 0..count { combined |= timestamps[i]; }
+    if combined > V7_MAX_UNIX_MS { return Err(BatchError::TimestampOutOfRange); }
 
     // Keep the common upload draw local. Even the largest allowed input
     // still gets one contiguous fill, never a sequence of partial batches.
@@ -117,6 +119,13 @@ fn batch_admission_before_provider() {
         timestamps[count - 1] = u64::MAX;
         assert!(matches!(generate_batch_with(timestamps.as_slice(), never), Err(BatchError::TimestampOutOfRange)));
     }
+    assert_eq!(V7_MAX_UNIX_MS, (1u64 << 48) - 1);
+    for bit in 48..64usize {
+        let bad = 1u64 << bit;
+        for times in [[bad, 0, 0], [0, bad, 0], [0, 0, bad]] {
+            assert!(matches!(generate_batch_with(&times, never), Err(BatchError::TimestampOutOfRange)));
+        }
+    }
 }
 
 #[test]
@@ -145,6 +154,23 @@ fn batch_exact_projection_and_one_call() {
             assert!(values[i] == expected);
             assert!(values[i].version() == Some(7));
             assert!(values[i].v7_timestamp_ms() == Some(timestamps[i]));
+        }
+    }
+    // Vary every input bit independently on both sides of the buffer
+    // boundary. Compare with the checked single-value projection.
+    for count in [80usize, 160] {
+        let times = vec![123u64; count];
+        let values = generate_batch_with(times.as_slice(), |out: &mut [u8]| {
+            for i in 0..count {
+                out[i * 10 + (i % 80) / 8] = 1u8 << (i % 8);
+            }
+            Ok(())
+        }).unwrap();
+        for i in 0..count {
+            let mut input = [0u8; 10];
+            input[(i % 80) / 8] = 1u8 << (i % 8);
+            let (a, b) = entropy_fields::unpack(input);
+            assert!(values[i] == Uuid::from_v7_parts(123, a, b).unwrap());
         }
     }
 }

@@ -6,8 +6,8 @@ the Rattle standard library. The single-owner [FIFO](#admission) and
 [running ledger](#separate-running-accounting) remain available for custom
 coordinators. The [executor and HTTP completion job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934572)
 passed at `138d5383fe201a5f723e470c9daa3877cbd1a5bf` with the native
-queue tests and independent completion consumer. The [burst comparison](../../benchmarks/optional/workers.md)
-leaves sustained saturation and recovery to [#767](https://github.com/hvckfy/Rattle-Fang/issues/767).
+queue tests and independent completion consumer. The [worker comparison](../../benchmarks/optional/workers.md)
+separates short bursts from sustained saturation and recovery.
 
 ## Submit work
 
@@ -42,12 +42,20 @@ let final_counts = owner.drain();
 assert_eq!(final_counts.running, 0);
 ```
 
-Admission tries the mutex once. A contended lock returns
-`SubmissionError::Contended`. Zero duration or a deadline outside the clock
-range returns `InvalidTimeout`. The `Refused` case wraps the ordinary queue
-reasons. All three return the original job and cost. An application can
-immediately send an overload response, shed work or route the owned job
-elsewhere. The executor does no retries.
+Zero duration or a deadline outside the clock range returns
+`InvalidTimeout`. An observed full queue returns `Refused(Full)` before
+trying the mutex. Otherwise admission tries the mutex once. A busy lock
+returns `SubmissionError::Contended`. Only the locked owner can accept a
+job, after rechecking closure, queue depth and combined cost. All errors
+return the original job and cost. Send an overload response or shed work
+on refusal. If the application retries contention, limit its own attempts
+and preserve the original deadline. The executor does no retries.
+
+The shared full flag is published under the mutex when an insertion fills
+the last waiting slot. A dequeue, removal by ticket cancellation or closure
+clears the flag under that same mutex. A full observation can race with a
+worker opening a slot immediately afterwards. This snapshot permits only
+refusal. It cannot grant an extra job or refund a running charge.
 
 The [Fang loopback consumer](consumer/main.rt) sends a final HTTP response
 through one owned `CompletionSender`. A cost refusal returns the sender for a
@@ -197,3 +205,11 @@ whole-process CPU milliseconds, peak RSS in KiB, queue refusals and lock retries
 a busy admission lock, retaining the original timestamp. This comparison
 models the local queue mechanism without Atuin's HTTP, SQL or password work.
 See [the paired worker measurements](../../benchmarks/optional/workers.md) for admission, queue waits and refusals.
+
+Use the [interval driver](bench/intervals.py) for sustained overload. It
+adds paced offers, a separate drain and a lower-rate recovery interval on
+the same executor. Treat a full queue as backpressure even if a local retry
+loop could raise the apparent completion count. Before adopting this
+executor, compare tail wait and CPU on the actual service's job mix,
+deadlines and concurrency. The synthetic one-millisecond jobs do not model
+a database, a password hash or application-level cancellation costs.

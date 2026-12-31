@@ -1026,6 +1026,22 @@
       "reexport": "crate::pool::ready::BinarySignal",
       "scope": "experimental_pre_1_core"
     },
+    "fang::BinaryStream::admit_request|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryAdmission": "crate::pool::ready::binary::BinaryAdmission",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "fn admit_request ( & mut self , _ : & Request ) -> Result < BinaryAdmission , ApplicationError >",
+      "details": {
+        "provided": true
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::admit_request",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::BinaryStream::admit|method": {
       "attributes": [],
       "bindings": {
@@ -1084,6 +1100,22 @@
       "kind": "method",
       "origin": "crate::pool::ready::binary::BinaryStream",
       "path": "fang::BinaryStream::produce",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::reply_request|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryReply": "crate::pool::ready::binary::BinaryReply",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "fn reply_request ( & mut self , _ : & Request ) -> Result < BinaryReply , ApplicationError >",
+      "details": {
+        "provided": true
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::reply_request",
       "scope": "experimental_pre_1_core"
     },
     "fang::BinaryStream::reply|method": {
@@ -2054,6 +2086,217 @@
       "origin": "crate::routing::ErrorPolicy",
       "path": "fang::ErrorPolicy",
       "reexport": "crate::routing::ErrorPolicy",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError::Busy|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Busy",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError::Busy",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError::Closed|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Closed",
+      "details": {
+        "index": 3,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError::Closed",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError::Full|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Full",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError::Full",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError::TooLarge|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "TooLarge",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError::TooLarge",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError|enum": {
+      "attributes": [
+        "derive ( Clone , Copy , PartialEq , Eq , Debug )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum EventError",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError",
+      "reexport": "crate::sse::EventError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits.event_bytes|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub event_bytes : usize",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits.event_bytes",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits.idle|field": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "pub idle : Duration",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits.idle",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits.lifetime|field": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "pub lifetime : Duration",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits.lifetime",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits.pending|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub pending : usize",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits.pending",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits|struct": {
+      "attributes": [
+        "derive ( Clone , Copy )"
+      ],
+      "bindings": {},
+      "declaration": "pub struct EventLimits",
+      "details": {
+        "has_private_fields": false,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits",
+      "reexport": "crate::sse::EventLimits",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender::cancel|method|impl EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl EventSender ; pub fn cancel ( self )",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl EventSender"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::cancel",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender::is_closed|method|impl EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl EventSender ; pub fn is_closed ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl EventSender"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::is_closed",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender::send_data|method|impl EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventError": "crate::sse::EventError",
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl EventSender ; pub fn send_data ( & mut self , text : & str ) -> Result < ( ) , EventError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl EventSender"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::send_data",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct EventSender",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender",
+      "reexport": "crate::sse::EventSender",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender|trait_impl|impl Drop for EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl Drop for EventSender",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender|trait_impl|impl Drop for EventSender::drop|method": {
+      "attributes": [],
+      "bindings": {
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl Drop for EventSender ; fn drop ( & mut self )",
+      "details": {
+        "impl_header": "impl Drop for EventSender"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::drop",
       "scope": "experimental_pre_1_core"
     },
     "fang::Http2Config.connections|field": {
@@ -3931,6 +4174,22 @@
       "path": "fang::JsonValue::items",
       "scope": "experimental_pre_1_core"
     },
+    "fang::JsonValue::member_count|method|impl < 'a > JsonValue < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "InputError": "crate::input_error::InputError",
+        "JsonValue": "crate::json_tree::JsonValue"
+      },
+      "declaration": "impl < 'a > JsonValue < 'a > ; pub fn member_count ( & self ) -> Result < usize , InputError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonValue < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json_tree::JsonValue",
+      "path": "fang::JsonValue::member_count",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::JsonValue::nullable|method|impl < 'a > JsonValue < 'a >": {
       "attributes": [],
       "bindings": {
@@ -4683,6 +4942,127 @@
       "origin": "crate::protocol::QueryIntegerError",
       "path": "fang::QueryIntegerError",
       "reexport": "crate::protocol::QueryIntegerError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents::new|method|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > ReadyEvents < F >": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinarySignal": "crate::pool::ready::binary::BinarySignal",
+        "EventLimits": "crate::sse::EventLimits",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > ReadyEvents < F > ; pub fn new ( request : & Request , signal : BinarySignal , limits : EventLimits , open : F ) -> Result < Self , ApplicationError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > ReadyEvents < F >"
+      },
+      "kind": "method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct ReadyEvents < F >",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents",
+      "reexport": "crate::sse::ReadyEvents",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::consume|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn consume ( & mut self , _ : & [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::consume",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::headers|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryHeaders": "crate::protocol::binary_headers::BinaryHeaders",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn headers ( & mut self , headers : & mut BinaryHeaders ) -> Result < ( ) , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::headers",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::produce|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn produce ( & mut self , output : & mut [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::produce",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::reply|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryReply": "crate::pool::ready::binary::BinaryReply",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn reply ( & mut self ) -> Result < BinaryReply , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::reply",
       "scope": "experimental_pre_1_core"
     },
     "fang::ReadyHttpConfig.completion|field": {
@@ -8852,6 +9232,93 @@
       "origin": "crate::testing",
       "path": "fang::testing",
       "scope": "experimental_testing"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::consume|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn consume ( & mut self , _ : & [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents::consume",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::headers|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryHeaders": "crate::protocol::binary_headers::BinaryHeaders",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn headers ( & mut self , headers : & mut BinaryHeaders ) -> Result < ( ) , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents::headers",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::produce|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn produce ( & mut self , output : & mut [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents::produce",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::reply|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryReply": "crate::pool::ready::binary::BinaryReply",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn reply ( & mut self ) -> Result < BinaryReply , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents::reply",
+      "scope": "reachable_trait_implementation"
     },
     "trait_impl::fang::BufferedHttpTransport for std::net::TcpStream|trait_impl|impl BufferedHttpTransport for TcpStream": {
       "attributes": [],

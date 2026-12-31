@@ -1,8 +1,0 @@
-{
-  "schema_version": 1,
-  "base_manifest_sha256": "2ce2715bafdec25481de65542ae6816328c3b4c3acf6462aa5d6089443d8eb30",
-  "candidate_manifest_sha256": "8906f730cf668486bfa044ac12c2513e541000d91508176e823952c73b8b5c02",
-  "classification": "potentially_breaking",
-  "issue": 773,
-  "reason": "The three synchronous stream constructors now accept FnOnce producers. Existing Fn producers remain callable. New APIs provide borrowed request fields, byte ranges, multipart events, protected completion metadata and default BinaryStream methods for head admission, work deadlines and representation fields. Existing adapters inherit defaults. See #774, #775, #776, #508, #765 and #140."
-}

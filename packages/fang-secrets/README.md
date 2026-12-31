@@ -50,8 +50,21 @@ cannot detect every concurrent mutation or guarantee a deadline on storage.
 Run during startup, outside request workers. The [secret buffer and Linux file policy job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934528)
 passed at `138d5383fe201a5f723e470c9daa3877cbd1a5bf`. It ran
 `//:secrets_test`, `//:private_file_test` and the harness import check.
-[Issue #770](https://github.com/hvckfy/Rattle-Fang/issues/770) tracks actual
-Docker secrets and systemd credentials mounts separately. No application is
-switched to this policy.
+That job only exercised synthetic local files. The [deployment
+procedure](deployment/README.md) for [#770](https://github.com/hvckfy/Rattle-Fang/issues/770)
+checks actual read-only mounts in disposable namespaces using the same
+public API and unchanged owner and mode checks.
+
+| Environment | What to verify | Scope |
+| --- | --- | --- |
+| Native package fixtures | Read, metadata checks, error and cleanup paths | Local synthetic files only |
+| Docker Compose | Matching UID and 0400 load successfully, matching UID and 0444 fail with `Read` | Read-only file-backed secrets in an isolated container. Swarm delivery is outside this test. |
+| systemd service | A 0400 credential owned by the service UID loads successfully | Isolated service with `LoadCredential` from a synthetic file |
+| systemd DynamicUser | Inspect the actual UID and mode. An ACL granting read access to a differently owned file still requires refusal. | A separate transient user. Record effective permissions on the delivered credential. |
+
+Keep the runtime versions, manifest and validated records together. Unavailable
+namespace features or a failed mount setup leave deployment compatibility
+unverified. Do not copy a rejected credential to a weaker file or retry a
+failed load with relaxed checks. No application is switched to this policy.
 
 See the [calibrated heap requests and copy timings](../../benchmarks/optional/secrets.md) for a synthetic 96-byte input.

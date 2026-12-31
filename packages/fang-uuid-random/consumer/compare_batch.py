@@ -41,6 +41,11 @@ def identity(spec):
     result = {"sha": sha}
     for name in ("sync_allocations", "batch_benchmark"):
         path = executable(directory, name)
+        dynamic = subprocess.check_output(["readelf", "-dW", path], text=True,
+                                          env={**os.environ, "LC_ALL": "C"})
+        provider = re.findall(r"\(NEEDED\).*?\[(lib(?:ssl|crypto)\.so[^]]*)\]", dynamic)
+        if "libcrypto.so.3" not in provider or set(provider) - {"libssl.so.3", "libcrypto.so.3"}:
+            raise ValueError("the paired benchmark requires the system OpenSSL 3 provider")
         result[name] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
     return result
 

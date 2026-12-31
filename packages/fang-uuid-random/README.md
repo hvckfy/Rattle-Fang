@@ -122,10 +122,16 @@ assert!(ids[1].v7_timestamp_ms() == Some(timestamps[1]));
   before any draw, including the last record. Empty input returns an empty
   vector with zero draws. One successful provider fill of exactly ten
   bytes per value is required for a nonempty accepted batch.
-- At most 10 × count logical temporary entropy bytes and 16 × count result
-  payload bytes, plus a ten-byte projection sample, scalar/Vec metadata
-  and provider/allocator overhead. The caller owns the timestamp slice.
-  This accounts for logical storage, not peak heap allocation or RSS.
+- The admission scan combines timestamp bits with OR. Since the limit
+  has precisely its low 48 bits set, any invalid timestamp sets a high
+  bit in the result. A bad first timestamp still costs one bounded full
+  scan. The checked layout and the proved field projection stay in use.
+- Batches through 128 IDs use a fixed 1,280-byte local array. The provider
+  still receives only the used prefix. Larger requests use a separate
+  temporary vector of 10 × count bytes. The owned result carries 16 × count
+  payload bytes. The caller owns the timestamp slice. A short batch trades
+  stack space for one fewer allocation. These are logical storage sizes.
+  Stack frames, compiler temporaries, allocator overhead and RSS can differ.
   At the ceiling the entropy and result payload sum to 2,726,282 bytes.
 - A provider refusal, including a partial fill, returns
   `EntropyUnavailable` without any published UUIDs. A checked-layout
@@ -138,6 +144,8 @@ assert!(ids[1].v7_timestamp_ms() == Some(timestamps[1]));
   one-shot callback, deterministic per-record mapping, empty and
   excessive inputs, timestamp limits, late invalid timestamp and
   partial-fill failure, plus real provider results and the exact cap.
+  The local and heap paths both exercise every input bit against the
+  single-value projection. Sizes 127, 128 and 129 cover the transition.
   Both independent consumers exercise the new API; the disposable
   provider-failure consumer also checks a nonempty batch refusal and
   zero/invalid inputs. Existing single-value assertions remain.
@@ -160,8 +168,73 @@ separately. The report lists source-level provider-call counts and logical
 temporary/result bytes, not instrumented production counts or measured
 RSS. No random identifiers are recorded. The pinned hosted artifact
 contains the exact head, compiler, binary digest, runner and individual
-sample results. [Issue #766](https://github.com/hvckfy/Rattle-Fang/issues/766)
-tracks allocation measurements and a fresh comparison with Atuin.
+sample results. The [paired driver](consumer/compare_batch.py) adds
+allocation counts, IDs per second and matched base/candidate samples for
+[#766](https://github.com/hvckfy/Rattle-Fang/issues/766).
+
+### Reproduce a paired batch comparison
+
+Use the same pinned system provider, CPU allocation, host and Rattle
+revision. Build in `packages/fang-uuid-random/consumer`. For the baseline
+use a disposable base checkout and overlay only this consumer's
+`BUILD.bazel`, `benchmark.rt`, `kernels.rt` and `counted.rt`. Preserve
+the executables from each checkout in separate directories.
+
+```sh
+bazel build --override_module=rattle="$RATTLE_WORKSPACE" --@fang_openssl_backend//:mode=system --sandbox_default_allow_network=false --strip=never //:batch_benchmark //:sync_allocations
+```
+
+In the candidate consumer use the two full source SHAs and corresponding
+binary directories. Keep the unabridged JSONL outputs. Require a final
+`complete` record with unchanged executable digests.
+
+```sh
+python3 -I compare_batch.py diagnose --baseline "$BASE_SHA" "$BASE_BIN" > diagnostic.jsonl
+python3 -I compare_batch.py compare --baseline "$BASE_SHA" "$BASE_BIN" --candidate "$HEAD_SHA" "$HEAD_BIN" > comparison.jsonl
+```
+
+The diagnostic uses matched variants of the reference. It changes either
+the storage for the provider draw or a ten-byte copy before projection.
+Compiler optimization can change or eliminate a copy. These controls
+estimate sensitivity, not a decomposition of total cost. The main run
+uses the original three arms and six permutations at each size. Each
+sample starts a fresh process. Base and candidate alternate first position
+for matching arm and size. Report the median of the six paired percentage
+changes as well as CPU per identifier and identifiers per second.
+
+The separate Linux x86-64 GDB probe calibrates allocate, zeroed allocate
+and reallocate with [the existing counter](../../benchmarks/sync/allocations.py).
+It counts requested Rattle heap bytes and calls in four and eight warmed
+batches of each size and arm. It checks proportionality and the expected
+minimum result payload. This non-inlined probe excludes startup, timestamp
+preparation, OpenSSL's internal allocations and the timed optimized build.
+Neither test measures application throughput. Migration remains in
+[Fang-Atuin #74](https://github.com/hvckfy/Fang-Atuin/issues/74).
+
+### Cost of the entropy buffer
+
+The Debian diagnostic for `ad0d2d16` compared a stack reference with
+otherwise matched heap and ten-byte copy controls. Each cell below is the
+median paired change in CPU per identifier across six permutations.
+
+| IDs | Heap instead of fixed draw | Extra ten-byte copy | Original batch versus Atuin |
+| ---: | ---: | ---: | ---: |
+| 1 | +1.61% | +0.72% | +2.96% |
+| 100 | +0.85% | +4.98% | +22.58% |
+| 128 | −0.02% | +4.83% | +28.41% |
+
+The extra per-record copy was the larger measured cost at 100 and 128.
+Moving the provider draw alone did little there. Both effects together
+leave part of the gap unexplained. Avoiding the indexed copy and using
+a bounded local draw reduced the measured Rattle heap
+requests from two per batch to one at all three sizes. Requested bytes
+fell from 26 to 16 per ID. These measurements predate the aggregate
+timestamp scan.
+
+| IDs | CPU/ID vs base | IDs/s vs base | CPU/ID vs Atuin in same build |
+| ---: | ---: | ---: | ---: |
+| 100 | −13.59% | +15.75% | +8.32% |
+| 128 | −15.66% | +18.59% | +10.01% |
 
 ### Real provider failure in CI only
 

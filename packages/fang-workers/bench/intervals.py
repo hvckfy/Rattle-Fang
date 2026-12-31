@@ -54,10 +54,13 @@ def parse(lines, name, clients, cpu, peak):
     jobs = [list(map(int, next(lines).split())) for _ in range(accepted)]
     ids, waits, finishes, attempts = zip(*jobs, strict=True)
     if (len(set(ids)) != accepted or min(ids) < 0 or max(ids) >= offers or min(waits) < 0
-            or min(finishes) <= 0 or min(attempts) < 0 or sum(attempts) > retries):
+            or min(finishes) <= 0 or min(attempts) < 0 or sum(attempts) > retries
+            or any(wait > finish for wait, finish in zip(waits, finishes))):
         raise ValueError("broken job identity, timing or retry count")
     active = sum(finish <= elapsed for finish in finishes)
     drain = max(0, max(finishes) - elapsed)
+    if accepted - active > 32 + 8:
+        raise ValueError("more outstanding jobs than queue plus workers")
     retried = [w for w, n in zip(waits, attempts) if n]
     return dict(phase=name, offers=offers, refused=refused, accepted=accepted,
                 completed=len(jobs), active_completed=active, retries=retries,
