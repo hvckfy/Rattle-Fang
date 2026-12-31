@@ -65,3 +65,11 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:log_consumer
           test "$(od -An -tx1 -N4 bazel-bin/log_consumer | tr -d ' \n')" = 7f454c46
           python3 -I check.py bazel-bin/log_consumer
+      - name: Observe matched application logger overhead
+        if: github.event_name == 'pull_request'
+        working-directory: packages/fang-log/consumer
+        run: |
+          set -euo pipefail
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:log_bench
+          test "$(od -An -tx1 -N4 bazel-bin/log_bench | tr -d ' \n')" = 7f454c46
+          FANG_LOG_BENCH_REVISION="$(git rev-parse HEAD)" python3 -I measure.py bazel-bin/log_bench
