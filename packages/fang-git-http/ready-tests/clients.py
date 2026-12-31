@@ -41,6 +41,15 @@ def fixture(root):
     return repo, tip, blob
 
 
+def certificate(root):
+    cert, key = root / "localhost.pem", root / "localhost.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-addext", "basicConstraints=critical,CA:FALSE", "-out", cert, "-keyout", key],
+                   check=True, timeout=15, stderr=subprocess.PIPE)
+    return cert, key
+
+
 def packet(line):
     return f"{len(line) + 4:04x}".encode("ascii") + line
 

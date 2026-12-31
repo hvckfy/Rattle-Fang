@@ -122,7 +122,8 @@ For another binary stream using the same transport, see the
    with `BasicProfile::Git` and fixed public test labels. Avoid storage
    I/O or password hashing on this thread. Never queue plaintext secrets.
    The challenge realm accepts 1–96 ASCII letters, digits, spaces,
-   periods, underscores and hyphens.
+   periods, underscores and hyphens. If a number cannot name the
+   credential, [carry an owned lookup](#carry-an-owned-lookup).
 2. Implement `ready::Repositories<C>::authorize` on the worker. Validate
    the key and rights for the owner, project and requested access. Return
    the storage basename and stable actor. A refused admission can send
@@ -154,6 +155,61 @@ invalid configuration, spawn failure, cancellation, timeout or malformed
 backend reply. Reconcile unknown outcomes before retrying or recording
 activity. Keep callbacks bounded and make persistence idempotent.
 
+### Carry an owned lookup
+
+One number cannot tell apart two tokens of the same account that can be
+revoked separately. `mount_with_lookup` takes a closure with the state of
+its mount. The closure returns any owned type that implements `Lookup`:
+
+```rattle
+use fang::{Request, RequestError, RouterBuilder};
+use fang_git_http::{Denial, Limits};
+use fang_git_http::ready::{Lookup, Task, mount_with_lookup};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Credential { login: String, digest: [u8; 32] }
+
+impl Lookup for Credential {
+    fn heap_bytes(&self) -> usize { self.login.capacity() }
+}
+
+fn install<I, F>(builder: &mut RouterBuilder, root: &str, limits: Limits, identify: I, submit: F)
+    -> Result<(), RequestError>
+where I: Fn(&Request) -> Result<Credential, Denial> + Send + Sync + 'static,
+    F: Fn(Task<Credential>) -> bool + Send + Sync + 'static {
+    mount_with_lookup(builder, root, limits, "Git review", identify, true, submit)
+}
+```
+
+Implement `ready::Repositories<C, Credential>` for the worker. Its
+`authorize` receives the owned `Credential` in place of the number. `mount`,
+`Task` and `Repositories<C>` keep the `u64` key. The responses, the
+challenge and the two checks are the same for both. The
+[lookup fixture](tests/lookup.rt) runs two mounts with different digest
+keys, grants and repositories.
+
+- **Threads.** The closure runs on the readiness thread before the task is
+  scheduled and again after a complete POST. Derive the digest there and
+  drop the plaintext. Query storage in `authorize`, on the worker.
+- **Second check.** The second lookup must equal the first one, otherwise
+  the reply is 403. `authorize` then runs again and must return the same
+  repository and actor. Compare every digest byte in `PartialEq`.
+- **Size.** `MAX_LOOKUP_BYTES` is 1,024 bytes. It covers the inline size of
+  the type plus `heap_bytes`. A larger value yields 503 before the task is
+  scheduled, or before the second check. A type with a larger inline size
+  fails registration. Fang cannot measure heap memory itself, so count
+  every allocation that the value owns, or use only inline fields.
+- **Ownership.** An active task keeps one lookup, and a second one during a
+  check. Fang drops them with the task: when `submit` refuses it, when the
+  worker stops after a disconnect or cancellation, or when `Task::run`
+  returns. A task in the application's queue keeps its lookup until the
+  executor takes it out. A destructor can run on the readiness thread.
+- **Git.** Git receives the repository path and the actor, never the lookup.
+  This package writes no log. Do not derive the actor from the digest.
+
+The database schema, the digest derivation and the access policy stay in
+the application.
+
 ## Application responsibilities
 
 - Serve authenticated traffic over TLS. In the synchronous API, `resolve` runs before `authorize` receives the full request, resolved repository and required `Access`. Decide which repository names may be disclosed. In readiness mode use the two-step check above. Never return credentials. `Denial::Unauthorized` produces a Basic challenge. Use `Forbidden`, `NotFound` or `Unavailable` for the other failure cases.
@@ -169,6 +225,7 @@ activity. Keep callbacks bounded and make persistence idempotent.
 | 1–64 active slots | Shared by discovery, both RPCs and optional ZIP per mount. A streaming transfer retains its slot through child cleanup. Excess callers receive 503. |
 | 1 byte–1 TiB | Separate required push and download limits. Upload-pack negotiation and buffered control replies have a fixed 8 MiB cap. Set Fang's response body limit to at least 8 MiB. |
 | 4 KiB | An input at or below this size uses a prefilled pipe, or null stdin for empty input. Larger bodies require Linux `O_TMPFILE` support on the private root filesystem. Each active upload can consume its full byte limit on disk. Set a filesystem quota. A storage error can return 507, or 503 if a binary body callback fails while waiting for an acknowledgement. |
+| 1 KiB | One [owned lookup](#carry-an-owned-lookup), inline and heap bytes together. |
 | 64 KiB | Maximum upload span pending acknowledgement from a readiness worker. Fetch and ZIP use one demand-driven process buffer up to 64 KiB, plus the bounded CGI prefix and transport buffers. |
 | 16 KiB | CGI header cap. The adapter accepts Git's content type, status, optional exact length and known cache fields. It discards CGI metadata and reconstructs the HTTP response. |
 | Positive through 24 hours | Body and child timeouts apply separately. Fang's upload idle timeout still applies. Readiness admission, work and streaming have separate budgets, each based on `Limits::timeout`. |
@@ -212,6 +269,7 @@ one `--case` to isolate a failure.
 | Case | What the client checks |
 | --- | --- |
 | `transfer` | Header-only denial with and without Expect, protocol versions 0–2, direct and CGI pack bytes, clone, fetch, push, a paused pack beside ZIP, permit exhaustion, abandoned transfers, a response exceeding 16 MiB and revocation before the last staged byte |
+| `lookup` | Two mounts in one process map the same label to different digests and repositories. While a push waits for its last byte, the client revokes only its grant, then reads refs and pushes with the other grant of the account. A digest that differs only in its last byte gets 401, and 403 if it changes during an upload. Refused scheduling, a disconnect and a listener stop release every lookup and permit. The complete arguments and environment of a real Git child contain no lookup. |
 | `shutdown` and `timeout` | A FIFO holds a real Git child silent. Health requests continue past the ordinary idle timeout. Shutdown or the child deadline must release it. |
 | `receive` | A separate traced server handles a reporting failure. The client counts the outgoing POST and successful receive-pack executions, excluding discovery. |
 

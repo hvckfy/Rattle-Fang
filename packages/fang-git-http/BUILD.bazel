@@ -42,7 +42,7 @@ rattle_binary(
 rattle_binary(
     name = "ready_fixture",
     root = "tests/ready.rt",
-    srcs = ["tests/ready.rt"],
+    srcs = ["tests/lookup.rt", "tests/ready.rt"],
     proofs = [],
     deps = [
         ":fang_git_http",
