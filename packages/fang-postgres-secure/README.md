@@ -32,9 +32,12 @@ Each invocation checks ten transactions on a single connection after authenticat
 | --- | --- |
 | `strict`, `controlled` | Stream and validate 100 integers with `query_each` |
 | `strict-write`, `scoped-write` | Insert a typed value, verify the count and commit through the same command interface |
+| `prepared-write` | `scoped-write` with one prepared insert per connection |
 | `single`, `batch` | Insert 100 rows individually or in a batch with the same temporary table, validation, commit and strict reset |
 
-Use only the disposable database. The typed write pair creates and drops `public.fang_scoped_probe` outside the timed interval. Run one probe at a time. The [Linux workflow](../../.github/workflows/fang-postgres-secure.yml) reverses reader order in the second round and saves `sync-probe.txt` for each OpenSSL provider. Use the paired counters for diagnostics. Shared runners and a single connection cannot establish application throughput.
+The scoped modes also print the parses, hits and request bytes of their registered insert to standard error.
+
+Use only the disposable database. The typed write modes create and drop `public.fang_scoped_probe` outside the timed interval. Run one probe at a time. The [Linux workflow](../../.github/workflows/fang-postgres-secure.yml) reverses reader order in the second round and saves `sync-probe.txt` for each OpenSSL provider. Use the paired counters for diagnostics. Shared runners and a single connection cannot establish application throughput.
 
 Run `strace -qq -c -e trace=read,write,recvfrom,sendto,recvmsg,sendmsg,poll,ppoll,setsockopt` on a separate invocation to count kernel calls. Process-wide counts include startup and teardown. Keep traced timings out of performance comparisons.
 
