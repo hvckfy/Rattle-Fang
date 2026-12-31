@@ -1,7 +1,7 @@
 #![dialect(Rattle)]
 
 //! The arithmetic of the shared body budget: every change to the bytes that are left and to the bytes that
-//! one reservation holds. The callers hold the budget's lock.
+//! one reservation holds. With a budget, the callers of `hold` and `release` hold its lock.
 
 /// First reservation of a chunked body, whose length is not known in advance.
 pub(super) const FIRST_STEP: usize = 1024;
