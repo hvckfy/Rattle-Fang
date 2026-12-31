@@ -110,6 +110,11 @@ guard handled 4.36 million admitted and 4.49 million refused offers per
 second. The control rates bracket or approach those rates. Shutdown,
 fairness and resource release require separate functional checks.
 
+The two calibrated single-thread allocation runs each covered all
+four guards and both outcomes at eight and 16 offers. All 32 samples
+recorded zero Rattle heap calls and zero requested bytes inside the
+guard loop. Pool construction and thread startup are outside the markers.
+
 | Threads | Outcome | Guard | CPU ns/op | p99 ns | offers/s |
 | --- | --- | --- | --- | --- | --- |
 | 1 | admitted | files | 1,085.31 | 671.00 | 921,646.73 |

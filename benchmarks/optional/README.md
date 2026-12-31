@@ -58,7 +58,13 @@ latency or a general advantage across workloads.
 
 [Paired input and admission results](http-components.md) cover header
 lookup, Basic extraction, multipart, stream ownership, byte ranges
-and permit contention on Debian.
+and permit contention on Debian. See the [large transfer samples](file-transfers.jsonl)
+and [MCP tool samples](mcp-tools.jsonl) for the application-facing fixtures.
+
+## Reviewed Git operations
+
+The [Debian comparison](git-review.md) covers tag snapshots, recursive
+listings, successful edits and stale preconditions in both object formats.
 
 ## HTTP/1 transport
 

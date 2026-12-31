@@ -55,12 +55,24 @@ procedure](deployment/README.md) for [#770](https://github.com/hvckfy/Rattle-Fan
 checks actual read-only mounts in disposable namespaces using the same
 public API and unchanged owner and mode checks.
 
-| Environment | What to verify | Scope |
+### Deployment results on Debian 13
+
+The [validated records and executable digests](deployment/debian.json)
+come from a separate run on Linux 6.12.121 x86-64. The probe ran as PID 1
+in each private namespace. All three profiles reported a read-only regular
+file with one link and rejected the directory with `Read`. Successful loads
+preserved all nine synthetic bytes, removed exactly one final LF when
+requested and rejected a different expected length.
+
+| Environment | Observed policy | Result |
 | --- | --- | --- |
-| Native package fixtures | Read, metadata checks, error and cleanup paths | Local synthetic files only |
-| Docker Compose | Matching UID and 0400 load successfully, matching UID and 0444 fail with `Read` | Read-only file-backed secrets in an isolated container. Swarm delivery is outside this test. |
-| systemd service | A 0400 credential owned by the service UID loads successfully | Isolated service with `LoadCredential` from a synthetic file |
-| systemd DynamicUser | Inspect the actual UID and mode. An ACL granting read access to a differently owned file still requires refusal. | A separate transient user. Record effective permissions on the delivered credential. |
+| Native package fixtures | Local files with controlled ownership, links and modes | Read, metadata checks, error and cleanup paths. No service manager. |
+| Docker Engine 29.10.2, Compose 5.8.1 | Process and file UID 65534, file-backed secret | 0400 preserved. The 0444 control returned `Read`. Swarm was outside the test. |
+| systemd 257.13, transient service | Process and file UID 0, 0400 via `LoadCredential` | Preserved inside an isolated root with all capabilities dropped. |
+| systemd 257.13, DynamicUser | Transient UID 64072, file UID 0, 0440 | Incompatible policy. The loader correctly returned `Read`. |
+
+A successful test of DynamicUser here means the refusal was observed.
+Check ownership and mode on the actual deployment before adoption.
 
 Keep the runtime versions, manifest and validated records together. Unavailable
 namespace features or a failed mount setup leave deployment compatibility

@@ -489,7 +489,9 @@ backend. To run just these scenarios from `consumer/`, build `//:review`
 and run `python3 -IB ../tests/review.py bazel-bin/review`.
 
 See the [review comparison](bench/README.md#reviewed-snapshots-and-edits)
-for matched read, edit and failed-precondition measurements.
+for matched read, edit and failed-precondition measurements. The
+[Debian results](../../benchmarks/optional/git-review.md) include cold
+calls and batches of eight reads or rejected edits.
 
 ### Collect paired measurements
 

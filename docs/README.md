@@ -111,7 +111,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no listener dependency. |
 | [Unary gRPC server pilot](../packages/fang-grpc/server/README.md) | Separate experimental cleartext unary service router; independent raw-wire, curl and pinned official grpcio unary checks, cooperative callback deadlines and remaining streaming/TLS gates. |
 | [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact ASCII parse/format, four-form compatibility and checked explicit UUIDv7 fields with [hosted proof and fixture evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361). |
-| [Random UUIDv7 adapter](../packages/fang-uuid-random/README.md) | Separate optional caller-timestamp generator using the existing canonical provider; dedicated conditional proof, independent and real-failure fixture scope. Results pending. |
+| [Random UUIDv7 adapter](../packages/fang-uuid-random/README.md) | Caller-supplied timestamps, bounded batches, separate provider proofs and real failure fixtures. See the [batch measurements](../benchmarks/optional/uuid-batch.jsonl). |
 
 ### Contribute to Fang
 

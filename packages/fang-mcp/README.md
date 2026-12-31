@@ -157,3 +157,25 @@ bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow
 python3 -IB tests/forge.py ./bazel-bin/forge_fixture
 python3 -IB tests/forge.py ./bazel-bin/forge_fixture --measure > "$RUNNER_TEMP/tools.jsonl"
 ```
+
+### Cost of the tool catalog
+
+[All 24,000 timed requests](../../benchmarks/optional/mcp-tools.jsonl)
+ran against the tools fixture on one Debian 13 VM with eight logical
+CPUs on a Ryzen 7 5825U. Each pair alternated order on a private loopback
+network. Server CPU comes from process ticks and excludes the Python
+client. Peak RSS covers each process lifetime. The table gives medians
+over four runs for each cell. Each p99 is the nearest rank within 1,500
+samples. Response bytes count the JSON body.
+
+| Method | Tools | Bytes | Server CPU µs/request | p99 µs | Peak RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tools/list | 8 | 1,623 | 126.67 | 381.69 | 1,332 |
+| tools/list | 55 | 10,140 | 280.00 | 595.86 | 1,566 |
+| tools/call | 8 | 108 | 106.67 | 343.32 | 1,280 |
+| tools/call | 55 | 108 | 106.67 | 337.84 | 1,310 |
+
+The larger listing returns more data and performs more permission checks.
+The matched call returned the same body in both configurations and
+showed no difference at the available CPU resolution. The synthetic
+callback excludes storage and application work.

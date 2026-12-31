@@ -89,3 +89,40 @@ This measures loopback delivery of sparse immutable objects. It does not
 measure uncached disk throughput, durable publication, a WAN, upload
 performance or a production application's scheduling. Keep these records
 separate from [local storage measurements](../../../../benchmarks/optional/files.md).
+
+## Debian comparison
+
+The [16 samples and raw probe latencies](../../../../benchmarks/optional/file-transfers.jsonl)
+came from an eight-vCPU Debian 13 VM on a Ryzen 7 5825U. Both modes
+used the same fixture executable, private loopback network, system
+OpenSSL 3.5.10 and Rattle `3237c1496`. Each cell gives the median of
+the two runs. Probe counts can have half units.
+
+| Listener | Object | Mode | MiB/s | CPU ms/MiB | Peak KiB | Ordinary p99 ms | Probes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| TCP | 100 MiB | sync | 1257.2 | 0.844 | 6834 | 0.760 | 21 |
+| TCP | 100 MiB | ready | 938.5 | 1.040 | 5758 | 0.405 | 26.5 |
+| TCP | 5 GiB | sync | 1293.7 | 0.805 | 5754 | 1.129 | 974 |
+| TCP | 5 GiB | ready | 883.6 | 1.116 | 5830 | 1.092 | 1412.5 |
+| TLS | 100 MiB | sync | 851.2 | 1.553 | 10264 | 3.852 | 29 |
+| TLS | 100 MiB | ready | 411.3 | 2.458 | 11378 | 3.720 | 59.5 |
+| TLS | 5 GiB | sync | 731.1 | 1.795 | 10334 | 5.171 | 1685.5 |
+| TLS | 5 GiB | ready | 385.0 | 2.623 | 11356 | 4.281 | 3227.5 |
+
+For the 5 GiB object the readiness adapter delivered 884 versus 1,294
+MiB/s on TCP and 385 versus 731 MiB/s over TLS. Server CPU per MiB
+increased in both cases. The readiness listener kept accepting probes
+during the transfer. Ordinary p99 was similar on TCP and lower over TLS
+in these two pairs. The slower GETs overlapped more probes. The sample
+counts and loopback workload limit generalization. Keep the synchronous
+path available for throughput-sensitive deployments.
+
+These are two complete server configurations. The synchronous listener
+can run file writes and ordinary TLS handshakes on separate workers.
+The readiness owner performs both socket operations and hands storage
+work to another thread. At 5 GiB there are 20,480 storage blocks of
+256 KiB and 327,680 full 16 KiB output units. The readiness listener
+also enables TCP_NODELAY. Probe CPU is included up to GET completion,
+while the last overlapping probe can finish later. TCP p99 changed
+direction between pairs. Profiling is needed to separate copy, scheduling
+and TLS costs.
