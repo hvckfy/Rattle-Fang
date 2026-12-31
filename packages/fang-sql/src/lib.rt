@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! One bounded borrowed AST with separate PostgreSQL and SQLite plan types.
+//! One bounded borrowed AST with separate PostgreSQL, SQLite and MySQL plan types.
 //! Values are never rendered into SQL. Identifier tokens have a separate type.
 mod policy;
 #[cfg(test)]
@@ -11,6 +11,8 @@ pub const MAX_PREDICATES: usize = 64;
 pub const MAX_JOINS: usize = 8;
 pub const MAX_ORDERS: usize = 8;
 pub const MAX_SLOTS: usize = 128;
+/// Matches the positional parameter cap of the optional fang-mysql driver.
+pub const MAX_MYSQL_SLOTS: usize = 64;
 pub const MAX_SQL_BYTES: usize = 32 * 1024;
 pub const MAX_VALUE_BYTES: usize = 64 * 1024;
 pub const MAX_BOUND_BYTES: usize = 256 * 1024;
@@ -127,8 +129,16 @@ impl<'a> SqlitePlan<'a> {
     pub fn returns_rows(&self) -> bool { self.returns_rows }
 }
 
+/// MySQL and MariaDB share this backtick-quoted prepared-statement profile.
+pub struct MysqlPlan<'a> { sql: String, parameters: Vec<Value<'a>> }
+
+impl<'a> MysqlPlan<'a> {
+    pub fn sql(&self) -> &str { self.sql.as_str() }
+    pub fn parameters(&self) -> &[Value<'a>] { &self.parameters }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Dialect { Postgres, Sqlite }
+enum Dialect { Postgres, Sqlite, Mysql }
 
 struct Renderer<'a> {
     dialect: Dialect,
@@ -144,9 +154,10 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
     fn id(&mut self, id: Id<'_>) -> Result<(), Error> {
-        self.text("\"")?;
+        let quote = if self.dialect == Dialect::Mysql { "`" } else { "\"" };
+        self.text(quote)?;
         self.text(id.0)?;
-        self.text("\"")
+        self.text(quote)
     }
     fn qualified(&mut self, prefix: Option<Id<'_>>, name: Id<'_>) -> Result<(), Error> {
         if let Some(p) = prefix { self.id(p)?; self.text(".")?; }
@@ -166,6 +177,7 @@ impl<'a> Renderer<'a> {
     fn column(&mut self, c: Column<'_>) -> Result<(), Error> { self.qualified(c.table, c.name) }
     fn bind(&mut self, value: Value<'a>) -> Result<(), Error> {
         let slot = policy::next_slot(self.parameters.len()).ok_or(Error::Limit)?;
+        if self.dialect == Dialect::Mysql && slot > MAX_MYSQL_SLOTS { return Err(Error::Limit); }
         let n = value.charge()?;
         if n > MAX_BOUND_BYTES - self.charged { return Err(Error::Limit); }
         match self.dialect {
@@ -173,7 +185,7 @@ impl<'a> Renderer<'a> {
                 self.text("$")?;
                 self.text(&slot.to_string())?;
             }
-            Dialect::Sqlite => self.text("?")?,
+            Dialect::Sqlite | Dialect::Mysql => self.text("?")?,
         }
         self.parameters.push(value);
         self.charged += n;
@@ -203,10 +215,10 @@ fn assignments(dialect: Dialect, values: &[Set<'_>]) -> Result<(), Error> {
     for i in 0..values.len() {
         for earlier in &values[..i] {
             let current = values[i].column;
-            // SQLite resolves ASCII case variants to the same quoted column.
+            // SQLite and MySQL resolve ASCII case variants to the same quoted column.
             let duplicate = match dialect {
                 Dialect::Postgres => earlier.column == current,
-                Dialect::Sqlite => earlier.column.0.as_bytes().eq_ignore_ascii_case(current.0.as_bytes()),
+                Dialect::Sqlite | Dialect::Mysql => earlier.column.0.as_bytes().eq_ignore_ascii_case(current.0.as_bytes()),
             };
             if duplicate { return Err(Error::DuplicateColumn); }
         }
@@ -227,6 +239,12 @@ pub fn render_sqlite<'a>(stmt: &Statement<'a>) -> Result<SqlitePlan<'a>, Error> 
         parameters: rendered.parameters,
         returns_rows: matches!(stmt, Statement::Select { .. }),
     })
+}
+
+/// Render the common AST for the existing MySQL/MariaDB binary protocol driver.
+pub fn render_mysql<'a>(stmt: &Statement<'a>) -> Result<MysqlPlan<'a>, Error> {
+    let rendered = render(stmt, Dialect::Mysql)?;
+    Ok(MysqlPlan { sql: rendered.sql, parameters: rendered.parameters })
 }
 
 fn render<'a>(stmt: &Statement<'a>, dialect: Dialect) -> Result<Renderer<'a>, Error> {

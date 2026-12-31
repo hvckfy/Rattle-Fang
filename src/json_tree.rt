@@ -2,6 +2,13 @@ use crate::json::{parse_integer, Cursor, JsonNode, NO_NODE};
 use crate::{InputError, InputErrorKind, JsonError, JsonIntegerError, JsonLimits, JsonText};
 use crate::json_bounds;
 
+/// Document errors take precedence over index exhaustion, even in the suffix.
+#[derive(Debug)]
+pub enum JsonIndexError {
+    Document(JsonError),
+    IndexFull,
+}
+
 /// One JSON document with an index of its values. Reading a field or an element
 /// uses the index and does not parse the document again.
 pub struct JsonTree<'a> {
@@ -22,7 +29,19 @@ impl<'a> JsonTree<'a> {
         if !json_bounds::admits(bytes.len(), limits.max_bytes()) { return Err(JsonError::TooLarge); }
         std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
         let mut nodes = Vec::new();
-        Cursor { bytes, pos: 0 }.document(Some(&mut nodes))?;
+        Cursor { bytes, pos: 0 }.document(Some(&mut nodes), false)?;
+        Ok(Self { bytes, nodes })
+    }
+
+    pub(crate) fn checked_index(bytes: &'a [u8], limits: JsonLimits) -> Result<Self, JsonIndexError> {
+        if !json_bounds::admits(bytes.len(), limits.max_bytes()) {
+            return Err(JsonIndexError::Document(JsonError::TooLarge));
+        }
+        std::str::from_utf8(bytes).map_err(|_| JsonIndexError::Document(JsonError::Invalid))?;
+        let mut nodes = Vec::new();
+        let full = Cursor { bytes, pos: 0 }.document(Some(&mut nodes), true)
+            .map_err(JsonIndexError::Document)?;
+        if full { return Err(JsonIndexError::IndexFull); }
         Ok(Self { bytes, nodes })
     }
 
@@ -66,6 +85,20 @@ impl<'a> JsonValue<'a> {
             found = Some(child);
         }
         Ok(found)
+    }
+
+    /// Count immediate object members, including duplicate names. For a closed
+    /// schema, look up each distinct declared name with `optional` (which
+    /// rejects duplicates) and compare the number found with this count.
+    pub fn member_count(&self) -> Result<usize, InputError> {
+        self.expect(b'{')?;
+        let mut count = 0;
+        let mut index = self.index + 1;
+        while index < self.nodes[self.index].next {
+            count += 1;
+            index = self.nodes[index].next;
+        }
+        Ok(count)
     }
 
     /// Return `None` for `null`.
@@ -194,6 +227,13 @@ fn nested_values_are_read_by_name_and_position() {
     let root = tree.root();
     let list = root.field("a").unwrap().field("b").unwrap().items().unwrap();
     assert_eq!(list.len(), 3);
+    assert_eq!(root.member_count().unwrap(), 3);
+    assert_eq!(root.field("a").unwrap().member_count().unwrap(), 1);
+    assert!(list[0].member_count().is_err());
+    let duplicate = JsonTree::parse(br#"{"a":{},"\u0061":null}"#).unwrap();
+    assert_eq!(duplicate.root().member_count().unwrap(), 2);
+    assert!(duplicate.root().optional("a").is_err());
+    assert_eq!(JsonTree::parse(b"{}").unwrap().root().member_count().unwrap(), 0);
     assert!(list[0].items().unwrap().is_empty());
     assert_eq!(list[1].field("c").unwrap().string().unwrap().as_slice(), b"A");
     assert_eq!(list[2].integer().unwrap(), 7);

@@ -28,8 +28,9 @@ FANG_FIXED = {
     "benchmarks/BUILD.bazel": "f9ae65e6bcf0353ff5c42d2381e49fd4dea24fd2",
     "benchmarks/MODULE.bazel": "1d0484c8ee2a3009ac2f9aba223a2d8abb50079d",
     "benchmarks/fang_server.rt": "800f17476cc7b5805b95e18b5aad61d8d134328a",
-    "benchmarks/client/main.go": "a0fc8c67dcab416418a1ce19943afc6daf92fc6c",
 }
+# The reviewed flat client tree includes its build script, headers and tests.
+CLIENT_TREE = "0692c1b5257e8e5628197c74dde1242f455b91cf"
 STD_BUILDS = {
     "core": "a5addf06d5972eb92228258bdf803ec5c995414a",
     "access": "ba862fd3489aac00bcf809cab73aed109a893b7e",
@@ -234,6 +235,23 @@ def checked_set(repo, rows, paths, allow_links=False, directories=None):
             for path in sorted(paths)}
 
 
+def checked_client(repo, rows):
+    """Bind the entire native generator to one Git tree and its actual checkout."""
+    prefix = "benchmarks/client/"
+    paths = {p for p in rows if p.startswith(prefix)}
+    require(paths and all("/" not in p[len(prefix):] for p in paths), "expected a flat client directory")
+    sources = checked_set(repo, rows, paths)
+    require({prefix + file.name for file in (repo / prefix).iterdir()} == paths,
+            "unexpected native client inputs")
+    # Use the same tree format as Git for regular files. Each entry's mode,
+    # bytes and path (including parent directories) was checked above.
+    entries = b"".join((item["mode"] + " " + path[len(prefix):]).encode("ascii") + b"\0"
+                       + bytes.fromhex(item["git_blob"]) for path, item in sources.items())
+    actual = hashlib.sha1(f"tree {len(entries)}\0".encode() + entries).hexdigest()
+    require(actual == CLIENT_TREE, "wrong pinned native client tree")
+    return sources
+
+
 def crate_manifest(repo, rows, prefix, allow_links=False, directories=None):
     def rel(path):
         return path[len(prefix):]
@@ -380,6 +398,7 @@ def prepare(repo, scratch, rattle, revision, tree, evidence):
     actual_tree, rows = ledger(repo, revision, tree)
     fdirs = pinned_dirs(rows)
     fixed = {path: checked(repo, rows, path, expected, directories=fdirs) for path, expected in FANG_FIXED.items()}
+    fixed.update(checked_client(repo, rows))
     fang = crate_manifest(repo, rows, "", directories=fdirs)
     require(all(row["mode"] == "100644" for group in fang.values() for row in group.values()),
             "unexpected Fang runtime source mode")
@@ -526,6 +545,9 @@ def prove_files(manifest, repo, scratch, rattle, exec_root, graph_report, bin_di
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    client = sub.add_parser("check-client")
+    client.add_argument("--repo", type=Path, required=True)
+    client.add_argument("--revision", required=True)
     prep = sub.add_parser("prepare")
     for name in ("repo", "scratch", "rattle", "evidence"):
         prep.add_argument("--" + name, type=Path, required=True)
@@ -535,7 +557,10 @@ def main():
     for name in ("manifest", "repo", "scratch", "rattle", "exec-root", "graph-report", "bin-dir", "evidence"):
         files.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "prepare":
+    if args.command == "check-client":
+        _, rows = ledger(args.repo, args.revision)
+        checked_client(args.repo, rows)
+    elif args.command == "prepare":
         prepare(args.repo, args.scratch, args.rattle, args.revision, args.tree, args.evidence)
     else:
         prove_files(exact_json(regular(args.manifest)), args.repo, args.scratch, args.rattle,

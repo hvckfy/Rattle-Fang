@@ -1,5 +1,7 @@
 # Fang Config (optional, 0.1.0 source candidate)
 
+See the [opt-in structured profile](STRUCTURED.md) for nested tables, dotted keys and string lists in #741.
+
 Parse a bounded **flat TOML subset** and combine explicit configuration
 sources for [#465](https://github.com/hvckfy/Rattle-Fang/issues/465).
 The caller supplies complete bytes, environment pairs and typed overrides.
@@ -221,6 +223,4 @@ Production scalar comparisons in [bounds.rt](src/bounds.rt) and
 [layer_bounds.rt](src/layer_bounds.rt) cover byte and count admission.
 They do not prove grammar, duplicate detection, precedence, environment
 projection, callback behavior or compatibility with other TOML parsers.
-Nested tables, richer TOML syntax, an approved independent oracle,
-proof-mutation evidence and application adoption remain open in
-[#465](https://github.com/hvckfy/Rattle-Fang/issues/465).
+The [structured profile](STRUCTURED.md) documents its separate grammar, bounds and independent oracle.

@@ -1,5 +1,38 @@
 # Optional package checks
 
+## Integration profiles
+
+Use the [integration workflow](../workflows/next-packages.yml) for the
+newer package changes. Select the checkout and keep the default profiles
+for all 16 checks. A smaller JSON array such as `["core","mcp"]` selects
+individual checks. Each invocation also compares the root API with the
+merge base and runs documentation checks. This candidate inventory does
+not replace the trusted PR review. [The runner](next.sh) lists the targets.
+
+| Profile | Coverage |
+| --- | --- |
+| core | Native protocol, loopback exchange and [Atuin 18.29.0 status on deferred HTTP responses](../../tests/completion-atuin/README.md) |
+| https | System OpenSSL, native tests and independent TLS connections |
+| git | Review, edits and reference operations on local repositories with both process revisions |
+| config | Flat and structured settings, including a Python TOML oracle |
+| discovery | Weighted distribution, health changes and selection cost |
+| auth | Credential parsing and application role checks |
+| mcp | Default and tools-only catalogs, typed arguments, revocation and independent clients |
+| mysql | SQL plans with MySQL and MariaDB, including parameterized controls |
+| files | Linux descriptor ownership, staging, uploads and ranges on synchronous and readiness routes |
+| jobs | SQLite leases, eligible worker selection and restart recovery |
+| resilience | Circuit policy and loopback recovery, transfer limits through cancellation and child cleanup |
+| workers | Bounded queue and completion consumer |
+| secrets | Buffers, private files and import ledger |
+| postgres | Transaction driver, protocol peer and PostgreSQL sessions |
+| process-stream | Synchronous and demand-driven child output on HTTP and HTTPS |
+| git-http | Git Smart HTTP and HTTPS with real clients, concurrent pushes, ZIP, shutdown and process tracing |
+
+Use the separate [measurement workflow](../../benchmarks/optional/README.md)
+for the paired profiles, including SQLite leases and resilience policies.
+
+## Original package suite
+
 Open [Fang optional crypto provider](https://github.com/hvckfy/Rattle-Fang/actions/workflows/fang-crypto.yml),
 choose **Run workflow**, select the revision and check **Include all 15 optional
 package checks** before confirming. The [caller](../workflows/fang-crypto.yml)

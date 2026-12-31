@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fang-process-strea
 from compare import measure
 
 
-def benchmark(pid, url, probe_url, config, ca):
+def benchmark(pid, url, probe_url, config, ca, *, verify=False):
     context = ssl.create_default_context(cafile=ca)
     env = dict(PATH="/usr/bin:/bin", GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=str(Path(config).resolve()))
@@ -38,7 +38,11 @@ def benchmark(pid, url, probe_url, config, ca):
             refs = subprocess.check_output(["git", "show-ref", "--dereference"], cwd=target, env=env, timeout=10)
             return size, hashlib.sha256(refs).hexdigest(), end
 
-        return measure(int(pid), run, probe)
+        result = measure(int(pid), run, probe)
+        if verify:
+            subprocess.run(["git", "fsck", "--strict"], cwd=target, env=env, timeout=30,
+                           check=True, capture_output=True)
+        return result
 
 
 if __name__ == "__main__":

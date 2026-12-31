@@ -34,11 +34,29 @@ storage and a 1 MiB chunk ceiling. At an unknown-length cap the next read
 probes one byte for overflow. Abort the transport on any read error.
 The HTTP layer owns validators, range parsing and response status.
 
+## Byte ranges and rooted storage
+
+The [readiness adapter](ready/README.md) connects private transfers to
+Fang's HTTP/1.1 and HTTPS readiness drivers with bounded off-loop workers.
+It shares the [single-file profile](src/single_file.rt) with the synchronous
+HTTP helper. The [consumer](ready/consumer/README.md) exercises the in-memory
+and Linux backends. Its [loopback results](ready/consumer/README.md#debian-comparison)
+compare synchronous and readiness downloads alongside ordinary requests.
+The [local storage results](../../benchmarks/optional/files.md) measure
+staging and reads without HTTP.
+
+The [single-range policy](src/ranges.rt) chooses a full response, one window or an unsatisfiable request for a known length. The [HTTP adapter](http/README.md) supplies strong validators, metadata, explicit literal routes and bounded streaming upload handlers. The [Linux adapter](linux/README.md) isolates the foreign filesystem assumptions, native scenarios and optional paired measurements. Each is a separate Bazel root. The host-independent transfer tests include the range decisions.
+
+```sh
+bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:transfer_test
+```
+
 ## Platform boundary
 
-The only bundled storage example uses memory. No filesystem is certified.
+The original consumer uses memory. The experimental Linux module relies on explicit foreign contracts. No filesystem is certified.
 Rooted reads and exclusive creation require runtime contracts in
 [#110](https://github.com/hvckfy/Rattle-Fang/issues/110) and
 [#122](https://github.com/hvckfy/Rattle-Fang/issues/122). Never derive a path
-from a client filename or reopen a validated path by name. Hosted tests,
-concurrent cancellation and 100 MiB / 5 GiB disk measurements remain pending.
+from a client filename or reopen a validated path by name. The
+[foreign contract boundary](linux/README.md#boundary-at-the-pinned-revision)
+applies even when deployment-specific integration scenarios succeed.

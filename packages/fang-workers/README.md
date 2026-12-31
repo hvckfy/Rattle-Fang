@@ -4,8 +4,10 @@ Use the experimental [application executor](src/executor.rt) to move owned
 jobs onto a fixed group of threads. The standalone module depends only on
 the Rattle standard library. The single-owner [FIFO](#admission) and
 [running ledger](#separate-running-accounting) remain available for custom
-coordinators. Only the initial queue has [hosted evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/52443874943).
-The executor and running ledger await their own hosted checks.
+coordinators. The [executor and HTTP completion job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934572)
+passed at `138d5383fe201a5f723e470c9daa3877cbd1a5bf` with the native
+queue tests and independent completion consumer. The [worker comparison](../../benchmarks/optional/workers.md)
+separates short bursts from sustained saturation and recovery.
 
 ## Submit work
 
@@ -40,12 +42,20 @@ let final_counts = owner.drain();
 assert_eq!(final_counts.running, 0);
 ```
 
-Admission tries the mutex once. A contended lock returns
-`SubmissionError::Contended`. Zero duration or a deadline outside the clock
-range returns `InvalidTimeout`. The `Refused` case wraps the ordinary queue
-reasons. All three return the original job and cost. An application can
-immediately send an overload response, shed work or route the owned job
-elsewhere. The executor does no retries.
+Zero duration or a deadline outside the clock range returns
+`InvalidTimeout`. An observed full queue returns `Refused(Full)` before
+trying the mutex. Otherwise admission tries the mutex once. A busy lock
+returns `SubmissionError::Contended`. Only the locked owner can accept a
+job, after rechecking closure, queue depth and combined cost. All errors
+return the original job and cost. Send an overload response or shed work
+on refusal. If the application retries contention, limit its own attempts
+and preserve the original deadline. The executor does no retries.
+
+The shared full flag is published under the mutex when an insertion fills
+the last waiting slot. A dequeue, removal by ticket cancellation or closure
+clears the flag under that same mutex. A full observation can race with a
+worker opening a slot immediately afterwards. This snapshot permits only
+refusal. It cannot grant an extra job or refund a running charge.
 
 The [Fang loopback consumer](consumer/main.rt) sends a final HTTP response
 through one owned `CompletionSender`. A cost refusal returns the sender for a
@@ -172,9 +182,9 @@ A permit borrows its specific ledger and is neither copyable nor cloneable. Its 
 
 ## Verification and next steps
 
-The independent module uses the pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1 and only the standard library. The [package workflow](../../.github/workflows/fang-workers.yml) builds `//:fang_workers` and runs `//:queue_test` in this standalone root on the project's hosted Linux runner, with the pinned toolchain and proofs enabled. Native test fallback is disabled; the ordinary test output reports the discovered finite tests. The new running slice requires a successful exact hosted result; the initial queue result does not verify it.
+The independent module uses the pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1 and only the standard library. The [package workflow](../../.github/workflows/fang-workers.yml) builds `//:fang_workers` and runs `//:queue_test` in this standalone root with proofs enabled and native fallback disabled. The [initial queue run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52443874943) predates the executor.
 
-Production queue and running admission and removal reuse the [three scalar contracts](src/math.rt) for count room, checked cost reservation and checked cost release. They state the numeric decisions without requiring machine-width wraparound or unchecked arithmetic. The private bookkeeping relies on stored jobs and issued permits each contributing their declared cost; an inconsistent release is an internal invariant failure, not a public overload result. The finite [tests](src/tests.rt) retain invalid count, zero and maximal cost, overflow refusal, ownership on refusal, FIFO, returned charges, repeated full-count reuse, closing and drain, and add running saturation, refusal without queue mutation, independent ledger release, closing and forgotten permits. Neither whole mutable accounting invariant is a machine-checked contract here. Exact hosted proof/native checks for the new slice and separate reviewed negative/equivalent/restored arithmetic evidence are still required.
+Production queue and running admission and removal reuse the [three scalar contracts](src/math.rt) for count room, checked cost reservation and checked cost release. They state the numeric decisions without requiring machine-width wraparound or unchecked arithmetic. The private bookkeeping relies on stored jobs and issued permits each contributing their declared cost. An inconsistent release is an internal invariant failure. The [tests](src/tests.rt) cover invalid count, zero and maximal cost, overflow refusal, ownership on refusal, FIFO, charge recovery, closing and drain, saturation, refusal without queue mutation, independent ledger release and forgotten permits. The package job does not establish a proof of either mutable accounting invariant or provide separate negative, equivalent and restored arithmetic controls.
 
 The [executor fixtures](src/executor.rt) exercise partial startup failure,
 contention, aggregate cost, cancellation racing dispatch, disconnection,
@@ -191,6 +201,15 @@ pass its executable to [bench/compare.py](bench/compare.py). Each of 1, 4 or
 slots. Steady clients wait for each completion. Saturated clients offer
 without waiting. Each handler sleeps for one millisecond. The CSV records
 completed jobs per second including drain, p99 submission-to-handler wait,
-whole-process CPU milliseconds, peak RSS in KiB and refusals. This comparison
+whole-process CPU milliseconds, peak RSS in KiB, queue refusals and lock retries. Both arms retry only
+a busy admission lock, retaining the original timestamp. This comparison
 models the local queue mechanism without Atuin's HTTP, SQL or password work.
-No measurements are available.
+See [the paired worker measurements](../../benchmarks/optional/workers.md) for admission, queue waits and refusals.
+
+Use the [interval driver](bench/intervals.py) for sustained overload. It
+adds paced offers, a separate drain and a lower-rate recovery interval on
+the same executor. Treat a full queue as backpressure even if a local retry
+loop could raise the apparent completion count. Before adopting this
+executor, compare tail wait and CPU on the actual service's job mix,
+deadlines and concurrency. The synthetic one-millisecond jobs do not model
+a database, a password hash or application-level cancellation costs.
