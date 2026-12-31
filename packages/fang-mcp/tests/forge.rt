@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 // Synthetic grants for an isolated loopback process only.
-use fang::{App, ConcurrentConfig, Request, RequestValues, Response};
+use fang::{App, ConcurrentConfig, Request, RequestValues, Response, ServerConfig};
 use fang_mcp::Budget;
 use fang_mcp::tools::{Application, Arguments, Failure, Field, Grant, Manual, Profile, Server, Tool, Type};
 use std::io::{self, Write};
@@ -140,6 +140,7 @@ fn main() -> io::Result<()> {
         timeout: Duration::from_secs(8), value_bytes: 49152, response_bytes: 1048576,
     }).unwrap();
     let mut app = App::new();
+    app.configure(ServerConfig { response_body_limit: 1048576, ..ServerConfig::default() });
     let cancelled = AtomicBool::new(false);
     app.post(b"/mcp", move |req: &Request, _: &mut RequestValues| mcp.post(req, &cancelled))?;
     let probe = Arc::clone(&state);

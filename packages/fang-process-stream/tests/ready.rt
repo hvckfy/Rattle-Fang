@@ -24,6 +24,19 @@ enum Head {
     Failed,
 }
 
+struct Permit {
+    pid: i32,
+    released: Arc<AtomicBool>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let entry = format!("/proc/{}", self.pid);
+        assert!(std::fs::symlink_metadata(entry.as_str()).is_err());
+        assert!(!self.released.swap(true, Ordering::AcqRel));
+    }
+}
+
 struct Job {
     mode: Vec<u8>,
     signal: BinarySignal,
@@ -99,7 +112,8 @@ fn command(mode: &[u8]) -> Command {
         let child_mode: &[u8] = match mode {
             b"control" | b"overflow" | b"reject" | b"abandon" => b"early",
             b"nonzero" => b"partial",
-            b"capture-timeout" | b"preflight-timeout" => b"silent",
+            b"capture-timeout" | b"preflight-timeout" | b"preflight-cancel" | b"capture-cancel" => b"silent",
+            b"oversized" => b"early",
             _ => mode,
         };
         python.arg(b"-I").arg(b"producer.py").arg(child_mode);
@@ -113,7 +127,7 @@ impl Job {
         let _ = self.signal.notify();
     }
 
-    fn execute(&self, root: &str, pid: &mut i32) -> Result<(), RequestError> {
+    fn execute(&self, root: &str, pid: &mut i32, released: Arc<AtomicBool>) -> Result<(), RequestError> {
         let mode = self.mode.as_slice();
         let seconds = if matches!(mode, b"silent" | b"wait" | b"preflight-timeout" | b"capture-timeout") {
             1
@@ -125,17 +139,23 @@ impl Job {
         *pid = child.id();
         let max = match mode {
             b"long" | b"overflow" => 2,
-            b"control" | b"nonzero" | b"capture-timeout" => 3,
+            b"control" | b"nonzero" | b"capture-timeout" | b"capture-cancel" => 3,
             _ => 128 * 1024 * 1024,
         };
-        let mut job = ProcessStream::new(child, (), end, max)?;
-        if matches!(mode, b"control" | b"overflow" | b"nonzero" | b"capture-timeout") {
+        let permit = Permit { pid: *pid, released };
+        let mut job = ProcessStream::new(child, permit, end, max)?;
+        if matches!(mode, b"capture-cancel" | b"preflight-cancel") {
+            println!("waiting {}", *pid);
+            io::stdout().flush().map_err(|_| "output")?;
+        }
+        if matches!(mode, b"control" | b"overflow" | b"nonzero" | b"capture-timeout"
+            | b"capture-cancel" | b"oversized") {
             self.publish(Head::Control(job.capture_ready(&self.signal)?));
             return Ok(());
         }
         let mut initial = Vec::new();
         let mut expected = None;
-        if matches!(mode, b"short" | b"preflight-timeout") {
+        if matches!(mode, b"short" | b"preflight-timeout" | b"preflight-cancel") {
             job = job.with_chunk_bytes(2)?;
             let mut prefix = [0; 2];
             let n = job.read_ready(&self.signal, &mut prefix)?;
@@ -143,6 +163,7 @@ impl Job {
             expected = Some(5);
         }
         if mode == b"early" { expected = Some(4); }
+        if mode == b"partial" { expected = Some(3); }
         let (output, producer) = process_output(self.signal.clone());
         if mode == b"reject" {
             drop(output);
@@ -167,7 +188,8 @@ impl Worker {
     fn submit(&self, mode: &[u8], signal: BinarySignal) -> Result<Route, ApplicationError> {
         if !matches!(mode, b"git" | b"tar" | b"short" | b"empty" | b"partial" | b"silent"
             | b"early" | b"long" | b"wait" | b"large" | b"cancel" | b"control" | b"nonzero"
-            | b"overflow" | b"reject" | b"abandon" | b"capture-timeout" | b"preflight-timeout") {
+            | b"overflow" | b"reject" | b"abandon" | b"capture-timeout" | b"preflight-timeout"
+            | b"oversized" | b"capture-cancel" | b"preflight-cancel") {
             return Err(ApplicationError::BadRequest);
         }
         let mut state = self.state.try_lock().map_err(|_| BUSY)?;
@@ -190,8 +212,10 @@ impl Worker {
             let job = state.pending.take().unwrap();
             drop(state);
             let mut pid = 0;
-            if job.execute(root, &mut pid).is_err() { job.publish(Head::Failed); }
+            let released = Arc::new(AtomicBool::new(false));
+            if job.execute(root, &mut pid, released.clone()).is_err() { job.publish(Head::Failed); }
             drop(job);
+            assert!(released.load(Ordering::Acquire));
             self.state.lock().unwrap().active = None;
             assert!(pid > 0);
             println!("released {}", pid);

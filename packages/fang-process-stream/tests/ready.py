@@ -2,6 +2,7 @@
 import io
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -9,7 +10,25 @@ import tempfile
 import time
 
 from integration import cases, interrupted, released
-from loopback import serve
+from loopback import line, serve
+
+
+def cancel_before_reply(server, mode):
+    peer = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+    if server.context:
+        peer = server.context.wrap_socket(peer, server_hostname="127.0.0.1")
+    with peer:
+        peer.sendall(f"GET /download?{mode} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
+        marker, pid = line(server.process).split()
+        assert marker == b"waiting" and int(pid) > 0
+        with server.open("/health") as health:
+            assert health.status == 200 and health.read() == b"ok"
+        server.post("/cancel")
+        released(server, timeout=2)
+        try:
+            assert peer.recv(1) == b"", "a cancelled job committed a status"
+        except ConnectionResetError:
+            pass
 
 
 def check(server, root):
@@ -25,7 +44,7 @@ def check(server, root):
     with server.open("/download?control") as response:
         assert response.status == 200 and response.read() == b"abc" and not response.chunked
     released(server)
-    for name in ("overflow", "nonzero", "capture-timeout", "preflight-timeout", "reject"):
+    for name in ("overflow", "nonzero", "capture-timeout", "preflight-timeout", "reject", "oversized"):
         with server.open("/download?" + name) as response:
             assert response.status == 502 and response.read() == b"", name
         released(server)
@@ -33,6 +52,8 @@ def check(server, root):
     with server.open("/download?abandon") as response:
         assert interrupted(response) == b""
     released(server)
+    for mode in ("preflight-cancel", "capture-cancel"):
+        cancel_before_reply(server, mode)
     # While the only application worker is waiting on a silent child, the
     # same I/O owner must serve heartbeats and reject a second transfer.
     with server.open("/download?cancel") as response:
@@ -75,6 +96,7 @@ def main(binary):
             archive = git("archive", "--format=tar", "HEAD")
             with serve(binary, root, tls, controlled=True) as server:
                 cases(server, root, archive)
+                assert not (root / "drained").exists(), "stalled peer drained 128 MiB of child output"
                 check(server, root)
             print("Process output passed on", "TLS" if tls else "TCP", flush=True)
 

@@ -161,7 +161,9 @@ impl Task {
                 used += n;
                 if let Some(pos) = cgi::boundary(&raw[..used], from) {
                     let expected = cgi::metadata(&raw[..pos], self.op.media_type())?;
-                    if expected.map_or(false, |len| len > self.link.limits.max_download_bytes) {
+                    let initial_len = used - pos - 4;
+                    if initial_len > self.link.limits.max_download_bytes ||
+                        expected.map_or(false, |len| len > self.link.limits.max_download_bytes || initial_len > len) {
                         return Err(FAILURE);
                     }
                     break (raw[pos+4..used].to_vec(), expected);
