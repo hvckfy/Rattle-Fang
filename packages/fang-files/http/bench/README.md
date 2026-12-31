@@ -31,8 +31,9 @@ written in units of at most 16 KiB. Each exchange checks all header and
 payload bytes in a reusable memory sink. There is no disk, Git, child
 process or network in the timed handler.
 
-The [driver](paired.py) runs six alternating pairs after 16 untimed
-warmups per process. Each arm records 8,192 small or 128 large exchanges,
+The [driver](paired.py) pins itself and its children to the first allowed
+CPU and records its number. It runs six alternating pairs after 16 untimed
+warmup intervals per process. Each arm records 8,192 small or 128 large exchanges,
 server process CPU per operation, checked exchanges per second, raw
 latencies in nanoseconds, nearest-rank p99 and process peak RSS. Compare
 the two modes within the same pair and size. The ordinary buffered
@@ -48,9 +49,9 @@ validator. Both modes select from the same fields 32,768 times per
 timed sample, varying the representation length and checking every
 window. The legacy mode includes both `header_values` calls and the
 standalone `fang_files::ranges::select` used by the earlier handler.
-The core mode uses `Request::byte_range`. Each timed interval covers 16
+The core mode uses `Request::byte_range`. Each timed interval covers 64
 checked selections so fast operations can be measured on coarse clocks.
-The driver keeps all 2,048 raw batch durations, rejects nonpositive
+The driver keeps all 512 raw batch durations, rejects nonpositive
 durations and reports batch percentiles in the `batch_*` fields. CPU
 and throughput use the number of individual selections. The allocation
 probe still counts individual calls. Parsing and response rendering stay

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -13,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[4]
 SPEC = importlib.util.spec_from_file_location("measure", ROOT / "benchmarks/sync/measure.py")
 meter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(meter)
-SELECTORS_PER_BATCH = 16
+SELECTORS_PER_BATCH = 64
 CASES = (
     ("stream", 64, 8192, ("mutex", "owned")),
     ("stream", 1 << 20, 128, ("mutex", "owned")),
@@ -49,7 +50,11 @@ def main():
     name = "sync_allocations" if args.allocations else "profiles"
     binary = Path("bazel-bin/bench", name).resolve(strict=True)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    emit(event="start", kernel=platform.platform(), revision=revision, binary=name,
+    # The benchmark is single-threaded. Keep both arms on the same allowed
+    # CPU so a vCPU migration cannot straddle the interval.
+    cpu = min(os.sched_getaffinity(0))
+    os.sched_setaffinity(0, {cpu})
+    emit(event="start", kernel=platform.platform(), revision=revision, binary=name, cpu=cpu,
          sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
     if args.allocations:
         meter.calibrate(str(binary))
