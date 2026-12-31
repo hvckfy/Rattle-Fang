@@ -475,8 +475,9 @@ later request.
 Register a dedicated HTTP/1.1 method and pattern with `RouterBuilder::add_pattern_with_binary`. The usual winning route supplies captures. Its global and local pre middleware run before the factory receives the parsed head, an empty body, request values and a `BinarySignal`. A response from a pre callback ends the exchange without calling the factory. Entered contextual post hooks prevent admission. This profile applies the router's security fields, CORS and request ID on a successful reply. Pre-head callback errors follow the route error policy described below. The profile emits no synchronous dispatch-log event.
 
 ```rust
-use fang::{ApplicationError, BinaryProgress, BinaryReply, BinaryStream, BodyLimits,
-    ReadyHttpConfig, Response, RouterBuilder, ServerConfig, run_ready_http1};
+use fang::{ApplicationError, BinaryHeaders, BinaryProgress, BinaryReply, BinaryStream,
+    BodyLimits, ReadyHttpConfig, Response, RouterBuilder, ServerConfig, Status,
+    StreamOptions, run_ready_http1};
 use std::net::TcpListener;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -498,17 +499,66 @@ impl BinaryStream for Count {
     }
 }
 
+const NOTES: &[u8] = b"Release notes\n";
+
+struct Download { sent: usize }
+
+impl BinaryStream for Download {
+    fn consume(&mut self, _: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        Err(ApplicationError::BadRequest)
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        let options = StreamOptions { content_length: Some(NOTES.len()), ..StreamOptions::default() };
+        Ok(BinaryReply::Stream(Status::Ok, options))
+    }
+
+    fn headers(&mut self, fields: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        fields.content_type(b"text/plain; charset=utf-8").map_err(|_| ApplicationError::Internal)?;
+        fields.add_header(b"Cache-Control", b"private, no-store").map_err(|_| ApplicationError::Internal)?;
+        fields.add_header(b"Content-Disposition", b"attachment; filename=\"notes.txt\"")
+            .map_err(|_| ApplicationError::Internal)
+    }
+
+    fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        let count = output.len().min(NOTES.len() - self.sent);
+        output[..count].copy_from_slice(&NOTES[self.sent..self.sent + count]);
+        self.sent += count;
+        Ok(BinaryProgress::Bytes(count))
+    }
+}
+
 fn serve(listener: &TcpListener, stop: &AtomicBool) -> std::io::Result<()> {
     let mut routes = RouterBuilder::new(&[]);
+    routes.enable_nosniff();
     let body = BodyLimits { bytes: 536870912, time: Duration::from_secs(60) };
     routes.add_pattern_with_binary(b"POST", b"/count", body,
         |_, _, _| Ok(Count { bytes: 0 }), &[]).unwrap();
+    let empty = BodyLimits { bytes: 1, time: Duration::from_secs(1) };
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        routes.add_pattern_with_binary(method, b"/notes", empty, |request, _, _| {
+            if request.has_header(b"Transfer-Encoding")
+                || request.header(b"Content-Length").map_or(false, |value| value != b"0") {
+                return Err(ApplicationError::BadRequest);
+            }
+            Ok(Download { sent: 0 })
+        }, &[]).unwrap();
+    }
     let router = routes.build().unwrap();
     let limits = ReadyHttpConfig { connections: 16, max_requests: 20,
         handshake_timeout: Duration::from_secs(3), completion: None };
     run_ready_http1(listener, &router, stop, &ServerConfig::default(), limits, |stream| Ok(stream))
 }
 ```
+
+The `/notes` example serves the full embedded text with a fixed download name.
+It accepts an absent Content-Length or a single zero and rejects chunked input.
+The route limit must be positive, so the factory enforces the empty-body rule.
+GET returns zero bytes from the final producer call to signal EOF. HEAD keeps
+the same metadata and length without calling `produce`. The router supplies
+nosniff and the transport writes Content-Length. This example omits access
+checks, validators and range selection. For a private, versioned object see
+the [file transfer consumer](../packages/fang-files/ready/consumer/main.rt).
 
 For HTTPS, pass the same router to [`HttpsServer::run_ready`](../packages/fang-https-openssl/README.md#readiness-and-completion). All inline methods must return promptly, including disposal. Use a separate bounded coordinator for work that might block. The ordinary worker APIs never invoke binary handlers.
 
