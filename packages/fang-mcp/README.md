@@ -148,7 +148,17 @@ const ISSUE: Tool = Tool {
   The server caches only static descriptors. Listings filter them afresh.
 
 Run the independent [HTTP checks](tests/forge.py) from this module.
-The optional measurement alternates eight and 55 tools across four pairs.
+The client also starts a fresh fixture for the
+[RattleForge MCP sequence](https://github.com/hvckfy/RattleForge/blob/4619a1422b8c93291a7da035fead59bb277fcddf/tests/smoke.py#L719-L801).
+It sends the same MCP requests without a version header, checks 30 read
+tools and 55 total, withdraws project membership, rotates the owner token
+and checks six manual-only actions. The fixture keeps avatar, pin and
+attachment changes in memory and counts attempted and applied writes.
+Loopback controls stand in for the account settings UI. Only the calls in
+this sequence have application behavior. No Forge checkout is required.
+
+The optional measurement uses separate synthetic catalogs of eight and
+55 tools and alternates their order across four pairs.
 It records the raw latencies of 1,500 loopback requests per process after
 50 warm-ups, checks each response and reports server CPU, p99 and peak RSS.
 

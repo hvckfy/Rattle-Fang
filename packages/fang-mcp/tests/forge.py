@@ -75,8 +75,7 @@ def call(address, name, args=None, who="reader", failed=False):
 
 
 def verify(address):
-    # Same sequence, token filtering and omitted version header as the
-    # RattleForge smoke client. No token is stored between HTTP requests.
+    # Check all supported versions independently of the downstream sequence.
     rpc(address, "tools/list", credential=None, expected=401)
     rpc(address, "tools/list", headers={"Origin": "https://invalid.example"}, expected=403)
     for version in ("2025-11-25", "2025-03-26", "2025-06-18"):
@@ -138,6 +137,104 @@ def verify(address):
     print("PASS tools, closed schemas, limits, per-credential grants and withdrawal")
 
 
+def smoke(address):
+    # RattleForge 4619a1422b8c93291a7da035fead59bb277fcddf, tests/smoke.py:719-801.
+    # Replace the account settings UI and membership controls with fixture
+    # controls. Keep the MCP requests, order and downstream assertions.
+    token = "owner"
+    member_token = "member"
+
+    def rpc(method, params=None, *, credential=token, expected=200, origin=None):
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if credential:
+            headers["Authorization"] = "Bearer " + credential
+        if origin is not None:
+            headers["Origin"] = origin
+        message = {"jsonrpc": "2.0", "id": "test", "method": method}
+        if params is not None:
+            message["params"] = params
+        conn = HTTPConnection(*address, timeout=15)
+        try:
+            conn.request("POST", "/mcp", json.dumps(message), headers)
+            reply = conn.getresponse()
+            body = reply.read()
+            check(reply.status == expected, f"MCP {method}: expected {expected}, got {reply.status}")
+            check(reply.getheader("Cache-Control") == "private, no-store", "MCP reply can be cached")
+            if expected == 200:
+                result = json.loads(body)
+                check(result["id"] == "test", "MCP lost the JSON-RPC ID")
+                if method == "tools/call":
+                    check(type(result["result"]["isError"]) is bool, "MCP isError must be explicit")
+                return result["result"]
+        finally:
+            conn.close()
+
+    rpc("tools/list", credential=None, expected=401)
+    rpc("tools/list", origin="https://invalid.example", expected=403)
+    hello = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                               "clientInfo": {"name": "smoke", "version": "1"}})
+    check(hello["protocolVersion"] == "2025-11-25", "Wrong MCP version")
+    check(hello["serverInfo"] == {"name": "RattleForge", "version": "0.1.0"}, "MCP identity")
+    check(hello["capabilities"] == {"tools": {}} and "manual_help" in hello["instructions"], "MCP capabilities")
+    ro = rpc("tools/list")["tools"]
+    check(len(ro) == 30, "Read catalog size")
+    check({"tree", "pull", "issue", "runs", "manual_help", "board"} <= {t["name"] for t in ro}
+          and all(t["annotations"]["readOnlyHint"] for t in ro), "Read-only MCP catalog exposed mutations")
+
+    def call(tool, fields, who=token):
+        return rpc("tools/call", {"name":tool, "arguments":fields}, credential=who)
+
+    project = {"owner": "alice", "repo":"Demo.v1"}
+    repo = json.loads(call("repository", project)["content"][0]["text"])
+    write = dict(project, repo_id=repo["id"])
+    check(call("create_issue", dict(write, title="Forbidden")).get("isError"), "Read token mutated the project")
+    args = {"owner": "alice", "repo": "Demo.v1", "path": "docs", "branch": "main"}
+    listing = rpc("tools/call", {"name": "repositories", "arguments": {}})
+    check(any(r["name"] == "Demo.v1" for r in json.loads(listing["content"][0]["text"])["repositories"]),
+          "MCP repository listing missing visible repository")
+    result = rpc("tools/call", {"name": "tree", "arguments": args})
+    check("a+b & 1.txt" in result["content"][0]["text"], "MCP tree read failed")
+    prior = rpc("tools/call", {"name": "tree", "arguments": args}, credential=member_token)
+    check("a+b & 1.txt" in prior["content"][0]["text"], "MCP did not honor repository membership")
+    check("alice/Demo.v1" in call("search", {"query":"Demo"}, member_token)["content"][0]["text"],
+          "MCP search missed a visible repository")
+    check(exchange(address, b"", who=None, path="/withdraw") == b"ok", "Withdraw membership")
+    after = call("search", {"query":"Demo"}, member_token)
+    check(not after["isError"] and "alice/Demo.v1" not in after["content"][0]["text"],
+          "MCP search retained a revoked repository")
+    denied = rpc("tools/call", {"name": "tree", "arguments": args}, credential=member_token)
+    check(denied.get("isError"), "MCP retained access after membership removal")
+    writer = exchange(address, b"", who=None, path="/rotate").decode("ascii")
+    rpc("tools/list", expected=401)
+    tools = {t["name"] for t in rpc("tools/list", credential=writer)["tools"]}
+    check(len(tools) == 55, "Write catalog size")
+    check({"create_issue", "move_issue", "launch_run", "edit_file", "configure_board", "review"} <= tools
+          and not any("delete" in name for name in tools), "Unexpected write tools")
+    for restricted in ("delete_issue", "delete_repository", "invite_member", "add_user", "get_secret", "remove_runner"):
+        check(restricted not in tools, "Manual-only action was advertised")
+        blocked = call(restricted, write, writer)
+        check(blocked["isError"] and "Скажите" in blocked["content"][0]["text"], "Missing manual instructions")
+    picture = {"display":"Alice","bio":"CI profile"}
+    for illegal in ("","f","0011","bad!"):
+        check(call("update_profile",dict(picture,avatar_hex=illegal),writer)["isError"], "Invalid MCP avatar")
+    png = ("89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02"
+           "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082")
+    check(not call("update_profile",dict(picture,avatar_hex=png),writer)["isError"], "Profile write")
+    check(call("avatar", {"name":"alice"},writer)["content"][0]["text"].lower()==png, "MCP avatar round trip")
+    for mode in ("on","off"):
+        check(not call("pin_repository",dict(write,mode=mode),writer)["isError"], "MCP pin")
+    release = dict(write,name="mcp-test",branch="main",sha=json.loads(result["content"][0]["text"])["commit"],
+                   notes="MCP release",filename="build.bin",asset_hex="0100ff")
+    check(call("publish_release",dict(release,filename="../file"),writer)["isError"], "Invalid attachment name")
+    check(not call("publish_release",release,writer)["isError"], "Publish MCP release")
+    asset = call("release_asset",dict(project,name="mcp-test"),writer)
+    check(not asset["isError"] and asset["content"][0]["text"].lower()=="0100ff", "MCP attachment round trip")
+    # Five profile attempts, two pin changes and two release attempts. Neither
+    # the read-only write nor a manual action may reach the mutation handler.
+    check(exchange(address, b"", who=None, verb="GET", path="/changes") == b"9 4 false", "MCP write counts")
+    print("PASS RattleForge MCP sequence with synthetic accounts and project state")
+
+
 def cpu(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
@@ -181,5 +278,7 @@ if __name__ == "__main__":
     elif len(sys.argv) == 2:
         with serve(sys.argv[1]) as (_, endpoint):
             verify(endpoint)
+        with serve(sys.argv[1], "smoke") as (_, endpoint):
+            smoke(endpoint)
     else:
         sys.exit("forge.py BINARY [--measure]")
