@@ -37,11 +37,14 @@ Failed and interrupted runs can contain partial observations.
 | Profile | Workload | Scope |
 | --- | --- | --- |
 | [postgres](postgres.md) | Explicit transaction commands and managed transactions | Single active client, identical SQL, 1 or 100 connection leases |
+| [postgres-variants](postgres.md#opt-in-variants) | Managed transactions with prepared inserts, or with BEGIN and the first read in one exchange | Request this profile explicitly. Each opt-in alone against the same baseline, with a control of two equal arms |
 | [workers](workers.md) | Local FIFO and executor | Equivalent synthetic offers with one millisecond of work, fixed 8 workers and 32 queue slots |
 | [jobs](jobs.md) | SQLite leases on fresh databases | Homogeneous and mixed queues with 1, 4 and 16 workers |
 | [secrets](secrets.md) | Local array and owned storage | Synthetic 96-byte buffers, a separate calibrated Rattle allocation observation |
 | [allocations](../json-page/ALLOCATIONS.md) | Calibrated Rattle heap observations | Five JSON page modes with borrowed and copied controls |
 | [quoted](../json-page/QUOTED.md) | Repeated and one-off canonical strings | Separate initial preparation from reuse |
+| [json-strings](../json-strings/README.md) | Unread and borrowed JSON strings | Request this profile explicitly. Two Fang revisions on one runner, pages of 1, 10 and 100 records |
+| [json-string-allocations](../json-strings/README.md) | Calibrated Rattle heap requests of the same reads | Request this profile explicitly. One candidate build without inlining |
 | [json](json.md) | Nested writer, bounded buffer and fixed-layout writer | Output-only, independent canonical byte oracle |
 | [git](git.md) | Git reads, edits and merges | Matched repositories, two object formats, cold consumer processes |
 | [git-cost](git-debian.md) | Package revisions and [repository reuse](git-warm.md) | Request this profile explicitly. Runs the repository suite on both process pins, then measures a frozen consumer and three long-lived read paths. |

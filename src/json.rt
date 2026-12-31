@@ -1,10 +1,10 @@
 use crate::{hex, BODY_LIMIT, MAX_BODY_LIMIT};
-use crate::json_bounds;
+use crate::{json_bounds, json_scan};
 
 pub(crate) const DEPTH_LIMIT: usize = 32;
 const FIELD_LIMIT: usize = 32;
 const VALUE_LIMIT: usize = 8192;
-/// Marks a node without a parent or a name.
+/// Marks the root, which has neither a parent nor a key.
 pub(crate) const NO_NODE: usize = usize::MAX;
 
 /// One value of an indexed document. Nodes are in document order, so the first child
@@ -14,7 +14,8 @@ pub(crate) struct JsonNode {
     pub(crate) end: usize,
     pub(crate) next: usize,
     pub(crate) parent: usize,
-    /// Position of the quoted member name.
+    /// Position of the quoted member name, or the position of an array element
+    /// among its siblings. The opening byte of the parent tells which one.
     pub(crate) key: usize,
 }
 
@@ -373,8 +374,22 @@ impl<'a> Cursor<'a> {
         Ok(matches!(name, Some(rest) if rest.is_empty()))
     }
 
+    // Accepts what `string` accepts and stops at the same byte, but keeps nothing of the text.
+    fn skip_string(&mut self) -> Result<(), JsonError> {
+        if !self.take(b'"') { return Err(JsonError::Invalid); }
+        loop {
+            self.pos = json_scan::plain_end(self.bytes, self.pos);
+            if self.take(b'"') { return Ok(()); }
+            if !self.take(b'\\') { return Err(JsonError::Invalid); }
+            self.escape()?;
+        }
+    }
+
     fn member(&mut self, name: Option<&[u8]>) -> Result<bool, JsonError> {
-        let matched = self.string(None, name)?;
+        let matched = match name {
+            Some(_) => self.string(None, name)?,
+            None => { self.skip_string()?; false }
+        };
         self.space();
         if self.take(b':') { Ok(matched) } else { Err(JsonError::Invalid) }
     }
@@ -397,6 +412,8 @@ impl<'a> Cursor<'a> {
         let mut depth = 0;
         let mut parent = NO_NODE;
         let mut key = NO_NODE;
+        // The node of the value that was completed last.
+        let mut last = 0;
         loop {
             self.space();
             if let Some(list) = &mut nodes {
@@ -420,7 +437,7 @@ impl<'a> Cursor<'a> {
                         end[depth] = close;
                         depth += 1;
                         if let Some(list) = &nodes { parent = list.len() - 1; }
-                        key = NO_NODE;
+                        key = 0;
                         if close == b'}' {
                             key = self.pos;
                             self.member(None)?;
@@ -428,7 +445,7 @@ impl<'a> Cursor<'a> {
                         continue;
                     }
                 }
-                b'"' => { self.string(None, None)?; }
+                b'"' => self.skip_string()?,
                 b't' => self.literal(b"true")?,
                 b'f' => self.literal(b"false")?,
                 b'n' => self.literal(b"null")?,
@@ -436,7 +453,7 @@ impl<'a> Cursor<'a> {
                 _ => return Err(JsonError::Invalid),
             }
             if let Some(list) = &mut nodes {
-                let last = list.len() - 1;
+                last = list.len() - 1;
                 list[last].end = self.pos;
                 list[last].next = last + 1;
             }
@@ -451,16 +468,18 @@ impl<'a> Cursor<'a> {
                         let next = list.len();
                         list[parent].end = self.pos;
                         list[parent].next = next;
-                        parent = list[parent].parent;
+                        last = parent;
+                        parent = list[last].parent;
                     }
                     continue;
                 }
                 if !self.take(b',') { return Err(JsonError::Invalid); }
                 self.space();
-                key = NO_NODE;
                 if close == b'}' {
                     key = self.pos;
                     self.member(None)?;
+                } else if let Some(list) = &nodes {
+                    key = list[last].key + 1;
                 }
                 break;
             }
@@ -781,4 +800,88 @@ fn quote_credit_matches_all_escape_widths_and_closer() {
     assert!(invalid.is_empty());
     assert!(matches!(quote_into(&mut invalid, b"\xff", 3), Err(JsonError::Invalid)));
     assert!(invalid.is_empty());
+}
+
+/// Strings as whole documents, each with its decoded text. The parser and both string
+/// accessors of the index are tested against the same list.
+#[cfg(test)]
+pub(crate) fn string_corpus() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut all = Vec::new();
+    let plain: &[&[u8]] = &[b"", b"a", b"/'{[,:}]", b"\x7f", b"\xc2\x80", b"\xdf\xbf", b"\xe0\xa0\x80",
+        b"\xef\xbf\xbf", b"\xf0\x90\x80\x80", b"\xf4\x8f\xbf\xbf", b"id \xc3\xa9\xf0\x9f\x98\x83",
+        b"0198c1e2-7a3b-7cde-8f01-23456789abcd"];
+    for &text in plain {
+        let mut document = vec![b'"'];
+        document.extend_from_slice(text);
+        document.push(b'"');
+        all.push((document, text.to_vec()));
+    }
+    let escaped: &[(&[u8], &[u8])] = &[(b"\"\\\"\"", b"\""), (b"\"\\\\\"", b"\\"), (b"\"\\/z\"", b"/z"),
+        (b"\"\\b\\f\\n\\r\\t\"", b"\x08\x0c\n\r\t"), (b"\"a\\u0000\"", b"a\x00"),
+        (b"\"\\u00e9\xc3\xa9\"", b"\xc3\xa9\xc3\xa9"), (b"\"\\ud83d\\ude03\"", b"\xf0\x9f\x98\x83"),
+        (b"\"\xf0\x9f\x98\x83\\\\\"", b"\xf0\x9f\x98\x83\\")];
+    for &(document, text) in escaped { all.push((document.to_vec(), text.to_vec())); }
+    all
+}
+
+#[test]
+fn skipping_a_string_stops_where_reading_it_does() {
+    fn agree(bytes: &[u8]) {
+        let mut read = Cursor { bytes, pos: 0 };
+        let mut skipped = Cursor { bytes, pos: 0 };
+        let mut text = Vec::new();
+        let accepted = read.string(Some(&mut text), None).is_ok();
+        assert_eq!(skipped.skip_string().is_ok(), accepted);
+        if accepted { assert_eq!(skipped.pos, read.pos); }
+    }
+    // Every sequence of up to four of these bytes, also those that are not UTF-8.
+    let bytes = [b'"', b'\\', b'n', b'u', b'0', 0x00, 0x1f, b' ', 0x7f, 0x80, 0xbf, 0xc3];
+    let mut input = vec![b'"'];
+    agree(&input);
+    for length in 1..=4usize {
+        let mut picks = vec![0usize; length];
+        loop {
+            input.truncate(1);
+            for &pick in &picks { input.push(bytes[pick]); }
+            agree(&input);
+            let mut at = 0;
+            while at < length && picks[at] == bytes.len() - 1 {
+                picks[at] = 0;
+                at += 1;
+            }
+            if at == length { break; }
+            picks[at] += 1;
+        }
+    }
+    // Every end at every distance, with more text after it.
+    let ends: &[&[u8]] = &[b"\"", b"\\\"\"", b"\\ud83d\\ude03\"", b"\\ud83d\"", b"\\u12\"", b"\\x\"", b"\x1f\"", b""];
+    let texts: &[&[u8]] = &[b"x", b"\xc3\xa9", b"\xf0\x9f\x98\x83"];
+    for &text in texts {
+        for count in 0..=17 {
+            for &end in ends {
+                input.truncate(1);
+                for _ in 0..count { input.extend_from_slice(text); }
+                input.extend_from_slice(end);
+                agree(&input);
+                input.extend_from_slice(b",\"next\"");
+                agree(&input);
+            }
+        }
+    }
+}
+
+#[test]
+fn corpus_strings_are_accepted_whole_as_names_and_values() {
+    for (string, text) in string_corpus() {
+        assert_eq!(JsonText::parse(&string).unwrap().decode_string().unwrap(), text);
+        let mut object = b"{".to_vec();
+        object.extend_from_slice(&string);
+        object.extend_from_slice(b" : [");
+        object.extend_from_slice(&string);
+        object.extend_from_slice(b"] }");
+        let found = JsonText::parse(&object).unwrap().field(std::str::from_utf8(&text).unwrap()).unwrap().unwrap();
+        assert_eq!(&found.as_bytes()[1..found.as_bytes().len() - 1], string.as_slice());
+        // Without its closing quote the string never ends.
+        assert!(matches!(JsonText::parse(&string[..string.len() - 1]), Err(JsonError::Invalid)));
+    }
 }

@@ -116,7 +116,7 @@ The independent experimental modules below are available from the default-branch
 | [HTTP authentication](packages/fang-auth/README.md) | Basic and Bearer parsing, challenges and roles. Applications verify credentials and choose access policy. |
 | [MCP](packages/fang-mcp/README.md) and [developer catalog](tools/fang-dev-mcp/README.md) | Stateless JSON over HTTP with a fixed set of tools, resources and prompts. The public loopback example exposes read-only metadata. |
 | [Linux storage](packages/fang-files/linux/README.md) and [HTTP file routes](packages/fang-files/http/README.md) | Optional native adapter with strict directory ownership, numerical IDs, explicit publication, GET, HEAD and single byte ranges. |
-| [Repository operations](packages/rattle-git/README.md) | Bounded Git CLI pagination, diffs, conditional writes and merges. Applications own authorization and branch policy. |
+| [Repository operations](packages/rattle-git/README.md) | Bounded Git CLI pagination, first pages of longer histories, diffs, conditional writes and merges. Applications own authorization and branch policy. |
 | [SQLite job leases](packages/fang-jobs/README.md) | Conditional claim by ID and expected attempt in the caller's transaction. |
 | [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, [owned count permits](packages/fang-resilience/ADMISSION.md) and idempotent retry admission. The application owns the transport, cancellation and backoff. |
 | [Application error logging](packages/fang-log/README.md) | Caller-selected writers, level filters and bounded causal context with explicit source locations. |

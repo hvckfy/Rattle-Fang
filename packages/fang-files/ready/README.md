@@ -63,8 +63,8 @@ may also use HTTP chunking, which Fang decodes before delivery.
 
 Body EOF, multipart completion, expected length, seal and digest verification
 precede the final callback. A required digest missing from the provider
-also fails. Recheck the grant and use `Decision::Commit` to publish (201)
-or `Decision::Discard` to discard the complete object (204). An error,
+also fails. Recheck the grant and use `Decision::Commit` to publish (201 by
+default) or `Decision::Discard` to discard the complete object (204). An error,
 timeout, cancellation or loss of the owner observed before publication
 drops the staged object. Draft creation, writes, digest updates, seal,
 publication, discard and backend destructors all run on the worker.
@@ -72,8 +72,8 @@ publication, discard and backend destructors all run on the worker.
 Cancellation is cooperative. A peer can leave after the final check or
 during an irreversible publication. A successful link persists even if
 the response is lost. Reconcile the application request ID with storage
-before retrying. Neither a connection close nor a missing 201 proves
-that publication failed. No adapter transaction spans a database.
+before retrying. Neither a connection close nor a missing success status
+proves that publication failed. No adapter transaction spans a database.
 
 ### Download
 
@@ -94,11 +94,41 @@ after the head cannot produce another HTTP status.
 Supply a strong quoted ASCII tag of 2–256 bytes and a valid media type up
 to 256 bytes. Optional attachment basenames contain 1–128 alphanumeric,
 dot, underscore or hyphen bytes and exclude dot and dot-dot. The optional
-`X-Checksum-SHA256` is the application's 64 lowercase hex digits for the
-**whole** object. This metadata does not hash the selected interval.
+checksum is the application's 64 lowercase hex digits for the **whole**
+object. This metadata does not hash the selected interval.
 The adapter emits one `private, no-store, no-transform` cache policy, ETag,
 Accept-Ranges and any applicable Content-Range, attachment and checksum.
 The router supplies its own security fields.
+
+### Keep an existing transfer protocol
+
+A `Files` handle sends 201 after a commit and names the checksum
+`X-Checksum-SHA256`. Configure another handle at startup for routes whose
+clients expect an empty 204 or a different field name.
+
+```rust
+let policy = ResponsePolicy::default().empty_commit().checksum_field(b"X-Object-SHA256")?;
+let compatible = workers.files().with_responses(policy);
+```
+
+Both handles share the workers, permits and limits. Clone each one into its
+own routes.
+
+- `empty_commit` changes only the reply to a successful `Decision::Commit`.
+  A failed publication keeps its error status. `Decision::Discard` also
+  sends 204 and never publishes, so do not select it to obtain that status.
+- `checksum_field` renames the field on 200, HEAD, 206, 304 and 416. The value
+  remains the digest from `Representation`. The adapter does not hash a
+  download. The name is a token of 1–64 bytes. Construction fails for framing,
+  cookie, authentication, CORS, WebSocket, security and request ID fields, for
+  the fields that this adapter sends and for every `Content-` field.
+- A digest passed to `Work::receive` rejects a mismatch with 400, like
+  malformed input. To send 422 instead, pass `None`, compare `info.digest`
+  in the decision callback and return `ApplicationError::UnprocessableContent`.
+  Malformed framing and a wrong length still fail with 400 before the callback.
+
+The [fixture](consumer/storage.rt) maps `X-RF-SHA256` in both directions and
+stores the digest of its single upload pass for later responses.
 
 ## Budgets and ownership
 

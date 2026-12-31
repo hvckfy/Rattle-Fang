@@ -48,8 +48,9 @@ trying the mutex. Otherwise admission tries the mutex once. A busy lock
 returns `SubmissionError::Contended`. Only the locked owner can accept a
 job, after rechecking closure, queue depth and combined cost. All errors
 return the original job and cost. Send an overload response or shed work
-on refusal. If the application retries contention, limit its own attempts
-and preserve the original deadline. The executor does no retries.
+on refusal. `try_submit` does no retries, so a lightly loaded queue can
+still answer `Contended`. Use a [bounded wait](#wait-for-a-busy-lock) where
+that must not become an overload response.
 
 The shared full flag is published under the mutex when an insertion fills
 the last waiting slot. A dequeue, removal by ticket cancellation or closure
@@ -58,13 +59,56 @@ worker opening a slot immediately afterwards. This snapshot permits only
 refusal. It cannot grant an extra job or refund a running charge.
 
 The [Fang loopback consumer](consumer/main.rt) sends a final HTTP response
-through one owned `CompletionSender`. A cost refusal returns the sender for a
-503. The job takes the sender before publication and checks disconnects.
+through one owned `CompletionSender` and waits up to 500 ms for a busy lock.
+A cost refusal returns the sender for a 503. The job takes the sender before publication and checks disconnects.
 An expired pending job uses its destructor for a single fallback attempt.
 Publication can race with disconnect and does not guarantee delivery.
 Listener workers, completion memory, HTTP connection backlog and application
 threads each have their own limits. This example uses the cleartext completion
 API. It leaves TLS workers and the password package's memory gate unchanged.
+
+## Wait for a busy lock
+
+A thread that is descheduled while it holds the admission lock can make
+`try_submit` return `Contended` although the queue has room. `submit_within`
+retries that case and no other:
+
+```rust
+use fang_workers::AdmissionError;
+
+let timeout = Duration::from_secs(2);
+let wait = Duration::from_millis(500);
+let bytes = vec![0u8; 1024];
+match producer.submit_within(bytes, 1024, timeout, wait, |_| false) {
+    Ok(ticket) => drop(ticket),
+    Err(AdmissionError::Refused(rejected)) => println!("overloaded: {:?}", rejected.reason),
+    Err(error) => drop(error.into_job()),
+}
+```
+
+* The job timeout starts with the call. Time spent waiting for the lock
+  counts as queue time and leaves less for the handler. The wait ends after
+  `wait` or with the job timeout, whichever comes first, and returns
+  `TimedOut`. A zero `wait` makes one attempt.
+* A full queue, an exhausted cost budget and a closed queue return `Refused`
+  at once. Retrying them would hide overload.
+* The last argument is the caller's check, for example whether the client of
+  the job has gone. It gets the job and runs outside the lock after each busy
+  attempt. `true` ends the wait with `Cancelled`. Keep the check short.
+* Every error returns the job, which was never scheduled. A job that was
+  accepted is never submitted again.
+* The first eight retries yield the CPU. Later ones sleep from 50 µs up to
+  1 ms. A sleep can end late, so `wait` is not an exact bound. Call this
+  method only on a thread that may block, never on a readiness owner.
+
+`admission()` on the executor or a submitter counts refusals by cause:
+`full`, `cost_limit`, `closed`, `contended`, `cancelled` and
+`invalid_timeout`. They add up to `refused` in the snapshot. `contended` is a
+single busy attempt of `try_submit` or a whole wait that ended without the
+lock. `busy_attempts` counts the attempts inside waits that found the lock
+busy, also when the job was accepted later. `expired` counts accepted jobs
+whose deadline passed in the queue. `skipped` includes them. Fields are read
+one after another, so counts of concurrent calls can differ by those calls.
 
 ## Choose budgets
 
@@ -106,8 +150,8 @@ An inaccurate estimate cannot enforce a physical memory cap.
   skipped and finished totals, plus accumulated queue and handler nanoseconds.
   Queue time includes skipped jobs. Finished counts handler returns, including
   cooperative early returns. Running includes brief disposal of skipped jobs.
-  The independent atomic refusal counter wraps modulo 2⁶⁴. Timing counters
-  saturate. No payloads are exported. There is no fairness, crash recovery or
+  Refusal counters are independent atomics and wrap modulo 2⁶⁴. Timing
+  counters saturate. No payloads are exported. There is no fairness, crash recovery or
   end-to-end exactly-once delivery guarantee.
 
 ## Admission
@@ -187,11 +231,13 @@ The independent module uses the pinned Rattle revision `3237c1496bb7566637d2bacf
 Production queue and running admission and removal reuse the [three scalar contracts](src/math.rt) for count room, checked cost reservation and checked cost release. They state the numeric decisions without requiring machine-width wraparound or unchecked arithmetic. The private bookkeeping relies on stored jobs and issued permits each contributing their declared cost. An inconsistent release is an internal invariant failure. The [tests](src/tests.rt) cover invalid count, zero and maximal cost, overflow refusal, ownership on refusal, FIFO, charge recovery, closing and drain, saturation, refusal without queue mutation, independent ledger release and forgotten permits. The package job does not establish a proof of either mutable accounting invariant or provide separate negative, equivalent and restored arithmetic controls.
 
 The [executor fixtures](src/executor.rt) exercise partial startup failure,
-contention, aggregate cost, cancellation racing dispatch, disconnection,
+contention, bounded waits with a held lock, refusal causes, aggregate cost, cancellation racing dispatch, disconnection,
 timeouts and both stop modes. The additional scalar contracts cover worker
 count, combined cost and nonwrapping job identity. The concurrency protocol
 and application callbacks have no whole-trace proof. The separate consumer
-target is `//:completion` in the `consumer` workspace.
+target is `//:completion` in the `consumer` workspace. It sends requests
+from one and then four clients while another thread keeps taking the queue
+lock, and expects no refusal and one completion per request.
 
 The [benchmark](bench/main.rt) compares the executor with a count-only FIFO
 using the [Fang-Atuin admission and wakeup pattern](https://github.com/hvckfy/Fang-Atuin/blob/ca23ff34422712debc7572da6b75ee57f863b2ef/cmd/main.rt#L253-L263).
@@ -201,15 +247,20 @@ pass its executable to [bench/compare.py](bench/compare.py). Each of 1, 4 or
 slots. Steady clients wait for each completion. Saturated clients offer
 without waiting. Each handler sleeps for one millisecond. The CSV records
 completed jobs per second including drain, p99 submission-to-handler wait,
-whole-process CPU milliseconds, peak RSS in KiB, queue refusals and lock retries. Both arms retry only
-a busy admission lock, retaining the original timestamp. This comparison
+whole-process CPU milliseconds, peak RSS in KiB, queue refusals and lock retries. All arms retry only
+a busy admission lock, retaining the original timestamp. The `waiting` arm
+retries inside `submit_within` instead of the harness. The fixture checks
+that a full queue is the only cause of its refusals. No recorded result
+covers this arm. Restrict the process to two CPUs with `taskset` to include
+descheduled lock holders. This comparison
 models the local queue mechanism without Atuin's HTTP, SQL or password work.
 See [the paired worker measurements](../../benchmarks/optional/workers.md) for admission, queue waits and refusals.
 
 Use the [interval driver](bench/intervals.py) for sustained overload. It
 adds paced offers, a separate drain and a lower-rate recovery interval on
 the same executor. Treat a full queue as backpressure even if a local retry
-loop could raise the apparent completion count. Before adopting this
+loop could raise the apparent completion count. Pass `--waiting` to add the
+`waiting` arm. Before adopting this
 executor, compare tail wait and CPU on the actual service's job mix,
 deadlines and concurrency. The synthetic one-millisecond jobs do not model
 a database, a password hash or application-level cancellation costs.

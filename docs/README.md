@@ -29,6 +29,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [RSS diagnostics](../benchmarks/rss-diagnostic.md) | Candidate manual diagnostic of one recorded peak-memory difference; not a performance result or gate. |
 | [Strike comparison](../benchmarks/strike/README.md) | Optional diagnostic against an external Strike build with proofs disabled; not equivalent proof coverage or a default comparator. |
 | [Sync operations](../benchmarks/sync/README.md) | Compare JSON writers, HTTP completion bodies and four PostgreSQL operations. |
+| [JSON string diagnostics](../benchmarks/json-strings/README.md) | Unread and borrowed strings on pages of 1, 10 and 100 records. No result yet. |
 | [JSON codec diagnostics](../benchmarks/json-codec/README.md) | Matched default codec and candidate-only large buffered HTTP/1 profiles; exact hosted evidence pending. |
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
 | [Ordinary request path budget](../tools/hot-path/README.md) | Emulated count of the machine code, instructions and stack of one ordinary request. Version 1 is checked against a reviewed budget. Version 2 is a separate diagnostic without one. |
@@ -61,7 +62,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
-| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed queries, [audited write leases](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes), exchange timing, optional TLS with SCRAM and [opt-in readiness](../packages/fang-postgres-secure/README.md#check-database-readiness-before-serving). |
+| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed queries, [audited write leases](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes), [settled transactions](../packages/fang-postgres/README.md#retire-a-session-on-refusal-or-failure), [returned rows](../packages/fang-postgres/README.md#return-rows-from-a-write), exchange timing, optional TLS with SCRAM and [opt-in readiness](../packages/fang-postgres-secure/README.md#check-database-readiness-before-serving). |
 | [MySQL / MariaDB](../packages/fang-mysql/README.md) | Experimental native prepared statements, typed values, transactions and bounded pool over mandatory verified TLS. |
 | [Generate SQLite result-row models](../packages/fang-sqlite/tools/row-codegen/README.md) | Write an ordered result snapshot and generate a typed, strict row decoder without opening a database. |
 | [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions, [positional result-row decoding](../packages/fang-sqlite/README.md#decode-a-typed-result-row) and explicit synchronous storage limits; conditional foreign contracts. |
@@ -80,7 +81,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoints, circuit breaking, [owned permit lifetimes](../packages/fang-resilience/ADMISSION.md), deadline and retry budgets. |
 | [Application error logging](../packages/fang-log/README.md) | Caller-selected writers, level filters and bounded causal context with explicit source locations. |
 | [Bounded configuration](../packages/fang-config/README.md) | Flat TOML parsing, typed defaults, file, environment and explicit overrides with an opt-in caller-supplied secret reader. |
-| [Git Smart HTTP](../packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. Hosted transport evidence pending. |
+| [Git Smart HTTP](../packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. Readiness mounts accept a numeric key or an [owned lookup](../packages/fang-git-http/README.md#carry-an-owned-lookup). Hosted transport evidence pending. |
 | [Process response streams](../packages/fang-process-stream/README.md) | Optional synchronous adapter for prepared child stdout with admission ownership, a deadline and total byte limits. HTTP and HTTPS qualification pending. |
 | [Application job queue](../packages/fang-workers/README.md) | Owned bounded FIFO admission, logical queued-cost accounting, ownership-preserving refusal and closing/draining; separate single-owner running-accounting candidate. |
 | [Static endpoint selection](../packages/fang-discovery/README.md) | Optional numerical endpoint validation, bounded unique static membership and Ready-only round robin; no DNS, identity verification or network operation. Candidate pending exact hosted checks. |

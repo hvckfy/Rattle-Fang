@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 
 // Controlled loopback test server. Keys are synthetic fixture labels.
+mod lookup;
+
 use fang::{ReadyHttpConfig, Request, RequestError, Response, Router, RouterBuilder, ServerConfig, run_ready_http1};
 use fang_auth::{BasicProfile, GIT_BASIC_BYTES, with_basic};
 use fang_git_http::{Access, CONTROL_BYTES, Denial, Limits};
@@ -91,7 +93,11 @@ fn announce(port: u16) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    if args.last().map_or(false, |arg| arg == "--lookup") {
+        args.pop();
+        return lookup::run(&args);
+    }
     let demo = Arc::new(Demo { checks: AtomicUsize::new(0), revoked: AtomicBool::new(false),
         next: AtomicUsize::new(1), reports: AtomicUsize::new(0), fail: AtomicBool::new(false),
         remaining: AtomicUsize::new(0), events: Mutex::new(String::new()) });

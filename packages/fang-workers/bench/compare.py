@@ -9,7 +9,7 @@ import tempfile
 
 
 print("clients,load,queue,completed_per_second,p99_wait_us,cpu_ms,peak_rss_kib,rejected,contended")
-for clients, load, queue in itertools.product(("1", "4", "16"), ("steady", "saturated"), ("local", "executor")):
+for clients, load, queue in itertools.product(("1", "4", "16"), ("steady", "saturated"), ("local", "executor", "waiting")):
     with tempfile.TemporaryFile() as output:
         with subprocess.Popen([sys.argv[1], queue, clients, load], stdout=output) as child:
             _, status, usage = os.wait4(child.pid, 0)

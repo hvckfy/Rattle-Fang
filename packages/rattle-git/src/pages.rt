@@ -43,6 +43,30 @@ impl<T> Listing<T> {
     }
 }
 
+/// The first rows of a possibly longer result, in Git's order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page<T> {
+    pub rows: Vec<T>,
+    /// Git returned another entry after these rows.
+    pub has_more: bool,
+}
+
+impl<T> Page<T> {
+    // The caller asked Git for one entry beyond count.
+    pub(crate) fn first(mut rows: Vec<T>, count: usize) -> Self {
+        let has_more = rows.len() > count;
+        rows.truncate(count);
+        Self { rows, has_more }
+    }
+}
+
+#[test]
+fn first_page_reports_the_extra_entry() {
+    assert_eq!(Page::first(vec![1, 2], 2), Page { rows: vec![1, 2], has_more: false });
+    assert_eq!(Page::first(vec![1, 2, 3], 2), Page { rows: vec![1, 2], has_more: true });
+    assert_eq!(Page::first(Vec::<u8>::new(), 2), Page { rows: Vec::new(), has_more: false });
+}
+
 impl Repository<'_> {
     pub fn branch_pages(&self) -> Result<Listing<Reference>, Error> {
         Ok(Listing::new(self.refs("refs/heads/", MAX_SNAPSHOT_ROWS)?, MAX_REFS))

@@ -2153,6 +2153,37 @@
       "reexport": "crate::sse::EventError",
       "scope": "experimental_pre_1_core"
     },
+    "fang::EventId::new|method|impl < 'a > EventId < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "EventId": "crate::sse::EventId"
+      },
+      "declaration": "impl < 'a > EventId < 'a > ; pub fn new ( id : & 'a str ) -> Option < Self >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > EventId < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventId",
+      "path": "fang::EventId::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventId|struct": {
+      "attributes": [
+        "derive ( Clone , Copy , PartialEq , Eq , Debug )"
+      ],
+      "bindings": {},
+      "declaration": "pub struct EventId < 'a >",
+      "details": {
+        "has_private_fields": true,
+        "shape": "tuple"
+      },
+      "kind": "struct",
+      "origin": "crate::sse::EventId",
+      "path": "fang::EventId",
+      "reexport": "crate::sse::EventId",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::EventLimits.event_bytes|field": {
       "attributes": [],
       "bindings": {},
@@ -2257,6 +2288,23 @@
       "kind": "method",
       "origin": "crate::sse::EventSender",
       "path": "fang::EventSender::send_data",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender::send_event|method|impl EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventError": "crate::sse::EventError",
+        "EventId": "crate::sse::EventId",
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl EventSender ; pub fn send_event ( & mut self , id : EventId < '_ > , text : & str ) -> Result < ( ) , EventError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl EventSender"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::send_event",
       "scope": "experimental_pre_1_core"
     },
     "fang::EventSender|struct": {
@@ -4108,6 +4156,22 @@
       "kind": "method",
       "origin": "crate::json_tree::JsonValue",
       "path": "fang::JsonValue::boolean",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonValue::borrow_string|method|impl < 'a > JsonValue < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "InputError": "crate::input_error::InputError",
+        "JsonValue": "crate::json_tree::JsonValue"
+      },
+      "declaration": "impl < 'a > JsonValue < 'a > ; pub fn borrow_string ( & self ) -> Result < Option < & 'a [ u8 ] > , InputError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonValue < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json_tree::JsonValue",
+      "path": "fang::JsonValue::borrow_string",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonValue::field|method|impl < 'a > JsonValue < 'a >": {

@@ -1,5 +1,5 @@
 //! Worker ownership extends through process reaping, including cancellation.
-use super::{Link, Push, Repositories, Slot, Task};
+use super::{Link, Lookup, Push, Repositories, Slot, Task};
 use crate::{CONTROL_BYTES, Grant, Operation, backend, cgi, denied, name, project, staging};
 use fang::Status;
 use fang_process_stream::{ProcessStream, process_output};
@@ -11,21 +11,21 @@ use std::time::{Duration, Instant};
 const BUSY: Status = Status::ServiceUnavailable;
 const FAILURE: Status = Status::BadGateway;
 
-impl Link {
+impl<K> Link<K> {
     fn check(&self, end: Instant) -> Result<(), Status> {
         if self.closed.load(Ordering::Acquire) || self.signal.is_closed() || self.signal.is_cancelled() ||
             Instant::try_now().map_err(|_| BUSY)? >= end { return Err(BUSY); }
         Ok(())
     }
 
-    fn send(&self, slot: Slot) -> Result<(), Status> {
+    fn send(&self, slot: Slot<K>) -> Result<(), Status> {
         if self.closed.load(Ordering::Acquire) { return Err(BUSY); }
         *self.slot.lock().map_err(|_| BUSY)? = slot;
         if !matches!(self.signal.notify(), Ok(true)) { return Err(BUSY); }
         Ok(())
     }
 
-    fn take(&self, end: Instant) -> Result<Slot, Status> {
+    fn take(&self, end: Instant) -> Result<Slot<K>, Status> {
         let mut slot = self.slot.lock().map_err(|_| BUSY)?;
         loop {
             self.check(end)?;
@@ -60,17 +60,17 @@ fn receive_options<C>(cmd: &mut Command, push: &Push<C>, limit: usize) -> Result
     Ok(())
 }
 
-impl Task {
+impl<K: Lookup> Task<K> {
     /// Consume exactly once. Keep the application permit in this worker until
     /// return, including the final callback and child cleanup.
-    pub fn run<C, R: Repositories<C>>(self, app: &R) {
+    pub fn run<C, R: Repositories<C, K>>(self, app: &R) {
         if let Err(status) = self.execute(app) {
             let _ = self.link.send(Slot::Error(status));
         }
     }
 
-    fn authorize<C, R: Repositories<C>>(&self, app: &R) -> Result<Grant, Status> {
-        let (repository, actor) = app.authorize(self.key, &self.owner, &self.project,
+    fn authorize<C, R: Repositories<C, K>>(&self, app: &R) -> Result<Grant, Status> {
+        let (repository, actor) = app.authorize(self.key.clone(), &self.owner, &self.project,
             self.op.access()).map_err(denied)?;
         project(repository.as_bytes()).map_err(|_| BUSY)?;
         name(actor.as_bytes()).map_err(|_| BUSY)?;
@@ -101,7 +101,7 @@ impl Task {
         }
     }
 
-    fn execute<C, R: Repositories<C>>(&self, app: &R) -> Result<(), Status> {
+    fn execute<C, R: Repositories<C, K>>(&self, app: &R) -> Result<(), Status> {
         let admission = self.link.deadline()?;
         self.link.check(admission)?;
         let grant = self.authorize(app)?;

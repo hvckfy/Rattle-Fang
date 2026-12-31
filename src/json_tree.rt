@@ -124,6 +124,17 @@ impl<'a> JsonValue<'a> {
         self.text().decode_string().map_err(|_| self.error(InputErrorKind::WrongType))
     }
 
+    /// Borrow the UTF-8 bytes of a string from the document, without allocating. They equal
+    /// the result of `string`. Return `None` for a string that is written with an escape,
+    /// which only `string` can decode.
+    pub fn borrow_string(&self) -> Result<Option<&'a [u8]>, InputError> {
+        let raw = self.raw();
+        if raw[0] != b'"' { return Err(self.error(InputErrorKind::WrongType)); }
+        let inner = &raw[1..raw.len() - 1];
+        // The parser accepted this string, so a backslash can only start an escape.
+        if inner.iter().any(|byte| *byte == b'\\') { Ok(None) } else { Ok(Some(inner)) }
+    }
+
     /// Convert a number without a fraction or exponent.
     pub fn integer(&self) -> Result<i64, InputError> {
         match parse_integer(self.raw()) {
@@ -170,21 +181,15 @@ impl<'a> JsonValue<'a> {
         let mut path = Vec::new();
         while let Some(step) = steps.pop() {
             let node = &self.nodes[step];
-            if node.key != NO_NODE {
+            if self.bytes[self.nodes[node.parent].start] == b'{' {
                 let mut name = Vec::new();
                 let mut cursor = Cursor { bytes: self.bytes, pos: node.key };
                 // The parser accepted this name, so decoding it again cannot fail.
                 if cursor.string(Some(&mut name), None).is_ok() { join(&mut path, &name); }
                 continue;
             }
-            let mut position = 0;
-            let mut before = node.parent + 1;
-            while before < step {
-                before = self.nodes[before].next;
-                position += 1;
-            }
             path.push(b'[');
-            path.extend_from_slice(position.to_string().as_bytes());
+            path.extend_from_slice(node.key.to_string().as_bytes());
             path.push(b']');
         }
         path
@@ -268,6 +273,73 @@ fn nested_errors_carry_the_path() {
     assert_eq!(list[1].invalid().path(), b"a[1]");
     let rows = JsonTree::parse(b"[[1,2],[3,null]]").unwrap();
     rejects(rows.root().items().unwrap()[1].items().unwrap()[1].boolean(), InputErrorKind::WrongType, b"[1][1]");
+}
+
+#[test]
+fn element_positions_survive_nested_and_empty_siblings() {
+    let tree = JsonTree::parse(
+        b" [ [] , {} , [ [ 1 , {\"a\":[ [ ] , 2 , {\"b\":[3]} , 4 ],\"c\":5} ] , 6 ] , {\"d\":[7,8]} , 9 ] ").unwrap();
+    let items = tree.root().items().unwrap();
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item.path(), format!("[{}]", index).into_bytes());
+    }
+    let third = items[2].items().unwrap();
+    assert_eq!(third[1].path(), b"[2][1]");
+    let object = third[0].items().unwrap()[1];
+    assert_eq!(object.path(), b"[2][0][1]");
+    assert_eq!(object.field("c").unwrap().path(), b"[2][0][1].c");
+    let inner = object.field("a").unwrap().items().unwrap();
+    for (index, item) in inner.iter().enumerate() {
+        assert_eq!(item.path(), format!("[2][0][1].a[{}]", index).into_bytes());
+    }
+    assert_eq!(inner[2].field("b").unwrap().items().unwrap()[0].path(), b"[2][0][1].a[2].b[0]");
+    assert_eq!(items[3].field("d").unwrap().items().unwrap()[1].path(), b"[3].d[1]");
+    // The longest array that an index holds.
+    let mut bytes = b"[0".to_vec();
+    for _ in 1..8191 { bytes.extend_from_slice(b",0"); }
+    bytes.push(b']');
+    let tree = JsonTree::parse(&bytes).unwrap();
+    for (index, item) in tree.root().items().unwrap().iter().enumerate() {
+        assert_eq!(item.path(), format!("[{}]", index).into_bytes());
+    }
+}
+
+#[test]
+fn borrowed_strings_equal_decoded_strings() {
+    let bytes = "[\"\",\"plain\",\"\u{e9}\u{1f603}\u{7f}\",\"/'{[,:\"]".as_bytes().to_vec();
+    let kept = {
+        let tree = JsonTree::parse(&bytes).unwrap();
+        let mut kept = Vec::new();
+        for item in tree.root().items().unwrap() {
+            let text = item.borrow_string().unwrap().unwrap();
+            assert_eq!(text, item.string().unwrap().as_slice());
+            assert_eq!(text.len() + 2, item.text().as_bytes().len());
+            kept.push(text.len());
+        }
+        kept
+    };
+    assert_eq!(kept, [0, 5, 7, 6]);
+    // Every escape goes to the complete decoder, also next to plain text or at an end.
+    for (document, text) in crate::json::string_corpus() {
+        let tree = JsonTree::parse(&document).unwrap();
+        assert_eq!(tree.root().string().unwrap(), text);
+        let borrowed = tree.root().borrow_string().unwrap();
+        if document.contains(&b'\\') { assert!(borrowed.is_none()); }
+        else { assert_eq!(borrowed.unwrap(), text.as_slice()); }
+    }
+    // The document parser refuses these, so there is no value to borrow from.
+    let invalid: &[&[u8]] = &[b"\"", b"\"\\\"", b"\"\\x\"", b"\"\x00\"", b"\"\xff\"", b"\"\\ud83d\""];
+    for &bytes in invalid { assert!(matches!(JsonTree::parse(bytes), Err(JsonError::Invalid))); }
+    let tree = JsonTree::parse(b"{\"a\":[null,1,true,[],{}]}").unwrap();
+    for (index, item) in tree.root().field("a").unwrap().items().unwrap().iter().enumerate() {
+        rejects(item.borrow_string(), InputErrorKind::WrongType, format!("a[{}]", index).as_bytes());
+    }
+    // The budget counts the quotes, so the longest string of the standard limit is still borrowed whole.
+    let mut bytes = vec![b'"'];
+    bytes.resize(crate::BODY_LIMIT - 1, b'x');
+    bytes.push(b'"');
+    let tree = JsonTree::parse(&bytes).unwrap();
+    assert_eq!(tree.root().borrow_string().unwrap().unwrap(), &bytes[1..crate::BODY_LIMIT - 1]);
 }
 
 #[test]
