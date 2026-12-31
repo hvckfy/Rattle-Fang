@@ -1,8 +1,8 @@
 #![dialect(Rust)]
 
 use fang_postgres::{Error, Field, Parameter, SessionOperations, TransactionStatus};
-use fang_postgres_secure::{Config, Pool, connect, pool, pool_extended};
-use fang_postgres_secure::readiness::{Expectations, ProbeError, Report, TlsEvidence, probe};
+use fang_postgres_secure::{Config, Connection, Lease, Pool, connect, pool, pool_extended};
+use fang_postgres_secure::readiness::{Expectations, ProbeError, Report, TlsEvidence, probe, verify_lease};
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,6 +150,72 @@ fn check_database(pool: &Pool, cancelled: &AtomicBool) -> Result<Report, ProbeEr
     probe(pool, &expected, Duration::from_secs(5), cancelled)
 }
 
+fn checkout_verified<'a>(pool: &'a Pool, expected: &Expectations<'_>, cancelled: &AtomicBool)
+    -> Result<(Lease<'a>, Report), ProbeError> {
+    let timeout = Duration::from_secs(5);
+    let lease = pool.checkout(timeout).map_err(|_| ProbeError::Checkout)?;
+    verify_lease(lease, expected, timeout, cancelled)
+}
+
+// Park one verified session, spoil the next lease, then show that the only
+// slot is free for a different backend.
+fn refused_lease<F>(pool: &Pool, expected: &Expectations<'_>, error: ProbeError, attempt: F) -> Result<(), Error>
+where F: FnOnce(Lease<'_>, i32) -> Result<(), ProbeError> {
+    let cancelled = AtomicBool::new(false);
+    let (lease, report) = checkout_verified(pool, expected, &cancelled).unwrap();
+    lease.release()?;
+    let lease = pool.checkout(Duration::from_secs(5))?;
+    assert_eq!(attempt(lease, report.backend_pid), Err(error));
+    let (lease, next) = checkout_verified(pool, expected, &cancelled).unwrap();
+    assert_ne!(next.backend_pid, report.backend_pid);
+    lease.release()
+}
+
+fn held_readiness(pool: &Pool, admin: &mut Connection, expected: &Expectations<'_>) -> Result<(), Error> {
+    let timeout = Duration::from_secs(5);
+    let cancelled = AtomicBool::new(false);
+    let (mut lease, first) = checkout_verified(pool, expected, &cancelled).unwrap();
+    assert!(first.backend_pid > 0 && first.tls_observed && first.elapsed < timeout);
+    assert_eq!(first.exchanges, 1);
+    // The report describes the lease in hand, which still owns the only slot.
+    assert_eq!(lease.query("SELECT pg_catalog.pg_backend_pid()", &[])?.rows, vec![vec![Field::I32(first.backend_pid)]]);
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    lease.release()?;
+    let (lease, reused) = checkout_verified(pool, expected, &cancelled).unwrap();
+    assert_eq!(reused.backend_pid, first.backend_pid);
+    // One more query and the reset of the release belong to the same session.
+    assert_eq!(lease.stats().unwrap().exchanges - reused.exchanges, 3);
+    drop(lease);
+    let (lease, fresh) = checkout_verified(pool, expected, &cancelled).unwrap();
+    assert_ne!(fresh.backend_pid, first.backend_pid);
+    lease.release()?;
+
+    let wrong = Expectations::new("other", "fang_probe", "fang_probe", TlsEvidence::Required).unwrap();
+    refused_lease(pool, expected, ProbeError::DatabaseMismatch, |lease, _|
+        verify_lease(lease, &wrong, timeout, &cancelled).map(|_| ()))?;
+    let wrong = Expectations::new("fang", "fang_probe", "fang_probe", TlsEvidence::Required).unwrap()
+        .with_dedicated_login("other").unwrap();
+    refused_lease(pool, expected, ProbeError::RoleRestriction, |lease, _|
+        verify_lease(lease, &wrong, timeout, &cancelled).map(|_| ()))?;
+    refused_lease(pool, expected, ProbeError::Timeout, |lease, _|
+        verify_lease(lease, expected, Duration::from_nanos(1), &cancelled).map(|_| ()))?;
+    refused_lease(pool, expected, ProbeError::InvalidTimeout, |lease, _|
+        verify_lease(lease, expected, Duration::ZERO, &cancelled).map(|_| ()))?;
+    refused_lease(pool, expected, ProbeError::NonIdle, |mut lease, _| {
+        lease.begin().unwrap();
+        verify_lease(lease, expected, timeout, &cancelled).map(|_| ())
+    })?;
+    refused_lease(pool, expected, ProbeError::Cancelled, |lease, _|
+        verify_lease(lease, expected, timeout, &AtomicBool::new(true)).map(|_| ()))?;
+    refused_lease(pool, expected, ProbeError::Query, |lease, pid| {
+        assert_eq!(admin.query("SELECT pg_catalog.pg_terminate_backend($1, 2000::int8)",
+            &[Parameter::I32(pid)]).unwrap().rows, vec![vec![Field::Bool(true)]]);
+        verify_lease(lease, expected, timeout, &cancelled).map(|_| ())
+    })?;
+    println!("Verified held readiness: same backend after release, fresh backend after drop and each refusal");
+    Ok(())
+}
+
 // Disposable PostgreSQL fixture only. The role and password are synthetic;
 // the real bootstrap password is still read from the protected file.
 fn readiness_checks(ca: &str, password: &[u8]) -> Result<(), Error> {
@@ -254,6 +320,8 @@ fn readiness_checks(ca: &str, password: &[u8]) -> Result<(), Error> {
         &[Parameter::I32(pid)])?.rows, vec![vec![Field::Bool(true)]]);
     assert_eq!(probe(&pool, &expected, timeout, &cancelled), Err(ProbeError::Query));
     assert!(probe(&pool, &expected, timeout, &cancelled).is_ok());
+
+    held_readiness(&pool, &mut admin, &expected)?;
 
     // Refused transport negotiation must also refund a pending checkout.
     let no_tls = fang_postgres_secure::pool(config(15435, "localhost", ca, password)?, 1, timeout)?;

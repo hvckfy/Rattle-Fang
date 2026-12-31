@@ -1,6 +1,6 @@
 //! Opt-in, read-only catalogue observation on one checked-out secure session.
 
-use crate::Pool;
+use crate::{Lease, Pool};
 use fang_postgres::{Error, Field, QueryResult, TransactionStatus};
 use std::str;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,7 +77,8 @@ pub enum ProbeError {
 
 /// Observation of one backend, not a certificate for other/future sessions.
 /// Exchanges count driver query attempts on that same session during the
-/// probe; elapsed includes checkout, catalogue observation and lease retirement.
+/// check. For `probe`, elapsed includes checkout, catalogue observation and
+/// lease retirement. For `verify_lease` it covers the observation only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
     pub backend_pid: i32,
@@ -162,6 +163,25 @@ fn observe(result: &QueryResult, expected: &Expectations<'_>) -> Result<(i32, bo
     Ok((*pid, *tls))
 }
 
+// One observation on the exact idle backend. The caller decides what happens
+// to the lease and takes the final reading of the budget.
+fn examine(lease: &mut Lease<'_>, expected: &Expectations<'_>, budget: &Budget, cancelled: &AtomicBool)
+    -> Result<(i32, bool, u64), ProbeError> {
+    idle(lease.transaction_status())?;
+    let before = lease.stats().ok_or(ProbeError::NonIdle)?.exchanges;
+    let query = lease.query_with_timeout(OBSERVE, &[], budget.remaining(cancelled)?);
+    budget.remaining(cancelled)?;
+    let result = query.map_err(|error| {
+        if error == Error::Timeout { ProbeError::Timeout } else { ProbeError::Query }
+    })?;
+    idle(lease.transaction_status())?;
+    let (backend_pid, tls_observed) = observe(&result, expected)?;
+    let after = lease.stats().ok_or(ProbeError::NonIdle)?.exchanges;
+    let exchanges = after.checked_sub(before).ok_or(ProbeError::MalformedResult)?;
+    if exchanges != 1 { return Err(ProbeError::MalformedResult); }
+    Ok((backend_pid, tls_observed, exchanges))
+}
+
 /// Check one secure pool checkout within a single monotonic budget (1 ns–60 s).
 /// Cancellation is observed at phase boundaries; it cannot interrupt a
 /// blocking checkout, TLS startup or query. The original deadline still bounds
@@ -175,24 +195,28 @@ pub fn probe(pool: &Pool, expected: &Expectations<'_>, timeout: Duration, cancel
     let mut lease = checkout.map_err(|error| {
         if error == Error::Timeout { ProbeError::Timeout } else { ProbeError::Checkout }
     })?;
-    idle(lease.transaction_status())?;
-    let before = lease.stats().ok_or(ProbeError::NonIdle)?.exchanges;
-    let query = lease.query_with_timeout(OBSERVE, &[], budget.remaining(cancelled)?);
-    budget.remaining(cancelled)?;
-    let result = query.map_err(|error| {
-        if error == Error::Timeout { ProbeError::Timeout } else { ProbeError::Query }
-    })?;
-    idle(lease.transaction_status())?;
-    let (backend_pid, tls_observed) = observe(&result, expected)?;
-    let after = lease.stats().ok_or(ProbeError::NonIdle)?.exchanges;
-    let exchanges = after.checked_sub(before).ok_or(ProbeError::MalformedResult)?;
-    if exchanges != 1 { return Err(ProbeError::MalformedResult); }
+    let (backend_pid, tls_observed, exchanges) = examine(&mut lease, expected, &budget, cancelled)?;
 
     // Explicit release could issue DISCARD ALL on another operation timeout.
     // Drop closes the transport and refunds the charged slot without SQL.
     drop(lease);
     let elapsed = budget.elapsed(cancelled)?;
     Ok(Report { backend_pid, tls_observed, exchanges, elapsed })
+}
+
+/// Check the session that the caller already holds, with the same observation
+/// as `probe`, and return the same lease with its report. The budget (1 ns–60 s)
+/// starts with this call. Every error drops the lease, which closes its session
+/// and frees the slot. No other checkout, retry or reset takes place.
+///
+/// The observation is not a controlled read. The lease can no longer start a
+/// scoped transaction, and its release resets the session.
+pub fn verify_lease<'a>(mut lease: Lease<'a>, expected: &Expectations<'_>, timeout: Duration,
+    cancelled: &AtomicBool) -> Result<(Lease<'a>, Report), ProbeError> {
+    let budget = Budget::new(timeout)?;
+    let (backend_pid, tls_observed, exchanges) = examine(&mut lease, expected, &budget, cancelled)?;
+    let elapsed = budget.elapsed(cancelled)?;
+    Ok((lease, Report { backend_pid, tls_observed, exchanges, elapsed }))
 }
 
 #[cfg(test)]

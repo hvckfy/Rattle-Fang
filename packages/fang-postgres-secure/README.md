@@ -63,6 +63,26 @@ The role needs `SELECT` on `pg_catalog.pg_database`, `pg_catalog.pg_roles`, `pg_
 
 The timeout, 1 nanosecond to 60 seconds, is a single monotonic budget shared by admission, secure connection startup (if needed), result query and final observation. Cancellation is cooperative at phase boundaries; it cannot interrupt a blocking checkout, TLS/SCRAM operation or query, and may not be observed before the original timeout or non-interruptible cleanup finishes. Every acquired lease is retired, including a successful one, so no additional reset query or independent reset deadline is required. Failed checkout reservations follow the existing pool refund path. The probe does not retry, warm the pool, create tables, change roles, run migrations or automatically open a listener. A `ProbeError` contains only sanitized refusal categories, not SQLSTATE, database names, role names, credentials or received rows.
 
+### Keep the observed session
+
+`probe` is a one-shot startup check. It takes its own checkout and retires the session on every exit. Use `readiness::verify_lease` when the application needs the checked session itself, for example to hold a known number of verified backends. It consumes a lease that you already hold, makes the same observation on it, and returns the same lease with its `Report`.
+
+```rust
+use fang_postgres_secure::Lease;
+use fang_postgres_secure::readiness::verify_lease;
+
+fn checkout_verified<'a>(pool: &'a Pool, expected: &Expectations<'_>, cancelled: &AtomicBool)
+    -> Result<(Lease<'a>, Report), ProbeError> {
+    let timeout = Duration::from_secs(5);
+    let lease = pool.checkout(timeout).map_err(|_| ProbeError::Checkout)?;
+    verify_lease(lease, expected, timeout, cancelled)
+}
+```
+
+The lease must be idle. Its timeout covers the observation and starts with this call. The caller sets the checkout timeout separately. Expectations, TLS evidence, cancellation and errors are those of `probe`. Every error, including an invalid timeout, drops the lease. This closes the session and frees the slot without a reset or another checkout.
+
+A successful lease stays exclusive and keeps its slot. `release` resets the session and returns the same backend to the pool. A drop closes it, and the next checkout opens another backend. The observation is not a [controlled read](../fang-postgres/README.md#controlled-reads-and-prepared-statements), so this lease can no longer start a scoped transaction, and its release always sends `DISCARD ALL`. The report covers this checkout only. Verify again after the next one if the policy requires it.
+
 The application owns the serving decision and must separately check its schema, migrations, grants and policies. A successful `Report` describes only one observed session, not all other connections, future sessions, a hard real-time deadline or protection against concurrent catalogue changes.
 
 ### Measure readiness startup
