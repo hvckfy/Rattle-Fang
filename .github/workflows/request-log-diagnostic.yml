@@ -49,10 +49,6 @@ jobs:
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-        with:
-          go-version-file: benchmarks/gin/go.mod
-          cache: false
       - name: Build and verify the same proof-enabled O3 diagnostic fixture
         working-directory: benchmarks
         run: |
@@ -62,14 +58,23 @@ jobs:
             --sandbox_default_allow_network=false //request_log:server
           install -m 755 bazel-bin/request_log/server "$RUNNER_TEMP/request-log-bin/server"
       - name: Test and build the canonical request generator
+        run: bash benchmarks/client/build.sh "$RUNNER_TEMP/request-log-bin/client"
+      - name: Create an isolated loopback namespace
         run: |
-          test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
-          go test benchmarks/client/main.go benchmarks/client/main_test.go
-          go build -trimpath -o "$RUNNER_TEMP/request-log-bin/client" benchmarks/client/main.go
+          sudo ip netns add request-log
+          sudo ip -n request-log link set lo up
       - name: Run alternating disabled and enabled log sink samples
         run: |
-          python3 -I benchmarks/request_log/run.py --server "$RUNNER_TEMP/request-log-bin/server" \
-            --client "$RUNNER_TEMP/request-log-bin/client" --output "$RUNNER_TEMP/request-log-output"
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/request-log --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/request_log/run.py --server "$RUNNER_TEMP/request-log-bin/server" \
+              --client "$RUNNER_TEMP/request-log-bin/client" --output "$RUNNER_TEMP/request-log-output"
+      - name: Run alternating samples without and with a CORS policy
+        run: |
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/request-log --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/request_log/run.py --arm cors --server "$RUNNER_TEMP/request-log-bin/server" \
+              --client "$RUNNER_TEMP/request-log-bin/client" --output "$RUNNER_TEMP/request-log-output/cors"
       - name: Retain structured comparisons and raw logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

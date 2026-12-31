@@ -1,9 +1,12 @@
+import json
+import sys
 import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
+import run
 import startup
 
 
@@ -21,6 +24,10 @@ class PairTests(unittest.TestCase):
         self.assertEqual(metadata["revisions"]["control"], startup.REVISIONS["base"])
         self.assertEqual(metadata["placements"]["shared"]["client_gomaxprocs"], 4)
         self.assertEqual(metadata["placements"]["split"]["client_gomaxprocs"], 2)
+
+    def test_later_placements_do_not_join_the_comparison(self):
+        with patch("run.placements", return_value=dict(PLACES, single=dict(server=[0], client=[1, 2, 3]))):
+            self.assertEqual(startup.placements([0, 1, 2, 3]), PLACES)
 
     def test_balanced_matrix(self):
         orders = Counter()
@@ -70,6 +77,55 @@ class PairTests(unittest.TestCase):
         for change in (dict(framework="base"), dict(clients=64), dict(repetition=3), dict(diagnostic={})):
             with self.assertRaises(ValueError):
                 startup.compare(base, dict(other, **change))
+
+    def test_the_pinned_client_without_a_heartbeat_stays_usable(self):
+        clients, per_client, rate = 16, 4096, 20000
+        historical = dict(errors=[], elapsed_ns=65536 * 10**9 // rate, connections=4096, latency_ns=[10000] * 65536)
+        # The first connection of worker n carries 16 - n requests, each later one 16.
+        dial = [1000 if request and (request + worker) % 16 == 0 else 0
+                for worker in range(clients) for request in range(per_client)]
+        fixed = dict(historical, connections=4111, blocked_ns=[0] * 65536, late_ns=[1000] * 65536, dial_ns=dial, cpu_ns=10**9)
+        timer = dict(heartbeat_ns=100000, heartbeat_expirations=32768)
+        rates = {(place, count): rate for place in PLACES for count in startup.CLIENTS}
+
+        def analyzed(condition, raw, **change):
+            options = next(options for count, _, options, _ in startup.pairs(PLACES, rates if condition == "fixed" else None)
+                           if count == clients and options["condition"] == condition)
+            with tempfile.TemporaryDirectory() as temp, patch("run.tcp_snapshot"), \
+                    patch("run.context_switches", return_value=run.unavailable("test")), \
+                    patch("run.pinned", side_effect=lambda command, env, cpus: (command, env)):
+                client = Path(temp) / "client"
+                (Path(temp) / "raw").write_text(json.dumps(raw))
+                client.write_text(f"#!{sys.executable}\nprint(open({temp + '/raw'!r}).read())\n")
+                client.chmod(0o755)
+                measurement, _ = run.request_phase(str(client), 1, "json", clients, per_client, startup.BATCH, Path(temp),
+                                                   "measurement", {}, diagnostic=dict(options, **change),
+                                                   cpus=options["cpus"]["client"])
+                row = dict(clients=clients, logs=".", diagnostic=options, measurement=measurement,
+                           server_peak_rss_bytes=run.observed(1))
+                if measurement["status"] == "passed":
+                    startup.analyze(row, Path(temp))
+            return row
+
+        for condition, raw, reconnects in (("sync", historical, 4080), ("fixed", fixed, 4095)):
+            with self.subTest(condition=condition):
+                row = analyzed(condition, raw)
+                self.assertEqual(row["measurement"]["status"], "passed")
+                self.assertEqual(row["phases"]["reconnect"]["count"], reconnects)
+                self.assertEqual((row["metrics"]["p99_ms"], row["metrics"]["server_cpu_us_per_request"]), (0.01, None))
+        load = row["measurement"]["load"]
+        self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"], load["connects"]), (None, None, 4095))
+        self.assertTrue(load["rate_met"])
+        # Each client is accepted only where it belongs.
+        native = dict(fixed, **timer, wire_ns=[1000] * 65536, receive_ns=[500] * 65536,
+                      clock_drift_ns=10, event_loops=len(PLACES["shared"]["client"]))
+        row = analyzed("fixed", native, client_heartbeat=True)
+        self.assertEqual(row["measurement"]["status"], "passed")
+        for raw, expected in ((fixed, True), (dict(fixed, **timer), False)):
+            with self.subTest(heartbeat=expected):
+                measurement = analyzed("fixed", raw, client_heartbeat=expected)["measurement"]
+                self.assertEqual((measurement["status"], measurement["successes"]), ("failed", 65536))
+                self.assertIn("heartbeat", measurement["load"]["reason"])
 
     def test_failed_or_malformed_sample_is_retained_and_fails_the_run(self):
         options = dict(condition="sync", variant="shared-sync", trace=False, stagger_ms=0)

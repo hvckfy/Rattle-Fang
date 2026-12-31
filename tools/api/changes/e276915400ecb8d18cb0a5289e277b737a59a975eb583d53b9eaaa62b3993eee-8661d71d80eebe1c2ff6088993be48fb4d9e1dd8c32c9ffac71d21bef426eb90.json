@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "e276915400ecb8d18cb0a5289e277b737a59a975eb583d53b9eaaa62b3993eee",
+  "candidate_manifest_sha256": "8661d71d80eebe1c2ff6088993be48fb4d9e1dd8c32c9ffac71d21bef426eb90",
+  "classification": "additive",
+  "issue": 620,
+  "reason": "Add serve_streaming_http1_repeated for caller-owned transports that support streaming request handlers, chunked responses and SSE. Both buffered HTTP/1 drivers retain their original bounds and behavior.",
+  "schema_version": 1
+}

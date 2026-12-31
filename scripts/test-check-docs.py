@@ -1,5 +1,7 @@
-"""Exercise the documentation checker in a temporary Git repository."""
+"""Exercise the documentation checker with the shared fixtures and in a temporary Git repository."""
 
+import json
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -7,6 +9,23 @@ from pathlib import Path
 
 
 checker = Path(__file__).with_name("check-docs.py").resolve()
+fixtures = json.loads(checker.with_name("doc-link-fixtures.json").read_text(encoding="utf-8"))
+read_document = runpy.run_path(str(checker))["read_document"]
+for case in fixtures["links"]:
+    _, links, errors = read_document(case["markdown"].split("\n"))
+    if "error" in case:
+        valid = [error for _, error in errors] == [case["error"]]
+    else:
+        valid = not errors and [target for _, target in links] == case["targets"]
+    if not valid:
+        raise SystemExit(f"Unexpected result for {case['name']}: {links} {errors}")
+    print(f"PASS shared link fixture: {case['name']}")
+for case in fixtures["headings"]:
+    anchors, _, errors = read_document(case["markdown"].split("\n"))
+    if errors or anchors != set(case["anchors"]):
+        raise SystemExit(f"Unexpected anchors for {case['markdown']!r}: {anchors} {errors}")
+    print(f"PASS shared heading fixture: {case['markdown']!r}")
+
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -65,6 +84,13 @@ with tempfile.TemporaryDirectory() as directory:
         ("Unmatched `\n  * * * *\n[Next](after-break.md) `", "no tracked file after-break.md"),
         ("Example `open\n__\n[Ignore](inner.md) close`", None),
         ("```\n_ _ _\n[Ignore](inside.md)\n```\n[Next](after.md)", "no tracked file after.md"),
+        ("[Read the\nguide](missing.md)", "no tracked file missing.md"),
+        ("[Guide](Guide notes.md)", "unrecognized link"),
+        ("[Guide]()", "empty link target"),
+        ("[![Mark](Guide.md)](missing.md)", "no tracked file missing.md"),
+        ("## See [Guide](Guide.md)", "heading needs plain text or code spans"),
+        ("## Tom &amp; Jerry", "heading needs plain text or code spans"),
+        ("## A `[b]` _c_", "heading needs plain text or code spans"),
     ]:
         page.write_text(
             "- ```md\n  > [Ignore](inside-fence.md)\n  ```\n\n"

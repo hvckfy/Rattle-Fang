@@ -1,0 +1,29 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Closed bounded arrays", "version": "1"},
+  "paths": {},
+  "components": {
+    "schemas": {
+      "TextArray": {
+        "type": "object",
+        "properties": {
+          "x": {"type": "array", "items": {"type": "string"}, "maxItems": 1}
+        },
+        "required": ["x"],
+        "additionalProperties": false
+      },
+      "Arrays": {
+        "type": "object",
+        "properties": {
+          "zero": {"type": "array", "items": {"type": "boolean"}, "maxItems": 0},
+          "numbers64": {"type": "array", "items": {"type": "integer", "format": "int64"}, "maxItems": 256},
+          "labels": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+          "numbers32": {"type": "array", "items": {"type": "integer", "format": "int32"}, "maxItems": 2},
+          "flags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 2}
+        },
+        "required": ["labels", "flags"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

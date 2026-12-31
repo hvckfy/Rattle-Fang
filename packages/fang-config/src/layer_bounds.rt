@@ -1,0 +1,9 @@
+#![dialect(Rattle)]
+
+use crate::MAX_LAYERS;
+
+// Production-called scalar cap; not a proof of the entire layer overlay.
+#[total]
+pub(super) fn admitted(count: usize) -> bool
+    ensures { result ≡ leb count types.MAX_LAYERS }
+{ count <= MAX_LAYERS }

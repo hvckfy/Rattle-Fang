@@ -1,0 +1,27 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test", "rattle_binary")
+
+rattle_library(
+    name = "fang_config",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(name = "config_test", crate = ":fang_config", fallback = False)
+
+rattle_binary(
+    name = "config_consumer",
+    root = "tests/consumer.rt",
+    srcs = ["tests/consumer.rt"],
+    proofs = [],
+    deps = [":fang_config", "@rattle//library/std"],
+    fallback = False,
+)
+
+rattle_binary(
+    name = "structured_consumer",
+    root = "tests/structured.rt",
+    srcs = ["tests/structured.rt"],
+    proofs = [],
+    deps = [":fang_config", "@rattle//library/std"],
+    fallback = False,
+)

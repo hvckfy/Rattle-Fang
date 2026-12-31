@@ -141,13 +141,16 @@ impl<T:TimedTransport> Connection<T>{
         if !self.fill(budget)?{return Err(Error::Protocol);}
         let b=self.buffer[self.start];self.start+=1;Ok(b)
     }
-    fn line(&mut self,budget:&Budget<'_>)->Result<Vec<u8>,Error>{
-        let mut line=Vec::new();
+    /// Read one line into `line` without its CRLF. `charged` counts the bytes of its section, CRLFs included.
+    fn line(&mut self,line:&mut Vec<u8>,charged:&mut usize,limit:usize,budget:&Budget<'_>)->Result<(),Error>{
+        line.clear();
         loop{
             let b=self.byte(budget)?;
             if b==b'\r'{
                 if self.byte(budget)?!=b'\n'{return Err(Error::Protocol);}
-                return Ok(line);
+                if line.len()+2>limit-*charged{return Err(Error::Limit);}
+                *charged+=line.len()+2;
+                return Ok(());
             }
             if b==b'\n'{return Err(Error::Protocol);}
             if line.len()>=MAX_LINE{return Err(Error::Limit);}
@@ -155,18 +158,18 @@ impl<T:TimedTransport> Connection<T>{
         }
     }
     fn receive_head(&mut self,budget:&Budget<'_>,method:wire::Method)->Result<ResponseHead,Error>{
-        let mut charged=0usize;
+        let mut line=Vec::new();let mut charged=0usize;
         for _ in 0..MAX_INTERIM+1{
-            let mut block=Vec::new();
+            self.line(&mut line,&mut charged,MAX_HEAD,budget)?;
+            if line.is_empty(){return Err(Error::Protocol);}
+            let mut head=wire::HeadParser::new(&line);
             loop{
-                let line=self.line(budget)?;
-                let n=line.len()+2;
-                if n>MAX_HEAD-charged{return Err(Error::Limit);}
-                charged+=n;
-                block.extend_from_slice(&line);block.extend_from_slice(b"\r\n");
+                self.line(&mut line,&mut charged,MAX_HEAD,budget)?;
                 if line.is_empty(){break;}
+                // A bad line is reported after the last one, so limit, framing and I/O errors take precedence.
+                head=head.and_then(|head|head.field(&line));
             }
-            let head=wire::head(&block,method)?;
+            let head=head?.finish(method)?;
             if head.status()>=200{return Ok(head);}
             if !head.persistent(){return Err(Error::Protocol);}
         }
@@ -266,19 +269,16 @@ impl<T:TimedTransport> Response<'_,T>{
                         if self.connection.byte(&self.budget)?!=b'\r' || self.connection.byte(&self.budget)?!=b'\n'{return Err(Error::Protocol);}
                         self.chunk_end=false;
                     }
-                    let line=self.connection.line(&self.budget)?;
-                    if line.len()+2>MAX_CHUNK_META-self.chunk_meta{return Err(Error::Limit);}
-                    self.chunk_meta+=line.len()+2;
+                    let mut line=Vec::new();
+                    self.connection.line(&mut line,&mut self.chunk_meta,MAX_CHUNK_META,&self.budget)?;
                     let n=wire::chunk_size(&line)?;
                     if n==0{
                         let mut charged=0usize;
                         loop{
-                            let bytes=self.connection.line(&self.budget)?;
-                            if bytes.len()+2>MAX_TRAILERS-charged{return Err(Error::Limit);}
-                            charged+=bytes.len()+2;
-                            if bytes.is_empty(){break;}
+                            self.connection.line(&mut line,&mut charged,MAX_TRAILERS,&self.budget)?;
+                            if line.is_empty(){break;}
                             if self.trailers.len()>=32{return Err(Error::Limit);}
-                            self.trailers.push(wire::trailer(&bytes)?);
+                            self.trailers.push(wire::trailer(&line)?);
                         }
                         self.complete()?;return Ok(0);
                     }
@@ -417,6 +417,146 @@ fn every_fragment_and_body_kind(){
         let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
         let mut data=Vec::new();let mut b=[0;1];loop{let n=r.read(&mut b).unwrap();if n==0{break;}data.extend_from_slice(&b[..n]);}
         assert_eq!(data,b"abc");
+    }
+}
+fn receive(input:&[u8],fragment:usize,method:wire::Method)->Result<ResponseHead,Error>{
+    let budget=Budget{deadline:Deadline::new(Duration::from_secs(8))?,timeouts:test_timeouts(),cancel:None};
+    fake(input,fragment).receive_head(&budget,method)
+}
+// Read a whole response one byte at a time. Return its body and the value of its only X field or trailer.
+fn read_x(c:&mut Connection<Fake>)->Result<(Vec<u8>,Vec<u8>),Error>{
+    let q=Request::new(wire::Method::Get,b"/")?;
+    let mut r=c.start(&q,0,test_timeouts(),None)?.finish()?;
+    let mut body=Vec::new();let mut b=[0;1];
+    while r.read(&mut b)?==1{body.push(b[0]);}
+    let mut values=r.head().fields().iter().chain(r.trailers()).filter(|f|f.name()==b"X");
+    let value=values.next().unwrap().value().to_vec();
+    assert!(values.next().is_none());
+    Ok((body,value))
+}
+// Field lines without a space after the colon that take exactly `size` bytes with their CRLFs.
+fn field_lines(mut size:usize)->Vec<u8>{
+    let mut out=Vec::new();
+    while size>0{
+        let line=size.min(MAX_LINE+2);
+        out.extend_from_slice(b"X:");out.resize(out.len()+line-4,b'v');out.extend_from_slice(b"\r\n");
+        size-=line;
+    }
+    out
+}
+fn field_line_count(count:usize)->Vec<u8>{"X:\r\n".repeat(count).into_bytes()}
+fn chunked_with_trailers(lines:&[u8])->Vec<u8>{
+    let mut input=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nb\r\n0\r\n".to_vec();
+    input.extend_from_slice(lines);input.extend_from_slice(b"\r\n");input
+}
+#[test]
+fn received_field_line_bound(){
+    for (prefix,longest) in [(&b"X:"[..],4094),(&b"X: "[..],4093)]{
+        for length in [longest,longest+1]{
+            let value=vec![b'v';length];
+            let mut line=prefix.to_vec();line.extend_from_slice(&value);line.extend_from_slice(b"\r\n");
+            let mut fixed=b"HTTP/1.1 200 OK\r\n".to_vec();
+            fixed.extend_from_slice(&line);fixed.extend_from_slice(b"Content-Length: 1\r\n\r\nb");
+            for input in [fixed,chunked_with_trailers(&line)]{
+                for fragment in [1,BUF]{
+                    let mut c=fake(&input,fragment);
+                    match read_x(&mut c){
+                        Ok((body,received))=>{assert_eq!(length,longest);assert_eq!(body,b"b");assert!(received==value);}
+                        Err(e)=>{assert_eq!(length,longest+1);assert_eq!(e,Error::Limit);}
+                    }
+                    assert_eq!(c.is_open(),length==longest);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn received_section_bounds(){
+    let interim=b"HTTP/1.1 103 Early Hints\r\n\r\n";
+    let start=b"HTTP/1.1 200 OK\r\n";
+    for interims in 0..MAX_INTERIM+2{
+        let used=interims*interim.len()+start.len()+2;
+        for excess in 0..2{
+            let mut input=Vec::new();
+            for _ in 0..interims{input.extend_from_slice(interim);}
+            input.extend_from_slice(start);
+            input.extend_from_slice(&field_lines(MAX_HEAD-used+excess));
+            input.extend_from_slice(b"\r\n");
+            assert_eq!(input.len(),MAX_HEAD+excess);
+            let error=receive(&input,BUF,wire::Method::Get).err();
+            assert_eq!(error,if excess==0 && interims<=MAX_INTERIM{None}else{Some(Error::Limit)});
+        }
+    }
+    for (lines,error) in [
+        (field_lines(MAX_TRAILERS-2),None),(field_lines(MAX_TRAILERS-1),Some(Error::Limit)),
+        (field_line_count(32),None),(field_line_count(33),Some(Error::Limit)),
+    ]{
+        let mut c=fake(&chunked_with_trailers(&lines),BUF);
+        let q=Request::new(wire::Method::Get,b"/").unwrap();
+        let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
+        assert_eq!(r.read(&mut [0;1]),Ok(1));
+        assert_eq!(r.read(&mut [0;1]).err(),error);
+    }
+    for count in [wire::MAX_FIELDS,wire::MAX_FIELDS+1]{
+        let mut input=start.to_vec();
+        input.extend_from_slice(&field_line_count(count));input.extend_from_slice(b"\r\n");
+        match receive(&input,1,wire::Method::Get){
+            Ok(head)=>{assert_eq!(count,wire::MAX_FIELDS);assert_eq!(head.fields().len(),count);}
+            Err(e)=>{assert_eq!(count,wire::MAX_FIELDS+1);assert_eq!(e,Error::Limit);}
+        }
+    }
+}
+#[test]
+fn fragmented_heads_keep_fields_and_first_body_byte(){
+    let input=b"HTTP/1.1 100 Continue\r\nX-Interim: a\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 201 Created\r\nX-One:\t a b \r\nX-Empty:\r\nContent-Length: 3\r\n\r\n\r\nz";
+    for fragment in 1..input.len()+1{
+        let mut c=fake(input,fragment);
+        let q=Request::new(wire::Method::Get,b"/").unwrap();
+        let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
+        assert_eq!(r.head().status(),201);
+        let fields=r.head().fields();
+        assert_eq!(fields.len(),3);
+        for (field,(name,value)) in fields.iter().zip([(&b"X-One"[..],&b"a b"[..]),(&b"X-Empty"[..],&b""[..]),(&b"Content-Length"[..],&b"3"[..])]){
+            assert_eq!(field.name(),name);assert_eq!(field.value(),value);
+        }
+        let mut body=Vec::new();let mut b=[0;1];
+        while r.read(&mut b).unwrap()==1{body.push(b[0]);}
+        assert_eq!(body,b"\r\nz");drop(r);assert!(c.is_open());
+    }
+}
+#[test]
+fn response_head_syntax_and_ambiguity(){
+    let kind=|input:&[u8],method:wire::Method|receive(input,1,method).unwrap().body_kind();
+    let fixed=receive(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n",1,wire::Method::Get).unwrap();
+    assert_eq!(fixed.body_kind(),BodyKind::Fixed(3));assert!(fixed.persistent());
+    assert_eq!(kind(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",wire::Method::Get),BodyKind::None);
+    assert_eq!(kind(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",wire::Method::Head),BodyKind::None);
+    assert_eq!(kind(b"HTTP/1.1 200 OK\r\n\r\n",wire::Method::Get),BodyKind::Close);
+    assert_eq!(kind(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",wire::Method::Get),BodyKind::Fixed(0));
+    for (input,error) in [
+        (&b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n"[..],Error::Unsupported),
+        (&b"HTTP/1.1 200 OK\nContent-Length: 1\n\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 200 OK\r\n Content-Length: 1\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 200 OK\r\nX : a\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/2.0 200 OK\r\n\r\n"[..],Error::Unsupported),
+        (&b"\r\nHTTP/1.1 200 OK\r\n\r\n"[..],Error::Protocol),
+        (&b"HTTP/1.1 200 OK\r\nX: a\r\n"[..],Error::Protocol),
+    ]{
+        for fragment in [1,BUF]{assert_eq!(receive(input,fragment,wire::Method::Get).err(),Some(error));}
+    }
+    // A bad line does not hide a later limit or framing error of the same head.
+    for start in [&b"HTTP/2.0 200 OK\r\n"[..],b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"]{
+        let mut long=start.to_vec();long.resize(start.len()+MAX_LINE+1,b'x');
+        assert_eq!(receive(&long,BUF,wire::Method::Get).err(),Some(Error::Limit));
+        let mut bare=start.to_vec();bare.extend_from_slice(b"X: a\n\r\n");
+        assert_eq!(receive(&bare,BUF,wire::Method::Get).err(),Some(Error::Protocol));
     }
 }
 #[test]

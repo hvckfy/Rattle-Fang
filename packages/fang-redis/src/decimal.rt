@@ -47,7 +47,7 @@ pub(crate) fn length(bytes: &[u8], max: usize) -> Result<Option<usize>, Error>
         elim result [
             Ok count ↦ elim count [
                 None ↦ bytes.now ≡ [ 45, 49 ]
-              | Some n ↦ (n ≤ max) × (specs.decimal_digits max bytes.now ≡ Ok n)
+              | Some n ↦ (bytes.now ≢ [ 45, 49 ]) × (n ≤ max) × (specs.decimal_digits max bytes.now ≡ Ok n)
             ]
           | Err reason ↦ (bytes.now ≢ [ 45, 49 ]) × (specs.decimal_digits max bytes.now ≡ Err reason)
         ]

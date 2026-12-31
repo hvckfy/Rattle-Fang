@@ -1,0 +1,205 @@
+//! Build trees from object records. No worktree, path expansion or index.
+
+use crate::{CommitInfo, Error, MAX_BLOB_BYTES, MAX_ENTRIES, MAX_LIST_BYTES, Repository,
+    Target, WriteError, decode, process, validate};
+use rattle_process::ExitStatus;
+
+pub const MAX_EDITS: usize = 16;
+const MAX_DEPTH: usize = 16;
+const MAX_DIRECTORIES: usize = 32;
+const MAX_TREE_INPUT: usize = 4 * MAX_LIST_BYTES;
+
+#[derive(Clone, Copy)]
+pub enum Edit<'a> {
+    Create { path: &'a str, data: &'a [u8] },
+    Replace { path: &'a str, data: &'a [u8] },
+    Delete { path: &'a str },
+}
+
+#[derive(Clone, Copy)]
+pub struct Tip<'a> {
+    pub branch: &'a str,
+    pub oid: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub enum MergeMode { FastForward, MergeCommit }
+
+impl<'a> Edit<'a> {
+    fn path(self) -> &'a str {
+        match self {
+            Self::Create { path, .. } | Self::Replace { path, .. } | Self::Delete { path } => path,
+        }
+    }
+
+    fn data(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Create { data, .. } | Self::Replace { data, .. } => Some(data),
+            Self::Delete { .. } => None,
+        }
+    }
+}
+
+fn admit(edits: &[Edit<'_>]) -> Result<(), Error> {
+    if edits.len() > MAX_EDITS { return Err(Error::Limit); }
+    let mut bytes = 0;
+    let mut directories = 0;
+    for (index, edit) in edits.iter().enumerate() {
+        let path = edit.path();
+        if !validate::path(path) || path.bytes().any(|b| b < 32 || b == 127 || b == b'\\') {
+            return Err(Error::InvalidInput);
+        }
+        let mut depth = 0;
+        for component in path.split("/") {
+            if component.eq_ignore_ascii_case(".git") || component.ends_with(".") || component.ends_with(" ") {
+                return Err(Error::InvalidInput);
+            }
+            depth += 1;
+            directories += 1;
+            if depth > MAX_DEPTH || directories > MAX_DIRECTORIES { return Err(Error::Limit); }
+        }
+        if edits[..index].iter().any(|other| other.path() == path) { return Err(Error::InvalidInput); }
+        if let Some(data) = edit.data() {
+            if data.len() > MAX_BLOB_BYTES - bytes { return Err(Error::Limit); }
+            bytes += data.len();
+        }
+    }
+    Ok(())
+}
+
+impl Repository<'_> {
+    fn object_id(&self, bytes: &[u8]) -> Result<String, Error> {
+        decode::oid(decode::line(bytes)?, self.width)
+    }
+
+    fn store(&self, args: &[&str], data: &[u8]) -> Result<String, Error> {
+        let cmd = process::command(self.path, args);
+        self.object_id(&process::input(cmd, self.stop, data, self.width + 1)?)
+    }
+
+    // Each frame retains only the untouched sibling records. Bound their
+    // cumulative size across the complete request, including repeated paths.
+    fn rewrite(&self, tree: &str, path: &str, edit: Edit<'_>, budget: &mut usize)
+        -> Result<String, WriteError> {
+        let (part, rest) = path.split_once("/").unwrap_or((path, ""));
+        let mut siblings = Vec::new();
+        let mut count = 0;
+        let mut found = None;
+        if !tree.is_empty() {
+            let raw = self.git(&["ls-tree", "--full-tree", "-z", tree], MAX_LIST_BYTES.min(*budget))?;
+            *budget -= raw.len();
+            let entries = decode::entries(&raw, self.width, MAX_ENTRIES)?;
+            if self.store(&["mktree", "-z"], &raw)?.as_str() != tree { return Err(Error::InvalidData.into()); }
+            for entry in entries {
+                if entry.name.as_str() == part {
+                    if found.is_some() { return Err(Error::InvalidData.into()); }
+                    found = Some(entry);
+                } else {
+                    let row = format!("{} {} {}\t{}\0", entry.mode, entry.kind, entry.oid, entry.name);
+                    siblings.extend_from_slice(row.as_bytes());
+                    count += 1;
+                }
+            }
+        }
+
+        if rest.is_empty() {
+            let mode = match (edit, found) {
+                (Edit::Create { .. }, None) => "100644",
+                (Edit::Create { .. }, Some(_)) | (_, None) => return Err(WriteError::Conflict),
+                (_, Some(entry)) => match entry.mode.as_str() {
+                    "100644" => "100644",
+                    "100755" => "100755",
+                    _ => return Err(WriteError::Conflict),
+                },
+            };
+            if let Some(data) = edit.data() {
+                let blob = self.store(&["hash-object", "-w", "--no-filters", "--stdin"], data)?;
+                siblings.extend_from_slice(format!("{} blob {}\t{}\0", mode, blob, part).as_bytes());
+                count += 1;
+            }
+        } else {
+            let child = match found {
+                Some(entry) if entry.kind.as_str() == "tree" => entry.oid,
+                None if matches!(edit, Edit::Create { .. }) => String::new(),
+                _ => return Err(WriteError::Conflict),
+            };
+            let next = self.rewrite(&child, rest, edit, budget)?;
+            if !next.is_empty() {
+                siblings.extend_from_slice(format!("040000 tree {}\t{}\0", next, part).as_bytes());
+                count += 1;
+            }
+        }
+        if siblings.is_empty() { return Ok(String::new()); }
+        if siblings.len() > MAX_LIST_BYTES || count > MAX_ENTRIES { return Err(Error::Limit.into()); }
+        Ok(self.store(&["mktree", "-z"], &siblings)?)
+    }
+
+    fn commit_tree(&self, tree: &str, parents: &[&str], info: &CommitInfo<'_>) -> Result<String, Error> {
+        let mut cmd = process::command(self.path, &["-c", "commit.gpgSign=false", "commit-tree", tree]);
+        for parent in parents { cmd.arg(b"-p").arg(parent.as_bytes()); }
+        info.apply(&mut cmd);
+        cmd.arg(b"-m").arg(info.message.as_bytes());
+        self.object_id(&process::input(cmd, self.stop, &[], self.width + 1)?)
+    }
+
+    /// None means an absent branch and an empty starting tree. Only that
+    /// case accepts an empty edit list, to create an empty initial commit.
+    pub fn edit(&self, branch: &str, expected: Option<&str>, edits: &[Edit<'_>], info: &CommitInfo<'_>)
+        -> Result<String, WriteError> {
+        let target = Target::Branch(branch).full()?;
+        info.check()?;
+        admit(edits)?;
+        let mut root = String::new();
+        if let Some(tip) = expected {
+            if edits.is_empty() { return Err(Error::InvalidInput.into()); }
+            root = self.verified_tree(tip)?;
+        }
+        self.expect_ref(&target, expected)?;
+        let mut tree = root.clone();
+        let mut budget = MAX_TREE_INPUT;
+        for edit in edits {
+            tree = self.rewrite(&tree, edit.path(), *edit, &mut budget)?;
+        }
+        if tree.is_empty() { tree = self.store(&["mktree", "-z"], &[])?; }
+        if tree == root { return Err(WriteError::Conflict); }
+        let commit = match expected {
+            Some(parent) => self.commit_tree(&tree, &[parent], info)?,
+            None => self.commit_tree(&tree, &[], info)?,
+        };
+        self.publish_reviewed(&target, expected, Some(&commit), None, info.committer)?;
+        Ok(commit)
+    }
+
+    /// Guard both reviewed branch tips in one ref transaction. Only the
+    /// destination changes, and only after a clean merge.
+    pub fn merge(&self, target: Tip<'_>, source: Tip<'_>, mode: MergeMode, info: &CommitInfo<'_>)
+        -> Result<String, WriteError> {
+        info.check()?;
+        let destination = Target::Branch(target.branch).full()?;
+        let origin = Target::Branch(source.branch).full()?;
+        if destination == origin { return Err(Error::InvalidInput.into()); }
+        let (left, right) = self.review_merge(&destination, target.oid, &origin, source.oid)?;
+        let next = match mode {
+            MergeMode::FastForward => {
+                if left == right || !self.ancestor_pair(&left, &right)? { return Err(WriteError::Conflict); }
+                right.clone()
+            }
+            MergeMode::MergeCommit => {
+                if self.ancestor_pair(&right, &left)? { return Err(WriteError::Conflict); }
+                let args = ["merge-tree", "--write-tree", "--no-messages", left.as_str(), right.as_str()];
+                let (status, data) = process::outcome(self.path, self.stop, &args, MAX_LIST_BYTES)?;
+                match status {
+                    ExitStatus::Exited(0) => {
+                        let tree = self.object_id(&data)?;
+                        self.commit_tree(&tree, &[&left, &right], info)?
+                    }
+                    ExitStatus::Exited(1) => return Err(WriteError::Conflict),
+                    _ => return Err(Error::Git.into()),
+                }
+            }
+        };
+        self.publish_reviewed(&destination, Some(&left), Some(&next),
+            Some((origin.as_str(), right.as_str())), info.committer)?;
+        Ok(next)
+    }
+}

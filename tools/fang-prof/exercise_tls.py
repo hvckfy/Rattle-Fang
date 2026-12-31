@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Profile the existing optional HTTPS fixture, not OpenSSL internals."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
 from pathlib import Path
 import platform
-import selectors
 import ssl
 import statistics
 import subprocess
@@ -41,11 +39,6 @@ def arguments(binary, directory, credentials, mode, count, trace_all):
             str(root), str(directory / "ca.key"), *map(str, invalid), mode, str(count)] + (["--trace-all"] if trace_all else [])
 
 
-def p99(values):
-    ordered = sorted(values)
-    return ordered[(len(ordered) * 99 + 99) // 100 - 1]
-
-
 def load(process, port, ca, client_cpus):
     def client():
         if set(os.sched_getaffinity(0)) != set(client_cpus):
@@ -67,16 +60,13 @@ def load(process, port, ca, client_cpus):
                 assert reader.read(1) == b"", "expected clean TLS EOF"
         assert fixture.count == CONNECTIONS_PER_CLIENT
         return connections, responses
-    start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=CLIENTS) as pool:
-        results = [future.result() for future in [pool.submit(client) for _ in range(CLIENTS)]]
-    elapsed = time.monotonic() - start
+    results, elapsed = ex.timed_load(client, CLIENTS)
     connections = [x for c, _ in results for x in c]
     responses = [x for _, r in results for x in r]
     assert len(connections) == MATCHED_CONNECTIONS and len(responses) == MATCHED_REQUESTS
     return {"connections": len(connections), "completed_responses": len(responses),
             "elapsed_seconds": elapsed, "responses_per_second_including_connections": len(responses) / elapsed,
-            "connection_setup_p99_ns": p99(connections), "response_p99_ns": p99(responses)}
+            "connection_setup_p99_ns": ex.p99(connections), "response_p99_ns": ex.p99(responses)}
 
 
 def cleanup(process, port, ca):
@@ -209,14 +199,7 @@ def run(binary, core, target_mode, target_count, directory, placement_name, plac
             with ex.affinity(placement["server"]):
                 process = subprocess.Popen(arguments(binary, credential_dir, credentials, mode, count, target),
                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                if not selector.select(timeout=15):
-                    raise RuntimeError("HTTPS fixture failed to announce readiness")
-                ready = process.stdout.readline().strip().split()
-            if len(ready) != 2 or ready[0] != "READY":
-                raise RuntimeError("invalid HTTPS fixture readiness")
-            port = int(ready[1])
+            port = ex.read_ready_port(process, timeout=15)
             root, wrong, _, _, _, fingerprints, _ = credentials
             initial_affinity = ex.verify_server_affinity(process.pid, placement["server"])
             if target:
@@ -266,9 +249,7 @@ def run(binary, core, target_mode, target_count, directory, placement_name, plac
             if process.returncode:
                 raise RuntimeError("HTTPS fixture failed")
         finally:
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait()
+            ex.close_fixture(process)
     observed = outcomes(stdout)
     timeline = ex.parse_timeline(stdout)
     stages = ex.parse_stages(stdout, "CORE_STAGE", ex.CORE_NAMES)

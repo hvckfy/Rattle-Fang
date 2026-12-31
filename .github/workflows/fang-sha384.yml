@@ -1,0 +1,78 @@
+name: Fang optional SHA-384 integrity
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-sha384/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - 'packages/fang-tls-openssl/ci/install-openssl.sh'
+      - '.github/workflows/fang-sha384.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-sha384/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - 'packages/fang-tls-openssl/ci/install-openssl.sh'
+      - '.github/workflows/fang-sha384.yml'
+      - '.bazelversion'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  provider:
+    name: SHA-384 integrity (${{ matrix.provider }})
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - name: Install only the reviewed system-reference pin
+        if: matrix.provider == 'system'
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '0'
+          cache-proofs: 'false'
+      - name: Build the optional integrity module
+        env:
+          MODE: ${{ matrix.provider }}
+        working-directory: packages/fang-sha384
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=$MODE" \
+            --sandbox_default_allow_network=false //:fang_sha384
+      - name: Run bounded known-answer and native shim tests
+        env:
+          MODE: ${{ matrix.provider }}
+        working-directory: packages/fang-sha384
+        run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=$MODE" \
+            --sandbox_default_allow_network=false --test_output=all //:sha384_test //:shim_test

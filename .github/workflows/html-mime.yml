@@ -1,0 +1,102 @@
+name: Fang HTML escaping and MIME lookup
+
+on:
+  pull_request:
+    paths:
+      - 'src/html.rt'
+      - 'src/html/**'
+      - 'src/mime.rt'
+      - 'src/mime/**'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'tests/BUILD.bazel'
+      - 'tests/exchange.rt'
+      - 'tests/check_html_mime_proofs.py'
+      - 'tests/check_head_lines_proofs.py'
+      - 'tests/check_proof_graph.py'
+      - 'tests/readiness_identity/check_proofs.py'
+      - '.github/workflows/html-mime.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  negative-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Bind the theorem, typing and verdict chains in the action graph
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # The request-head lines workflow tests the checker itself.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/html-mime-graph.json"
+          sources=(--code src/html/escaping.rt --code src/mime/lookup.rt
+                   --spec specs/Html.antt --spec specs/Mime.antt --spec specs/Lib.antt
+                   --proof proofs/Html.antt --proof proofs/Mime.antt --proof proofs/Invariants.antt
+                   --proof proofs/Lib.antt)
+          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/html-mime-graph.json" "${sources[@]}" \
+            --record "$RUNNER_TEMP/html-mime-proof-chains.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
+            --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"
+      - name: Keep the record of the bound chains
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-html-mime-proof-chains
+          path: ${{ runner.temp }}/html-mime-proof-chains.json
+          if-no-files-found: error
+      - name: Build both verdicts of that graph and run their tests
+        run: |
+          set -euo pipefail
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fang
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=all //:protocol_test //tests:exchange_loopback_test
+          # The files that the checked graph ends in now exist.
+          for made in fang.theorem fang.typing fang.tests.theorem fang.tests.linked-theorem; do
+            test -f "bazel-bin/$made"
+          done
+      - name: Reject planted defects, and publish and run both positive controls
+        run: python3 -I tests/check_html_mime_proofs.py --record "$RUNNER_TEMP/html-mime-controls.json"
+      - name: Keep the record of the controls
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-html-mime-controls
+          path: ${{ runner.temp }}/html-mime-controls.json
+          if-no-files-found: error

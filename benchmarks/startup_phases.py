@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 
+from run import slowest_percent
+
 
 PARTS = ("dial", "exchange", "ttfb", "worker_start_late", "blocked", "late", "dispatch_delay", "exchange_residual")
 
@@ -86,8 +88,7 @@ def phases(raw, clients, per_client, batch, *, trace, rate, stagger_ms):
         raise ValueError("trace mode disagrees with worker data")
     workers = _array(raw, "workers", clients) if trace else None
     latencies = raw["latency_ns"]
-    # Stable sorting gives ties to the smaller flattened ordinal.
-    tail = set(sorted(range(count), key=latencies.__getitem__, reverse=True)[:(count + 99) // 100])
+    tail = set(slowest_percent(latencies))
     groups = {name: defaultdict(list) for name in ("initial", "reconnect", "last", "interior")}
     tail_counts = dict.fromkeys(groups, 0)
     for worker in range(clients):

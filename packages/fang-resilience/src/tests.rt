@@ -214,3 +214,67 @@ fn epoch_overflow_fails_closed_after_physical_release() {
     assert_eq!(core.snapshot().in_flight, 0);
     assert!(matches!(core.admit(2, false), Err(Error::Clock)));
 }
+
+#[test]
+fn timers_and_retry_windows_are_strict_at_the_boundary() {
+    for now in [9u64, 10, 11, u64::MAX] {
+        assert!(matches!(math::timer(now, 10, false, false), Timer::Hold));
+        assert_eq!(matches!(math::timer(now, 10, false, true), Timer::Probe), now >= 10);
+        for admitting in [true, false] {
+            assert_eq!(matches!(math::timer(now, 10, true, admitting), Timer::Reopen), now >= 10);
+        }
+    }
+    assert_eq!(math::retry_time(5, 4, 10), Some(9));
+    assert_eq!(math::retry_time(5, 5, 10), None);
+    assert_eq!(math::retry_time(5, 6, 10), None);
+    assert_eq!(math::retry_time(u64::MAX, 1, u64::MAX), None);
+    assert_eq!(math::retry_time(u64::MAX - 2, 1, u64::MAX), Some(u64::MAX - 1));
+}
+
+#[test]
+fn export_visits_each_index_once_without_holding_a_lock() {
+    let table = PolicySet::new(&vec![Config::bulkhead(1); MAX_ENDPOINTS]).unwrap();
+    let mut visits = 0usize;
+    table.visit_metrics(|index, sample| {
+        assert_eq!(index, visits);
+        assert_eq!(sample.metrics.attempts, 0);
+        let endpoint = table.endpoint(index).unwrap();
+        let mut operation = endpoint.operation(5000, Safety::NeverReplay).unwrap();
+        let permit = operation.try_start().unwrap();
+        assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+        visits += 1;
+    });
+    assert_eq!(visits, MAX_ENDPOINTS);
+    table.visit_metrics(|_, sample| {
+        assert_eq!(sample.in_flight, 0);
+        assert_eq!(sample.metrics.successes, 1);
+        assert_eq!(sample.metrics.retries, 0);
+    });
+}
+
+#[test]
+fn exhausted_retry_budget_does_not_start_probe_time() {
+    let mut config = configured();
+    config.max_in_flight = 2;
+    config.circuit.as_mut().unwrap().failure_threshold = 1;
+    config.circuit.as_mut().unwrap().open_ms = 5;
+    let mut core = Core::new(config);
+    for _ in 0..2 {
+        let retry = core.admit(0, true).unwrap();
+        core.finish(retry, 0, Health::Neutral).unwrap();
+    }
+    let stale = core.admit(0, false).unwrap();
+    let failed = core.admit(0, false).unwrap();
+    core.finish(failed, 0, Health::Failure).unwrap();
+    assert!(matches!(core.admit(span(5), true), Err(Error::RetryBudget)));
+    assert_eq!(core.snapshot().circuit, CircuitState::Open);
+    let probe = core.admit(span(10), true).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::HalfOpen);
+    assert_eq!(core.snapshot().retry_tokens, 0);
+    assert!(matches!(core.admit(span(11), true), Err(Error::BulkheadFull)));
+    core.abandon(stale);
+    core.finish(probe, span(29), Health::Success).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::HalfOpen);
+    assert_eq!(core.snapshot().metrics.retries, 3);
+    assert_eq!(core.snapshot().metrics.stale, 1);
+}
