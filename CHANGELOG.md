@@ -6,6 +6,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- The optional [application logger](packages/fang-log/README.md) writes bounded text or JSON diagnostics with caller-supplied error codes, locations and correlation. See [#755](https://github.com/hvckfy/Rattle-Fang/issues/755).
 - [Parked SSE](docs/DESIGN.md#parked-event-streams) exposes a bounded publisher on the TCP and HTTPS readiness drivers. [Binary handlers](docs/DESIGN.md#nonblocking-binary-streams) may borrow the request head again before accepting and after staging input.
 - Optional [file](packages/fang-files/ready/README.md), [child process](packages/fang-process-stream/README.md) and [Git](packages/fang-git-http/README.md) handlers use binary streams. [Repository operations](packages/rattle-git/README.md) support revision-pinned review and edits.
 - [MCP applications](packages/fang-mcp/README.md#tools-only-application-profile) can filter up to 64 tools by credential and validate closed argument objects using `JsonValue::member_count`.
