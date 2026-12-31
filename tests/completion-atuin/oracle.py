@@ -45,7 +45,11 @@ def client_binary(archive, supplied, root):
         need(supplied.stat().st_size == len(binary) and supplied.read_bytes() == binary,
              "external client differs from the official asset")
         return supplied.resolve()
-    target = root / "atuin"
+    # ATUIN_HOME is a directory in this same temporary root. Keep the
+    # extracted executable separate, with the original CLI basename.
+    tools = root / "bin"
+    tools.mkdir(mode=0o700)
+    target = tools / "atuin"
     target.write_bytes(binary)
     target.chmod(0o700)
     return target
