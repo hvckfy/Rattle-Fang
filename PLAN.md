@@ -10,7 +10,7 @@ Each task has a stable ID. Keep unfinished requirements in this plan and leave t
 
 ## Release milestones
 
-These are issue-gated milestones, not calendar deadlines. `v0.1.0`, `v0.2.0` and [v0.2.1](docs/STATUS.md#release-and-installation) are published. Later versions are planned. A closed issue is necessary evidence of its scope, not enough by itself to authorize a tag. Do not tag an incomplete milestone or silently remove its gates. If evidence changes the scope, update this plan through review before preparing the release.
+The published milestones are `v0.1.0`, `v0.2.0` and [v0.2.1](docs/STATUS.md#release-and-installation). The [v0.3.0 candidate](docs/VERSIONING.md#v030-http2-transport) still requires the checks below and the [release-readiness checks](CONTRIBUTING.md#release-readiness). A closed issue is necessary evidence of its scope, not enough by itself to authorize a tag. Do not tag an incomplete milestone or silently remove its gates. If evidence changes the scope, update this plan through review before preparing the release.
 
 ### Where releases are published
 
@@ -423,7 +423,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 ### Phase 9: Files and protocol integrations
 
 - [ ] **FANG-024: Serve static files and templates safely** — In progress; filesystem-backed serving is blocked on a verified rooted regular-file open contract
-  - [#807](https://github.com/hvckfy/Rattle-Fang/issues/807) tracks the [read prerequisite](docs/STATUS.md#filesystem-path-safety). The optional Linux adapter serves published IDs. The URL policy for directories has no filesystem authority.
+  - [#807](https://github.com/hvckfy/Rattle-Fang/issues/807) tracks the [read prerequisite](docs/STATUS.md#filesystem-path-safety). The optional [Linux adapter](packages/fang-files/linux/README.md#read-only-deployment-trees) serves published IDs and a separate read-only deployment tree under explicit native assumptions.
   - **Objective:** Support common content delivery without path traversal or unsafe rendering.
   - **Current slice:** Bounded in-memory attachment responses with an application-chosen ASCII filename. The [consumer fixture](tests/consumer/attachment_example.rt) serves fixed bytes on literal GET and HEAD routes.
   - **MIME slice:** [`mime_type_for_name`](docs/DESIGN.md#mime-types-by-name) maps a fixed extension set on application-provided names and falls back to `application/octet-stream`.

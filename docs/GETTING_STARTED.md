@@ -85,7 +85,7 @@ Fang is available through three separate channels. Each one has its own version,
 | [Community registry](#community-registry), unofficial | `0.1.0` only | `bazel_dep` with the registry configuration |
 | [Checkout](#checkout-of-master) of `master` | Unreleased | `local_path_override` to the checkout |
 
-This guide describes `master`, including features added after the releases. `MODULE.bazel` on `master` can declare the same version as the latest release, so the version number alone does not identify a release. Each tag has its own copy of the documentation.
+This guide covers the [v0.3.0 candidate](VERSIONING.md#v030-http2-transport). For the published source archive, use the documentation at its tag. The version in `MODULE.bazel` alone does not establish [publication](STATUS.md#release-and-installation). Use optional adapters from the same revision as Fang.
 
 With every channel, supply the pinned Rattle module with its prebuilt compiler using `--override_module="rattle=$RATTLE_WORKSPACE"` and Bazel 9.3.1. Follow the [toolchain requirements](STATUS.md#rattle-baseline) and the [consumer build target](../tests/consumer/BUILD.bazel) for a Rattle application.
 

@@ -4,9 +4,26 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+## 0.3.0
+
+Release [v0.3.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.3.0), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.
+
 ### Added
 
-- The optional [H2-only TLS listener](packages/fang-https-openssl/README.md#explicit-h2-only-tls-listener-experimental-candidate) requires ALPN `h2` on a dedicated port. The existing HTTP/1 listener keeps its protocol policy. See [#403](https://github.com/hvckfy/Rattle-Fang/issues/403).
+- [`Http2Server::run_tls_h2`](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/src/http2_server.rt), `Http2TlsTransport` and `Http2TlsStep` let a trusted nonblocking adapter serve buffered HTTP/2 over TLS. The application still selects cleartext prior knowledge with `Http2Server::run`. Core Fang has no new TLS dependency. See [#403](https://github.com/hvckfy/Rattle-Fang/issues/403).
+
+### Fixed
+
+- [HTTP/2 workers](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/src/http2_session.rt) recheck the deadline and local stop flag when admitting a queued callback. Local shutdown cancels queued work. Handlers that have already started still stop cooperatively.
+
+### Optional packages and tools
+
+- [`fang_https_openssl` 0.1.0](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/packages/fang-https-openssl/README.md#explicit-h2-only-tls-listener-experimental-candidate) adds `H2TlsIdentity` and `H2TlsServer` in the alternative `//h2:fang_https_openssl` target. This listener requires ALPN `h2` on a dedicated port. Select one target per binary. The existing HTTP/1 listener keeps its protocol policy.
+- [`fang_files` 0.1.0](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/packages/fang-files/README.md#directory-url-policy) adds single-pass path decoding, `directory::Manifest` for up to 4,096 published paths and `TransferSlots` for concurrent transfers. A missing path can select a fallback document. A denied lookup or a missing directory index cannot. See [#807](https://github.com/hvckfy/Rattle-Fang/issues/807).
+- [`fang_files_linux` 0.1.0](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/packages/fang-files/linux/README.md#read-only-deployment-trees) adds `Tree` for a private immutable deployment. It retains a root descriptor and requires Linux `openat2` and procfs. **Breaking build change** for consumers that pin the eight foreign imports from v0.2.1. Add `fang_files_linux::ffi::fang_files_open_relative` to match the [nine contracts](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/packages/fang-files/linux/BUILD.bazel) and use the matching C shim.
+- [`fang_files_http` 0.1.0](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/packages/fang-files/http/README.md) adds `Site::published` and `Site::directory` for GET and HEAD with slash redirects, index files and optional fallback.
+- [`fang_files_ready` 0.1.0](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/packages/fang-files/ready/README.md) adds `Files::download_path`, `Work::request_path` and `Work::redirect_directory`. A bounded worker can resolve the original path and request a local 308 redirect that preserves the query.
+- `fang_auth`, `fang_files_http`, `fang_files_ready`, `fang_git_http`, `fang_grpc_server`, `fang_https_openssl`, `fang_mcp`, `fang_process_stream`, `fang_uuid_json` and `fang_dev_mcp` declare `fang` 0.3.0. All retain version 0.1.0. Use the same [source revision](https://github.com/hvckfy/Rattle-Fang/blob/v0.3.0/docs/VERSIONING.md#v030-http2-transport) for these modules and Fang.
 
 ## 0.2.1
 

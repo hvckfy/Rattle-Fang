@@ -2,7 +2,7 @@
 
 Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). For measured throughput and P99 latency, start with the [four-server results](benchmarks.md#latest-verified-results).
 
-The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
+This checkout describes the [v0.3.0 candidate](VERSIONING.md#v030-http2-transport). The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows development. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
 
 ## Index
 

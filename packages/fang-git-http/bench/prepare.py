@@ -67,7 +67,7 @@ rattle_library(
             "fang_tls_openssl": PACKAGES / "fang-tls-openssl",
             "fang_openssl_backend": PACKAGES / "fang-openssl-backend",
         }.items():
-            version = {"fang": "0.2.1", "rattle_process": "0.2.0"}.get(name, "0.1.0")
+            version = {"fang": "0.3.0", "rattle_process": "0.2.0"}.get(name, "0.1.0")
             module.write(f'bazel_dep(name = "{name}", version = "{version}")\n')
             module.write(f'local_path_override(module_name = "{name}", path = {json.dumps(str(path))})\n')
         module.write(toolchain)

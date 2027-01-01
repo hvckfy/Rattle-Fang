@@ -4,7 +4,7 @@
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle) with explicit resource limits. It serves HTTP/1 requests and includes routing, middleware and application helpers. The API is unstable. Fang and Rattle are unsuitable for production use.
 
-These docs follow `master`. For `v0.2.1`, download the source archive and SHA-256 manifest from the release page. Check [release status](docs/STATUS.md#release-and-installation) for independent reproduction, [compatibility](docs/VERSIONING.md) for version guarantees and the [changelog](CHANGELOG.md) for unreleased changes.
+For `v0.2.1`, download the source archive and SHA-256 manifest from the release page. This checkout also describes the [v0.3.0 candidate](docs/VERSIONING.md#v030-http2-transport). See the [changelog](CHANGELOG.md) for changes and [release status](docs/STATUS.md#release-and-installation) for publication and independent reproduction.
 
 ## Quick start
 

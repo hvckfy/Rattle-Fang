@@ -56,6 +56,17 @@ The [API inventory workflow](../.github/workflows/api-inventory.yml) reports add
 
 Each Fang version builds with one exact Rattle revision and one Bazel version. The revision is the one the [Rattle baseline](STATUS.md#rattle-baseline) records at the tagged commit, and the Bazel version is in [`.bazelversion`](../.bazelversion). The [changelog](../CHANGELOG.md) names both for each version. Moving to another Rattle revision needs at least a new minor version before 1.0, even when the Fang API stays the same, because a new toolchain can reject code that compiled before. After 1.0, a toolchain change that breaks supported consumers is a breaking change, as above.
 
+## v0.3.0 HTTP/2 transport
+
+The [v0.3.0 candidate](../CHANGELOG.md#030) targets Linux with the same Rattle revision (`3237c1496bb7566637d2bacf51c67d8c984d4e56`) and Bazel version (`9.3.1`) as v0.2.1. The module version and changelog identify the candidate. Check [release status](STATUS.md#release-and-installation) for publication and independent reproduction.
+
+When upgrading from v0.2.1, take the core and its optional adapters from the same source revision. The adapters still declare version 0.1.0, including those that now request `fang` 0.3.0. Use local overrides for the matching modules.
+
+- **Existing listeners.** Keep the HTTP/1 target and `Http2Server::run` for their existing protocols. The HTTP/2 listener checks for local shutdown and expired deadlines before starting queued callbacks. Allow running callbacks to finish cooperatively.
+- **Encrypted HTTP/2.** Select the [H2 target](../packages/fang-https-openssl/README.md#explicit-h2-only-tls-listener-experimental-candidate) with its exact foreign contracts. It also exposes the HTTP/1 server for use on a separate port. Linking both targets would duplicate the crate. Only the new `Http2TlsTransport` trait and `Http2TlsStep` enum introduce required methods and variants in the [API transition](../tools/api/changes/85c0893d29c99b478c14e018f6d2ed19d5acf7a0c8f2bc104a7ad933cdeeb51e-848659ff5b9c28db39ea55ef0793e61303856914960706dcefc4e4430fcdf039.json). Existing implementations and matches need no new methods or arms. The [hybrid TLS evaluation](HYBRID_TLS_EVALUATION.md) changes no provider defaults.
+- **Linux file adapter.** Consumers with the old eight-import list must add `fang_files_linux::ffi::fang_files_open_relative` and rebuild with the matching shim. Use the exact [nine imports](../packages/fang-files/linux/BUILD.bazel), including for existing literal routes that link this adapter. The portable `fang_files` module needs no foreign imports.
+- **File serving.** Applications opting into [directory selection](../packages/fang-files/README.md#directory-url-policy) must authorize the request before lookup. For [Linux tree access](../packages/fang-files/linux/README.md#read-only-deployment-trees), use a separate immutable deployment root and assign a fresh generation to each deployment. Keep upload destinations separate.
+
 ## v0.2.1 accumulated changes
 
 [Fang v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1) is an experimental, source-only release for Linux with the toolchain of v0.2.0: Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`. It collects the changes since v0.2.0 and completes no later milestone: encrypted HTTP/2 stays with v0.3.0. The [changelog](../CHANGELOG.md) lists every change. The [release status](STATUS.md#release-and-installation) records publication and reproduction.
