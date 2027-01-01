@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 
 //! URL selection only. Confinement and object identity belong to a rooted reader.
+mod bounds;
+use self::bounds::Action;
 use crate::Error;
 
 const PATH_BYTES: usize = 2048;
@@ -49,7 +51,7 @@ fn append_name(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     let start = out.len();
     let mut i = 0;
     while i < raw.len() {
-        if out.len() - start == NAME_BYTES { return Err(Error::Limit); }
+        if !bounds::name_room(out.len() - start) { return Err(Error::Limit); }
         let mut byte = raw[i];
         i += 1;
         if byte == b'%' {
@@ -59,11 +61,7 @@ fn append_name(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         } else if !unreserved(byte) && !b"!$&'()*+,;=:@".contains(&byte) {
             return Err(Error::Invalid);
         }
-        // A decoded percent would make a second decoding ambiguous.
-        if byte < 32 || byte == 127 || matches!(byte, b'/' | b'\\' | b'%')
-            || (byte == b'.' && out.len() == start) {
-            return Err(Error::Invalid);
-        }
+        if !bounds::allowed_byte(byte, out.len() == start) { return Err(Error::Invalid); }
         out.push(byte);
     }
     Ok(())
@@ -104,25 +102,23 @@ impl Path<'_> {
     /// Consume the original selection. Index and fallback are terminal
     /// regular-file lookups. Neither may trigger another policy decision.
     pub fn select(self, entry: Entry, index: Option<&[u8]>, fallback: Option<&[u8]>) -> Selection {
-        if self.relative.is_empty() && entry != Entry::Directory { return Selection::Refused; }
-        let slash = self.raw.ends_with(b"/");
-        match entry {
-            Entry::Refused => Selection::Refused,
-            Entry::File => if slash { Selection::Refused } else { Selection::Serve },
-            Entry::Directory => {
-                if !slash {
-                    if self.raw.len() == PATH_BYTES { return Selection::Refused; }
-                    let mut location = self.raw.to_vec();
-                    location.push(b'/');
-                    return Selection::Redirect(location);
-                }
+        match bounds::action(entry, self.relative.is_empty(), self.raw.ends_with(b"/")) {
+            Action::Refused => Selection::Refused,
+            Action::Serve => Selection::Serve,
+            Action::Redirect => {
+                if self.raw.len() == PATH_BYTES { return Selection::Refused; }
+                let mut location = self.raw.to_vec();
+                location.push(b'/');
+                Selection::Redirect(location)
+            }
+            Action::TryIndex => {
                 let Some(name) = index else { return Selection::Missing; };
-                if !configured_name(name) || self.relative.len() + 1 + name.len() > PATH_BYTES {
+                if !configured_name(name) || !bounds::index_room(self.relative.len(), name.len()) {
                     return Selection::Refused;
                 }
                 Selection::Index(name.to_vec())
             }
-            Entry::Missing => {
+            Action::TryFallback => {
                 let Some(name) = fallback else { return Selection::Missing; };
                 if !configured_name(name) { return Selection::Refused; }
                 if self.relative.as_slice() == name { return Selection::Missing; }

@@ -52,9 +52,7 @@ case "$1" in
         cd consumer
         suite_build --@fang_openssl_backend//:mode=system //:transfers
         ledger=bazel-bin/transfers.verdict.axioms
-        grep -F 'axiom fang_https_openssl::ffi::' "$ledger"
-        grep -v '^axiom fang_https_openssl::ffi::' "$ledger" > "$RUNNER_TEMP/transfers.storage"
-        bash ../../linux/check-imports.sh "$RUNNER_TEMP/transfers.storage"
+        bash ../../linux/check-imports.sh "$ledger" --with-https
         timeout --kill-after=10s 12m python3 -IB integration.py ./bazel-bin/transfers ;;
     config)
         cd packages/fang-config

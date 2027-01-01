@@ -127,15 +127,33 @@ int main(void) {
     int first = draft(root, "one");
     assert(fang_files_publish(root, first, 1) == 0);
     fang_files_close(first);
-    fail_lookup = EXDEV;
-    assert(snapshot(root, 1) < 0 && fang_files_create(root) < 0);
+    uint64_t unchanged = UINT64_MAX;
+    int stable = descriptors();
+    for (int i = 0; i < 2; ++i) {
+        fail_lookup = i ? EXDEV : ENOSYS;
+        assert(fang_files_snapshot(root, 1, &unchanged) < 0 && fang_files_create(root) < 0);
+        assert(unchanged == UINT64_MAX && data_opens == 0 && descriptors() == stable);
+    }
     fail_lookup = 0;
     int second = draft(root, "two");
+    /* A retained descriptor must not bypass a change of publication policy. */
+    assert(chmod("store", 0750) == 0);
+    assert(fang_files_snapshot(root, 1, &unchanged) < 0 && fang_files_create(root) < 0);
+    assert(fang_files_publish(root, second, 7) < 0);
+    assert(unchanged == UINT64_MAX && data_opens == 0 && descriptors() == stable + 1);
+    assert(chmod("store", 0700) == 0);
     assert(fang_files_publish(root, second, 1) < 0);
     assert(fang_files_publish(root, second, 2) < 0);
     assert(fang_files_publish(root, second, 3) < 0);
     fang_files_close(second);
-    expect(snapshot(root, 1), "one");
+    int pinned = snapshot(root, 1);
+    assert(pinned >= 0 && link("store/object-1", "alias") == 0);
+    uint8_t unread[3] = {1, 2, 3};
+    assert(fang_files_read(pinned, 0, unread, sizeof(unread)) < 0);
+    assert(unread[0] == 1 && unread[1] == 2 && unread[2] == 3);
+    assert(unlink("alias") == 0);
+    expect(pinned, "one");
+    assert(descriptors() == stable);
 
     int writer = draft(root, "two");
     assert(fang_files_publish(root, writer, 7) == 0);

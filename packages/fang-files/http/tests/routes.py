@@ -68,7 +68,7 @@ def serve(base, fault=False):
             server.wait()
 
 
-def wire_head(port, path, headers, missing=False):
+def wire_head(port, base, path, headers, missing=False):
     # HTTPResponse.read() suppresses a HEAD payload regardless of the actual
     # wire bytes. Read the underlying stream through the first byte after CRLF.
     with socket.create_connection(("127.0.0.1", port), timeout=8) as client, client.makefile("rb") as reader:
@@ -83,6 +83,7 @@ def wire_head(port, path, headers, missing=False):
             raw.extend(line)
             if line == b"\r\n":
                 break
+        expect(str(base).encode() not in raw, "local path in HEAD response")
         result = http.client.parse_headers(io.BytesIO(raw))
         expect(result["Connection"] == "close" and not result["Transfer-Encoding"] and
                len(result.get_all("Content-Length", [])) == (0 if missing else 1), "HEAD framing")
@@ -90,11 +91,11 @@ def wire_head(port, path, headers, missing=False):
         return result
 
 
-def check_resume(port, exchange):
+def check_resume(port, base, exchange):
     split = 81923
     resume = {"Range": f"bytes={split}-", "If-Range": '"object-8"'}
     exchange("GET", RELEASE, 404, headers=resume)
-    head = wire_head(port, RELEASE, {**ACCESS, **resume})
+    head = wire_head(port, base, RELEASE, {**ACCESS, **resume})
     expect(head["ETag"] == resume["If-Range"] and head["Content-Length"] == str(len(ORIGINAL)), "release HEAD")
     first, prefix = exchange("GET", RELEASE, 206, headers={**ACCESS, "Range": f"bytes=0-{split - 1}"})
     last, suffix = exchange("GET", RELEASE, 206, headers={**ACCESS, **resume, "Accept-Encoding": "gzip"})
@@ -117,7 +118,7 @@ def check_resume(port, exchange):
         headers, body = exchange("GET", RELEASE, 200, headers={**ACCESS, **stale})
         expect(headers["ETag"] == '"object-9"' and not headers["Content-Range"], "stale range")
         expect(headers["Content-Length"] == str(len(REPLACEMENT)) and body == REPLACEMENT, "full replacement")
-    current = wire_head(port, RELEASE, {**ACCESS, **resume})
+    current = wire_head(port, base, RELEASE, {**ACCESS, **resume})
     for key in ("Content-Type", "Content-Length", "Accept-Ranges", "ETag", "Cache-Control"):
         expect(current[key] == headers[key], f"replacement HEAD metadata {key}")
     with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
@@ -127,6 +128,9 @@ def check_resume(port, exchange):
 
 
 def run(server, root, port, fault):
+    # Cover both the original bootstrap path and the renamed, retained root.
+    base = root.parent
+
     def exchange(method, path, status, body=None, headers=None):
         client = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
         try:
@@ -136,8 +140,8 @@ def run(server, root, port, fault):
             result = response.read(MAX_BODY + 1)
             expect(len(result) <= MAX_BODY and (length is None or length == len(result)), "response length")
             expect(response.status == status, f"{method} {path} unexpected {response.status}")
-            expect(str(root).encode() not in result, "leaked a local path")
-            expect(str(root.parent).encode() not in response.headers.as_bytes(), "leaked a local header path")
+            expect(str(base).encode() not in result, "leaked a local path")
+            expect(str(base).encode() not in response.headers.as_bytes(), "leaked a local header path")
             return response.headers, result
         finally:
             client.close()
@@ -162,20 +166,20 @@ def run(server, root, port, fault):
                  "/static/directory", "/static/writable",
                  "/static/%72eport.TXT", "/static/../outside", "/static/%2e%2e%2foutside"):
         exchange("GET", path, 404)
-        missing = wire_head(port, path, {}, missing=True)
-        expect(not missing["ETag"] and str(root).encode() not in missing.as_bytes(), "missing metadata leak")
+        missing = wire_head(port, base, path, {}, missing=True)
+        expect(not missing["ETag"], "missing metadata leak")
     unknown = "/static/plain.unknownext"
     headers, data = exchange("GET", unknown, 200)
     expect(data == b"0123456789abcdef", "inclusive response limit")
     expect(headers["Content-Type"] == "application/octet-stream", "unknown MIME fallback")
-    bare = wire_head(port, unknown, {})
+    bare = wire_head(port, base, unknown, {})
     for key in ("Content-Type", "Content-Length", "ETag", "Cache-Control", "X-Content-Type-Options"):
         expect(bare.get_all(key) == headers.get_all(key) and len(bare.get_all(key, [])) == 1, "HEAD parity")
     # A name switched to a link before the next request must fail closed.
     (root / "object-12").rename(root / "retained")
     (root / "object-12").symlink_to(root.parent / "outside")
     exchange("GET", unknown, 404)
-    wire_head(port, unknown, {}, missing=True)
+    wire_head(port, base, unknown, {}, missing=True)
     # A short body must drop the unnamed prefix before the next request.
     with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
         client.sendall(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\nabc")
@@ -192,12 +196,12 @@ def run(server, root, port, fault):
                  "/static/" + "a" * 512):
         headers, _ = exchange("GET", path, 404, headers={"Range": "bytes=0-1"})
         expect(not headers["ETag"] and not headers["Content-Range"], "nonliteral alias exposed metadata")
-        wire_head(port, path, {}, missing=True)
+        wire_head(port, base, path, {}, missing=True)
     get, data = exchange("GET", url, 200)
     expect(data == b"abcdefghij" and get["Content-Type"] == "text/plain", "full response")
     expect(get["Content-Length"] == "10" and get["Accept-Ranges"] == "bytes", "metadata")
     expect(get["ETag"] == '"object-1"' and get["X-Content-Type-Options"] == "nosniff", "identity")
-    head = wire_head(port, url, {"Range": "bytes=3-5"})
+    head = wire_head(port, base, url, {"Range": "bytes=3-5"})
     for key in ("Content-Type", "Content-Length", "Accept-Ranges", "ETag", "Cache-Control"):
         expect(head[key] == get[key], f"HEAD metadata {key}")
     for field, interval, expected in (("2-4", "2-4", b"cde"), ("7-", "7-9", b"hij"),
@@ -232,7 +236,7 @@ def run(server, root, port, fault):
                    {"Range": "bytes=5-", "If-Range": '"old"'}, {"If-None-Match": '"object-6"'}):
         headers, _ = exchange("GET", "/static/large", 404, headers=fields)
         expect(not headers["Content-Range"] and not headers["ETag"], "oversized object metadata")
-    check_resume(port, exchange)
+    check_resume(port, base, exchange)
 
     multipart = {"Content-Type": "multipart/form-data; boundary=example"}
     start = (b'--example\r\nContent-Disposition: form-data; name="file"; filename="../outside"'

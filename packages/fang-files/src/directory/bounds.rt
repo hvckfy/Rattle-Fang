@@ -1,0 +1,60 @@
+#![dialect(Rattle)]
+
+use super::{Entry, NAME_BYTES, PATH_BYTES};
+
+// Check capacity before decoding, so a full component still reports Limit
+// even when the next escape is malformed.
+#[total]
+pub(super) fn name_room(used: usize) -> bool
+    ensures { result ≡ ltb used 255 }
+{
+    used < NAME_BYTES
+}
+
+// Apply the same decision to literal and escaped bytes. A surviving percent
+// would make a second decoding ambiguous. UTF-8 is checked on the whole path.
+#[total]
+pub(super) fn allowed_byte(byte: u8, first: bool) -> bool
+    ensures {
+        result ≡ (leb 32 byte && not (eqb byte 127) && not (eqb byte 47)
+            && not (eqb byte 92) && not (eqb byte 37) && (not first || not (eqb byte 46)))
+    }
+{
+    byte >= 32 && byte != 127 && byte != b'/' && byte != b'\\' && byte != b'%'
+        && (!first || byte != b'.')
+}
+
+#[total]
+pub(super) fn index_room(parent: usize, child: usize) -> bool
+    ensures { result ≡ leb (parent + 1 + child) 2048 }
+{
+    if parent >= PATH_BYTES { return false; }
+    child <= PATH_BYTES - 1 - parent
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Action { Serve, Redirect, TryIndex, TryFallback, Refused }
+
+// Only an absent non-root entry may reach the fallback name check. The
+// supplied entry classification is a premise of this decision.
+#[total]
+pub(super) fn action(entry: Entry, root: bool, slash: bool) -> Action
+    ensures {
+        result ≡ elim entry [
+            types.directory-Entry.File ↦ cond (root || slash)
+                types.directory-bounds-Action.Refused types.directory-bounds-Action.Serve
+          | types.directory-Entry.Directory ↦ cond slash
+                types.directory-bounds-Action.TryIndex types.directory-bounds-Action.Redirect
+          | types.directory-Entry.Missing ↦ cond root
+                types.directory-bounds-Action.Refused types.directory-bounds-Action.TryFallback
+          | types.directory-Entry.Refused ↦ types.directory-bounds-Action.Refused
+        ]
+    }
+{
+    match entry {
+        Entry::File => if root || slash { Action::Refused } else { Action::Serve },
+        Entry::Directory => if slash { Action::TryIndex } else { Action::Redirect },
+        Entry::Missing => if root { Action::Refused } else { Action::TryFallback },
+        Entry::Refused => Action::Refused,
+    }
+}

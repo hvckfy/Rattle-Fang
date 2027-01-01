@@ -30,11 +30,32 @@ fn reject_empty_hidden_invalid_or_ambiguous_names() {
 }
 
 #[test]
+fn all_single_byte_escapes_at_the_start_and_inside_a_name() {
+    let digits = b"0123456789ABCDEF";
+    for n in 0..256 {
+        let high = digits[n / 16];
+        let low = digits[n % 16];
+        let byte = n as u8;
+        // A single non-ASCII byte cannot complete a UTF-8 character here.
+        let printable = byte >= 32 && byte < 127 && !b"/\\%".contains(&byte);
+        let first = [b'/', b'%', high, low];
+        let later = [b'/', b'a', b'%', high, low];
+        assert_eq!(parse(b"/", &first).is_ok(), printable && byte != b'.');
+        let parsed = parse(b"/", &later);
+        assert_eq!(parsed.is_ok(), printable);
+        if let Ok(path) = parsed { assert_eq!(path.relative(), &[b'a', byte]); }
+    }
+}
+
+#[test]
 fn component_and_path_limits_include_decoding_and_redirects() {
     let mut encoded = b"/".to_vec();
     for _ in 0..255 { encoded.extend_from_slice(b"%41"); }
     assert_eq!(parse(b"/", &encoded).unwrap().relative().len(), 255);
     encoded.push(b'a');
+    assert!(matches!(parse(b"/", &encoded), Err(Error::Limit)));
+    encoded.pop();
+    encoded.push(b'%');
     assert!(matches!(parse(b"/", &encoded), Err(Error::Limit)));
     let mut full = Vec::new();
     for _ in 0..8 {
@@ -51,8 +72,22 @@ fn component_and_path_limits_include_decoding_and_redirects() {
     let redirect = parse(b"/", &full).unwrap().select(Entry::Directory, None, None);
     full.push(b'/');
     assert_eq!(redirect, Selection::Redirect(full.clone()));
+    assert_eq!(parse(b"/", &full).unwrap().select(Entry::Directory, Some(b"i"), None),
+        Selection::Index(b"i".to_vec()));
     assert_eq!(parse(b"/", &full).unwrap().select(Entry::Directory, Some(b"index.html"), None),
         Selection::Refused);
+}
+
+#[test]
+fn only_non_root_absence_admits_fallback_with_or_without_a_trailing_slash() {
+    for entry in [Entry::File, Entry::Directory, Entry::Missing, Entry::Refused] {
+        for raw in ["/app", "/app/", "/app/x", "/app/x/"] {
+            let path = parse(b"/app", raw.as_bytes()).unwrap();
+            let decision = path.select(entry, Some(b"index.html"), Some(b"fallback.html"));
+            let expected = entry == Entry::Missing && (raw == "/app/x" || raw == "/app/x/");
+            assert_eq!(matches!(decision, Selection::Fallback(_)), expected);
+        }
+    }
 }
 
 #[test]
