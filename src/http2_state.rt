@@ -114,19 +114,6 @@ impl Connection {
         self.streams.iter().position(|entry| entry.id == id)
     }
 
-    fn was_seen(&self, id: u32) -> bool {
-        let mut left = 0;
-        let seen = self.history.ids();
-        let mut right = seen.len();
-        while left < right {
-            let middle = left + (right - left) / 2;
-            let value = seen[middle];
-            if value == id { return true; }
-            if value < id { left = middle + 1; } else { right = middle; }
-        }
-        false
-    }
-
     fn idle(&self, id: u32) -> bool {
         id == 0 || id % 2 == 0 || id > self.history.highest()
     }
@@ -251,34 +238,24 @@ impl Connection {
     /// unless the connection terminates. The caller must pass global admission
     /// capacity and retain its reservation for an Opened result.
     pub(super) fn begin_headers(&mut self, id: u32, end_stream: bool, admit: bool, now: u64) -> Result<HeaderAdmission, Error> {
-        if self.pending.is_some() || id == 0 || id % 2 == 0 || id as usize > MAX_WINDOW {
+        if !admission::can_begin(&self.pending, id) {
             return Err(connection(ErrorCode::Protocol));
         }
         let disposition = if let Some(index) = self.index(id) {
-            let entry = &self.streams[index];
-            if entry.remote_end { HeaderAdmission::Closed }
-            else if !entry.headers || !end_stream { HeaderAdmission::Invalid }
-            else { HeaderAdmission::Trailers }
+            admission::additional_headers(&self.streams[index], end_stream)
         } else if id <= self.history.highest() {
             // A previously seen closed ID can be an in-flight block after
             // local reset; keep HPACK state and do not send repeated RSTs.
             // A skipped lower ID cannot establish a new stream (RFC 5.1.1).
-            if !self.was_seen(id) { return Err(connection(ErrorCode::Protocol)); }
+            if !self.history.contains(id) { return Err(connection(ErrorCode::Protocol)); }
             HeaderAdmission::Discard
         } else {
             if !self.stream_events.take(now) { return Err(connection(ErrorCode::EnhanceYourCalm)); }
             if !self.history.record(id) {
                 return Err(connection(ErrorCode::EnhanceYourCalm));
             }
-            if !admission::can_open(self.drain.is_some(), admit, self.streams.len(), STREAM_LIMIT) {
-                HeaderAdmission::Refused
-            } else {
-                let send = StreamWindow::new(self.peer_initial).ok_or(connection(ErrorCode::FlowControl))?;
-                self.streams.push(Stream { id, send,
-                    receive: Receive::new(), headers: false,
-                    remote_end: false, local_end: false, dispatched: false });
-                HeaderAdmission::Opened
-            }
+            admission::open(&mut self.streams, id, self.peer_initial, self.drain.is_some(), admit)
+                .ok_or(connection(ErrorCode::FlowControl))?
         };
         self.pending = Some(PendingHeaders { id, disposition, end_stream });
         Ok(disposition)
@@ -288,31 +265,23 @@ impl Connection {
     /// fields violate message semantics, the caller sets valid=false.
     /// A returned stream error does not rewind the HPACK decoder.
     pub(super) fn finish_headers(&mut self, valid: bool) -> Result<HeaderAdmission, Error> {
-        let Some(pending) = self.pending.take() else { return Err(connection(ErrorCode::Protocol)); };
+        let Some(pending) = admission::take_headers(&mut self.pending) else {
+            return Err(connection(ErrorCode::Protocol));
+        };
         match pending.disposition {
-            HeaderAdmission::Opened | HeaderAdmission::Trailers => {
-                let Some(index) = self.index(pending.id) else { return Ok(HeaderAdmission::Discard); };
-                if !valid {
-                    self.remove(pending.id);
-                    return Err(stream(pending.id, ErrorCode::Protocol));
-                }
-                self.streams[index].headers = true;
-                self.streams[index].remote_end = pending.end_stream;
+            HeaderAdmission::Refused | HeaderAdmission::Discard => return Ok(pending.disposition),
+            _ => (),
+        }
+        let Some(index) = self.index(pending.id) else { return Ok(HeaderAdmission::Discard); };
+        match admission::finish_headers(&mut self.streams[index], pending, valid) {
+            Ok(disposition) => {
                 self.reap(pending.id);
-                Ok(pending.disposition)
+                Ok(disposition)
             }
-            HeaderAdmission::Invalid => {
-                if self.index(pending.id).is_none() { return Ok(HeaderAdmission::Discard); }
-                self.remove(pending.id);
-                Err(stream(pending.id, ErrorCode::Protocol))
+            Err(code) => {
+                self.remove_index(index);
+                Err(stream(pending.id, code))
             }
-            HeaderAdmission::Closed => {
-                if self.index(pending.id).is_none() { return Ok(HeaderAdmission::Discard); }
-                self.remove(pending.id);
-                Err(stream(pending.id, ErrorCode::StreamClosed))
-            },
-            HeaderAdmission::Discard => Ok(HeaderAdmission::Discard),
-            HeaderAdmission::Refused => Ok(HeaderAdmission::Refused),
         }
     }
 
@@ -401,8 +370,7 @@ impl Connection {
     /// exactly-once completion ownership remain scheduler responsibilities.
     pub(super) fn can_publish(&self, id: u32) -> bool {
         if let Some(index) = self.index(id) {
-            let entry = &self.streams[index];
-            entry.dispatched && !entry.local_end
+            admission::can_publish(&self.streams[index])
         } else { false }
     }
 
@@ -451,8 +419,7 @@ impl Connection {
     pub(super) fn finish_local(&mut self, id: u32) -> bool {
         if !self.send.remove(id) { return false; }
         let Some(index) = self.index(id) else { return false; };
-        if self.streams[index].local_end { return false; }
-        self.streams[index].local_end = true;
+        if !admission::finish_local(&mut self.streams[index]) { return false; }
         self.reap(id);
         true
     }
@@ -609,6 +576,19 @@ fn headers_trailers_and_dispatch_lifecycle() {
     assert_eq!(session.begin_headers(5, true, true, 0).unwrap(), HeaderAdmission::Opened);
     assert_eq!(session.finish_headers(false), Err(stream(5, ErrorCode::Protocol)));
     assert_eq!(session.active(), 0);
+
+    // A terminal early response leaves the inbound half open until END_STREAM.
+    open(&mut session, 7, false);
+    assert!(session.mark_early_processed(7));
+    assert!(session.finish_local(7));
+    assert!(session.has_stream(7));
+    assert!(!session.finish_local(7));
+    assert!(!session.can_publish(7));
+    assert!(!session.dispatch(7));
+    assert_eq!(session.begin_headers(7, true, true, 0), Ok(HeaderAdmission::Trailers));
+    assert_eq!(session.finish_headers(true), Ok(HeaderAdmission::Trailers));
+    assert_eq!(session.active(), 0);
+    assert_eq!(session.finish_headers(true), Err(connection(ErrorCode::Protocol)));
 }
 
 #[test]
@@ -855,8 +835,12 @@ fn control_and_stream_rate_buckets_bound_abuse() {
     assert_eq!(session.history.highest(), 2047);
     assert_eq!(session.active(), 0);
     for index in 0..LIFETIME_STREAM_LIMIT {
-        assert_eq!(session.history.ids()[index], (index as u32) * 2 + 1);
+        let id = (index as u32) * 2 + 1;
+        assert_eq!(session.history.ids()[index], id);
+        assert!(session.history.contains(id));
+        assert!(!session.history.contains(id - 1));
     }
+    assert!(!session.history.contains(2049));
 }
 
 #[test]

@@ -16,9 +16,14 @@ pub mod Whitespace
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from std.Bool use true
+from std.Bool use Bool, false, true
+from native.Bool use eqb, ltb
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Sequences.Search use Finds
+from Rattle.core.specs.Traits.Cmp use IsSorted, nat_cmp
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
@@ -36,7 +41,7 @@ from Rattle.fang.crate.proofs.TrustedProxies use difference_shows_prefix, entry_
     stops_at_untrusted
 from Rattle.fang.crate.proofs.Whitespace use first_goes, first_stays, last_goes, last_stays, nothing_to_trim
 from Rattle.fang.specs.TrustedProxies use Spells
-from Rattle.fang.specs use decimal, h2_history, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
+from Rattle.fang.specs use decimal, h2_history, h2_seen, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
 from Rattle.core.specs.Lemmas.Auto use with_lists, with_powers
@@ -248,3 +253,53 @@ pub http2_state-admission-impl-History-record-prove {𝓁} :
     needs.http2_state-admission-impl-History-record-prove-goal {𝓁}
 http2_state-admission-impl-History-record-prove known =
     history_append 0 known.args.self.old.seen known.args.self.old.highest known.args.id grind grind grind grind
+
+-- Supply the standard library search with its sortedness premise. Every
+-- member of a suffix exceeds the ID immediately before the suffix.
+history_above : (previous : ℕ) (ids : List ℕ) (highest i x : ℕ)
+    → h2_history previous ids highest ≡ true → HasAt ids i x → previous < x
+history_above _ [] _ _ _ _ at = absurd (grind only at)
+history_above _ (_ ∷ _) _ zero _ ordered at = grind only (ordered, at)
+history_above _ (first ∷ rest) highest (suc i) x ordered at =
+    grind only (ordered, history_above first rest highest i x (grind only ordered) at)
+
+history_sorted : (previous : ℕ) (ids : List ℕ) (highest : ℕ)
+    → h2_history previous ids highest ≡ true → IsSorted nat_cmp ids
+history_sorted _ [] _ _ _ _ _ _ _ at _ = absurd (grind only at)
+history_sorted _ (_ ∷ _) _ _ _ zero _ _ earlier _ _ = absurd (omega only earlier)
+history_sorted _ (first ∷ rest) highest ordered zero (suc j) _ y _ left right =
+    grind only (left, history_above first rest highest j y (grind only ordered) right)
+history_sorted _ (first ∷ rest) highest ordered (suc i) (suc j) x y earlier left right =
+    history_sorted first rest highest (grind only ordered) i j x y (omega only earlier) left right
+
+history_hit : (ids : List ℕ) (id i x : ℕ) → HasAt ids i x → x ≡ id → h2_seen ids id ≡ true
+history_hit [] _ _ _ at _ = absurd (grind only at)
+history_hit (_ ∷ _) _ zero _ at same = grind only (at, same)
+history_hit (_ ∷ rest) id (suc i) x at same = grind only (history_hit rest id i x at same)
+
+history_miss : (ids : List ℕ) (id : ℕ)
+    → ((i x : ℕ) → HasAt ids i x → eqb x id ≡ false)
+    → h2_seen ids id ≡ false
+history_miss [] _ _ = refl
+history_miss (first ∷ rest) id misses =
+    grind only (misses 0 first refl, history_miss rest id λ i. misses (suc i))
+
+history_answer : (ids : List ℕ) (id : ℕ) (lookup : Result ℕ ℕ) (answer : Bool)
+    → Finds (λ x. nat_cmp x id) ids lookup
+    → answer ≡ elim lookup [ Ok _ ↦ true | Err _ ↦ false ]
+    → answer ≡ h2_seen ids id
+history_answer ids id (Ok i) _ found ok =
+    grind only (ok, history_hit ids id i found.0.0 found.0.1 (grind only found.0.2))
+history_answer ids id (Err split) _ found err =
+    grind only (err, history_miss ids id λ i x at.
+        by_bool (ltb i split)
+            (λ left. grind only (found.0 i x (grind only left) at))
+            (λ right. grind only (found.1 i x (grind only right) at)))
+
+pub http2_state-admission-impl-History-contains-returns {𝓁} :
+    needs.http2_state-admission-impl-History-contains-returns-goal {𝓁}
+http2_state-admission-impl-History-contains-returns known =
+    let lookup = known.binary_search in
+    let sorted = history_sorted 0 known.args.self.now.seen known.args.self.now.highest grind in
+    grind (history_answer known.as_slice.result.now known.args.id lookup.result known.is_ok.result
+        (lookup.ensures.finds (grind only (sorted, known.as_slice.ensures.value))) known.is_ok.ensures.value)

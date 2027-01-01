@@ -112,6 +112,11 @@ h2_history previous [] highest = eqb previous highest
 h2_history previous (id ∷ rest) highest =
     ltb previous id && leb id 2147483647 && eqb (id % 2) 1 && h2_history id rest highest
 
+-- Search must distinguish a recorded ID from a gap below the high-water mark.
+abbrev pub h2_seen : List ℕ → ℕ → Bool
+h2_seen [] _ = false
+h2_seen (first ∷ rest) id = eqb first id || h2_seen rest id
+
 -- Elapsed time is clamped before multiplying by either configured rate.
 abbrev pub h2_refill : ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
 h2_refill last now tokens rate burst =

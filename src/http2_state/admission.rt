@@ -1,7 +1,9 @@
 #![dialect(Rattle)]
 
 use std::vec::Vec;
-use super::{Stream, CONTROL_LIMIT, LIFETIME_STREAM_LIMIT, TERMINAL_RESERVE};
+use crate::http2_credit::{Receive, StreamWindow, MAX_WINDOW};
+use super::{ErrorCode, HeaderAdmission, PendingHeaders, Stream, CONTROL_LIMIT, LIFETIME_STREAM_LIMIT,
+    STREAM_LIMIT, TERMINAL_RESERVE};
 
 // The connection owner supplies the live stream and maps refusals to the
 // appropriate HTTP/2 error scope.
@@ -45,11 +47,19 @@ impl History {
         self.highest
     }
 
+    #[cfg(test)]
     #[total]
     pub(super) fn ids(&self) -> &[u32]
         ensures { result.now ≡ self.now.seen }
     {
         self.seen.as_slice()
+    }
+
+    #[total]
+    pub(super) fn contains(&self, id: u32) -> bool
+        ensures { result ≡ specs.h2_seen self.now.seen id }
+    {
+        self.seen.as_slice().binary_search(&id).is_ok()
     }
 
     #[total]
@@ -80,6 +90,102 @@ pub(crate) fn can_open(draining: bool, admit: bool, active: usize, limit: usize)
     ensures { result ≡ true → active + 1 ≤ limit }
 {
     !draining && admit && active < limit
+}
+
+#[total]
+pub(super) fn can_begin(pending: &Option<PendingHeaders>, id: u32) -> bool
+    ensures {
+        result ≡ (elim pending.now [ None ↦ true | Some _ ↦ false ]
+            && ltb 0 id && eqb (id % 2) 1 && leb id types.http2_credit-MAX_WINDOW)
+    }
+{
+    pending.is_none() && id != 0 && id % 2 == 1 && id as usize <= MAX_WINDOW
+}
+
+// Consume the block before lookup. Even a reset racing with the
+// decoder must not leave the connection waiting for another fragment.
+#[total]
+pub(super) fn take_headers(pending: &mut Option<PendingHeaders>) -> Option<PendingHeaders>
+    ensures { (result ≡ pending.old) × (pending.new ≡ None) }
+{
+    pending.take()
+}
+
+// The owner has recorded a fresh ID. A refused stream never acquires
+// a live entry, even if its peer window would be invalid.
+#[total]
+pub(super) fn open(streams: &mut Vec<Stream>, id: u32, initial: u32, draining: bool, admit: bool)
+    -> Option<HeaderAdmission>
+    ensures {
+        cond (not draining && admit && ltb (length streams.old) types.http2_state-STREAM_LIMIT)
+            (cond (leb initial types.http2_credit-MAX_WINDOW)
+                ((result ≡ Some types.http2_state-HeaderAdmission.Opened)
+                    × (length streams.new ≤ types.http2_state-STREAM_LIMIT)
+                    × (streams.new ≡ streams.old ++ [ record {
+                        id = id; send = record { initial = initial; balance = pos initial };
+                        receive = record { owed = 0 }; headers = false; remote_end = false;
+                        local_end = false; dispatched = false } ]))
+                ((result ≡ None) × (streams.new ≡ streams.old)))
+            ((result ≡ Some types.http2_state-HeaderAdmission.Refused) × (streams.new ≡ streams.old))
+    }
+{
+    if !can_open(draining, admit, streams.len(), STREAM_LIMIT) { return Some(HeaderAdmission::Refused); }
+    let Some(send) = StreamWindow::new(initial) else { return None; };
+    streams.push(Stream { id, send, receive: Receive::new(), headers: false,
+        remote_end: false, local_end: false, dispatched: false });
+    Some(HeaderAdmission::Opened)
+}
+
+#[total]
+pub(super) fn additional_headers(entry: &Stream, end_stream: bool) -> HeaderAdmission
+    ensures {
+        result ≡ cond entry.now.remote_end types.http2_state-HeaderAdmission.Closed
+            (cond (entry.now.headers && end_stream)
+                types.http2_state-HeaderAdmission.Trailers types.http2_state-HeaderAdmission.Invalid)
+    }
+{
+    if entry.remote_end { HeaderAdmission::Closed }
+    else if !entry.headers || !end_stream { HeaderAdmission::Invalid }
+    else { HeaderAdmission::Trailers }
+}
+
+// The caller resolves the pending ID and removes the entry on error.
+// A refused or discarded block has no live entry to update.
+#[total]
+pub(super) fn finish_headers(entry: &mut Stream, pending: PendingHeaders, valid: bool)
+    -> Result<HeaderAdmission, ErrorCode>
+    ensures {
+        let rejected = (result ≡ Err types.http2_state-ErrorCode.Protocol) × (entry.new ≡ entry.old) in
+        let ignored = (result ≡ Ok pending.disposition) × (entry.new ≡ entry.old) in
+        let complete = (result ≡ Ok pending.disposition) × (entry.new.headers ≡ true)
+            × (entry.new.remote_end ≡ pending.end_stream) in
+        elim pending.disposition [
+            types.http2_state-HeaderAdmission.Opened ↦ cond valid complete rejected
+          | types.http2_state-HeaderAdmission.Trailers ↦ cond valid complete rejected
+          | types.http2_state-HeaderAdmission.Invalid ↦ rejected
+          | types.http2_state-HeaderAdmission.Closed ↦
+                (result ≡ Err types.http2_state-ErrorCode.StreamClosed) × (entry.new ≡ entry.old)
+          | types.http2_state-HeaderAdmission.Discard ↦ ignored
+          | types.http2_state-HeaderAdmission.Refused ↦ ignored
+        ]
+    }
+    ensures {
+        (entry.new.id ≡ entry.old.id) × (entry.new.local_end ≡ entry.old.local_end)
+            × (entry.new.dispatched ≡ entry.old.dispatched)
+            × (entry.new.send ≡ entry.old.send) × (entry.new.receive ≡ entry.old.receive)
+    }
+{
+    match pending.disposition {
+        HeaderAdmission::Opened | HeaderAdmission::Trailers => {
+            if !valid { return Err(ErrorCode::Protocol); }
+            entry.headers = true;
+            entry.remote_end = pending.end_stream;
+            Ok(pending.disposition)
+        }
+        HeaderAdmission::Invalid => Err(ErrorCode::Protocol),
+        HeaderAdmission::Closed => Err(ErrorCode::StreamClosed),
+        HeaderAdmission::Discard | HeaderAdmission::Refused => Ok(pending.disposition),
+    }
 }
 
 /// Logical queue positions. Only a terminal frame can use a reserved slot.
@@ -322,6 +428,29 @@ pub(super) fn dispatch(entry: &mut Stream, processed: &mut u32, draining: bool) 
     if draining || !entry.headers || !entry.remote_end || entry.dispatched || entry.local_end { return false; }
     entry.dispatched = true;
     *processed = processed_high_water(*processed, entry.id);
+    true
+}
+
+#[total]
+pub(super) fn can_publish(entry: &Stream) -> bool
+    ensures { result ≡ (entry.now.dispatched && not entry.now.local_end) }
+{
+    entry.dispatched && !entry.local_end
+}
+
+// Even when a stream stays live for inbound data, a terminal local
+// write permanently rules out publication of a later completion.
+#[total]
+pub(super) fn finish_local(entry: &mut Stream) -> bool
+    ensures { (result ≡ not entry.old.local_end) × (entry.new.local_end ≡ true) }
+    ensures {
+        (entry.new.id ≡ entry.old.id) × (entry.new.headers ≡ entry.old.headers)
+            × (entry.new.remote_end ≡ entry.old.remote_end) × (entry.new.dispatched ≡ entry.old.dispatched)
+            × (entry.new.send ≡ entry.old.send) × (entry.new.receive ≡ entry.old.receive)
+    }
+{
+    if entry.local_end { return false; }
+    entry.local_end = true;
     true
 }
 

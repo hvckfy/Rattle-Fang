@@ -262,7 +262,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### HTTP/2 stream admission
 
-**FANG-035 [#340](https://github.com/hvckfy/Rattle-Fang/issues/340) — Candidate, hosted verification pending.** The [admission contracts](src/http2_state/admission.rt) cover ordered stream history, admission capacity, SETTINGS acknowledgement, dispatch, the GOAWAY cutoff, rate limits and reserved control positions. The [guarantee matrix](docs/GUARANTEES.md#http2-stream-admission) separates these transitions from lookup, live stream ownership, header sequencing and ordered SETTINGS application. Complete the connection proof and verify the exact candidate on hosted Linux.
+**FANG-035 [#340](https://github.com/hvckfy/Rattle-Fang/issues/340) — Candidate, hosted verification pending.** The [admission contracts](src/http2_state/admission.rt) cover ordered stream history and search, bounded opening, header transitions, SETTINGS acknowledgement, dispatch, local completion, the GOAWAY cutoff, rate limits and reserved control positions. The [guarantee matrix](docs/GUARANTEES.md#http2-stream-admission) separates these transitions from live entry lookup and removal, pending block ownership and ordered SETTINGS application. Complete the connection proof and verify the exact candidate on hosted Linux.
 
 #### HTTP/2 flow control
 
