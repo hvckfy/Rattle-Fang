@@ -12,13 +12,13 @@ pub mod TrustedProxies
 pub mod Whitespace
 
 pub from RattleIntegers.Integer use leb_ℤ, positive_part
-from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Rattle.fang.types use MAX_STREAM_LIMIT, protocol-QueryIntegerError as QueryIntegerError
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
 from native.Bool use eqb, leb, ltb
 from native.List use length
 from Rattle.fang.types use hpack-Header
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
@@ -104,3 +104,20 @@ abbrev pub hpack_literal_prefix : ℕ → Bool → List ℕ
 hpack_literal_prefix index sensitive =
     let first = min index 15 + cond sensitive 16 0 in
     cond (ltb index 15) [ first ] [ first, index - 15 ]
+
+-- Each ID strictly exceeds its predecessor. The final ID is the owner's
+-- high-water mark, or zero when no stream has been presented.
+abbrev pub h2_history : (previous : ℕ) → List ℕ → (highest : ℕ) → Bool
+h2_history previous [] highest = eqb previous highest
+h2_history previous (id ∷ rest) highest =
+    ltb previous id && leb id 2147483647 && eqb (id % 2) 1 && h2_history id rest highest
+
+-- Elapsed time is clamped before multiplying by either configured rate.
+abbrev pub h2_refill : ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+h2_refill last now tokens rate burst =
+    cond (ltb now last || ltb burst tokens) None
+        (cond (eqb rate 256 && eqb burst 64000)
+            (Some (min (tokens + min (now - last) burst * 256) burst))
+            (cond (eqb rate 64 && eqb burst 32000)
+                (Some (min (tokens + min (now - last) burst * 64) burst))
+                None))

@@ -1,7 +1,7 @@
 #![dialect(Rattle)]
 
 use std::vec::Vec;
-use super::Stream;
+use super::{Stream, CONTROL_LIMIT, LIFETIME_STREAM_LIMIT, TERMINAL_RESERVE};
 
 // The connection owner supplies the live stream and maps refusals to the
 // appropriate HTTP/2 error scope.
@@ -20,24 +20,58 @@ pub(crate) fn advance_highest(highest: u32, id: u32, seen: usize, limit: usize) 
     Some(id)
 }
 
-// Even a refused stream occupies a history entry. Commit the new upper
-// bound and the corresponding ID together before deciding active capacity.
-#[total]
-pub(super) fn record_stream(seen: &mut Vec<u32>, highest: &mut u32, id: u32, limit: usize) -> bool
-    ensures {
-        result ≡ (ltb highest.old id && ltb (length seen.old) limit && leb id 2147483647 && eqb (id % 2) 1)
+// A refused stream occupies a history entry too. Keep IDs after removal so
+// the owner can distinguish a raced closed stream from a skipped ID.
+#[derive(Drop)]
+pub(super) struct History {
+    seen: Vec<u32>,
+    highest: u32,
+    ghost bounded: { length seen ≤ types.http2_state-LIFETIME_STREAM_LIMIT },
+    ghost ordered: { specs.h2_history 0 seen highest ≡ true },
+}
+
+impl History {
+    #[total]
+    pub(super) fn new() -> Self
+        ensures { (result.seen ≡ []) × (result.highest ≡ 0) }
+    {
+        Self { seen: Vec::new(), highest: 0 }
     }
-    ensures {
-        cond result
-            ((seen.new ≡ seen.old ++ [ id ]) × (highest.new ≡ id) × (highest.old < highest.new)
-                × (0 < id) × (id ≤ 2147483647) × (id % 2 ≡ 1) × (length seen.new ≤ limit))
-            ((seen.new ≡ seen.old) × (highest.new ≡ highest.old))
+
+    #[total]
+    pub(super) fn highest(&self) -> u32
+        ensures { result ≡ self.now.highest }
+    {
+        self.highest
     }
-{
-    let Some(next) = advance_highest(*highest, id, seen.len(), limit) else { return false; };
-    seen.push(next);
-    *highest = next;
-    true
+
+    #[total]
+    pub(super) fn ids(&self) -> &[u32]
+        ensures { result.now ≡ self.now.seen }
+    {
+        self.seen.as_slice()
+    }
+
+    #[total]
+    pub(super) fn record(&mut self, id: u32) -> bool
+        ensures {
+            result ≡ (ltb self.old.highest id && ltb (length self.old.seen) types.http2_state-LIFETIME_STREAM_LIMIT
+                && leb id 2147483647 && eqb (id % 2) 1)
+        }
+        ensures {
+            cond result
+                ((self.new.seen ≡ self.old.seen ++ [ id ]) × (self.new.highest ≡ id) × (self.old.highest < id)
+                    × (0 < id) × (id ≤ 2147483647) × (id % 2 ≡ 1) × (length self.new.seen ≤ types.http2_state-LIFETIME_STREAM_LIMIT))
+                (self.new ≡ self.old)
+        }
+    {
+        let Some(next) = advance_highest(self.highest, id, self.seen.len(), LIFETIME_STREAM_LIMIT)
+            else { return false; };
+        prove! { specs.h2_history 0 (self.old.seen ++ [ id ]) id ≡ true };
+        self.seen.push(next);
+        self.highest = next;
+        true
+    }
 }
 
 #[total]
@@ -48,8 +82,68 @@ pub(crate) fn can_open(draining: bool, admit: bool, active: usize, limit: usize)
     !draining && admit && active < limit
 }
 
-// Only the selected counter is changed by the caller. It supplies the normal
-// or terminal capacity independently; these functions do not own queue frames.
+/// Logical queue positions. Only a terminal frame can use a reserved slot.
+/// The scheduler retains the frame until it sends or discards it.
+#[derive(Drop)]
+pub(crate) struct ControlBudget {
+    pub(super) normal: usize,
+    pub(super) terminal: usize,
+    ghost bounded: {
+        (normal + types.http2_state-TERMINAL_RESERVE ≤ types.http2_state-CONTROL_LIMIT)
+            × (terminal ≤ types.http2_state-TERMINAL_RESERVE)
+    },
+}
+
+impl ControlBudget {
+    #[total]
+    pub(crate) fn new() -> Self
+        ensures { (result.normal ≡ 0) × (result.terminal ≡ 0) }
+    {
+        Self { normal: 0, terminal: 0 }
+    }
+
+    #[total]
+    pub(crate) fn reserve(&mut self, terminal: bool) -> bool
+        ensures {
+            result ≡ cond terminal
+                (ltb self.old.terminal types.http2_state-TERMINAL_RESERVE)
+                (ltb (self.old.normal + types.http2_state-TERMINAL_RESERVE) types.http2_state-CONTROL_LIMIT)
+        }
+        ensures {
+            (self.new.normal ≡ cond (result && not terminal) (self.old.normal + 1) self.old.normal)
+                × (self.new.terminal ≡ cond (result && terminal) (self.old.terminal + 1) self.old.terminal)
+        }
+    {
+        if terminal {
+            let Some(next) = reserve_position(self.terminal, TERMINAL_RESERVE) else { return false; };
+            self.terminal = next;
+        } else {
+            let Some(next) = reserve_position(self.normal, CONTROL_LIMIT - TERMINAL_RESERVE) else { return false; };
+            self.normal = next;
+        }
+        true
+    }
+
+    /// Release only after a frame leaves the queue.
+    #[total]
+    pub(crate) fn release(&mut self, terminal: bool) -> bool
+        ensures { result ≡ ltb 0 (cond terminal self.old.terminal self.old.normal) }
+        ensures {
+            (self.new.normal ≡ cond (result && not terminal) (self.old.normal - 1) self.old.normal)
+                × (self.new.terminal ≡ cond (result && terminal) (self.old.terminal - 1) self.old.terminal)
+        }
+    {
+        if terminal {
+            let Some(next) = release_position(self.terminal) else { return false; };
+            self.terminal = next;
+        } else {
+            let Some(next) = release_position(self.normal) else { return false; };
+            self.normal = next;
+        }
+        true
+    }
+}
+
 #[total]
 pub(crate) fn reserve_position(used: usize, limit: usize) -> Option<usize>
     ensures { result ≡ cond (ltb used limit) (Some (used + 1)) None }
@@ -78,21 +172,60 @@ pub(crate) fn release_position(used: usize) -> Option<usize>
     Some(used - 1)
 }
 
-// The two private owner buckets are configured respectively as
-// 256 tokens/s with burst 64, and 64 tokens/s with burst 32. The stored
-// tokens are thousandths of a token; the burst is scaled likewise.
+/// Tokens and burst are in thousandths. At each millisecond the bucket
+/// gains exactly its rate in these units until it reaches the burst.
+#[derive(Drop)]
+pub(super) struct Bucket {
+    pub(super) last: u64,
+    pub(super) tokens: u64,
+    rate: u64,
+    burst: u64,
+    ghost bounded: { tokens ≤ burst },
+    ghost configured: { ((rate ≡ 256) × (burst ≡ 64000)) ⊎ ((rate ≡ 64) × (burst ≡ 32000)) },
+}
+
+impl Bucket {
+    #[total]
+    pub(super) fn controls(now: u64) -> Self
+        ensures { (result.last ≡ now) × (result.rate ≡ 256) × (result.burst ≡ 64000) × (result.tokens ≡ 64000) }
+    {
+        Self { last: now, tokens: 64000, rate: 256, burst: 64000 }
+    }
+
+    #[total]
+    pub(super) fn stream_events(now: u64) -> Self
+        ensures { (result.last ≡ now) × (result.rate ≡ 64) × (result.burst ≡ 32000) × (result.tokens ≡ 32000) }
+    {
+        Self { last: now, tokens: 32000, rate: 64, burst: 32000 }
+    }
+
+    #[total]
+    pub(super) fn take(&mut self, now: u64) -> bool
+        ensures { (self.new.rate ≡ self.old.rate) × (self.new.burst ≡ self.old.burst) }
+        ensures {
+            elim (specs.h2_refill self.old.last now self.old.tokens self.old.rate self.old.burst) [
+                None ↦ (now < self.old.last) × (result ≡ false) × (self.new ≡ self.old)
+              | Some amount ↦ (self.new.last ≡ now) × (result ≡ leb 1000 amount)
+                    × (self.new.tokens ≡ cond result (amount - 1000) amount)
+            ]
+        }
+    {
+        let Some(refilled) = refill(self.last, now, self.tokens, self.rate, self.burst)
+            else { return false; };
+        // Keep fractional credit, including on an unsuccessful spend.
+        self.last = now;
+        self.tokens = refilled;
+        let Some(remaining) = spend_token(refilled) else { return false; };
+        self.tokens = remaining;
+        true
+    }
+}
+
 // Guard the scalar input so the contract is total even for a fabricated
 // state, and keep multiplication by a fixed small rate in each branch.
 #[total]
 pub(crate) fn refill(last: u64, now: u64, tokens: u64, rate: u64, burst: u64) -> Option<u64>
-    ensures {
-        result ≡ cond (ltb now last || ltb burst tokens) None
-            (cond (eqb rate 256 && eqb burst 64000)
-                (Some (min (tokens + min (now - last) burst * 256) burst))
-                (cond (eqb rate 64 && eqb burst 32000)
-                    (Some (min (tokens + min (now - last) burst * 64) burst))
-                    None))
-    }
+    ensures { result ≡ specs.h2_refill last now tokens rate burst }
     ensures {
         elim result [
             None ↦ tokens ≡ tokens

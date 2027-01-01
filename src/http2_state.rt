@@ -10,6 +10,8 @@ const CONTROL_LIMIT: usize = 32;
 const TERMINAL_RESERVE: usize = 2;
 
 mod admission;
+use self::admission::Bucket;
+pub(super) use self::admission::ControlBudget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -76,74 +78,9 @@ struct Stream {
     dispatched: bool,
 }
 
-/// Refill from a monotonic millisecond clock supplied by the future I/O
-/// owner. Each unit is one thousandth of a token; integer refill is exact.
-struct Bucket {
-    last: u64,
-    tokens: u64,
-    rate: u64,
-    burst: u64,
-}
-
-impl Bucket {
-    fn new(now: u64, rate: u64, burst: u64) -> Self {
-        Self { last: now, tokens: burst * 1000, rate, burst: burst * 1000 }
-    }
-
-    fn take(&mut self, now: u64) -> bool {
-        // Both actual bucket configurations are fixed by Connection::new.
-        // On backwards time or an invalid scalar state, refuse without mutation.
-        let Some(refilled) = admission::refill(self.last, now, self.tokens, self.rate, self.burst)
-            else { return false; };
-        self.last = now;
-        self.tokens = refilled;
-        let Some(remaining) = admission::spend_token(refilled) else { return false; };
-        self.tokens = remaining;
-        true
-    }
-}
-
-/// Logical queue positions only. Payload storage will be owned by the
-/// scheduler; a reserved terminal position cannot be used for ordinary work.
-pub(super) struct ControlBudget {
-    normal: usize,
-    terminal: usize,
-}
-
-impl ControlBudget {
-    pub(super) fn new() -> Self { Self { normal: 0, terminal: 0 } }
-
-    pub(super) fn reserve(&mut self, terminal: bool) -> bool {
-        if terminal {
-            let Some(next) = admission::reserve_position(self.terminal, TERMINAL_RESERVE) else { return false; };
-            self.terminal = next;
-        } else {
-            let Some(next) = admission::reserve_position(self.normal, CONTROL_LIMIT - TERMINAL_RESERVE) else { return false; };
-            self.normal = next;
-        }
-        true
-    }
-
-    /// The caller releases one position only when its queued frame is
-    /// actually sent or discarded. False catches an invalid release.
-    pub(super) fn release(&mut self, terminal: bool) -> bool {
-        if terminal {
-            let Some(next) = admission::release_position(self.terminal) else { return false; };
-            self.terminal = next;
-        } else {
-            let Some(next) = admission::release_position(self.normal) else { return false; };
-            self.normal = next;
-        }
-        true
-    }
-}
-
 pub(super) struct Connection {
     streams: Vec<Stream>,
-    highest: u32,
-    /// Strictly increasing IDs ever presented for new streams, bounded by
-    /// LIFETIME_STREAM_LIMIT; distinguish a skipped ID from a raced closed ID.
-    seen: Vec<u32>,
+    history: admission::History,
     last_dispatched: u32,
     drain: Option<u32>,
     pending: Option<PendingHeaders>,
@@ -163,13 +100,13 @@ pub(super) struct Connection {
 impl Connection {
     pub(super) fn new(now: u64) -> Self {
         Self {
-            streams: Vec::new(), highest: 0, seen: Vec::new(), last_dispatched: 0,
+            streams: Vec::new(), history: admission::History::new(), last_dispatched: 0,
             drain: None, pending: None, send: Outbound::new(),
             receive: Receive::new(), peer_initial: INITIAL_WINDOW as u32,
             peer_frame: MAX_FRAME, peer_header_list: None, peer_table: 4096,
             peer_push: true, peer_settings: false, local_settings_pending: false,
-            controls: Bucket::new(now, 256, 64),
-            stream_events: Bucket::new(now, 64, 32),
+            controls: Bucket::controls(now),
+            stream_events: Bucket::stream_events(now),
         }
     }
 
@@ -179,10 +116,11 @@ impl Connection {
 
     fn was_seen(&self, id: u32) -> bool {
         let mut left = 0;
-        let mut right = self.seen.len();
+        let seen = self.history.ids();
+        let mut right = seen.len();
         while left < right {
             let middle = left + (right - left) / 2;
-            let value = self.seen[middle];
+            let value = seen[middle];
             if value == id { return true; }
             if value < id { left = middle + 1; } else { right = middle; }
         }
@@ -190,7 +128,7 @@ impl Connection {
     }
 
     fn idle(&self, id: u32) -> bool {
-        id == 0 || id % 2 == 0 || id > self.highest
+        id == 0 || id % 2 == 0 || id > self.history.highest()
     }
 
     fn reap(&mut self, id: u32) {
@@ -321,7 +259,7 @@ impl Connection {
             if entry.remote_end { HeaderAdmission::Closed }
             else if !entry.headers || !end_stream { HeaderAdmission::Invalid }
             else { HeaderAdmission::Trailers }
-        } else if id <= self.highest {
+        } else if id <= self.history.highest() {
             // A previously seen closed ID can be an in-flight block after
             // local reset; keep HPACK state and do not send repeated RSTs.
             // A skipped lower ID cannot establish a new stream (RFC 5.1.1).
@@ -329,7 +267,7 @@ impl Connection {
             HeaderAdmission::Discard
         } else {
             if !self.stream_events.take(now) { return Err(connection(ErrorCode::EnhanceYourCalm)); }
-            if !admission::record_stream(&mut self.seen, &mut self.highest, id, LIFETIME_STREAM_LIMIT) {
+            if !self.history.record(id) {
                 return Err(connection(ErrorCode::EnhanceYourCalm));
             }
             if !admission::can_open(self.drain.is_some(), admit, self.streams.len(), STREAM_LIMIT) {
@@ -627,6 +565,11 @@ fn streams_and_global_admission_are_bounded_and_monotonic() {
     assert_eq!(session.active(), STREAM_LIMIT);
     session.reset(1, 0).unwrap();
     assert_eq!(session.active(), STREAM_LIMIT - 1);
+    // Releasing a slot must not turn a refused ID into a fresh stream.
+    assert_eq!(session.begin_headers(33, true, true, 0).unwrap(), HeaderAdmission::Discard);
+    assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Discard);
+    assert!(!session.dispatch(33));
+    assert_eq!(session.active(), STREAM_LIMIT - 1);
     assert_eq!(session.begin_headers(35, true, false, 0).unwrap(), HeaderAdmission::Refused);
     assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Refused);
     open(&mut session, 37, true);
@@ -642,6 +585,9 @@ fn headers_trailers_and_dispatch_lifecycle() {
     let mut session = established();
     assert_eq!(session.begin_headers(1, false, true, 0).unwrap(), HeaderAdmission::Opened);
     assert!(!session.dispatch(1));
+    assert_eq!(session.begin_headers(3, true, true, 0), Err(connection(ErrorCode::Protocol)));
+    assert_eq!(session.active(), 1);
+    assert!(!session.has_stream(3));
     session.finish_headers(true).unwrap();
     assert!(!session.dispatch(1));
     session.receive_data(1, 4, false).unwrap();
@@ -852,7 +798,7 @@ fn scalar_admission_and_control_boundaries_keep_existing_owner_decisions() {
 #[test]
 fn scalar_bucket_clamps_refill_and_preserves_partial_token_and_backward_clock() {
     for (rate, burst) in [(256u64, 64u64), (64, 32)] {
-        let mut bucket = Bucket::new(0, rate, burst);
+        let mut bucket = if rate == 256 { Bucket::controls(0) } else { Bucket::stream_events(0) };
         for _ in 0..burst { assert!(bucket.take(0)); }
         assert!(!bucket.take(1));
         assert_eq!(bucket.last, 1);
@@ -905,11 +851,11 @@ fn control_and_stream_rate_buckets_bound_abuse() {
         session.finish_headers(true).unwrap();
     }
     assert_eq!(session.begin_headers(2049, true, false, 17000), Err(connection(ErrorCode::EnhanceYourCalm)));
-    assert_eq!(session.seen.len(), LIFETIME_STREAM_LIMIT);
-    assert_eq!(session.highest, 2047);
+    assert_eq!(session.history.ids().len(), LIFETIME_STREAM_LIMIT);
+    assert_eq!(session.history.highest(), 2047);
     assert_eq!(session.active(), 0);
     for index in 0..LIFETIME_STREAM_LIMIT {
-        assert_eq!(session.seen[index], (index as u32) * 2 + 1);
+        assert_eq!(session.history.ids()[index], (index as u32) * 2 + 1);
     }
 }
 
@@ -962,6 +908,22 @@ fn skipped_ids_cannot_open_but_raced_closed_frames_can_be_discarded() {
     assert_eq!(session.receive_data(5, 2, false), Ok(DataAdmission::Discarded));
     assert!(session.credit_connection(2));
     assert!(session.update_send_credit(5, 0).is_ok());
+    // Leave gaps on both sides of a refused ID, then close the largest legal ID.
+    let mut sparse = established();
+    open(&mut sparse, 1, true);
+    sparse.reset(1, 0).unwrap();
+    assert_eq!(sparse.begin_headers(9, true, false, 0).unwrap(), HeaderAdmission::Refused);
+    assert_eq!(sparse.finish_headers(true).unwrap(), HeaderAdmission::Refused);
+    open(&mut sparse, 0x7fff_ffff, true);
+    sparse.reset(0x7fff_ffff, 0).unwrap();
+    for id in [1, 9, 0x7fff_ffff] {
+        assert_eq!(sparse.begin_headers(id, true, true, 0).unwrap(), HeaderAdmission::Discard);
+        assert_eq!(sparse.finish_headers(true).unwrap(), HeaderAdmission::Discard);
+        assert!(!sparse.dispatch(id));
+    }
+    assert_eq!(sparse.active(), 0);
+    assert_eq!(sparse.begin_headers(0x7fff_fffd, true, true, 0), Err(connection(ErrorCode::Protocol)));
+
     // DATA on an active half-closed-remote stream is a stream error rather
     // than a silent discard; connection accounting still consumes its length.
     open(&mut session, 7, true);

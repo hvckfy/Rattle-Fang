@@ -18,7 +18,7 @@ from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from std.Bool use true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
@@ -36,7 +36,7 @@ from Rattle.fang.crate.proofs.TrustedProxies use difference_shows_prefix, entry_
     stops_at_untrusted
 from Rattle.fang.crate.proofs.Whitespace use first_goes, first_stays, last_goes, last_stays, nothing_to_trim
 from Rattle.fang.specs.TrustedProxies use Spells
-from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
+from Rattle.fang.specs use decimal, h2_history, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
 from Rattle.core.specs.Lemmas.Auto use with_lists, with_powers
@@ -233,3 +233,18 @@ trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits known =
 pub trusted_proxies-policy-address {𝓁} : needs.trusted_proxies-policy-address-needs {𝓁}
 unfolding Spells
 trusted_proxies-policy-address = grind
+
+-- The append used by History::record preserves strict order throughout
+-- the existing prefix, including IDs for streams refused at capacity.
+pub history_append : (previous : ℕ) (ids : List ℕ) (highest id : ℕ)
+    → h2_history previous ids highest ≡ true
+    → highest < id → id ≤ 2147483647 → id % 2 ≡ 1
+    → h2_history previous (ids ++ [ id ]) id ≡ true
+history_append _ [] _ _ ordered higher bounded odd = grind only (ordered, higher, bounded, odd)
+history_append _ (first ∷ rest) highest id ordered higher bounded odd =
+    grind only (ordered, history_append first rest highest id (grind only ordered) higher bounded odd)
+
+pub http2_state-admission-impl-History-record-prove {𝓁} :
+    needs.http2_state-admission-impl-History-record-prove-goal {𝓁}
+http2_state-admission-impl-History-record-prove known =
+    history_append 0 known.args.self.old.seen known.args.self.old.highest known.args.id grind grind grind grind
