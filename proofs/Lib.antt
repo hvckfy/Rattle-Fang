@@ -62,6 +62,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-def
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-slot_identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-accounting-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_session-transitions-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_session-transport_cursor-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_credit-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_state-admission-default_tactic

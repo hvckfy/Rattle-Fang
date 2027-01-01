@@ -1,0 +1,54 @@
+#![dialect(Rust)]
+
+// Hosted independent TLS/HTTP2 client fixture, not a public example.
+use fang::{App, ApplicationError, Http2Config, Request, RequestValues, Response, Status};
+use fang_https_openssl::{H2TlsIdentity, H2TlsServer};
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+fn argument(args: &mut std::env::Args) -> io::Result<String> {
+    String::from_utf8(args.next_bytes().ok_or(io::ErrorKind::InvalidInput)?.to_vec())
+        .map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let chain = fs::read(argument(&mut args)?)?;
+    let key = fs::read(argument(&mut args)?)?;
+    let replacement = fs::read(argument(&mut args)?)?;
+    let replacement_key = fs::read(argument(&mut args)?)?;
+    let expired = fs::read(argument(&mut args)?)?;
+    assert!(H2TlsIdentity::new(&expired, &key).is_err());
+    assert!(H2TlsIdentity::new(&chain, &replacement_key).is_err());
+    let identity = H2TlsIdentity::new(&chain, &key)?;
+    assert!(identity.reload(&replacement, &key).is_err());
+    let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let server = H2TlsServer::bind(address, Http2Config::default(), identity.clone())?;
+    let mut app = App::new();
+    app.get(b"/health", |request: &Request, _: &mut RequestValues| {
+        if request.peer_addr().is_none() { return Err(ApplicationError::Internal); }
+        Response::text("healthy")
+    })?;
+    app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
+        Response::new(Status::Ok, request.body().to_vec()).ok_or(ApplicationError::Internal)
+    })?;
+    app.get(b"/large", |_: &Request, _: &mut RequestValues| {
+        Response::new(Status::Ok, vec![b'x'; 60_000]).ok_or(ApplicationError::Internal)
+    })?;
+    app.post(b"/reload", move |_: &Request, _: &mut RequestValues| {
+        identity.reload(&replacement, &replacement_key).map_err(|_| ApplicationError::Internal)?;
+        Response::text("reloaded")
+    })?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    app.post(b"/stop", move |_: &Request, _: &mut RequestValues| {
+        stopping.store(true, Ordering::Release);
+        Response::text("stopping")
+    })?;
+    let router = app.into_router()?;
+    println!("READY {}", server.local_addr()?.port());
+    server.run(&router, &stop)
+}
