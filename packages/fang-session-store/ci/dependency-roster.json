@@ -280,7 +280,7 @@
     {
       "path": "packages/fang-tls-openssl/BUILD.bazel",
       "mode": "100644",
-      "sha": "c74acef2198ec2a8ea2002737ad5059c96dc0631"
+      "sha": "6f65785c5c80038db8ba5c1abd8ed91a38f5857c"
     },
     {
       "path": "packages/fang-tls-openssl/ci/install-openssl.sh",
