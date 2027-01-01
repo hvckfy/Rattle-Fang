@@ -93,9 +93,16 @@ inputs. Driver `68ea11300cbe`, peer `c061195d92ea`, HTTPS shim `89f835c01f30`,
 TLS policy `ac3816af2b78`, profile `79780bba2e7e`, libssl `fd7f84bc6e5a`,
 libcrypto `5be40119d36b`.
 
-The larger group increased wire bytes and observed CPU time in each pair.
-Client RSS ranges overlapped. These data cannot predict network fragmentation, retry
-costs, request throughput, high concurrency, or per-connection memory limits.
+The first run showed more CPU time in all three hybrid rounds than in their
+paired controls. A second run against the Bazel-built archives with the same
+digests passed the 25 cases and repeated the six rounds. In the middle pair
+hybrid was faster on both peers (483 / 296 µs CPU against 551 / 334 µs).
+The other two pairs went the opposite way. Peak RSS ranges overlapped. Do
+not infer a stable CPU or latency penalty from these shared-host timings.
+In both runs the hybrid handshake sent 1,176 additional bytes from the client
+and 1,088 from the server relative to the corresponding control. These data
+cannot predict network fragmentation, retry costs, request throughput, high
+concurrency, or per-connection memory limits.
 
 ## Before exposing a setting
 

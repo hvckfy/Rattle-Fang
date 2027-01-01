@@ -9,12 +9,17 @@ on:
       - 'packages/fang-openssl-backend/MODULE.bazel*'
       - 'packages/fang-openssl-backend/*.bzl'
       - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
       - 'packages/fang-openssl-backend/include/**'
       - 'packages/fang-openssl-backend/provenance/**'
+      - 'packages/fang-openssl-backend/tests/hybrid/**'
+      - 'packages/fang-tls-openssl/tls_policy.h'
       - 'packages/fang-tls-openssl/ci/**'
       - '.github/workflows/fang-https-openssl.yml'
       - 'src/**'
       - 'proofs/**'
+      - 'specs/**'
+      - 'tests/http2_wire.py'
       - 'MODULE.bazel*'
       - 'BUILD.bazel'
       - '.bazel*'
@@ -27,12 +32,17 @@ on:
       - 'packages/fang-openssl-backend/MODULE.bazel*'
       - 'packages/fang-openssl-backend/*.bzl'
       - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
       - 'packages/fang-openssl-backend/include/**'
       - 'packages/fang-openssl-backend/provenance/**'
+      - 'packages/fang-openssl-backend/tests/hybrid/**'
+      - 'packages/fang-tls-openssl/tls_policy.h'
       - 'packages/fang-tls-openssl/ci/**'
       - '.github/workflows/fang-https-openssl.yml'
       - 'src/**'
       - 'proofs/**'
+      - 'specs/**'
+      - 'tests/http2_wire.py'
       - 'MODULE.bazel*'
       - 'BUILD.bazel'
       - '.bazel*'
@@ -86,6 +96,12 @@ jobs:
           test -s bazel-bin/https_fixture.verdict.axioms
           cat bazel-bin/https_fixture.verdict.axioms
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test //:shim_contracts_test
+      - name: Evaluate hybrid group negotiation and refusal with the private provider
+        if: matrix.provider == 'isolated'
+        working-directory: packages/fang-https-openssl
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --@fang_openssl_backend//:mode=isolated --sandbox_default_allow_network=false @fang_openssl_backend//:build_private_provider
+          timeout 120s python3 -IB ../fang-openssl-backend/tests/hybrid/evaluate.py "$PWD/bazel-bin/external/fang_openssl_backend+/dist"
       - name: Check real loopback TLS and HTTP behavior using independent TLS client
         working-directory: packages/fang-https-openssl
         run: timeout 120 python3 tests/https_integration.py ./bazel-bin/https_fixture
