@@ -9,6 +9,26 @@ import hpack
 from hpack.huffman_constants import REQUEST_CODES, REQUEST_CODES_LENGTH
 
 
+def check_static_table():
+    """Map all 61 one-based Appendix A indices with a fresh independent decoder."""
+    path = Path(__file__).resolve().parents[1] / "src" / "hpack_table.rt"
+    text = path.read_text(encoding="utf-8")
+    signature = "pub(super) const STATIC: [(&[u8], &[u8]); 61] = [\n"
+    if text.count(signature) != 1:
+        raise AssertionError("missing or duplicate static table")
+    body, end, _ = text.split(signature)[1].partition("\n];")
+    rows = []
+    for line in body.splitlines():
+        match = re.fullmatch(r'    \(b"([:a-z-]+)", b"([^"]*)"\),', line)
+        if not match:
+            raise AssertionError(f"unrecognised static entry: {line!r}")
+        rows.append((match[1].encode("ascii"), match[2].encode("ascii")))
+    expected = hpack.Decoder().decode(bytes(range(0x81, 0xbe)), raw=True)
+    if not end or len(rows) != 61 or rows != expected:
+        raise AssertionError("wrong static table, order or wire index")
+    print("HPACK static table agrees with all 61 independent indexed representations")
+
+
 def trie_from_source():
     """Read the actual decoder table, rejecting gaps and extra expressions."""
     path = Path(__file__).resolve().parents[1] / "src" / "hpack_table.rt"
@@ -79,6 +99,7 @@ assert literal is not None, "missing independent fixture"
 expected = bytes.fromhex(literal.group(1))
 fields = [(b"x-all-octets", bytes(range(256)))]
 assert hpack.__version__ == "4.1.0"
+check_static_table()
 check_trie()
 encoder = hpack.Encoder()
 assert encoder.encode(fields, huffman=True) == expected

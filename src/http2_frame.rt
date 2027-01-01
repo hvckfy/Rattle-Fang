@@ -257,8 +257,7 @@ impl<'a> Settings<'a> {
     pub(super) fn len(&self) -> usize { self.bytes.len() / 6 }
 
     pub(super) fn get(&self, index: usize) -> Option<(u16, u32)> {
-        let entry = bounds::setting(self.bytes, index)?;
-        Some((u16::from_be_bytes([entry[0], entry[1]]), word(&entry[2..])))
+        bounds::setting_pair(self.bytes, index)
     }
 }
 
@@ -598,6 +597,9 @@ fn data_headers_priority_and_unknown_frames_at_every_split() {
 
 #[test]
 fn control_frames_at_every_split() {
+    let entry = [0x12, 0x34, 0xab, 0xcd, 0xef, 0x10];
+    for cut in 0..6 { assert_eq!(bounds::setting_pair(&entry[..cut], 0), None); }
+    assert_eq!(bounds::setting_pair(&entry, 0), Some((0x1234, 0xabcdef10)));
     let mut block = FieldBlock::new();
     let reset = all_splits(&mut block, &[0,0,4,3,0,0,0,0,1, 0,0,0,8], Peer::Client);
     assert!(matches!(reset.payload, Payload::Reset(8)));

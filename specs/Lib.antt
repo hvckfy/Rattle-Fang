@@ -167,3 +167,12 @@ h2_refill last now tokens rate burst =
             (cond (eqb rate 64 && eqb burst 32000)
                 (Some (min (tokens + min (now - last) burst * 64) burst))
                 None))
+
+-- RFC 9113 §8.2.1: HTAB and SP are allowed only inside the field value.
+-- An empty sequence has neither a leading nor a trailing whitespace octet.
+abbrev pub h2_field_value : Bool → Bool → List ℕ → Bool
+h2_field_value _ trailing [] = cond trailing false true
+h2_field_value first _ (byte ∷ rest) =
+    let space = eqb byte 32 || eqb byte 9 in
+    let valid = cond (eqb byte 9) true (cond (eqb byte 127) false (leb 32 byte)) in
+    cond (first && space) false (cond valid (h2_field_value false space rest) false)

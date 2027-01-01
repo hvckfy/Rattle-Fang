@@ -615,8 +615,10 @@ impl Connection {
     #[total]
     pub(crate) fn settings_written(&mut self) -> bool
         ensures { (result ≡ not self.old.local_settings_pending) × (self.new.local_settings_pending ≡ true) }
-        ensures { (self.new.peer_settings ≡ self.old.peer_settings) × (self.new.drain ≡ self.old.drain)
-            × (self.new.history ≡ self.old.history) × (self.new.streams ≡ self.old.streams) }
+        ensures {
+            (self.new.peer_settings ≡ self.old.peer_settings) × (self.new.drain ≡ self.old.drain)
+            × (self.new.history ≡ self.old.history) × (self.new.streams ≡ self.old.streams)
+        }
     {
         settings_written(&mut self.local_settings_pending)
     }
@@ -631,9 +633,11 @@ impl Connection {
               | Some cutoff ↦ result ≡ cutoff
             ]
         }
-        ensures { (self.new.last_dispatched ≡ self.old.last_dispatched) × (self.new.pending ≡ self.old.pending)
+        ensures {
+            (self.new.last_dispatched ≡ self.old.last_dispatched) × (self.new.pending ≡ self.old.pending)
             × (self.new.history ≡ self.old.history) × (self.new.streams ≡ self.old.streams)
-            × (self.new.send ≡ self.old.send) × (self.new.receive ≡ self.old.receive) }
+            × (self.new.send ≡ self.old.send) × (self.new.receive ≡ self.old.receive)
+        }
     {
         begin_drain(&mut self.drain, self.last_dispatched)
     }

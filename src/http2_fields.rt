@@ -3,6 +3,7 @@
 
 mod bounds;
 
+use self::bounds::value_valid;
 use crate::hpack::{self, Header};
 use crate::{protocol, Request, Response};
 use std::net::{Ipv6Addr, SocketAddr};
@@ -32,13 +33,6 @@ impl Scheme {
     fn port(self) -> u16 {
         match self { Self::Http => 80, Self::Https => 443 }
     }
-}
-
-fn value_valid(value: &[u8]) -> bool {
-    if matches!(value.first(), Some(b' ' | b'\t')) || matches!(value.last(), Some(b' ' | b'\t')) {
-        return false;
-    }
-    value.iter().all(|byte| bounds::value_octet(*byte))
 }
 
 fn name_valid(name: &[u8]) -> bool {
@@ -688,8 +682,12 @@ fn mapped_value_octets_and_trailer_prefixes_keep_the_same_policy() {
         assert_eq!(value_valid(&[b'a', octet, b'z']), interior);
         assert_eq!(value_valid(&[octet]), interior && octet != 9 && octet != 32);
         assert_eq!(value_valid(&[octet, b'z']), interior && octet != 9 && octet != 32);
+        assert_eq!(value_valid(&[b'a', octet]), interior && octet != 9 && octet != 32);
     }
     assert!(value_valid(b""));
+    assert!(value_valid(b"a\t  \tb"));
+    assert!(!value_valid(b"a b\t"));
+    assert!(!value_valid(b"\ta b"));
     for name in [b"if-".as_slice(), b"if-match", b"if-custom", b"sec-websocket-", b"sec-websocket-other"] {
         assert!(bounds::trailer_prefix_forbidden(name));
         assert!(matches!(trailers(vec![field(name, b"x")]), Err(Error::Malformed)));

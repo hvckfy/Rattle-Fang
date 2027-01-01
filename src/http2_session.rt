@@ -1604,11 +1604,15 @@ fn queued_work_cancelled_or_expired_before_callback_never_invokes_handler() {
     session.complete_at(completion, 30003).unwrap();
     assert_eq!(budget.left(), STREAM_BYTES);
 
-    // The worker may see stop before the connection owner processes it.
-    let work = queue_test_work(&mut session, 5);
-    let completion = work.run_at(&router, 0, Instant::now(), &AtomicBool::new(true));
+    // Keep the connection clock monotonic after stream 3 expires. The
+    // worker must see stop while stream 5 is still live and before the
+    // connection owner processes stop.
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 5, &request_block(b"GET", &[])), 30004).unwrap();
+    let work = session.take_work_at(30004).unwrap();
+    assert!(!work.cancelled() && work.deadline > 30005);
+    let completion = work.run_at(&router, 30005, Instant::now(), &AtomicBool::new(true));
     assert!(matches!(&completion.result, WorkResult::Cancelled));
-    session.complete_at(completion, 0).unwrap();
+    session.complete_at(completion, 30005).unwrap();
     assert_eq!(budget.left(), STREAM_BYTES);
 }
 

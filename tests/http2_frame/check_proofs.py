@@ -26,6 +26,7 @@ CASES = (
      "if end - 1 > available { return None; }"),
     ("recognized_flags", "Kind::Continuation => END_HEADERS,", "Kind::Continuation => ACK,"),
     ("setting", "if index >= bytes.len() / 6", "if index == 1 || index >= bytes.len() / 6"),
+    ("setting_pair", "copy_chunk_at(entry, 2)", "copy_chunk_at(entry, 1)"),
     ("unpadded", "if count >= bytes.len()", "if count == 0 || count >= bytes.len()"),
     ("emit", "payload.copy_from_slice(bytes);", "if bytes.is_empty() { payload.copy_from_slice(bytes); }"),
     ("preflight", "id != block.stream", "id == block.stream"),

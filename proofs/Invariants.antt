@@ -10,8 +10,9 @@ from Rattle.fang.crate.given use content_length-decode-given, context-slots-plac
     protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
     text_input-values-all-given, text_input-values-optional-given, trusted_proxies-policy-last_entry-given,
     trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
-from Rattle.fang.crate.given use http2_fields-bounds-list_cost-given
-from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim, hpack_digits, h2_field_sizes, hpack_sum, hpack_width
+from Rattle.fang.crate.given use http2_fields-bounds-list_cost-given, http2_fields-bounds-value_valid-given
+from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim, hpack_digits, h2_field_sizes, hpack_sum, hpack_width,
+    h2_field_value
 from Rattle.fang.specs.ContextSlots use Refuses
 from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
 from Rattle.fang.specs.HeadLines use plain
@@ -190,4 +191,10 @@ trusted_proxies-policy-impl-Networks-client_ip = record {
       (result : Option Ip)
       → Selects now.self.now.entries now.nearest (unread now.hops) result
       → Selects now.self.now.entries (canonical now.peer) (hops now.fields.now) result;
+}
+
+abbrev pub http2_fields-bounds-value_valid {𝓁} : http2_fields-bounds-value_valid-given {𝓁, _}
+http2_fields-bounds-value_valid = record {
+  loop-byte = λ now.
+      h2_field_value now.first now.trailing now.byte-iterator ≡ h2_field_value true false now.value.now;
 }

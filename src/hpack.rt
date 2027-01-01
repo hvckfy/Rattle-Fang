@@ -391,6 +391,18 @@ mod tests {
 
     #[test]
     fn malformed_integers_indexes_huffman_and_updates() {
+        // The reference fixture decodes the same full Appendix A sequence.
+        // The first dynamic index must still be empty after all 61 reads.
+        let mut static_only = Decoder::new(MAX_TABLE_BYTES).unwrap();
+        let mut wire = Vec::new();
+        for i in 1u8..=61 { wire.push(0x80 | i); }
+        let fields = static_only.push(&wire, true).unwrap().unwrap();
+        assert_eq!(fields.len(), STATIC.len());
+        for i in 0..STATIC.len() {
+            assert_eq!(fields[i].name.as_slice(), STATIC[i].0);
+            assert_eq!(fields[i].value.as_slice(), STATIC[i].1);
+        }
+        assert_eq!(static_only.push(&[0xbe], true), Err(Error::Index));
         rejected(&[0x80], Error::Index);
         rejected(&[0xbe], Error::Index);
         rejected(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], Error::Integer);

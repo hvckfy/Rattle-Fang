@@ -154,15 +154,30 @@ pub(super) fn response_policy(code: u16, length: usize, trailers: bool) -> Optio
     Some(ResponsePolicy { include_length: !trailers && !omit, allow_body: !bodyless })
 }
 
-/// Interior field-value octets; edge OWS remains checked by the actual
-/// mapping. The horizontal tab is allowed but DEL and other controls are not.
+/// The horizontal tab is allowed but DEL and other controls are not.
 #[total]
-pub(super) fn value_octet(byte: u8) -> bool
+fn value_octet(byte: u8) -> bool
     ensures {
         result ≡ cond (eqb byte 9) true (cond (eqb byte 127) false (leb 32 byte))
     }
 {
     byte == b'\t' || (byte >= b' ' && byte != 127)
+}
+
+/// Reject edge whitespace while admitting internal spaces and tabs.
+#[total]
+pub(super) fn value_valid(value: &[u8]) -> bool
+    ensures { result ≡ specs.h2_field_value true false value.now }
+{
+    let mut first = true;
+    let mut trailing = false;
+    for &byte in value {
+        trailing = byte == b' ' || byte == b'\t';
+        if first && trailing { return false; }
+        if !value_octet(byte) { return false; }
+        first = false;
+    }
+    !trailing
 }
 
 /// Conditional and WebSocket trailer names are refused by exact byte prefix.

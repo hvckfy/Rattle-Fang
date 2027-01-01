@@ -812,6 +812,10 @@ class ProfileTests(unittest.TestCase):
         for old, new in prepare_core.h2_session_pairs(text):
             text = prepare_core.replace_once(text, old, new)
         self.assertEqual(text.count("H2_WRITE_PROGRESS"), 1)
+        self.assertEqual(text.count("H2_TERMINAL_TRAILER_WRITTEN"), 1)
+        if "transitions::finish_fragment" in text:
+            self.assertLess(text.index("transitions::finish_fragment"), text.index("H2_TERMINAL_TRAILER_WRITTEN"))
+            self.assertIn("if trailing && last && terminal", text)
         text = (root / "src/http2_server.rt").read_text()
         for old, new in prepare_core.H2_SERVER.items():
             text = prepare_core.replace_once(text, old, new)

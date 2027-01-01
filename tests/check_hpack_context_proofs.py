@@ -20,6 +20,7 @@ INTEGER = Path("src/hpack_integer.rt")
 INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs")
 CASES = (
     ("field_cost", "Some(name + value + FIELD_OVERHEAD)", "Some(name + value)", "missing entry charge"),
+    ("address", "if index <= static_len", "if index < static_len", "shift the last static index to dynamic storage"),
     ("impl-Table-dynamic", "self.entries.len() - 1 - offset]", "offset]", "wrong index order"),
     ("impl-Table-pop_oldest", "let oldest = self.entries.remove(0);", "let newest = self.entries.len() - 1;\n        let oldest = self.entries.remove(newest);", "evict newest instead of oldest"),
     ("impl-Table-insert", "if cost > max {\n            self.clear();", "if cost > max {", "retain old table on oversize insertion"),

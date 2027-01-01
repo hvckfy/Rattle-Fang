@@ -57,7 +57,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as context-slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
-pub ruleset hpack_integer-default_tactic = (with_lists, append_assoc)
+pub from Rattle.core.specs.Lemmas.Auto use with_powers as hpack_integer-bit_at-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-slot_identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-accounting-default_tactic
@@ -76,6 +76,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as json_record-summary-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-length24-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-stream31-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-frame_end-default_tactic
+pub ruleset hpack_integer-default_tactic = (with_lists, append_assoc)
 pub ruleset http2_frame-bounds-default_tactic = (with_lists, append_assoc)
 pub ruleset http2_fields-bounds-default_tactic = (with_lists, append_assoc, append-nil)
 

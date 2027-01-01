@@ -2110,12 +2110,16 @@ FANG_SOURCE_PATHS = [
     "src/html/escaping.rt",
     "src/http2_credit.rt",
     "src/http2_fields.rt",
+    "src/http2_fields/bounds.rt",
     "src/http2_frame.rt",
     "src/http2_frame/bounds.rt",
     "src/http2_server.rt",
+    "src/http2_server/accounting.rt",
     "src/http2_server/closing.rt",
+    "src/http2_server/slot_identity.rt",
     "src/http2_server/transport.rt",
     "src/http2_session.rt",
+    "src/http2_session/transitions.rt",
     "src/http2_session/transport_cursor.rt",
     "src/http2_state.rt",
     "src/http2_state/admission.rt",
@@ -3876,10 +3880,12 @@ def controls(value, provider, target, ledger, head):
             reject("foreign-source-in-fang-" + name,
                    inputs_change(idx, lambda ids: ids.add(foreign_id)),
                    "wrong exact scoped crate source inventory")
-        # Bind both newly admitted H2 transport roots to each of the four
+        # Bind every new HTTP/2 production source to each of the four
         # actual producers. Reject removal independently, preserving the
         # other exact source, graph, output and argument relations.
-        for suffix in ("src/http2_server/transport.rt", "src/http2_session/transport_cursor.rt"):
+        for suffix in ("src/http2_fields/bounds.rt", "src/http2_server/accounting.rt",
+                       "src/http2_server/slot_identity.rt", "src/http2_server/transport.rt",
+                       "src/http2_session/transitions.rt", "src/http2_session/transport_cursor.rt"):
             for name in ("fang.contracts", "fang.theorem", "fang.rti"):
                 drop_source(name, suffix)
             name = "fang.rtb"

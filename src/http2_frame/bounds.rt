@@ -2,14 +2,16 @@
 
 use super::{ErrorCode, FieldBlock, Kind, ACK, CONTINUATION_LIMIT, END_HEADERS, END_STREAM,
     HEADER_BLOCK_LIMIT, HEADER_BYTES, PADDED, PRIORITY_FLAG};
+use core::slice::copy_chunk_at;
 
 ghost { from Prim.Native.Nat use bit_and };
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
 
 // Unknown bits are ignored on reception and refused on transmission.
 #[total]
 pub(super) fn recognized_flags(kind: Kind, raw: u8) -> u8
     ensures {
-        let mask = elim kind [
+        result ≡ bit_and raw (elim kind [
             types.http2_frame-Kind.Data ↦ 9
           | types.http2_frame-Kind.Headers ↦ 45
           | types.http2_frame-Kind.Priority ↦ 0
@@ -21,8 +23,7 @@ pub(super) fn recognized_flags(kind: Kind, raw: u8) -> u8
           | types.http2_frame-Kind.WindowUpdate ↦ 0
           | types.http2_frame-Kind.Continuation ↦ 4
           | types.http2_frame-Kind.Unknown _ ↦ 0
-        ] in
-        result ≡ bit_and raw mask
+        ])
     }
 {
     let mask = match kind {
@@ -119,7 +120,7 @@ pub(super) fn unpadded(bytes: &[u8], count: usize) -> Option<&[u8]>
 // Index the wire sequence directly. No map, sorting or deduplication can
 // change which six bytes a repeated setting identifier refers to.
 #[total]
-pub(super) fn setting(bytes: &[u8], index: usize) -> Option<&[u8]>
+fn setting(bytes: &[u8], index: usize) -> Option<&[u8]>
     ensures {
         elim result [
             None ↦ length bytes.now < index * 6 + 6
@@ -132,6 +133,25 @@ pub(super) fn setting(bytes: &[u8], index: usize) -> Option<&[u8]>
     let start = index * 6;
     let (prefix, _) = bytes.split_at(start + 6);
     Some(prefix.split_at(start).1)
+}
+
+// Decode exactly the two-byte identifier and four-byte value of this entry.
+#[total]
+pub(super) fn setting_pair(bytes: &[u8], index: usize) -> Option<(u16, u32)>
+    ensures {
+        let entry = drop (index * 6) (take (index * 6 + 6) bytes.now) in
+        elim result [
+            None ↦ length bytes.now < index * 6 + 6
+          | Some pair ↦ (index * 6 + 6 ≤ length bytes.now)
+              × (pair.0 ≡ of_big_endian (take 2 (drop 0 entry)))
+              × (pair.1 ≡ of_big_endian (take 4 (drop 2 entry)))
+        ]
+    }
+{
+    let Some(entry) = setting(bytes, index) else { return None; };
+    let id = u16::from_be_bytes(copy_chunk_at(entry, 0));
+    let value = u32::from_be_bytes(copy_chunk_at(entry, 2));
+    Some((id, value))
 }
 
 // The encoder calls this only after validating the complete payload. There
@@ -163,10 +183,10 @@ pub(super) fn emit(header: &[u8], bytes: &[u8], output: &mut [u8]) -> Option<usi
 #[total]
 pub(super) fn preflight(block: &FieldBlock, id: u32, continuation: bool, size: usize) -> Option<ErrorCode>
     ensures {
-        let open = not (eqb block.now.stream 0) in
+        let unfinished = not (eqb block.now.stream 0) in
         let room = ltb block.now.continuations types.http2_frame-CONTINUATION_LIMIT
             && leb (block.now.bytes + size) types.http2_frame-HEADER_BLOCK_LIMIT in
-        result ≡ cond open
+        result ≡ cond unfinished
             (cond (continuation && eqb id block.now.stream)
                 (cond room None (Some types.http2_frame-ErrorCode.EnhanceYourCalm))
                 (Some types.http2_frame-ErrorCode.Protocol))
