@@ -1,0 +1,148 @@
+#![dialect(Rust)]
+
+//! Application-published objects only. No path is passed to the filesystem.
+use super::{parse, validate_mount, Entry, Selection, PATH_BYTES};
+use crate::Error;
+
+const MAX_FILES: usize = 4096;
+
+struct File {
+    name: Vec<u8>,
+    id: u64,
+}
+
+/// One URL prefix and its explicitly published version IDs.
+pub struct Manifest {
+    prefix: Vec<u8>,
+    index: Option<Vec<u8>>,
+    fallback: Option<Vec<u8>>,
+    files: Vec<File>,
+}
+
+/// File names are decoded, relative to the publication prefix, and suitable
+/// for MIME selection. Use the ID for authorization and snapshot selection.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Resolved<'a> {
+    File { id: u64, name: &'a [u8] },
+    Redirect(Vec<u8>),
+    Missing,
+    Refused,
+}
+
+// Put '/' before every name byte. Then a directory's descendants occur
+// immediately after its own search position, even for siblings like a.txt
+// that would precede a/b under ordinary byte ordering.
+fn before(left: &[u8], right: &[u8]) -> bool {
+    for i in 0..left.len().min(right.len()) {
+        let a = left[i];
+        let b = right[i];
+        if a != b { return a == b'/' || (b != b'/' && a < b); }
+    }
+    left.len() < right.len()
+}
+
+fn descendant(name: &[u8], parent: &[u8]) -> bool {
+    name.len() > parent.len() && name[parent.len()] == b'/' && name.starts_with(parent)
+}
+
+impl Manifest {
+    pub fn new(prefix: &[u8], index: Option<&[u8]>, fallback: Option<&[u8]>) -> Result<Self, Error> {
+        validate_mount(prefix, index, fallback)?;
+        Ok(Self {
+            prefix: prefix.to_vec(),
+            index: index.map(|name| name.to_vec()),
+            fallback: fallback.map(|name| name.to_vec()),
+            files: Vec::new(),
+        })
+    }
+
+    // The table never contains both a file and a descendant of that file.
+    // A blocking ancestor must therefore be the immediate predecessor.
+    fn position(&self, name: &[u8]) -> (usize, Entry) {
+        if name.is_empty() { return (0, Entry::Directory); }
+        let mut low = 0;
+        let mut high = self.files.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if before(&self.files[mid].name, name) { low = mid + 1; } else { high = mid; }
+        }
+        if low < self.files.len() {
+            let next = self.files[low].name.as_slice();
+            if next == name { return (low, Entry::File); }
+            if descendant(next, name) { return (low, Entry::Directory); }
+        }
+        if low != 0 && descendant(name, &self.files[low - 1].name) {
+            return (low, Entry::Refused);
+        }
+        (low, Entry::Missing)
+    }
+
+    /// Register a relative URL before serving. Reject duplicate decoded names
+    /// and file/directory conflicts without changing the existing mapping.
+    pub fn insert(&mut self, relative: &[u8], id: u64) -> Result<(), Error> {
+        if id == 0 || relative.is_empty() || relative.starts_with(b"/") || relative.ends_with(b"/") {
+            return Err(Error::Invalid);
+        }
+        let separator = self.prefix.len() != 1;
+        let start = self.prefix.len() + if separator { 1 } else { 0 };
+        if self.files.len() >= MAX_FILES || relative.len() > PATH_BYTES - start {
+            return Err(Error::Limit);
+        }
+        let mut raw = Vec::with_capacity(start + relative.len());
+        raw.extend_from_slice(&self.prefix);
+        if separator { raw.push(b'/'); }
+        raw.extend_from_slice(relative);
+        let name = parse(&self.prefix, &raw)?.relative;
+        let (at, entry) = self.position(&name);
+        if entry != Entry::Missing { return Err(Error::Invalid); }
+        self.files.insert(at, File { name, id });
+        Ok(())
+    }
+
+    fn file(&self, at: usize) -> Resolved<'_> {
+        let file = &self.files[at];
+        Resolved::File { id: file.id, name: file.name.as_slice() }
+    }
+
+    fn terminal(&self, name: &[u8]) -> Resolved<'_> {
+        let (at, entry) = self.position(name);
+        match entry {
+            Entry::File => self.file(at),
+            Entry::Missing => Resolved::Missing,
+            _ => Resolved::Refused,
+        }
+    }
+
+    // An explicit request for the missing index of a known directory must
+    // agree with a request for the same directory's trailing-slash URL.
+    fn missing_index(&self, name: &[u8]) -> bool {
+        let Some(index) = self.index.as_deref() else { return false; };
+        if name == index { return true; }
+        if name.len() <= index.len() || !name.ends_with(index) { return false; }
+        let split = name.len() - index.len() - 1;
+        name[split] == b'/' && self.position(&name[..split]).1 == Entry::Directory
+    }
+
+    /// Resolve the original URL path once. The result is final even when
+    /// opening the selected ID later fails or authorization is denied.
+    pub fn resolve(&self, raw: &[u8]) -> Resolved<'_> {
+        let Ok(path) = parse(&self.prefix, raw) else { return Resolved::Refused; };
+        let (at, entry) = self.position(path.relative());
+        match path.decision(entry, self.index.as_deref(), self.fallback.as_deref()) {
+            Selection::Serve => self.file(at),
+            Selection::Redirect(location) => Resolved::Redirect(location),
+            Selection::Index(index) => {
+                let mut name = path.relative;
+                if !name.is_empty() { name.push(b'/'); }
+                name.extend_from_slice(&index);
+                self.terminal(&name)
+            }
+            Selection::Fallback(name) => {
+                if self.missing_index(path.relative()) { return Resolved::Missing; }
+                self.terminal(&name)
+            }
+            Selection::Missing => Resolved::Missing,
+            Selection::Refused => Resolved::Refused,
+        }
+    }
+}

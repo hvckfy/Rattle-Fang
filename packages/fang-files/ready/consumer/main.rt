@@ -8,7 +8,7 @@ mod storage;
 use fang::{ApplicationError, BodyLimits, ConcurrentConfig, ReadyHttpConfig, ReferrerPolicy, Request,
     Response, Router, RouterBuilder, Server, ServerConfig, Status, StreamOptions, StreamWriter, run_ready_http1};
 use fang_files::{Download, Request as Method, Snapshot};
-use fang_files_linux::Root;
+use fang_files_linux::{Root, Tree};
 use fang_files_ready::{Body, Files, Limits, ResponsePolicy, Transfer, Workers};
 use fang_https_openssl::HttpsServer;
 use fang_resilience::PermitPool;
@@ -90,8 +90,33 @@ fn remember(state: &State, signal: fang::BinarySignal, transfer: Transfer) -> Re
     Ok(transfer)
 }
 
+fn body_limits() -> BodyLimits { BodyLimits { bytes: 65536, time: Duration::from_secs(10) } }
+
+// A terminal wildcard requires a nonempty capture. Only the worker will
+// resolve an untrusted public path, and never against the private root.
+fn tree_routes(builder: &mut RouterBuilder, files: &Files<Key>, state: &Arc<State>) {
+    let patterns: &[&[u8]] = &[b"/tree", b"/tree/", b"/tree/*path"];
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        for &pattern in patterns {
+            let handle = files.clone();
+            let data = state.clone();
+            builder.add_pattern_with_binary(method, pattern, body_limits(), move |request, _, signal| {
+                let transfer = handle.download_path(Key::Tree, request, signal.clone())?;
+                remember(&data, signal, transfer)
+            }, &[]).unwrap();
+        }
+        // Fixed control for the very same public inode and stream machinery.
+        let handle = files.clone();
+        let data = state.clone();
+        builder.add_pattern_with_binary(method, b"/file/assets/object-804", body_limits(), move |request, _, signal| {
+            let transfer = handle.download(Key::Fixed, request, signal.clone())?;
+            remember(&data, signal, transfer)
+        }, &[]).unwrap();
+    }
+}
+
 fn ready_routes(builder: &mut RouterBuilder, files: Files<Key>, state: &Arc<State>, read: &[u8], write: &[u8]) {
-    let limits = BodyLimits { bytes: 65536, time: Duration::from_secs(10) };
+    let limits = body_limits();
     for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
         let handle = files.clone();
         let data = state.clone();
@@ -215,7 +240,7 @@ fn run(router: &Router, stop: &AtomicBool, ready: bool, tls: bool, args: &[Strin
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    assert_eq!(args.len(), 6);
+    assert_eq!(args.len(), 7);
     let ready = match args[1].as_str() { "ready" => true, "sync" => false, _ => panic!("engine") };
     let tls = match args[2].as_str() { "tls" => true, "tcp" => false, _ => panic!("transport") };
     let root = Arc::new(Root::open(args[3].as_str()).unwrap());
@@ -230,10 +255,15 @@ fn main() -> io::Result<()> {
         let limits = Limits { workers: 1, work_timeout: Duration::from_secs(2), lifetime: lifetime(),
             write_idle: idle(), object_bytes: LARGE };
         let data = state.clone();
-        let owner = Workers::new(limits, permits.clone(), move |key, work| storage::handle(&data, &root, key, work)).unwrap();
+        let tree = Tree::open(args[6].as_str(), b"/tree", Some(b"index.html"), Some(b"fallback.html"), 1).unwrap();
+        let fixed = Root::open(format!("{}/assets", args[6]).as_str()).unwrap();
+        let owner = Workers::new(limits, permits.clone(), move |key, work| {
+            storage::handle(&data, &root, &tree, &fixed, key, work)
+        }).unwrap();
         let files = owner.files();
         let policy = ResponsePolicy::default().empty_commit().checksum_field(CHECKSUM).unwrap();
         let mapped = files.with_responses(policy);
+        tree_routes(&mut builder, &files, &state);
         ready_routes(&mut builder, files, &state, b"/private/:name", b"/put/:name");
         ready_routes(&mut builder, mapped, &state, b"/mapped/:name", b"/mapped/:name");
         controls(&mut builder, &state, permits.clone());

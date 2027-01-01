@@ -2,11 +2,47 @@
 
 [Issue #123](https://github.com/hvckfy/Rattle-Fang/issues/123) covers static GET and HEAD, [#218](https://github.com/hvckfy/Rattle-Fang/issues/218) covers byte ranges and [#122](https://github.com/hvckfy/Rattle-Fang/issues/122) covers upload staging. This separate HTTP/1 module consumes [the experimental Linux adapter](../linux/README.md). Its trust assumptions and outstanding official runtime prerequisites apply. The adapter requires the Fang revision with `Status::PartialContent` and opt-in `Response::head_length`.
 
-[#807](https://github.com/hvckfy/Rattle-Fang/issues/807) tracks the
-separate official read and creation prerequisites. This adapter does
-not map a directory from a URL prefix, resolve request-derived names or
-serve a deployed directory tree. For private, application-selected
-transfers over HTTP and HTTPS see the [readiness consumer](../ready/consumer/README.md).
+[#807](https://github.com/hvckfy/Rattle-Fang/issues/807) adds two ways to
+serve a prefix. Both use the [Linux trust boundary](../linux/README.md#boundary-at-the-pinned-revision).
+For storage I/O off the HTTP and HTTPS readiness loop see the
+[readiness consumer](../ready/consumer/README.md).
+
+## Serve a prefix
+
+Use `Site::published` with a [manifest](../README.md#publish-a-fixed-tree-of-object-ids)
+to expose only named objects from a publication root. For a separate
+[deployed directory](../linux/README.md#read-only-deployment-trees) use
+`Site::directory`. Share one site and capacity limit across every method.
+The [example](tests/routes.rt) registers the prefix, its trailing slash
+and the wildcard because a wildcard requires a nonempty tail.
+
+```rust
+use fang::{App, Request, RequestValues};
+use fang_files_http::Site;
+use fang_files_linux::Tree;
+use std::sync::Arc;
+
+let tree = Tree::open("/srv/example/site", b"/docs", Some(b"index.html"), None, 42).unwrap();
+let site = Arc::new(Site::directory(tree, 8, 128 * 1024 * 1024).unwrap());
+let mut app = App::new();
+for path in [b"/docs".as_slice(), b"/docs/".as_slice(), b"/docs/*path".as_slice()] {
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        let current = site.clone();
+        app.route(method, path, move |request: &Request, _: &mut RequestValues| {
+            current.respond(request)
+        }).unwrap();
+    }
+}
+```
+
+Authorize before calling `respond`. The permit precedes lookup and stays
+with the GET reader. HEAD, 304, redirects and errors release it on return.
+Saturation reports 503. Invalid paths, unsupported entries, oversize files
+and storage failures report 404. A 308 adds a trailing slash and preserves
+a permitted query. Fang's local redirect check requires literal unreserved
+path components. Supply the trailing slash explicitly for encoded directory
+names. MIME, ETag and ranges refer to the selected file, including an index
+or SPA fallback. The total object limit applies even to a short range.
 
 For immutable assets already known at build time, prefer the [embedded asset approach](../../../docs/STATIC_ASSETS_EVALUATION.md). It avoids runtime path selection, descriptor pressure, blocking reads and storage administration. Use a private publication tree for content whose lifetime is managed independently of the executable.
 

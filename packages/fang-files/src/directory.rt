@@ -2,6 +2,8 @@
 
 //! URL selection only. Confinement and object identity belong to a rooted reader.
 mod bounds;
+mod manifest;
+pub use self::manifest::{Manifest, Resolved};
 use self::bounds::Action;
 use crate::Error;
 
@@ -37,6 +39,20 @@ fn unreserved(byte: u8) -> bool {
 fn configured_name(name: &[u8]) -> bool {
     !name.is_empty() && name.len() <= NAME_BYTES && name[0] != b'.'
         && name.iter().all(|b| unreserved(*b))
+}
+
+/// Check a mount once, including room for a child of the URL prefix.
+pub fn validate_mount(prefix: &[u8], index: Option<&[u8]>, fallback: Option<&[u8]>) -> Result<(), Error> {
+    parse(prefix, prefix)?;
+    if prefix.len() > PATH_BYTES - 2 { return Err(Error::Limit); }
+    let room = PATH_BYTES - prefix.len() - if prefix.len() == 1 { 0 } else { 1 };
+    for candidate in [index, fallback] {
+        if let Some(name) = candidate {
+            if !configured_name(name) { return Err(Error::Invalid); }
+            if name.len() > room { return Err(Error::Limit); }
+        }
+    }
+    Ok(())
 }
 
 fn hex(byte: u8) -> Result<u8, Error> {
@@ -102,6 +118,10 @@ impl Path<'_> {
     /// Consume the original selection. Index and fallback are terminal
     /// regular-file lookups. Neither may trigger another policy decision.
     pub fn select(self, entry: Entry, index: Option<&[u8]>, fallback: Option<&[u8]>) -> Selection {
+        self.decision(entry, index, fallback)
+    }
+
+    fn decision(&self, entry: Entry, index: Option<&[u8]>, fallback: Option<&[u8]>) -> Selection {
         match bounds::action(entry, self.relative.is_empty(), self.raw.ends_with(b"/")) {
             Action::Refused => Selection::Refused,
             Action::Serve => Selection::Serve,

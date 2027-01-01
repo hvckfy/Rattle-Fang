@@ -1,12 +1,12 @@
 # Linux private publication directory
 
-This opt-in experiment addresses [#110](https://github.com/hvckfy/Rattle-Fang/issues/110) and [#122](https://github.com/hvckfy/Rattle-Fang/issues/122) through eight explicit C imports. **The official Rattle rooted-access prerequisite remains open.** See the [project evaluation](../../../docs/STATUS.md#filesystem-path-safety). The ordinary Fang and `fang_files` targets acquire no foreign dependency.
+This opt-in experiment addresses [#110](https://github.com/hvckfy/Rattle-Fang/issues/110) and [#122](https://github.com/hvckfy/Rattle-Fang/issues/122) through nine explicit C imports. **This Linux implementation relies on a trusted C and kernel boundary.** See the [project evaluation](../../../docs/STATUS.md#filesystem-path-safety). The ordinary Fang and `fang_files` targets acquire no foreign dependency.
 
 ## Boundary at the pinned revision
 
 At Rattle [3237c149](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56), the [file implementation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/fs/file.rt#L29-L73) and [open clauses](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/std/specs/System/Fs/Clauses.antt#L40-L46) describe ordinary pathname access relative to the working directory. The [Linux wrapper](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/std/src/os/linux.rt#L196-L218) records the call and its result. It supplies no semantic proof of beneath-root resolution, safe file kind or publication. The [threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL_DETAILS.md#L240-L246) excludes special-file opens. Treat the [C shim](shim.c), kernel, procfs, filesystem, namespace, process descriptor discipline and operator controls below as additional trusted assumptions. A conditional Rattle verdict or hosted scenario pass cannot clear those assumptions.
 
-Use the [module](MODULE.bazel) and [binary examples](BUILD.bazel) with Bazel 9.3.1, the pinned nightly foreign toolchain, no fallback and the exact declared imports. The ABI borrows slices only for the duration of a call. It transfers one nonnegative descriptor on successful open and initializes the snapshot size on success. Private Rattle owners close each descriptor once. Never close, duplicate, pass or recycle these descriptors outside the adapter. No external storage name or descriptor is accepted from a request.
+Use the [module](MODULE.bazel) and [binary examples](BUILD.bazel) with Bazel 9.3.1, the pinned nightly foreign toolchain, no fallback and the exact declared imports. The ABI borrows slices only for the duration of a call. It transfers one nonnegative descriptor on successful open and initializes the snapshot size on success. Private Rattle owners close each descriptor once. Never close, duplicate, pass or recycle these descriptors outside the adapter. The upload namespace accepts only server-issued IDs. A read-only deployment has its own root and path policy.
 
 ## Deployment and use
 
@@ -34,6 +34,45 @@ let count = download.read(&mut block)?;
 - Admission precedes allocation. Each anonymous staging inode starts at 0600 with zero links. Writes are synchronous in chunks of at most 1 MiB. Sealing changes the mode to 0400 and calls `fsync`. Publication uses [linkat](https://man7.org/linux/man-pages/man2/link.2.html) from the pinned temporary descriptor through trusted procfs into the retained directory. Following the source reference is deliberate. The generated destination has no intermediate component. An existing name of any kind prevents publication. There is no overwrite, named temporary fallback or retry through an older syscall.
 - Ordinary failure or abandonment closes the last unnamed descriptor. Kernel teardown also releases it on process exit assuming no descriptor copies escape. A successful link commits the name. A crash or lost response after link can leave a published object requiring reconciliation. The adapter promises neither directory-entry durability after power loss nor atomicity with a database. It does not claim that synchronous writes, fsync or reads can be cancelled in flight.
 - Allocation, OS and collision failures use the redacted `Storage` category. The application must reserve file-descriptor, disk, inode, outstanding-reader and blocking-worker budgets separately. One directory descriptor remains live per root, one file descriptor per draft or version, plus short-lived selection and procfs references.
+
+## Read-only deployment trees
+
+[#807](https://github.com/hvckfy/Rattle-Fang/issues/807) can use a deployed
+tree without publishing each asset under a numeric name. Use a second root
+outside the upload tree. Every descendant of that root which satisfies the
+policy is potentially public. No directory listing is available.
+
+```rust
+use fang_files_linux::Tree;
+
+let tree = Tree::open("/srv/example/site", b"/docs", Some(b"index.html"),
+    Some(b"app.html"), 42).unwrap();
+```
+
+Choose a unique, nonzero generation per immutable deployment. Never reuse
+it for a different version, even after restart. Directory modes must be
+0700 and regular file modes 0400. Require one link per file and the service
+UID throughout. Never let untrusted writers modify any directory, file,
+mount or descriptor, including through existing writable handles. Deploy a
+new root and switch the caller to a new `Tree`. Permissions and intermediate
+directory checks are observations at different times. The publisher must
+serialize permission and tree changes with deployment.
+
+The [owner](src/tree.rt) decodes the path once. The additional conditional
+import `fang_files_open_relative` validates each component and uses
+`openat2` under the retained root. It opens an index beneath the pinned
+directory. Only an absent entry may select the configured fallback at the
+root. No fallback is attempted after a refusal, failed descriptor reopen
+or missing index. A successful file lookup returns a pinned `Version`
+and a quoted validator based on the deployment, device, inode and size.
+Renaming or unlinking that file after admission leaves the reader on the
+old inode. An early EOF or failed read interrupts the transfer. Rewriting
+the same inode in place is unsupported.
+
+The pinned Rattle runtime provides no independent guarantee of rooted
+opening or exclusive publication. Those properties depend on the trusted
+Linux implementation described above. This limitation also applies to the
+[synchronous HTTP routes](../http/README.md) and the [readiness example](../ready/consumer/README.md).
 
 ## Linux evidence to collect
 

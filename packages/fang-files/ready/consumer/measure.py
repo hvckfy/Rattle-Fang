@@ -17,7 +17,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from loopback import MIB, OBJECTS, fixture, require, serve
+from loopback import MIB, OBJECTS, TREE_PATHS, TREE_SIZE, fixture, require, serve, tree_transfer
 
 
 def emit(event, **fields):
@@ -47,7 +47,7 @@ def probes(server, begin, done):
     return samples
 
 
-def sample(server, path):
+def sample(server, path, *, tree=False):
     clock = process_clock(server.process.pid)
     for _ in range(4):
         server.fast()
@@ -59,7 +59,10 @@ def sample(server, path):
         start = time.monotonic_ns()
         begin.set()
         try:
-            server.transfer(path)
+            if tree:
+                tree_transfer(server, "GET", path)
+            else:
+                server.transfer(path)
         finally:
             done.set()
         end = time.monotonic_ns()
@@ -69,7 +72,7 @@ def sample(server, path):
     latencies = [b - a for a, b in observations if start <= a < end]
     require(latencies and min(latencies) > 0 and cpu > 0, "missing concurrent probe or CPU observations")
     ns = end - start
-    size = OBJECTS[path][1]
+    size = TREE_SIZE if tree else OBJECTS[path][1]
     status = Path(f"/proc/{server.process.pid}/status").read_text()
     peak = int(re.search(r"^VmHWM:\s*(\d+) kB", status, re.M)[1])
     return dict(elapsed_ns=ns, server_cpu_ns=cpu, cpu_ms_per_mib=cpu * MIB / (size * 1e6),
@@ -78,10 +81,54 @@ def sample(server, path):
                 ordinary_ns=latencies)
 
 
+def lookup(server, path):
+    clock = process_clock(server.process.pid)
+    before = server.idle()["reads"]
+    tag = tree_transfer(server, "HEAD", path)
+    elapsed, cpu = [], []
+    for _ in range(64):
+        server.idle()
+        cpu_start = time.clock_gettime_ns(clock)
+        start = time.monotonic_ns()
+        current = tree_transfer(server, "HEAD", path)
+        elapsed.append(time.monotonic_ns() - start)
+        cpu.append(time.clock_gettime_ns(clock) - cpu_start)
+        require(current == tag, "changed HEAD validator")
+    require(server.idle()["reads"] == before, "HEAD read the object")
+    require(min(elapsed) > 0 and sum(cpu) > 0, "missing HEAD measurements")
+    return dict(elapsed_ns=statistics.median(elapsed), server_cpu_ns=statistics.median(cpu),
+                request_ns=elapsed, request_cpu_ns=cpu)
+
+
+def compare_tree(binary, pairs):
+    count = 0
+    with fixture() as files:
+        for transport in ("tcp", "tls"):
+            for method in ("HEAD", "GET"):
+                samples = {mode: [] for mode in TREE_PATHS}
+                for pair in range(pairs):
+                    order = ("fixed", "tree") if pair % 2 == 0 else ("tree", "fixed")
+                    for position, mode in enumerate(order):
+                        path = TREE_PATHS[mode]
+                        with serve(binary, "ready", transport, files) as server:
+                            result = lookup(server, path) if method == "HEAD" else sample(server, path, tree=True)
+                        samples[mode].append(result)
+                        emit("tree_sample", method=method, mode=mode, transport=transport, size=TREE_SIZE,
+                             pair=pair, position=position, path=path, **result)
+                        count += 1
+                for mode, rows in samples.items():
+                    medians = {k: statistics.median(row[k] for row in rows)
+                               for k, v in rows[0].items() if isinstance(v, (int, float))}
+                    emit("tree_medians", method=method, mode=mode, transport=transport, size=TREE_SIZE, **medians)
+    require(count == 8 * pairs, "missing route, method or transport")
+    emit("complete", samples=count)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--pairs", type=int, choices=range(1, 7), default=2)
+    parser.add_argument("--tree", action="store_true", help="compare a fixed public route and rooted lookup")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     revision = subprocess.check_output(["git", "-C", Path(__file__).resolve().parent, "rev-parse", "HEAD"],
@@ -89,6 +136,9 @@ def main():
     emit("configuration", revision=revision, rattle=os.environ.get("RATTLE_COMMIT"),
          kernel=platform.platform(), binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
          client_tls=ssl.OPENSSL_VERSION, pairs=args.pairs)
+    if args.tree:
+        compare_tree(binary, args.pairs)
+        return
     count = 0
     with fixture() as files:
         for transport in ("tcp", "tls"):

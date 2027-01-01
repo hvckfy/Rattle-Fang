@@ -54,6 +54,20 @@ impl Pending for Target<'_> {
 }
 
 #[test]
+fn a_transfer_slot_covers_one_open_version_until_drop() {
+    assert!(TransferSlots::new(0).is_err());
+    assert!(TransferSlots::new(MAX_ACTIVE + 1).is_err());
+    let slots = TransferSlots::new(1).unwrap();
+    let permit = slots.reserve().unwrap();
+    assert!(matches!(slots.reserve(), Err(Error::Busy)));
+    assert_eq!(slots.active(), 1);
+    drop(permit);
+    assert_eq!(slots.active(), 0);
+    drop(slots.reserve().unwrap());
+    assert_eq!(slots.active(), 0);
+}
+
+#[test]
 fn charge_covers_decision_and_all_failure_paths() {
     let count = Cell::new(0);
     let current = Cell::new(12);

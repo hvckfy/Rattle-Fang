@@ -2,7 +2,7 @@
 use super::{Decision, Link, ResponsePolicy, Slot, BUSY, FAILED, INCOMING, INVALID};
 use super::representation::Plan;
 use fang::{ApplicationError, BinaryAdmission, BinaryHeaders, BinaryProgress, BinaryReply,
-    BinaryStream, Request, Response, Status, StreamOptions};
+    BinaryStream, Redirect, Request, Response, Status, StreamOptions};
 use std::mem;
 use std::sync::{Arc, TryLockError};
 use std::sync::atomic::Ordering;
@@ -65,6 +65,20 @@ impl BinaryStream for Transfer {
             match slot {
                 Slot::Pending => return Ok(BinaryAdmission::Pending),
                 Slot::Accept(_) => *plan = Some(Plan::Upload),
+                Slot::Directory => {
+                    if request.target().len() >= super::PATH_BYTES { return Err(ApplicationError::NotFound); }
+                    let mut location = Vec::with_capacity(request.target().len() + 1);
+                    location.extend_from_slice(request.path());
+                    location.push(b'/');
+                    if let Some(query) = request.raw_query() {
+                        location.push(b'?');
+                        location.extend_from_slice(query);
+                    }
+                    let reply = Response::redirect_with(Redirect::PermanentRedirect, &location)
+                        .ok_or(ApplicationError::NotFound)?;
+                    *plan = Some(Plan::Buffered(reply));
+                    *slot = Slot::Pending;
+                }
                 Slot::Open(_, _) => {
                     let Slot::Open(metadata, length) = mem::replace(slot, Slot::Pending) else { return Err(FAILED); };
                     let (reply, action) = metadata.select(policy, request, length)?;

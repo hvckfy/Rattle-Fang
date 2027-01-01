@@ -68,6 +68,22 @@ impl Work<'_> {
     /// Check after slow application admission and before creating a draft.
     pub fn is_cancelled(&self) -> bool { self.link.cancelled(self.context) }
 
+    /// Raw, untrusted URL path retained by download_path. Resolve with the
+    /// application's rooted reader before selecting a snapshot or redirect.
+    pub fn request_path(&self) -> Option<&[u8]> {
+        match &self.input { Input::Download(Some(path)) => Some(path.as_slice()), _ => None }
+    }
+
+    /// Complete a confirmed directory lookup with a local 308. Only the
+    /// original path plus one slash and its original query can be returned.
+    /// Fang validates the resulting Location on the readiness owner.
+    pub fn redirect_directory(self) -> Result<Outcome, ApplicationError> {
+        if self.is_cancelled() { return Err(BUSY); }
+        let Input::Download(Some(path)) = self.input else { return Err(FAILED); };
+        if path.len() >= super::PATH_BYTES || path.ends_with(b"/") { return Err(ApplicationError::NotFound); }
+        Ok(Outcome(Slot::Directory))
+    }
+
     /// The caller opens the unpublished object with its expected length and
     /// incremental digest provider. A required digest must actually be present.
     /// No final decision runs on malformed input, a seal error or a mismatch.
@@ -128,7 +144,7 @@ impl Work<'_> {
     /// Pin exactly one known-length snapshot. The application supplies the
     /// metadata of this version. No read is issued for HEAD, 304 or 416.
     pub fn send<S: Snapshot>(self, source: S, metadata: Representation) -> Result<Outcome, ApplicationError> {
-        if !matches!(self.input, Input::Download) { return Err(FAILED); }
+        if !matches!(&self.input, Input::Download(_)) { return Err(FAILED); }
         let length = source.length().ok_or(FAILED)?;
         if length > self.link.limits.object_bytes as u64 { return Err(ApplicationError::NotFound); }
         if self.is_cancelled() { return Err(BUSY); }

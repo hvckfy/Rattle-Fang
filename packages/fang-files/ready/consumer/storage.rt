@@ -1,7 +1,7 @@
 //! Test-owned identifiers and policy. Only the worker gets the private root.
-use fang::{ApplicationError, BinarySignal};
+use fang::{mime_type_for_name, ApplicationError, BinarySignal};
 use fang_files::{Digest, Error, Pending, Snapshot, Uploads};
-use fang_files_linux::Root;
+use fang_files_linux::{Lookup, Root, Tree};
 use fang_files_ready::{Decision, Outcome, Representation, Work};
 use crate::sha256::Sha256;
 use std::mem;
@@ -20,6 +20,7 @@ const BLOB: u64 = 8;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     File(u64), Memory, SlowRead, Raw, Form, Many, Discard, Quota, Refuse,
+    Tree, Fixed,
     Withdraw, SlowWrite, SlowSeal, WriteError, SealError, Lost,
     /// The digest that the client declares before it sends the body.
     Blob([u8; 32]),
@@ -192,8 +193,25 @@ fn blob(state: &State, root: &Root, declared: [u8; 32], work: Work<'_>) -> Resul
     Ok(outcome)
 }
 
-pub fn handle(state: &State, root: &Root, key: Key, work: Work<'_>) -> Result<Outcome, ApplicationError> {
+pub fn handle(state: &State, root: &Root, tree: &Tree, fixed: &Root, key: Key, work: Work<'_>)
+    -> Result<Outcome, ApplicationError> {
     match key {
+        Key::Tree => {
+            let raw = work.request_path().ok_or(ApplicationError::Internal)?;
+            match tree.lookup(raw).map_err(|_| ApplicationError::NotFound)? {
+                Lookup::File { version, name, tag } => {
+                    let metadata = Representation::new(tag.as_bytes(), mime_type_for_name(&name), None, None)?;
+                    work.send(Observed { state, source: version, stall_at: None }, metadata)
+                }
+                Lookup::Redirect(_) => work.redirect_directory(),
+                Lookup::Missing => Err(ApplicationError::NotFound),
+            }
+        }
+        Key::Fixed => {
+            let source = fixed.snapshot(804).map_err(|_| ApplicationError::NotFound)?;
+            let metadata = Representation::new(b"\"fixed-804\"", MIME, None, None)?;
+            work.send(Observed { state, source, stall_at: None }, metadata)
+        }
         Key::File(BLOB) => {
             let source = root.snapshot(BLOB).map_err(|_| ApplicationError::NotFound)?;
             let hex = state.checksum.lock().unwrap().clone().ok_or(ApplicationError::NotFound)?;

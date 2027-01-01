@@ -9,6 +9,7 @@ awk '/^axiom / {sub(/,$/,"",$2); print $2}' "$verdict" | LC_ALL=C sort > "$work/
 cat > "$work/expected" <<'LIST'
 fang_files_linux::ffi::fang_files_close
 fang_files_linux::ffi::fang_files_create
+fang_files_linux::ffi::fang_files_open_relative
 fang_files_linux::ffi::fang_files_publish
 fang_files_linux::ffi::fang_files_read
 fang_files_linux::ffi::fang_files_root

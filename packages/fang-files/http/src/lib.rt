@@ -1,12 +1,14 @@
 #![dialect(Rust)]
 
-//! Explicit literal routes over a private immutable Linux publication tree.
+//! Literal assets and bounded prefix routes over private Linux roots.
 mod upload;
+mod site;
+pub use site::Site;
 pub use upload::{stage_body, stage_part};
 
 use fang::{ApplicationError, ByteRange, Request, Response, Status, StreamOptions, StreamWriter, mime_type_for_name};
-use fang_files::{Download, Error, Request as Method, Snapshot, Window};
-use fang_files_linux::Root;
+use fang_files::{Download, Error, Permit, Request as Method, Snapshot, Window};
+use fang_files_linux::{Root, Version};
 
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
 pub const MAX_STREAM_BYTES: usize = 1_099_511_627_776;
@@ -51,12 +53,31 @@ impl Asset {
 
     pub fn respond(&self, root: &Root, request: &Request) -> Result<Response, ApplicationError> {
         if request.path() != self.route.as_slice() { return Err(ApplicationError::NotFound); }
-        let method = match request.method() {
-            b"GET" => Method::Get,
-            b"HEAD" => Method::Head,
-            _ => return Err(ApplicationError::NotFound),
-        };
+        let method = read_method(request)?;
         let version = root.snapshot(self.id).map_err(|_| ApplicationError::NotFound)?;
+        Representation { name: &self.route, tag: &self.tag, limit: self.limit, stream: self.stream }
+            .send(version, method, request, None)
+    }
+}
+
+fn read_method(request: &Request) -> Result<Method, ApplicationError> {
+    match request.method() {
+        b"GET" => Ok(Method::Get),
+        b"HEAD" => Ok(Method::Head),
+        _ => Err(ApplicationError::NotFound),
+    }
+}
+
+struct Representation<'a> {
+    name: &'a [u8],
+    tag: &'a str,
+    limit: usize,
+    stream: bool,
+}
+
+impl Representation<'_> {
+    fn send(&self, version: Version, method: Method, request: &Request, permit: Option<Permit>)
+        -> Result<Response, ApplicationError> {
         let total = version.length().ok_or(ApplicationError::Internal)?;
         // A failed If-Range must be able to fall back to the full version.
         // Reject oversized objects before evaluating even a matching validator.
@@ -81,18 +102,18 @@ impl Asset {
         let mut reader = Download::new(version, method, window, self.limit as u64)
             .map_err(|_| ApplicationError::NotFound)?;
         let length = reader.content_length().ok_or(ApplicationError::Internal)? as usize;
-        let mime = mime_type_for_name(&self.route);
+        let mime = mime_type_for_name(self.name);
         if self.stream {
             if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
             let options = StreamOptions { content_length: Some(length), ..StreamOptions::default() };
             // HEAD uses the selected length but never needs the open snapshot.
-            let pending = if method == Method::Head { drop(reader); None } else { Some(reader) };
+            let pending = if method == Method::Head { drop(reader); None } else { Some((reader, permit)) };
             let mut response = Response::stream_with(status, options, move |writer: &mut StreamWriter| {
-                let mut file = pending.ok_or("file unavailable")?;
+                let mut admitted = pending.ok_or("file unavailable")?;
                 let mut block = [0u8; STREAM_BLOCK];
                 loop {
                     writer.flush()?;
-                    let n = file.read(&mut block).map_err(|_| "file read failed")?;
+                    let n = admitted.0.read(&mut block).map_err(|_| "file read failed")?;
                     if n == 0 { return Ok(()); }
                     writer.write(&block[..n])?;
                 }

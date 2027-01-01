@@ -40,25 +40,31 @@ impl Digest for () {
 }
 
 pub struct Uploads {
-    active: Arc<AtomicUsize>,
-    limit: usize,
+    slots: TransferSlots,
     bytes: u64,
 }
 
-struct Permit(Arc<AtomicUsize>);
+/// Bound the number of admitted objects before a provider opens a file.
+/// Hold each permit until its reader or unpublished writer is dropped.
+pub struct TransferSlots {
+    active: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+pub struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
 }
 
-impl Uploads {
-    pub fn new(limit: usize, bytes: u64) -> Result<Self, Error> {
+impl TransferSlots {
+    pub fn new(limit: usize) -> Result<Self, Error> {
         if limit == 0 || limit > MAX_ACTIVE { return Err(Error::Invalid); }
-        Ok(Self { active: Arc::new(AtomicUsize::new(0)), limit, bytes })
+        Ok(Self { active: Arc::new(AtomicUsize::new(0)), limit })
     }
 
     pub fn active(&self) -> usize { self.active.load(Ordering::Acquire) }
 
-    fn reserve(&self) -> Result<Permit, Error> {
+    pub fn reserve(&self) -> Result<Permit, Error> {
         let mut current = self.active();
         loop {
             if current >= self.limit { return Err(Error::Busy); }
@@ -69,6 +75,14 @@ impl Uploads {
             }
         }
     }
+}
+
+impl Uploads {
+    pub fn new(limit: usize, bytes: u64) -> Result<Self, Error> {
+        Ok(Self { slots: TransferSlots::new(limit)?, bytes })
+    }
+
+    pub fn active(&self) -> usize { self.slots.active() }
 
     /// Allocate the staging object only after admission. The opener owns
     /// cleanup of partial allocations if it cannot return a Pending object.
@@ -77,7 +91,7 @@ impl Uploads {
     ) -> Result<Upload<P, D>, Error> {
         let limit = expected.unwrap_or(self.bytes);
         if limit > self.bytes { return Err(Error::Limit); }
-        let permit = self.reserve()?;
+        let permit = self.slots.reserve()?;
         let guard = Guard { object: open()?, published: false, _permit: permit };
         Ok(Upload { guard, expected, limit, count: 0, digest })
     }

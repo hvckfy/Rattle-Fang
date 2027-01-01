@@ -18,6 +18,7 @@
 /* All knobs belong exclusively to this single-threaded test process. */
 static int fail_lookup, fail_write, fail_seal, replace_before_read, data_opens;
 static int substitute_file, resize_fd = -1;
+static int fail_reopen, replace_relative, lookups;
 
 static long checked_lookup(long nr, int dir, const char *path, struct open_how *how, size_t size) {
     assert(nr == SYS_openat2 && size == sizeof(*how));
@@ -25,13 +26,21 @@ static long checked_lookup(long nr, int dir, const char *path, struct open_how *
         assert(how->resolve == (RESOLVE_BENEATH | RESOLVE_NO_XDEV |
                                 RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS));
         assert((how->flags & O_PATH) != 0 || (how->flags & O_TMPFILE) == O_TMPFILE);
+        assert(how->flags & O_CLOEXEC);
     }
+    ++lookups;
     if (fail_lookup) { errno = fail_lookup; return -1; }
     return syscall(nr, dir, path, how, size);
 }
 
 static int counted_open(int dir, const char *name, int flags) {
     data_opens++;
+    if (fail_reopen) { errno = ENOENT; return -1; }
+    if (replace_relative) {
+        assert(rename("store/site/assets/page.txt", "store/saved-page") == 0);
+        assert(symlink("../../../other", "store/site/assets/page.txt") == 0);
+        replace_relative = 0;
+    }
     if (replace_before_read) {
         /* Swap the directory entry after the first fstat and before data open. */
         assert(rename("store/object-1", "store/saved") == 0);
@@ -102,6 +111,148 @@ static void expect(int fd, const char *expected) {
     fang_files_close(fd);
 }
 
+static int relative(int root, const char *name, uint64_t expected) {
+    uint64_t size = 0, inode = 0, device = 0;
+    int fd = fang_files_open_relative(root, (const uint8_t *)name, strlen(name),
+                                      &size, &inode, &device);
+    struct stat s;
+    assert(fd >= 0 && fd != root && fstat(fd, &s) == 0);
+    assert(size == expected && inode == (uint64_t)s.st_ino && device == (uint64_t)s.st_dev);
+    int flags = fcntl(fd, F_GETFL);
+    assert(flags >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    if (size == UINT64_MAX) {
+        assert(S_ISDIR(s.st_mode) && (flags & O_PATH));
+    } else {
+        assert(S_ISREG(s.st_mode) && !(flags & O_PATH));
+        assert((flags & O_ACCMODE) == O_RDONLY && size == (uint64_t)s.st_size);
+    }
+    return fd;
+}
+
+static void reject_bytes(int root, const uint8_t *path, size_t length, int expected) {
+    int before = descriptors();
+    uint64_t size = 11, inode = 12, device = 13;
+    assert(fang_files_open_relative(root, path, length, &size, &inode, &device) == expected);
+    assert(size == 11 && inode == 12 && device == 13 && descriptors() == before);
+}
+
+static void reject(int root, const char *name, int expected) {
+    reject_bytes(root, (const uint8_t *)name, strlen(name), expected);
+}
+
+static void path_limits(int root) {
+    const char *bad[] = {
+        "/", "/absolute", "a/", "a//b", ".", "..", ".env", "a/.", "a/..", "a/.x",
+        "a\\b", "a%2fb", "a%b", "a\tb", "a\nb", "a\177b"
+    };
+    int before = lookups;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) reject(root, bad[i], -1);
+    reject_bytes(root, NULL, 1, -1);
+    reject_bytes(root, (const uint8_t *)"a\0b", 3, -1);
+    uint8_t long_part[256];
+    memset(long_part, 'a', sizeof(long_part));
+    reject_bytes(root, long_part, sizeof(long_part), -1);
+    assert(lookups == before);
+
+    char full[sizeof("store/") + 2049] = "store/";
+    char *name = full + strlen(full);
+    size_t used = 0;
+    for (int level = 0; level < 8; ++level) {
+        size_t count = level == 7 ? 254 : 255;
+        memset(name + used, 'a', count);
+        used += count;
+        name[used] = '\0';
+        assert(mkdir(full, 0700) == 0);
+        name[used++] = '/';
+    }
+    name[used++] = 'x';
+    name[used] = '\0';
+    assert(used == 2048);
+    int file = open(full, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, 0400);
+    assert(file >= 0 && write(file, "max", 3) == 3 && close(file) == 0);
+    expect(relative(root, name, 3), "max");
+    name[used++] = 'y';
+    name[used] = '\0';
+    before = lookups;
+    reject(root, name, -1);
+    assert(lookups == before);
+}
+
+static void relative_tree(int root) {
+    int before = descriptors(), reads = data_opens;
+    uint64_t size = 1, inode = 2, device = 3;
+    assert(fang_files_open_relative(root, NULL, 0, NULL, &inode, &device) == -1);
+    assert(fang_files_open_relative(root, NULL, 0, &size, NULL, &device) == -1);
+    assert(fang_files_open_relative(root, NULL, 0, &size, &inode, NULL) == -1);
+    assert(fang_files_open_relative(root, NULL, 0, &size, &size, &device) == -1);
+    assert(size == 1 && inode == 2 && device == 3);
+    int copy = relative(root, "", UINT64_MAX);
+    struct stat original, duplicate;
+    assert(fstat(root, &original) == 0 && fstat(copy, &duplicate) == 0);
+    assert(original.st_ino == duplicate.st_ino && original.st_dev == duplicate.st_dev);
+    fang_files_close(copy);
+    assert(descriptors() == before);
+
+    assert(mkdir("store/site", 0700) == 0);
+    assert(mkdir("store/site/assets", 0700) == 0);
+    int file = open("store/site/assets/page.txt", O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, 0400);
+    assert(file >= 0 && write(file, "old", 3) == 3 && close(file) == 0);
+    const char *page = "site/assets/page.txt";
+    reject(root, "absent/child", -2);
+    reject(root, "site/assets/absent", -2);
+    reject(root, "site/assets/page.txt/child", -1);
+    assert(symlink("assets", "store/site/link") == 0);
+    reject(root, "site/link/page.txt", -1);
+    assert(symlink("absent", "store/site/dangling") == 0);
+    reject(root, "site/dangling", -1);
+    assert(link("store/site/assets/page.txt", "alias-page") == 0);
+    reject(root, page, -1);
+    assert(unlink("alias-page") == 0);
+    assert(mkfifo("store/site/pipe", 0400) == 0);
+    reject(root, "site/pipe", -1);
+    assert(chmod("store/site", 0750) == 0);
+    reject(root, "site", -1);
+    reject(root, page, -1);
+    reject(root, "site/missing", -1);
+    assert(chmod("store/site", 0700) == 0);
+    assert(chmod("store/site/assets/page.txt", 0600) == 0);
+    reject(root, page, -1);
+    assert(chmod("store/site/assets/page.txt", 0400) == 0);
+    for (int i = 0; i < 2; ++i) {
+        fail_lookup = i ? EXDEV : ENOSYS;
+        reject(root, page, -1);
+        reject(root, "site", -1);
+    }
+    fail_lookup = 0;
+    assert(data_opens == reads);
+
+    /* A missing procfs entry is an infrastructure error, never a miss. */
+    fail_reopen = 1;
+    reject(root, page, -1);
+    fail_reopen = 0;
+    int directory = relative(root, "site/assets", UINT64_MAX);
+    assert(rename("store/site/assets", "store/site/saved") == 0);
+    assert(mkdir("store/site/assets", 0700) == 0);
+    reject(root, page, -2);
+    expect(relative(directory, "page.txt", 3), "old");
+    fang_files_close(directory);
+    assert(rmdir("store/site/assets") == 0);
+    assert(rename("store/site/saved", "store/site/assets") == 0);
+
+    replace_relative = 1;
+    int pinned = relative(root, page, 3);
+    assert(!replace_relative);
+    reject(root, page, -1);
+    assert(unlink("store/saved-page") == 0);
+    assert(unlink("store/site/assets/page.txt") == 0);
+    file = open("store/site/assets/page.txt", O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, 0400);
+    assert(file >= 0 && write(file, "new", 3) == 3 && close(file) == 0);
+    expect(pinned, "old");
+    expect(relative(root, page, 3), "new");
+    path_limits(root);
+    assert(descriptors() == before);
+}
+
 int main(void) {
     char dir[PATH_MAX];
     const char *temp = getenv("TEST_TMPDIR");
@@ -162,6 +313,9 @@ int main(void) {
     substitute_file = 1;
     assert(fang_files_snapshot(root, 1, &size) < 0);
     assert(!substitute_file && size == UINT64_MAX && descriptors() == admitted);
+    substitute_file = 1;
+    reject(root, "object-1", -1);
+    assert(!substitute_file);
     resize_fd = writer;
     assert(fang_files_snapshot(root, 7, &size) < 0);
     assert(resize_fd == -1 && size == UINT64_MAX && descriptors() == admitted);
@@ -197,10 +351,12 @@ int main(void) {
     fang_files_close(failed);
     assert(snapshot(root, 1) < 0);
 
+    relative_tree(root);
     /* Replacing the configured directory name cannot retarget the root fd. */
     assert(rename("store", "old") == 0 && symlink("old", "store") == 0);
     assert(fang_files_root((uint8_t *)dir, strlen(dir)) < 0);
     assert(unlink("store") == 0 && mkdir("store", 0700) == 0);
+    expect(relative(root, "site/assets/page.txt", 3), "new");
     int fresh = draft(root, "new");
     assert(fang_files_publish(root, fresh, 1) == 0);
     fang_files_close(fresh);

@@ -17,6 +17,8 @@ import time
 MIB = 1024 * 1024
 LARGE = 5120 * MIB
 OBJECTS = {"/private/100m": (3, 100 * MIB), "/private/5g": (4, LARGE)}
+TREE_SIZE = 70 * MIB
+TREE_PATHS = {"fixed": "/file/assets/object-804", "tree": "/tree/assets/object-804"}
 ACCESS = b"X-Fixture-Access: granted\r\n"
 STAT_NAMES = ("active", "uploads", "opened", "published", "discarded", "checks", "reads", "waiting", "cancelled",
               "hashed")
@@ -69,9 +71,30 @@ def consume(reader, size, value=b"\0"):
     require(reader.read(1) == b"", "unexpected trailing data")
 
 
+def tree_headers(headers, mime, size, interval=None):
+    tag = headers.get("ETag", "")
+    require(len(tag) > 2 and tag[0] == tag[-1] == '"', "missing strong tree validator", tag)
+    for name, value in (
+        ("Content-Type", mime), ("Content-Length", str(size)), ("ETag", tag),
+        ("Accept-Ranges", "bytes"), ("Content-Range", interval), ("Content-Disposition", None),
+        ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
+        ("Cache-Control", "private, no-store, no-transform"), ("Content-Encoding", None), ("Transfer-Encoding", None),
+    ):
+        single(headers, name, value)
+    return tag
+
+
+def tree_transfer(server, method, path):
+    with server.open(method, path, access=False) as (_, reader):
+        tag = tree_headers(head(reader, 200), "application/octet-stream", TREE_SIZE)
+        consume(reader, TREE_SIZE if method == "GET" else 0)
+        return tag
+
+
 class Server:
     def __init__(self, process, root, context):
         self.process, self.root, self.context = process, root, context
+        self.tree = root.parent / "public"
         require(select.select([process.stdout], [], [], 30)[0], "no listener")
         ready = process.stdout.readline(80).split()
         require(len(ready) == 2 and ready[0] == b"READY", "listener startup", ready)
@@ -141,6 +164,19 @@ def fixture():
         base = Path(name).resolve()
         root = base / "store"
         root.mkdir(mode=0o700)
+        tree = base / "public"
+        for directory in (tree, tree / "guide", tree / "assets"):
+            directory.mkdir(mode=0o700)
+        for name, data in (("index.html", b"home"), ("guide/index.html", b"guide"),
+                           ("fallback.html", b"fallback"), ("assets/hello world.txt", b"hello world")):
+            path = tree / name
+            path.write_bytes(data)
+            path.chmod(0o400)
+        for name, size in (("object-804", TREE_SIZE), ("replace.bin", TREE_SIZE), ("oversized.bin", LARGE + 1)):
+            path = tree / "assets" / name
+            with path.open("xb") as file:
+                file.truncate(size)
+            path.chmod(0o400)
         for obj, size in (*OBJECTS.values(), (7, LARGE + 1)):
             path = root / f"object-{obj}"
             with path.open("xb") as file:
@@ -168,7 +204,7 @@ def restrict_writes():
 def serve(binary, engine, transport, files, *, fault=False):
     root, cert, key = files
     tls = ssl.create_default_context(cafile=cert) if transport == "tls" else None
-    with subprocess.Popen([binary, engine, transport, root, cert, key],
+    with subprocess.Popen([binary, engine, transport, root, cert, key, root.parent / "public"],
                           preexec_fn=restrict_writes if fault else None,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
         try:

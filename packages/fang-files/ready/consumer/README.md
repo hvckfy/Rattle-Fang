@@ -1,4 +1,4 @@
-# Verify private transfers over HTTP and HTTPS
+# Verify private transfers and a read-only site over HTTP and HTTPS
 
 The [listener](main.rt) and [storage backend](storage.rt) form an independent
 consumer of [fang-files-ready](../README.md). It exercises [#769](https://github.com/hvckfy/Rattle-Fang/issues/769)
@@ -18,15 +18,42 @@ package instructions, build the consumer with proofs and no fallback.
 bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
   --sandbox_default_allow_network=false --@fang_openssl_backend//:mode=system //:transfers
 timeout 12m python3 -IB integration.py ./bazel-bin/transfers
+timeout 5m python3 -IB measure.py ./bazel-bin/transfers --tree --pairs 2 > tree.jsonl
 timeout 30m python3 -IB measure.py ./bazel-bin/transfers --pairs 2 > transfers.jsonl
 ```
 
 Record the provider, toolchain, host and binary identity alongside the
 output. Inspect the conditional verdict. Its foreign contracts belong to
-the [eight file calls](../../linux/src/ffi.rt) and
+the [nine file calls](../../linux/src/ffi.rt) and
 [eight TLS calls](../../../fang-https-openssl/src/ffi.rt). The runnable
 fixture neither proves those imports nor establishes a general filesystem
 contract for Rattle.
+
+## Separate public and private roots
+
+The [rooted storage checks](https://github.com/hvckfy/Rattle-Fang/issues/807)
+use the optional Linux adapter. Its foreign contracts leave the official
+Rattle read and creation gates open. For a small static asset set shipped
+with the application, embedding the files avoids the runtime tree contract.
+
+The readiness listener accepts anonymous GET and HEAD under `/tree`.
+The operator supplies a separate deployment with 0700 directories and
+single-link 0400 regular files, all owned by the serving user. Keep
+writers out of this deployment. Publish a new immutable tree and use a
+fresh nonzero generation on replacement, including across restarts. The
+fixture uses generation 1 for a disposable tree. Only private routes may
+upload. They use application-selected numeric IDs in a different root.
+
+`Files::download_path` charges the same permit as the private routes,
+then retains at most 2048 raw path bytes, excluding the query. The worker
+passes `Work::request_path()` to [Tree::lookup](../../linux/src/tree.rt).
+Only the selected snapshot supplies bytes. Its tag identifies the version
+and its resolved name selects the MIME type. An absent path can select
+`fallback.html`. An unsafe lookup or missing directory index returns 404.
+Directory listings are unavailable. A verified directory without a final
+slash uses `Work::redirect_directory()`. The readiness owner inserts the
+slash before the original query and validates the entire local 308 target
+with Fang. A refused target or one over 2048 bytes returns 404.
 
 ## Scenarios
 
@@ -34,12 +61,12 @@ The [independent client](integration.py) runs each group on both TCP and
 TLS. It sends HTTP/1.1 wire bytes and reads even a HEAD response to EOF.
 All groups and all four disposable server processes must succeed.
 
-The [rooted storage checks](https://github.com/hvckfy/Rattle-Fang/issues/807)
-use application-selected numeric IDs on the experimental Linux adapter.
-The public routes accept only fixed raw captures. These tests do not
-enable directory serving or clear the separate official runtime gates
-for selecting and creating objects.
-
+- Exercise the public root, nested index, redirects, encoded names, MIME
+  selection, missing paths, fallback, 304, 416 and single ranges. Reject
+  traversal, long paths, unsafe entries and oversized versions. Cancel a
+  stalled transfer and check shared capacity and open descriptors. Replace
+  a name during a 70 MiB GET, finish the pinned version and verify that
+  the old validator cannot select a range from the replacement.
 - Delay an application grant, probe a fast route and reject competing file
   requests. A refusal sends no interim status and opens no draft. An
   accepted attempt sends one interim status and receives a split payload.
@@ -78,6 +105,19 @@ for selecting and creating objects.
   pause a reader, disconnect early and confirm that capacity recovers.
 
 ## Measurement protocol
+
+Use `--tree` for the separate lookup comparison. The fixed route
+`/file/assets/object-804` selects ID 804 from the pinned assets directory.
+`/tree/assets/object-804` resolves that same 70 MiB sparse file through
+the public tree. Both use the same readiness owner, worker, stream sizes
+and client without private credentials. Two pairs alternate the order
+for each method and transport. One HEAD sample covers 64 fresh connections
+after a warmup. It records individual durations, server CPU and medians,
+and verifies that the backend performed no payload reads. These timings
+include HTTP and any TLS handshake. GET uses the ordinary probes below.
+Expect 16 `tree_sample` records and a final `complete` for two pairs.
+
+### Private object comparison
 
 The [paired driver](measure.py) compares full GETs in the same executable.
 One arm uses ordinary synchronous streams with two request workers. The

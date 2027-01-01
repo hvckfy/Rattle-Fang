@@ -47,7 +47,19 @@ def serve(base, fault=False):
         file.write_bytes(payload)
         file.chmod(0o400)
 
-    server = subprocess.Popen(["./bazel-bin/routes", root], stdout=subprocess.PIPE,
+    tree = base / "web"
+    tree.mkdir(mode=0o700)
+    (tree / "assets").mkdir(mode=0o700)
+    (tree / "empty").mkdir(mode=0o700)
+    for name, content in (("app.html", b"fallback"), ("index.html", b"home"),
+                          ("assets/index.html", b"assets"), ("assets/a b.txt", b"0123456789"),
+                          (".hidden", b"private"), ("large", ORIGINAL + b"x")):
+        (tree / name).write_bytes(content)
+        (tree / name).chmod(0o400)
+    (tree / "link").symlink_to(outside)
+    (tree / "alias").symlink_to(tree / "assets")
+    os.mkfifo(tree / "pipe", mode=0o400)
+    server = subprocess.Popen(["./bazel-bin/routes", root, tree], stdout=subprocess.PIPE,
                               preexec_fn=restrict_writes if fault else None)
     try:
         expect(select.select([server.stdout], [], [], 10)[0], "no listener")
@@ -127,6 +139,37 @@ def check_resume(port, base, exchange):
         expect(client.recv(1) == b"H", "stream did not start")
 
 
+def check_sites(port, base, exchange):
+    for path in ("/docs", "/docs/assets", "/public/v1"):
+        headers, body = exchange("GET", path + "?v=1", 308)
+        expect(not body and headers["Location"] == path + "/?v=1", "local directory redirect")
+    for path, content in (("/docs/", b"home"), ("/docs/assets/", b"assets"),
+                          ("/docs/unknown/page", b"fallback"), ("/docs/assets/a%20b.txt", b"0123456789"),
+                          ("/public/v1/", b"0123456789abcdef")):
+        headers, body = exchange("GET", path, 200)
+        expected = "text/plain" if path.endswith((".txt", "/v1/")) else "text/html"
+        expect(body == content and headers["Content-Type"].startswith(expected), "site content")
+        tag = headers["ETag"]
+        expect(tag and headers["Content-Length"] == str(len(content)), "site metadata")
+        head = wire_head(port, base, path, {})
+        for key in ("Content-Type", "Content-Length", "ETag", "Accept-Ranges"):
+            expect(head[key] == headers[key], "site HEAD " + key)
+        exchange("GET", path, 304, headers={"If-None-Match": tag})
+        _, part = exchange("GET", path, 206, headers={"Range": "bytes=0-1", "If-Range": tag})
+        expect(part == content[:2], "site range")
+        exchange("GET", path, 416, headers={"Range": "bytes=999-"})
+    for tail in ("empty/", "empty/index.html", ".hidden", "%2ehidden", "link", "alias/index.html",
+                 "pipe", "large", "assets//index.html", "index.html/child", "%2e%2e/outside",
+                 "%252e%252e/outside", "assets%2findex.html", "assets%5cindex.html", "a%00"):
+        exchange("GET", "/docs/" + tail, 404)
+    exchange("GET", "/public/missing", 404)
+    # A replaced published name must not let a caller follow the new link.
+    (base / "web/assets/index.html").rename(base / "saved")
+    (base / "web/assets/index.html").symlink_to(base / "outside")
+    exchange("GET", "/docs/assets/", 404)
+    exchange("GET", "/docs/", 200)
+
+
 def run(server, root, port, fault):
     # Cover both the original bootstrap path and the renamed, retained root.
     base = root.parent
@@ -168,6 +211,7 @@ def run(server, root, port, fault):
         exchange("GET", path, 404)
         missing = wire_head(port, base, path, {}, missing=True)
         expect(not missing["ETag"], "missing metadata leak")
+    check_sites(port, base, exchange)
     unknown = "/static/plain.unknownext"
     headers, data = exchange("GET", unknown, 200)
     expect(data == b"0123456789abcdef", "inclusive response limit")
@@ -178,6 +222,7 @@ def run(server, root, port, fault):
     # A name switched to a link before the next request must fail closed.
     (root / "object-12").rename(root / "retained")
     (root / "object-12").symlink_to(root.parent / "outside")
+    exchange("GET", "/public/v1/index.txt", 404)
     exchange("GET", unknown, 404)
     wire_head(port, base, unknown, {}, missing=True)
     # A short body must drop the unnamed prefix before the next request.

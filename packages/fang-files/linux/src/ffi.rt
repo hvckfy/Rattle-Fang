@@ -5,6 +5,7 @@
 unsafe extern "C" {
     pub safe fn fang_files_root(path: &[u8]) -> i32;
     pub safe fn fang_files_snapshot(root: i32, id: u64, size: &mut u64) -> i32;
+    pub safe fn fang_files_open_relative(root: i32, path: &[u8], size: &mut u64, inode: &mut u64, device: &mut u64) -> i32;
     pub safe fn fang_files_read(file: i32, offset: u64, out: &mut [u8]) -> i32;
     pub safe fn fang_files_create(root: i32) -> i32;
     pub safe fn fang_files_write(file: i32, data: &[u8]) -> i32;

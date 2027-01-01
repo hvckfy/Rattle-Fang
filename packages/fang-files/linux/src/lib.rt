@@ -1,7 +1,9 @@
 #![dialect(Rust)]
 
-//! A private Linux publication directory. Only the operator supplies a path.
+//! A private Linux publication directory or a separate read-only deployment tree.
 mod ffi;
+mod tree;
+pub use self::tree::{Lookup, Tree};
 
 use fang_files::{Digest, Error, Pending, Snapshot, Upload, Uploads, MAX_CHUNK};
 

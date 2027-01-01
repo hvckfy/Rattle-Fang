@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+//! Only the trusted operator may deploy to this tree. Never share it with
+//! an upload destination. All descriptors belong to the result or this call.
+use super::{ffi, Descriptor, Root, Version};
+use fang_files::directory::{parse, validate_mount, Entry, Selection};
+use fang_files::Error;
+
+pub struct Tree {
+    root: Root,
+    prefix: Vec<u8>,
+    index: Option<Vec<u8>>,
+    fallback: Option<Vec<u8>>,
+    generation: u64,
+}
+
+pub enum Lookup {
+    File { version: Version, name: Vec<u8>, tag: String },
+    Redirect(Vec<u8>),
+    Missing,
+}
+
+enum Opened {
+    Directory(Descriptor),
+    File(Version, u64, u64),
+    Missing,
+}
+
+// Only a confirmed absence can choose a fallback. In particular a failed
+// procfs reopen after probing an object must never be treated as absence.
+fn open_relative(parent: &Descriptor, name: &[u8]) -> Result<Opened, Error> {
+    let mut size = 0;
+    let mut inode = 0;
+    let mut device = 0;
+    let fd = ffi::fang_files_open_relative(parent.0, name, &mut size, &mut inode, &mut device);
+    if fd == -2 { return Ok(Opened::Missing); }
+    let file = Descriptor::new(fd)?;
+    if size == u64::MAX { return Ok(Opened::Directory(file)); }
+    Ok(Opened::File(Version { file, size }, device, inode))
+}
+
+impl Tree {
+    /// Pin a private root for one immutable deployment. Never reuse a
+    /// generation for another deployment, including after process restart.
+    pub fn open(path: &str, prefix: &[u8], index: Option<&[u8]>, fallback: Option<&[u8]>,
+        generation: u64) -> Result<Self, Error> {
+        if generation == 0 { return Err(Error::Invalid); }
+        validate_mount(prefix, index, fallback)?;
+        Ok(Self {
+            root: Root::open(path)?, prefix: prefix.to_vec(), generation,
+            index: index.map(|v| v.to_vec()), fallback: fallback.map(|v| v.to_vec()),
+        })
+    }
+
+    fn terminal(&self, opened: Opened, name: Vec<u8>) -> Result<Lookup, Error> {
+        match opened {
+            Opened::File(version, device, inode) => {
+                let tag = format!("\"tree-{}-{}-{}-{}\"", self.generation, device, inode, version.size);
+                Ok(Lookup::File { version, name, tag })
+            }
+            Opened::Missing => Ok(Lookup::Missing),
+            Opened::Directory(_) => Err(Error::Invalid),
+        }
+    }
+
+    /// Call on a bounded worker after authorization. Supply the original
+    /// URL path without its query. Only the returned version may be read.
+    pub fn lookup(&self, raw: &[u8]) -> Result<Lookup, Error> {
+        let path = parse(&self.prefix, raw)?;
+        let opened = open_relative(&self.root.directory, path.relative())?;
+        let entry = match &opened {
+            Opened::File(_, _, _) => Entry::File,
+            Opened::Directory(_) => Entry::Directory,
+            Opened::Missing => Entry::Missing,
+        };
+        let name = path.relative().to_vec();
+        match path.select(entry, self.index.as_deref(), self.fallback.as_deref()) {
+            Selection::Serve => self.terminal(opened, name),
+            Selection::Redirect(location) => Ok(Lookup::Redirect(location)),
+            Selection::Index(child) => {
+                let Opened::Directory(dir) = opened else { return Err(Error::Storage); };
+                self.terminal(open_relative(&dir, &child)?, child)
+            }
+            Selection::Fallback(child) => {
+                // A missing index must not become a successful SPA page.
+                if let Some(index) = self.index.as_deref() {
+                    if name.as_slice() == index || (name.len() > index.len() && name.ends_with(index)
+                        && name[name.len() - index.len() - 1] == b'/') {
+                        return Ok(Lookup::Missing);
+                    }
+                }
+                self.terminal(open_relative(&self.root.directory, &child)?, child)
+            }
+            Selection::Missing => Ok(Lookup::Missing),
+            Selection::Refused => Err(Error::Invalid),
+        }
+    }
+}

@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_BYTES: usize = 1_099_511_627_776;
+const PATH_BYTES: usize = 2048;
 const INCOMING: usize = 16_384;
 const OUTGOING: usize = 262_144;
 const BUSY: ApplicationError = ApplicationError::ServiceUnavailable;
@@ -55,7 +56,7 @@ pub enum Body { Raw, SingleFile }
 
 enum Input {
     Upload(Option<(SingleFile, MultipartStream)>),
-    Download,
+    Download(Option<Vec<u8>>),
 }
 
 // Exactly one of the worker and owner can own the payload vector. Neither
@@ -67,6 +68,7 @@ enum Slot {
     End(Instant),
     UploadDone(Decision),
     Open(Representation, u64),
+    Directory,
     Select(Option<Window>),
     Skip,
     Outgoing(Vec<u8>),
@@ -173,12 +175,26 @@ impl<K: Copy + Send + 'static> Files<K> {
     /// Register on body-free GET and HEAD routes. Range selection occurs
     /// after the worker opens the version, using the original request.
     pub fn download(&self, key: K, request: &Request, signal: BinarySignal) -> Result<Transfer, ApplicationError> {
+        self.read(key, request, signal, false)
+    }
+
+    /// Like download, retaining the original URL path for lookup by the worker.
+    /// Never includes a query string. A path over 2048 bytes fails before a job
+    /// is submitted. The application must resolve this untrusted input safely.
+    pub fn download_path(&self, key: K, request: &Request, signal: BinarySignal) -> Result<Transfer, ApplicationError> {
+        self.read(key, request, signal, true)
+    }
+
+    fn read(&self, key: K, request: &Request, signal: BinarySignal, retain: bool)
+        -> Result<Transfer, ApplicationError> {
         if !matches!(request.method(), b"GET" | b"HEAD") || request.has_header(b"Transfer-Encoding")
             || request.header(b"Content-Length").map_or(false, |value| value != b"0") {
             return Err(INVALID);
         }
+        if retain && request.path().len() > PATH_BYTES { return Err(ApplicationError::NotFound); }
         let permit = self.permits.try_acquire().ok_or(BUSY)?;
-        self.start(key, Input::Download, permit, signal)
+        let path = if retain { Some(request.path().to_vec()) } else { None };
+        self.start(key, Input::Download(path), permit, signal)
     }
 
     fn start(&self, key: K, input: Input, permit: OwnedPermit, signal: BinarySignal)

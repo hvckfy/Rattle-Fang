@@ -11,9 +11,17 @@ depends on explicit foreign contracts.
 
 ## Application boundary
 
+For a separate public deployment, `Files::download_path` acquires the
+shared permit before sending up to 2,048 raw path bytes to the worker.
+The [worker](consumer/storage.rt) passes `Work::request_path` to the
+[Linux tree](../linux/README.md#read-only-deployment-trees). Use
+`Work::redirect_directory` only for a confirmed directory. The owner
+validates a local 308 target with the trailing slash and the original query.
+This keeps filesystem lookup off the readiness loop.
+
 The [complete executable](consumer/main.rt) checks a single synthetic
 access field and maps exact private URLs to its own `Key`. The client
-cannot supply a path or storage ID. Replace the fixture's access check,
+cannot choose a private storage path or ID. Replace the fixture's access check,
 fixed IDs and control routes with application authorization. Restrict key
 types to small, owned, copyable identifiers. Keep credentials, database
 handles and backend resources in the worker's application context.

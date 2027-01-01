@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+use super::{read_method, Representation, MAX_STREAM_BYTES};
+use fang::{ApplicationError, Redirect, Request, Response};
+use fang_files::directory::{Manifest, Resolved};
+use fang_files::{Error, TransferSlots};
+use fang_files_linux::{Lookup, Root, Tree};
+use std::sync::Arc;
+
+enum Source {
+    Published(Arc<Root>, Manifest),
+    Directory(Tree),
+}
+
+/// Share one site across its GET and HEAD routes. An authorization decision
+/// belongs before respond, including for redirects and fallback documents.
+pub struct Site {
+    source: Source,
+    slots: TransferSlots,
+    limit: usize,
+}
+
+fn redirect(mut path: Vec<u8>, request: &Request) -> Result<Response, ApplicationError> {
+    if let Some(query) = request.raw_query() {
+        path.push(b'?');
+        path.extend_from_slice(query);
+    }
+    Response::redirect_with(Redirect::PermanentRedirect, &path).ok_or(ApplicationError::NotFound)
+}
+
+impl Site {
+    pub fn published(root: Arc<Root>, files: Manifest, active: usize, limit: usize) -> Result<Self, Error> {
+        Self::new(Source::Published(root, files), active, limit)
+    }
+
+    pub fn directory(tree: Tree, active: usize, limit: usize) -> Result<Self, Error> {
+        Self::new(Source::Directory(tree), active, limit)
+    }
+
+    fn new(source: Source, active: usize, limit: usize) -> Result<Self, Error> {
+        if limit > MAX_STREAM_BYTES { return Err(Error::Invalid); }
+        Ok(Self { source, slots: TransferSlots::new(active)?, limit })
+    }
+
+    pub fn respond(&self, request: &Request) -> Result<Response, ApplicationError> {
+        let method = read_method(request)?;
+        if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+        let permit = self.slots.reserve().map_err(|_| ApplicationError::ServiceUnavailable)?;
+        match &self.source {
+            Source::Published(root, files) => match files.resolve(request.path()) {
+                Resolved::File { id, name } => {
+                    let version = root.snapshot(id).map_err(|_| ApplicationError::NotFound)?;
+                    let tag = format!("\"object-{}\"", id);
+                    Representation { name, tag: &tag, limit: self.limit, stream: true }
+                        .send(version, method, request, Some(permit))
+                }
+                Resolved::Redirect(path) => redirect(path, request),
+                _ => Err(ApplicationError::NotFound),
+            },
+            Source::Directory(tree) => match tree.lookup(request.path()) {
+                Ok(Lookup::File { version, name, tag }) => {
+                    Representation { name: &name, tag: &tag, limit: self.limit, stream: true }
+                        .send(version, method, request, Some(permit))
+                }
+                Ok(Lookup::Redirect(path)) => redirect(path, request),
+                _ => Err(ApplicationError::NotFound),
+            },
+        }
+    }
+}

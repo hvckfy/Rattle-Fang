@@ -128,3 +128,94 @@ fn only_a_missing_target_can_select_one_fallback() {
             Selection::Refused);
     }
 }
+
+#[test]
+fn manifest_returns_stored_names_across_indices_and_spa_routes() {
+    let mut site = Manifest::new(b"/static", Some(b"index.html"), Some(b"app.html")).unwrap();
+    site.insert(b"index.html", 1).unwrap();
+    site.insert(b"guides/part%202/index.html", 2).unwrap();
+    site.insert(b"app.html", 3).unwrap();
+    site.insert(b"img/caf%C3%A9.svg", 4).unwrap();
+    assert_eq!(site.resolve(b"/static"), Resolved::Redirect(b"/static/".to_vec()));
+    assert_eq!(site.resolve(b"/static/"), Resolved::File { id: 1, name: b"index.html" });
+    assert_eq!(site.resolve(b"/static/guides/part%202"),
+        Resolved::Redirect(b"/static/guides/part%202/".to_vec()));
+    assert_eq!(site.resolve(b"/static/guides/part%202/"),
+        Resolved::File { id: 2, name: b"guides/part 2/index.html" });
+    assert_eq!(site.resolve(b"/static/img/caf%c3%a9.svg"),
+        Resolved::File { id: 4, name: b"img/caf\xc3\xa9.svg" });
+    assert_eq!(site.resolve(b"/static/search/tag.js"), Resolved::File { id: 3, name: b"app.html" });
+    assert_eq!(site.resolve(b"/static/img/"), Resolved::Missing);
+    assert_eq!(site.resolve(b"/static/img/index%2ehtml"), Resolved::Missing);
+    assert_eq!(site.resolve(b"/static/guides/"), Resolved::Missing);
+}
+
+#[test]
+fn ancestor_conflicts_are_atomic_even_with_punctuation_siblings() {
+    let mut site = Manifest::new(b"/", None, Some(b"app")).unwrap();
+    site.insert(b"a.txt", 1).unwrap();
+    site.insert(b"a!", 2).unwrap();
+    site.insert(b"app", 3).unwrap();
+    site.insert(b"a", 4).unwrap();
+    assert_eq!(site.insert(b"%61", 5), Err(Error::Invalid));
+    assert_eq!(site.insert(b"a/b/c", 6), Err(Error::Invalid));
+    assert_eq!(site.resolve(b"/a"), Resolved::File { id: 4, name: b"a" });
+    assert_eq!(site.resolve(b"/a/b/c"), Resolved::Refused);
+    assert_eq!(site.resolve(b"/a/"), Resolved::Refused);
+    site.insert(b"b!", 7).unwrap();
+    site.insert(b"b/c/d", 8).unwrap();
+    site.insert(b"b.txt", 9).unwrap();
+    assert_eq!(site.insert(b"b", 10), Err(Error::Invalid));
+    assert_eq!(site.insert(b"b/c", 11), Err(Error::Invalid));
+    assert_eq!(site.resolve(b"/b/"), Resolved::Missing);
+    assert_eq!(site.resolve(b"/b/c/d"), Resolved::File { id: 8, name: b"b/c/d" });
+    assert_eq!(site.resolve(b"/b!"), Resolved::File { id: 7, name: b"b!" });
+}
+
+#[test]
+fn rejected_or_terminal_lookups_never_retry_as_spa_routes() {
+    assert!(Manifest::new(b"/a/", None, None).is_err());
+    assert!(Manifest::new(b"/", Some(b".index"), None).is_err());
+    assert!(Manifest::new(b"/", None, Some(b"x/y")).is_err());
+    let mut site = Manifest::new(b"/site", Some(b"index"), Some(b"app")).unwrap();
+    assert_eq!(site.resolve(b"/site/unknown"), Resolved::Missing);
+    site.insert(b"app", 1).unwrap();
+    assert_eq!(site.resolve(b"/site/"), Resolved::Missing);
+    assert_eq!(site.resolve(b"/site/index"), Resolved::Missing);
+    assert_eq!(site.insert(b"file", 0), Err(Error::Invalid));
+    for name in ["", "/x", "x/", ".x", "%2ehidden", "a//b", "a%2fb", "a%5cb",
+                 "a%00", "a%252fb", "a/%2e%2e/b", "..", "a#frag", "a?q", "a%"] {
+        assert!(site.insert(name.as_bytes(), 2).is_err());
+    }
+    for path in ["/site2/app", "/other", "/site/%2ehidden", "/site/../app", "/site/%252e",
+                 "/site//app", "/site/%00", "/site/app%2fchild", "/site/app/child"] {
+        assert_eq!(site.resolve(path.as_bytes()), Resolved::Refused);
+    }
+    site.insert(b"index/child", 3).unwrap();
+    assert_eq!(site.resolve(b"/site/"), Resolved::Refused);
+    let mut no_loop = Manifest::new(b"/", Some(b"x"), Some(b"x")).unwrap();
+    no_loop.insert(b"x/child", 4).unwrap();
+    assert_eq!(no_loop.resolve(b"/absent"), Resolved::Refused);
+}
+
+#[test]
+fn manifest_capacity_is_bounded_at_publication() {
+    let mut site = Manifest::new(b"/", None, None).unwrap();
+    let mut longest = [b'a'; 255].to_vec();
+    for _ in 0..7 {
+        longest.push(b'/');
+        longest.extend_from_slice(&[b'a'; 255]);
+    }
+    site.insert(&longest, 1).unwrap();
+    longest.push(b'b');
+    assert_eq!(site.insert(&longest, 2), Err(Error::Limit));
+    let digits = b"0123456789abcdef";
+    for n in 0..4095 {
+        let name = [digits[n / 256], digits[n / 16 % 16], digits[n % 16]];
+        site.insert(&name, n as u64 + 2).unwrap();
+    }
+    assert_eq!(site.insert(b"fff", 4097), Err(Error::Limit));
+    assert_eq!(site.resolve(b"/000"), Resolved::File { id: 2, name: b"000" });
+    assert_eq!(site.resolve(b"/ffe"), Resolved::File { id: 4096, name: b"ffe" });
+    assert_eq!(site.resolve(b"/fff"), Resolved::Missing);
+}
