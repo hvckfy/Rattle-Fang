@@ -179,7 +179,7 @@
     {
       "path": "packages/fang-session-store/ci/check_hosted.py",
       "mode": "100644",
-      "sha": "e4497dfe30e834441528b73fd29d5aab3f0c6339"
+      "sha": "fc9830b3af54f5df258069b124e90adad4d6a84c"
     },
     {
       "path": "packages/fang-session-store/ci/check_logs.py",

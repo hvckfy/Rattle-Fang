@@ -735,13 +735,17 @@ def mutations(work,location,rows,provider,manifest,baseline,pristine,evidence,la
         changed=change(pristine,row);(work/POLICY).write_text(changed,encoding="utf-8")
         try:
             source=snapshot_sha(location,rows,mutable=True)
-            run=bazel(work,provider,"build","--keep_going","//:fang_session_store")
+            # Keep both owners' complete diagnostics, without timer-driven
+            # progress updates between the source frames and their footers.
+            run=bazel(work,provider,"build","--keep_going","--noshow_progress","//:fang_session_store")
             try:
                 owners=logs.require_mutation(run,row["function"],changed);corrupt=logs.mutation_controls(run,row["function"],changed)
             except AssertionError:
                 receipt(evidence/("mutation-"+str(row["index"])+"-unclassified.json"),{"index":row["index"],"function":row["function"],
                     "returncode":run.returncode,"log_sha256":sha(run.stdout.encode()),"action_failures":sum(x.startswith("ERROR: ") and "RattleTheorem command" in x for x in run.stdout.splitlines())})
-                raise AssertionError("strict dual theorem owner rejection not established") from None
+                # The outer reporter retains only the checked source role and
+                # line. Preserve the failing parser/control location for it.
+                raise
             require(corrupt==14,"wrong proof log control inventory")
             result.append({"index":row["index"],"function":row["function"],"source_sha256":sha(changed.encode()),"snapshot_sha256":source,
                 "owners":owners,"log_sha256":sha(run.stdout.encode()),"corrupt_controls":corrupt})

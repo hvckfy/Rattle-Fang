@@ -259,7 +259,7 @@
     {
       "path": "packages/fang-session-store-postgres/ci/check_hosted.py",
       "mode": "100644",
-      "sha": "d386bb6bcea6eeaed8e354cc01ce6ce61bf5cb34"
+      "sha": "947fbb818a36b218d7619f2e743b00617718c4b2"
     },
     {
       "path": "packages/fang-session-store-postgres/fixtures/hosted-pg.py",
@@ -294,7 +294,7 @@
     {
       "path": "packages/fang-session-store/ci/check_hosted.py",
       "mode": "100644",
-      "sha": "e4497dfe30e834441528b73fd29d5aab3f0c6339"
+      "sha": "fc9830b3af54f5df258069b124e90adad4d6a84c"
     },
     {
       "path": "packages/fang-session-store/ci/check_logs.py",
