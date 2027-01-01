@@ -3068,7 +3068,7 @@ def verify(value, provider, target, ledger, head):
                             "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
                             ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
-                             "InputErrors.antt", "Invariants.antt", "JsonStrings.antt", "Lib.antt", "Mime.antt",
+                             "Http2State.antt", "InputErrors.antt", "Invariants.antt", "JsonStrings.antt", "Lib.antt", "Mime.antt",
                              "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")

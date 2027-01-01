@@ -1057,7 +1057,7 @@ CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.
                        "specs/Mime.antt", "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
                        "specs/Whitespace.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
+                     "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/Http2State.antt", "proofs/InputErrors.antt",
                      "proofs/Invariants.antt", "proofs/JsonStrings.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
                      "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
