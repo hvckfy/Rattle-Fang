@@ -47,6 +47,7 @@ OPERATORS = ("..=", "::", "->", "=>", ">>=", "<<=", "==", "!=", "<=", ">=", "&&"
 PAIR = {"(": ")", "[": "]", "{": "}"}
 CLOSE = {v: k for k, v in PAIR.items()}
 KNOWN_DERIVES = {"Clone", "Copy", "Debug", "PartialEq", "Eq", "Default", "Hash", "PartialOrd", "Ord"}
+DROP_DERIVE = "derive ( Drop )"
 QUALIFIERS = {"async", "unsafe", "const"}
 CLAUSES = {"requires", "ensures", "panics_only_if", "decreases", "invariant"}
 # A reviewed code-generation hint, not a proof marker or a public API attribute.
@@ -383,7 +384,7 @@ def label_indices(values, variant=False):
 
 
 def attrs(t, i, proof_helper=False, module_dialects=None, reject_inner=False, allow_private_noinline=False,
-          inner_seen=None):
+          inner_seen=None, allow_invariant_drop=False):
     result = []
     while t.get(i) == "#":
         i += 1
@@ -417,8 +418,9 @@ def attrs(t, i, proof_helper=False, module_dialects=None, reject_inner=False, al
                 fail("unsupported derive attribute")
             derives = split_top(value[2:-1])
             # Drop is a Rattle derive outside the ordinary API subset.
-            # Only the exact private ghost-import helper envelope admits it.
-            if not (proof_helper and value == ["derive", "(", "Drop", ")"]):
+            # Without a ghost import this is provisional. The caller must
+            # check the exact private invariant-bearing struct envelope.
+            if not ((proof_helper or allow_invariant_drop) and value == ["derive", "(", "Drop", ")"]):
                 if any(len(part) != 1 or part[0] not in KNOWN_DERIVES for part in derives):
                     fail("unsupported derive macro")
             result.append(normal(value))
@@ -633,9 +635,10 @@ def validate_function(t, name_index, boundary):
         fail("incomplete function signature")
 
 
-def field_members(values, tuple_fields=False, enum_fields=False, proof_helper=False, reject_inner=False):
+def field_members(values, tuple_fields=False, enum_fields=False, proof_helper=False, reject_inner=False,
+                  require_invariant=False):
     fields, private = [], False
-    ghosts = set()
+    ghosts, stored = set(), set()
     for index, part in enumerate(split_top(values)):
         t = Tokens(part)
         decorations, i = attrs(t, 0, reject_inner=proof_helper or reject_inner)
@@ -646,7 +649,7 @@ def field_members(values, tuple_fields=False, enum_fields=False, proof_helper=Fa
                 fail("unsupported ghost field")
             name = ident(t.get(i + 1))
             body, after = t.group(i + 3)
-            if not body or after != len(part) or name in ghosts:
+            if not body or after != len(part) or name in ghosts or name in stored:
                 fail("malformed or duplicate ghost field")
             ghosts.add(name)
             # Pinned compiler parses this as GhostField, not a stored field.
@@ -664,10 +667,16 @@ def field_members(values, tuple_fields=False, enum_fields=False, proof_helper=Fa
             name = ident(t.get(i))
             if t.get(i + 1) != ":" or i + 2 >= len(part):
                 fail("malformed named field")
+            if require_invariant:
+                if decorations or name in stored or name in ghosts:
+                    fail("decorated or duplicate storage in invariant struct")
+                stored.add(name)
         if vis == "public" or enum_fields:
             fields.append(Member("field", name, part, decorations, {"index": index} if tuple_fields else {}))
         else:
             private = True
+    if require_invariant and (not ghosts or not private or fields):
+        fail("import-free Drop requires private storage and a ghost invariant")
     return fields, private
 
 
@@ -706,7 +715,7 @@ def associated(values, trait=False, trait_impl=False, proof_helper=False, reject
         kind, kw, start = header_kind(t, i)
         if kind not in ("fn", "const", "type"):
             fail("unsupported associated declaration: " + str(kind))
-        if (normal(["derive", "(", "Drop", ")"]) in decorations
+        if (DROP_DERIVE in decorations
                 or kind != "fn" and any(attr in decorations for attr in ("partial", "unconfined"))):
             fail("unsupported proof-helper associated attribute")
         name = ident(t.get(kw + 1))
@@ -878,13 +887,19 @@ class Inventory:
         self.modules[path] = module
         t = Tokens(values)
         explicit_rattle = values[:8] == ["#", "!", "[", "dialect", "(", "Rattle", ")", "]"]
+        private_rattle = bool(path) and module.visibility != "public" and explicit_rattle
+        # A local invariant also makes the whole module proof-only for
+        # reachability, but does not enable the ghost-import grammar on
+        # unrelated structs, enums, functions or associated items.
+        has_ghost_import = False
         module_dialects = []
         i = 0
         while i < len(values):
             declaration_start, prior_dialects = i, len(module_dialects)
             inner_seen = []
-            decorations, i = attrs(t, i, module.proof_helper, module_dialects=module_dialects,
-                                   allow_private_noinline=not module.proof_helper, inner_seen=inner_seen)
+            decorations, i = attrs(t, i, has_ghost_import, module_dialects=module_dialects,
+                                   allow_private_noinline=not module.proof_helper, inner_seen=inner_seen,
+                                   allow_invariant_drop=private_rattle)
             if any(inner_seen) or (declaration_start and len(module_dialects) != prior_dialects):
                 self.nonleading_inner_modules.add(path)
             if module.proof_helper and module_dialects != ["Rattle"]:
@@ -892,21 +907,27 @@ class Inventory:
             vis, i = visibility(t, i)
             kind, kw, start = header_kind(t, i)
             if kind == "ghost":
-                if (not path or module.visibility == "public" or not explicit_rattle
-                        or decorations or vis != "private" or kw != start):
+                if not private_rattle or decorations or vis != "private" or kw != start:
                     fail("unsupported ghost declaration outside a private explicit Rattle helper")
                 if module_dialects != ["Rattle"]:
                     fail("duplicate or conflicting dialect in proof-only helper")
                 i = ghost_import_end(t, kw)
+                has_ghost_import = True
                 module.proof_helper = True
                 continue
             if kind not in ("use", "mod", "fn", "struct", "enum", "trait", "impl", "type", "const", "static"):
                 fail("unsupported root/module declaration: " + str(kind) + " in " + "::".join(path))
-            if ((normal(["derive", "(", "Drop", ")"]) in decorations and kind not in ("struct", "enum"))
+            if ((DROP_DERIVE in decorations and kind not in ("struct", "enum"))
                     or (kind != "fn" and any(attr in decorations for attr in ("partial", "unconfined")))):
                 fail("unsupported proof-helper declaration attribute")
             test = "test-only" in decorations
             boundary, end, body = item_end(t, kw + 1, kind)
+            local_invariant = DROP_DERIVE in decorations and not has_ghost_import
+            if local_invariant:
+                if (not private_rattle or module_dialects != ["Rattle"] or decorations != [DROP_DERIVE]
+                        or kind != "struct" or vis == "public" or kw != start or not body or boundary != kw + 2):
+                    fail("unsupported import-free Drop declaration")
+                module.proof_helper = True
             marked = private_noinline(decorations, vis, kind, t, start, kw, boundary, body)
             if marked:
                 self.private_noinline_modules.add(path)
@@ -948,7 +969,7 @@ class Inventory:
                         self.private_noinline_names.add(name)
                         self.private_noinline_methods.append((path, target, name))
                     members = associated(values[boundary + 1:end - 1], trait_impl=trait is not None,
-                                         proof_helper=module.proof_helper,
+                                         proof_helper=has_ghost_import, reject_inner=module.proof_helper,
                                          note_private_noinline=note_private_noinline,
                                          note_declaration=self.note_declaration)
                     self.impls.append(Impl(path, header, decorations, target, trait, members))
@@ -973,7 +994,9 @@ class Inventory:
                     if kind == "struct":
                         if body:
                             members, private = field_members(values[boundary + 1:end - 1],
-                                                             proof_helper=module.proof_helper)
+                                                             proof_helper=has_ghost_import or local_invariant,
+                                                             reject_inner=module.proof_helper,
+                                                             require_invariant=local_invariant)
                             details = {"shape": "named", "has_private_fields": private}
                         else:
                             generic_end = angle_end(values, name_index + 1)

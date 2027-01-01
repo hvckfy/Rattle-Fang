@@ -487,6 +487,67 @@ class PublicApiTests(unittest.TestCase):
                 "src/helper.rt": helper + "impl crate::Trait for crate::Owner { fn checked(&self) {} }"
             })
 
+    def test_import_free_drop_needs_local_private_invariants(self):
+        root = "mod helper; pub fn ordinary() -> u8 { 1 }"
+        dialect = "#![dialect(Rattle)]"
+        item = """#[derive(Drop)]
+        pub(super) struct Cursor {
+            count: usize,
+            pub(super) consumed: usize,
+            ghost bounded: { consumed ≤ count },
+        }"""
+        helper = dialect + item + item.replace("Cursor", "Next").replace("pub(super)", "pub(crate)")
+        baseline = self.manifest("pub fn ordinary() -> u8 { 1 }")
+        self.assertEqual(self.manifest(root, {"src/helper.rt": helper}), baseline)
+        changed = self.manifest(root.replace("u8", "u16"), {"src/helper.rt": helper})
+        self.assertEqual([x["key"] for x in api.difference(baseline, changed)], ["fang::ordinary|fn"])
+        for bad in (
+                item, "#![dialect(Rust)]" + item, "fn prior() {}" + dialect + item,
+                dialect * 2 + item, helper + "#![dialect(Rust)] fn later() {}",
+                dialect + item.replace("pub(super) struct", "pub struct"),
+                dialect + item.replace("pub(super) consumed", "pub consumed"),
+                dialect + item.replace("struct Cursor", "struct Cursor<T>"),
+                dialect + item.replace("ghost bounded: { consumed ≤ count },", ""),
+                dialect + item.replace("ghost bounded", "ghost count"),
+                dialect + item.replace("ghost bounded", "pub(super) ghost bounded"),
+                dialect + item.replace("count: usize", "#[total] count: usize"),
+                dialect + item.replace("Drop", "Drop, Clone"),
+                dialect + item.replace("Drop", "Clone"),
+                dialect + "#[cfg(test)]" + item, dialect + "#[derive(Drop)]" + item,
+                dialect + "#[derive(Drop)] struct Empty { ghost only: { true } }",
+                helper + "#[derive(Drop)] struct Plain { x: u8 }",
+                helper + "#[derive(Drop)] enum E { A }",
+                helper + "#[derive(Drop)] struct Pair(u8, u8);",
+                helper + "struct Other { x: u8, ghost note: { true } }",
+                helper + "#[partial] fn other() {}",
+                helper + "impl Cursor { #[unconfined] fn other() {} }",
+        ):
+            with self.subTest(source=bad), self.assertRaises(api.InventoryError):
+                self.manifest(root, {"src/helper.rt": bad})
+        with self.assertRaises(api.InventoryError):
+            self.manifest(helper + "pub fn ordinary() {}")
+        with self.assertRaises(api.InventoryError):
+            self.manifest("pub " + root, {"src/helper.rt": helper})
+
+    def test_import_free_invariant_helper_cannot_reach_the_api(self):
+        root = "mod helper; pub struct Owner;"
+        helper = """#![dialect(Rattle)]
+        pub mod nested { pub struct Bridge; }
+        #[derive(Drop)]
+        struct State { used: usize, ghost bounded: { used ≤ 32 } }
+        """
+        with self.assertRaisesRegex(api.InventoryError, "public reexport of nonpublic declaration"):
+            self.manifest(root + "pub use helper::State;", {"src/helper.rt": helper})
+        for exposure in (
+                "type Alias = helper::State; pub fn state() -> Alias { panic!() }",
+                "pub struct Wrapper { pub value: helper::State }",
+                "pub use helper::nested::Bridge;",
+        ):
+            with self.subTest(exposure=exposure), self.assertRaisesRegex(api.InventoryError, "proof-only helper.*reachable"):
+                self.manifest(root + exposure, {"src/helper.rt": helper})
+        with self.assertRaisesRegex(api.InventoryError, "proof-only helper.*reachable"):
+            self.manifest(root, {"src/helper.rt": helper + "impl crate::Owner { pub fn from_helper() {} }"})
+
     def test_ghost_helper_subset_fails_closed_outside_exact_grammar(self):
         root = "mod helper; pub fn ordinary() {}"
         import_line = "ghost { from Prim.Native.Nat use min };"
