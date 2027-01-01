@@ -263,9 +263,7 @@ impl Connection {
     /// Selection or a partial write does not create an acknowledgeable frame.
     /// ACKs are not applications of peer settings.
     pub(super) fn settings_written(&mut self) -> bool {
-        if self.local_settings_pending { return false; }
-        self.local_settings_pending = true;
-        true
+        admission::settings_written(&mut self.local_settings_pending)
     }
 
     /// Process SETTINGS in wire order, including duplicates. All frames from
@@ -273,10 +271,9 @@ impl Connection {
     /// the peer permits larger frames. Error is connection-terminal.
     pub(super) fn settings(&mut self, ack: bool, entries: crate::http2_frame::Settings<'_>) -> Result<(), Error> {
         if ack {
-            if !self.peer_settings || !self.local_settings_pending {
+            if !admission::acknowledge_settings(&mut self.local_settings_pending, self.peer_settings) {
                 return Err(connection(ErrorCode::Protocol));
             }
-            self.local_settings_pending = false;
             return Ok(());
         }
         for index in 0..entries.len() {
@@ -332,10 +329,9 @@ impl Connection {
             HeaderAdmission::Discard
         } else {
             if !self.stream_events.take(now) { return Err(connection(ErrorCode::EnhanceYourCalm)); }
-            let Some(highest) = admission::advance_highest(self.highest, id, self.seen.len(), LIFETIME_STREAM_LIMIT)
-                else { return Err(connection(ErrorCode::EnhanceYourCalm)); };
-            self.highest = highest;
-            self.seen.push(highest);
+            if !admission::record_stream(&mut self.seen, &mut self.highest, id, LIFETIME_STREAM_LIMIT) {
+                return Err(connection(ErrorCode::EnhanceYourCalm));
+            }
             if !admission::can_open(self.drain.is_some(), admit, self.streams.len(), STREAM_LIMIT) {
                 HeaderAdmission::Refused
             } else {
@@ -450,25 +446,16 @@ impl Connection {
     /// no application callback runs. Include it in GOAWAY's high-water mark
     /// before any response frame can be selected.
     pub(super) fn mark_early_processed(&mut self, id: u32) -> bool {
-        if self.drain.is_some() { return false; }
         let Some(index) = self.index(id) else { return false; };
-        let entry = &self.streams[index];
-        if !entry.headers || entry.dispatched || entry.local_end { return false; }
-        self.last_dispatched = admission::processed_high_water(self.last_dispatched, id);
-        true
+        admission::process_early(&self.streams[index], &mut self.last_dispatched, self.drain.is_some())
     }
 
     /// A complete request is eligible for one application dispatch. Keep
     /// worker reservations separately until callbacks truly finish. Draining
     /// forbids new starts, even if headers had already been accepted.
     pub(super) fn dispatch(&mut self, id: u32) -> bool {
-        if self.drain.is_some() { return false; }
         let Some(index) = self.index(id) else { return false; };
-        let entry = &mut self.streams[index];
-        if !entry.headers || !entry.remote_end || entry.dispatched || entry.local_end { return false; }
-        entry.dispatched = true;
-        self.last_dispatched = admission::processed_high_water(self.last_dispatched, id);
-        true
+        admission::dispatch(&mut self.streams[index], &mut self.last_dispatched, self.drain.is_some())
     }
 
     /// A completion can publish only while its previously dispatched stream
@@ -567,9 +554,7 @@ impl Connection {
     /// Freeze GOAWAY at the highest stream which may have entered a handler.
     /// Later headers must still be decoded, and DATA connection-accounted.
     pub(super) fn begin_drain(&mut self) -> u32 {
-        let last = admission::freeze_cutoff(self.drain, self.last_dispatched);
-        self.drain = Some(last);
-        last
+        admission::begin_drain(&mut self.drain, self.last_dispatched)
     }
 }
 
@@ -607,6 +592,8 @@ fn first_settings_and_duplicate_settings_are_applied_in_wire_order() {
     assert!(session.settings_written());
     assert!(!session.settings_written());
     assert_eq!(apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]), Err(connection(ErrorCode::Protocol)));
+    assert!(session.local_settings_pending);
+    assert!(!session.settings_ready());
     let wire = [0,0,30,4,0,0,0,0,0,
         0,1,0,0,0,0,
         0,2,0,0,0,0,
@@ -804,6 +791,30 @@ fn goaway_freezes_last_processed_and_refuses_new_work() {
     assert!(session.credit_connection(5));
     assert!(session.finish_local(1));
     assert_eq!(session.begin_drain(), 1);
+
+    // A block already in progress must finish decoding after a zero cutoff.
+    let mut pending = established();
+    assert_eq!(pending.begin_headers(1, true, true, 0), Ok(HeaderAdmission::Opened));
+    assert_eq!(pending.begin_drain(), 0);
+    assert_eq!(pending.finish_headers(true), Ok(HeaderAdmission::Opened));
+    assert!(!pending.dispatch(1));
+    assert!(!pending.mark_early_processed(1));
+    assert_eq!(pending.begin_drain(), 0);
+
+    // A higher early response contributes to the cutoff without a dispatch.
+    let mut early = established();
+    open(&mut early, 1, true);
+    open(&mut early, 5, false);
+    assert!(early.mark_early_processed(5));
+    assert!(!early.can_publish(5));
+    assert!(early.dispatch(1));
+    assert!(!early.mark_early_processed(1));
+    assert!(!early.dispatch(1));
+    early.reset(1, 0).unwrap();
+    early.reset(1, 0).unwrap();
+    assert!(!early.can_publish(1));
+    assert!(!early.dispatch(1));
+    assert_eq!(early.begin_drain(), 5);
 }
 
 #[test]
@@ -894,6 +905,12 @@ fn control_and_stream_rate_buckets_bound_abuse() {
         session.finish_headers(true).unwrap();
     }
     assert_eq!(session.begin_headers(2049, true, false, 17000), Err(connection(ErrorCode::EnhanceYourCalm)));
+    assert_eq!(session.seen.len(), LIFETIME_STREAM_LIMIT);
+    assert_eq!(session.highest, 2047);
+    assert_eq!(session.active(), 0);
+    for index in 0..LIFETIME_STREAM_LIMIT {
+        assert_eq!(session.seen[index], (index as u32) * 2 + 1);
+    }
 }
 
 #[test]

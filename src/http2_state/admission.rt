@@ -1,8 +1,10 @@
 #![dialect(Rattle)]
 
-// Pure scalar transition contracts for the existing HTTP/2 session owner.
-// The caller owns its stream/history vectors, applies a successful admission
-// exactly once, and retains the existing error scope for malformed IDs.
+use std::vec::Vec;
+use super::Stream;
+
+// The connection owner supplies the live stream and maps refusals to the
+// appropriate HTTP/2 error scope.
 #[total]
 pub(crate) fn advance_highest(highest: u32, id: u32, seen: usize, limit: usize) -> Option<u32>
     ensures { result ≡ cond (ltb highest id && ltb seen limit && leb id 2147483647 && eqb (id % 2) 1) (Some id) None }
@@ -16,6 +18,26 @@ pub(crate) fn advance_highest(highest: u32, id: u32, seen: usize, limit: usize) 
 {
     if id <= highest || seen >= limit || id > 0x7fff_ffff || id % 2 != 1 { return None; }
     Some(id)
+}
+
+// Even a refused stream occupies a history entry. Commit the new upper
+// bound and the corresponding ID together before deciding active capacity.
+#[total]
+pub(super) fn record_stream(seen: &mut Vec<u32>, highest: &mut u32, id: u32, limit: usize) -> bool
+    ensures {
+        result ≡ (ltb highest.old id && ltb (length seen.old) limit && leb id 2147483647 && eqb (id % 2) 1)
+    }
+    ensures {
+        cond result
+            ((seen.new ≡ seen.old ++ [ id ]) × (highest.new ≡ id) × (highest.old < highest.new)
+                × (0 < id) × (id ≤ 2147483647) × (id % 2 ≡ 1) × (length seen.new ≤ limit))
+            ((seen.new ≡ seen.old) × (highest.new ≡ highest.old))
+    }
+{
+    let Some(next) = advance_highest(*highest, id, seen.len(), limit) else { return false; };
+    seen.push(next);
+    *highest = next;
+    true
 }
 
 #[total]
@@ -103,8 +125,27 @@ pub(crate) fn spend_token(tokens: u64) -> Option<u64>
     Some(tokens - 1000)
 }
 
-// Processing an already admitted stream monotonically advances this scalar.
-// Dispatch eligibility, exact once and stream ownership belong to the owner.
+// Only a completed local SETTINGS write may call this transition. A second
+// write cannot replace a pending acknowledgement.
+#[total]
+pub(super) fn settings_written(pending: &mut bool) -> bool
+    ensures { (result ≡ not pending.old) × (pending.new ≡ true) }
+{
+    if *pending { return false; }
+    *pending = true;
+    true
+}
+
+#[total]
+pub(super) fn acknowledge_settings(pending: &mut bool, peer_settings: bool) -> bool
+    ensures { result ≡ (peer_settings && pending.old) }
+    ensures { pending.new ≡ cond result false pending.old }
+{
+    if !peer_settings || !*pending { return false; }
+    *pending = false;
+    true
+}
+
 #[total]
 pub(crate) fn processed_high_water(current: u32, id: u32) -> u32
     ensures { result ≡ cond (ltb current id) id current }
@@ -123,4 +164,59 @@ pub(crate) fn freeze_cutoff(frozen: Option<u32>, processed: u32) -> u32
     }
 {
     match frozen { Some(previous) => previous, None => processed }
+}
+
+// A live stream may enter a handler only once. The caller retains stream
+// lookup and removal, and tracks worker reservations independently.
+#[total]
+pub(super) fn dispatch(entry: &mut Stream, processed: &mut u32, draining: bool) -> bool
+    ensures {
+        result ≡ (not draining && entry.old.headers && entry.old.remote_end
+            && not entry.old.dispatched && not entry.old.local_end)
+    }
+    ensures {
+        cond result
+            ((entry.new.dispatched ≡ true)
+                × (processed.new ≡ cond (ltb processed.old entry.old.id) entry.old.id processed.old))
+            ((entry.new ≡ entry.old) × (processed.new ≡ processed.old))
+    }
+    ensures {
+        (entry.new.id ≡ entry.old.id) × (entry.new.headers ≡ entry.old.headers)
+            × (entry.new.remote_end ≡ entry.old.remote_end) × (entry.new.local_end ≡ entry.old.local_end)
+            × (entry.new.send ≡ entry.old.send) × (entry.new.receive ≡ entry.old.receive)
+    }
+{
+    if draining || !entry.headers || !entry.remote_end || entry.dispatched || entry.local_end { return false; }
+    entry.dispatched = true;
+    *processed = processed_high_water(*processed, entry.id);
+    true
+}
+
+// Early responses count towards GOAWAY even when no handler ran. They
+// do not confer permission to publish a worker completion.
+#[total]
+pub(super) fn process_early(entry: &Stream, processed: &mut u32, draining: bool) -> bool
+    ensures { result ≡ (not draining && entry.now.headers && not entry.now.dispatched && not entry.now.local_end) }
+    ensures {
+        processed.new ≡ cond (result && ltb processed.old entry.now.id) entry.now.id processed.old
+    }
+{
+    if draining || !entry.headers || entry.dispatched || entry.local_end { return false; }
+    *processed = processed_high_water(*processed, entry.id);
+    true
+}
+
+#[total]
+pub(super) fn begin_drain(frozen: &mut Option<u32>, processed: u32) -> u32
+    ensures { frozen.new ≡ Some result }
+    ensures {
+        elim frozen.old [
+            None ↦ result ≡ processed
+          | Some cutoff ↦ result ≡ cutoff
+        ]
+    }
+{
+    let last = freeze_cutoff(*frozen, processed);
+    *frozen = Some(last);
+    last
 }
