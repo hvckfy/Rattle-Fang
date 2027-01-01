@@ -164,10 +164,9 @@ impl<'a> Queue<'a> {
     /// exactly the dropped reservations; never touch executing/completed work.
     fn prune_cancelled(&mut self) {
         let count = self.waiting.len();
-        // A single queued request is common just after notification. Inspect
-        // the gate in place instead of moving a live Work twice under lock.
-        if count == 0 { return; }
-        if count == 1 && matches!(self.waiting.front(), Some(work) if !work.cancelled()) { return; }
+        // Most sweeps find no cancellations. In that case leave all the
+        // queued requests in place instead of rotating them under the lock.
+        if count == 0 || !self.waiting.iter().any(|work| work.cancelled()) { return; }
         for _ in 0..count {
             let Some(work) = self.waiting.pop_front() else { break; };
             if work.cancelled() { self.release(1); }
@@ -196,6 +195,9 @@ impl<'a> Mailbox<'a> {
 
     fn can_submit(&self) -> bool {
         let mut queue = self.queue.lock().unwrap();
+        // submit still reclaims cancelled work and rechecks the ledger
+        // before publication. Only a full queue needs an earlier sweep.
+        if queue.room(self.limit) { return true; }
         queue.prune_cancelled();
         queue.room(self.limit)
     }
@@ -796,7 +798,8 @@ fn complete<'a,T: Wire>(slots: &mut [Slot<'a,T>], mailbox: &Mailbox<'a>, readine
                 // bounded cursor before requesting EPOLLOUT. A short write
                 // or WouldBlock still goes through arm below. Never bypass
                 // TLS direction, handshake or retry ownership.
-                Ok(()) if accounting::take_write_turn(write_turn, T::TLS, peer.armed,
+                Ok(()) if !T::TLS && peer.session.lone_reply()
+                    && accounting::take_write_turn(write_turn, T::TLS, peer.armed,
                     peer.read_started.is_some(), peer.write_interest || peer.session.has_current_output()) => {
                     match peer.tick(time).and_then(|_| peer.write_turn(time)) {
                         Ok(()) => true,

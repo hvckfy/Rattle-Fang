@@ -968,6 +968,13 @@ impl<'a> Session<'a> {
 
     pub(super) fn has_current_output(&self) -> bool { self.current.is_some() }
 
+    // Let the regular writable turn collect replies from concurrent
+    // streams. The owner can send a lone reply directly after completion.
+    pub(super) fn lone_reply(&self) -> bool {
+        self.slots.len() == 1 && matches!(&self.slots[0].phase, Phase::Reply(_))
+            && self.pending.is_none() && self.controls.is_empty()
+    }
+
     pub(super) fn can_read(&self) -> bool { !self.fatal }
 
     /// Connection errors terminate. The owner may send a bounded GOAWAY only
@@ -1130,7 +1137,9 @@ fn stalled_stream_does_not_prevent_other_stream_data() {
     for id in [1,3] {
         session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, id, &block), 0).unwrap();
         let work = session.take_work().unwrap();
+        assert!(!session.lone_reply());
         session.complete(work.run(&router())).unwrap();
+        assert_eq!(session.lone_reply(), id == 1);
     }
     let a = take_wire(&mut session).unwrap();
     let b = take_wire(&mut session).unwrap();
@@ -1142,10 +1151,12 @@ fn stalled_stream_does_not_prevent_other_stream_data() {
     assert_eq!(data, &[0,0,5,0,1,0,0,0,3,104,101,108,108,111]);
     assert!(session.output().unwrap().is_none());
     assert_eq!(budget.left(), STREAM_BYTES);
+    assert!(session.lone_reply());
     session.receive(&client(Kind::WindowUpdate, 0, 1, &[0,0,0,5]), 0).unwrap();
     let data = take_wire(&mut session).unwrap();
     assert_eq!(data, &[0,0,5,0,1,0,0,0,1,104,101,108,108,111]);
     assert_eq!(budget.left(), 2 * STREAM_BYTES);
+    assert!(!session.lone_reply());
 }
 
 #[test]
