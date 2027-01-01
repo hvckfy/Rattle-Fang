@@ -143,6 +143,9 @@ jobs:
           cd "$RUNNER_TEMP/fang-prof-core"
           bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:protocol_test //tests:exchange_loopback_test
+          # Nested fixtures have independent Bazel output bases. Release the
+          # root test outputs before building either side of the next pair.
+          bazel --batch clean --expunge
       - name: Build isolated proof-enabled core profile fixture
         run: |
           cd "$RUNNER_TEMP/fang-prof-core/tools/fang-prof"
@@ -165,6 +168,14 @@ jobs:
           python3 -I exercise_ws.py --binary bazel-bin/profile_fixture \
             --core-binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
             --output "$RUNNER_TEMP/fang-prof-output/websocket"
+      - name: Release profiling builds after the last profile_fixture consumer
+        run: |
+          # The verdict graphs and profiles live outside the build trees.
+          for tree in "$GITHUB_WORKSPACE" "$RUNNER_TEMP/fang-prof-core"; do
+            cd "$tree/tools/fang-prof"
+            bazel --batch clean --expunge
+          done
+          df -h "$RUNNER_TEMP"
       - name: Build canonical proof-enabled HTTP/2 fixture and isolated copy
         run: |
           cd "$GITHUB_WORKSPACE/tests/consumer"
@@ -179,6 +190,13 @@ jobs:
           python3 -I exercise_h2.py --binary "$GITHUB_WORKSPACE/tests/consumer/bazel-bin/http2_fixture" \
             --core-binary "$RUNNER_TEMP/fang-prof-core/tests/consumer/bazel-bin/http2_fixture" \
             --output "$RUNNER_TEMP/fang-prof-output/http2"
+      - name: Release HTTP/2 builds before HTTPS
+        run: |
+          for tree in "$GITHUB_WORKSPACE" "$RUNNER_TEMP/fang-prof-core"; do
+            cd "$tree/tests/consumer"
+            bazel --batch clean --expunge
+          done
+          df -h "$RUNNER_TEMP"
       - name: Install reviewed OpenSSL pin for optional TLS profiling
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh
       - name: Profile both selected HTTPS providers against matching isolated instrumentation
@@ -204,6 +222,13 @@ jobs:
               --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl/bazel-bin/https_fixture" \
               --output "$RUNNER_TEMP/fang-prof-output/$output"
           done
+      - name: Release HTTPS builds after both providers and before gRPC
+        run: |
+          for tree in "$GITHUB_WORKSPACE" "$RUNNER_TEMP/fang-prof-core"; do
+            cd "$tree/packages/fang-https-openssl"
+            bazel --batch clean --expunge
+          done
+          df -h "$RUNNER_TEMP"
       - name: Build canonical proof-enabled unary gRPC fixture and isolated copy
         run: |
           cd "$GITHUB_WORKSPACE/packages/fang-grpc/server"
@@ -286,6 +311,8 @@ jobs:
             cd "$RUNNER_TEMP/fang-revision-pair/$side-isolated"
             bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
               --sandbox_default_allow_network=false //:protocol_test //tests:exchange_loopback_test
+            # Only the root tests are finished. Keep all four profile binaries.
+            bazel --batch clean --expunge
             cd tools/fang-prof
             bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
               --sandbox_default_allow_network=false //:profile_fixture
