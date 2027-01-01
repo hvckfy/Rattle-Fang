@@ -65,6 +65,18 @@ pub(super) fn release(outstanding: &mut usize, count: usize) -> bool
     true
 }
 
+// Both mailbox drains share one opportunity between kernel waits. Only
+// an armed raw socket with no partial input or blocked output can use it.
+#[total]
+pub(super) fn take_write_turn(available: &mut bool, tls: bool, armed: bool, reading: bool, writing: bool) -> bool
+    ensures { result ≡ (available.old && not tls && armed && not reading && not writing) }
+    ensures { cond result (available.new ≡ false) (available.new ≡ available.old) }
+{
+    if !*available || tls || !armed || reading || writing { return false; }
+    *available = false;
+    true
+}
+
 #[total]
 pub(super) fn expired(start: u64, now: u64, milliseconds: u64) -> bool
     ensures { result ≡ leb milliseconds (now - start) }

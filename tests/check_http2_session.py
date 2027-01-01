@@ -38,6 +38,7 @@ CASES = (
     (QUEUE, "release", "*outstanding -= count;", "*outstanding -= count / 2;"),
     (QUEUE, "executing", "running > limit - WAITING", "running >= limit - WAITING"),
     (QUEUE, "can_dequeue", "running < limit - WAITING", "running <= limit - WAITING"),
+    (QUEUE, "take_write_turn", "*available = false;", "*available = true;"),
     (QUEUE, "room", "outstanding < limit && limit", "outstanding <= limit && limit"),
     (SLOT, "same_generation", "current <= reported", "current >= reported"),
 )

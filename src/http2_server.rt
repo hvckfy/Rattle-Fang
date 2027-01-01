@@ -206,6 +206,9 @@ impl<'a> Mailbox<'a> {
         if !queue.room(self.limit) { return false; }
         queue.outstanding += 1;
         queue.waiting.push_back(work);
+        // The wait predicate and queue are protected by the same mutex. A
+        // worker can take the published item as soon as the wake is sent.
+        drop(queue);
         self.changed.notify_one();
         true
     }
@@ -246,7 +249,7 @@ impl<'a> Mailbox<'a> {
                 }
             };
             let completion = work.run_at(router, time, origin, stop);
-            {
+            let notify = {
                 let mut queue = self.queue.lock().unwrap();
                 if queue.closed {
                     queue.release(1);
@@ -257,11 +260,16 @@ impl<'a> Mailbox<'a> {
                 if !matches!(queue.executing(self.limit), Some(n) if n > 0) {
                     queue.release(1);
                     queue.failed = true;
+                    true
                 } else {
+                    // The single owner drains to empty after consuming the
+                    // eventfd. Any subsequent empty-to-ready edge rings again.
+                    let first = queue.complete.is_empty();
                     queue.complete.push_back(completion);
+                    first
                 }
-            }
-            if self.wake.ring().is_err() {
+            };
+            if notify && self.wake.ring().is_err() {
                 self.queue.lock().unwrap().failed = true;
                 // The event owner's finite deadline tick observes this.
                 return;
@@ -775,7 +783,8 @@ fn accept_peers<'a,F,T>(listener: &TcpListener, slots: &mut [Slot<'a,T>], readin
     Ok(true)
 }
 
-fn complete<'a,T: Wire>(slots: &mut [Slot<'a,T>], mailbox: &Mailbox<'a>, readiness: &Readiness, time: u64) -> io::Result<()> {
+fn complete<'a,T: Wire>(slots: &mut [Slot<'a,T>], mailbox: &Mailbox<'a>, readiness: &Readiness,
+    time: u64, write_turn: &mut bool) -> io::Result<()> {
     while let Some(completion) = mailbox.take() {
         let index = completion.identity.slot();
         let generation = completion.identity.generation();
@@ -783,6 +792,17 @@ fn complete<'a,T: Wire>(slots: &mut [Slot<'a,T>], mailbox: &Mailbox<'a>, readine
         let slot = &mut slots[index];
         let keep = if let Some(peer) = &mut slot.peer {
             let keep = match peer.session.complete_at(completion, time) {
+                // A fresh raw reply usually fits in the socket. Reuse the
+                // bounded cursor before requesting EPOLLOUT. A short write
+                // or WouldBlock still goes through arm below. Never bypass
+                // TLS direction, handshake or retry ownership.
+                Ok(()) if accounting::take_write_turn(write_turn, T::TLS, peer.armed,
+                    peer.read_started.is_some(), peer.write_interest || peer.session.has_current_output()) => {
+                    match peer.tick(time).and_then(|_| peer.write_turn(time)) {
+                        Ok(()) => true,
+                        Err(error) => peer.handle(error),
+                    }
+                }
                 Ok(()) => true,
                 Err(error) => peer.handle(PeerError::Fatal(error)),
             };
@@ -828,7 +848,8 @@ fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readin
         }
         if matches!(drain, Some(end) if time >= end) { return Ok(()); }
         if listener.is_none() && slots.iter().all(|slot| slot.opening.is_none() && slot.peer.is_none() && slot.shutting.is_none() && slot.closing.is_none()) { return Ok(()); }
-        complete(&mut slots, mailbox, readiness, time)?;
+        let mut write_turn = true;
+        complete(&mut slots, mailbox, readiness, time, &mut write_turn)?;
         if time >= tick {
             tick = time.saturating_add(TICK);
             if listener_backoff {
@@ -906,7 +927,7 @@ fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readin
             }
         } else if event == MAILBOX {
             wake.drain()?;
-            complete(&mut slots, mailbox, readiness, time)?;
+            complete(&mut slots, mailbox, readiness, time, &mut write_turn)?;
             readiness.arm(wake.fd(), MAILBOX)?;
         } else {
             let Some((index, generation)) = decode_token(event) else { continue; };
@@ -945,6 +966,13 @@ fn http2_listener_configuration_and_generation_tokens_are_bounded() {
     assert_eq!(accounting::offer(max_frame + 1, 0, 4096, 0), None);
     assert_eq!(accounting::offer(24, 25, 4096, 0), None);
     assert_eq!(accounting::offer(24, 0, 4096, TURN_BYTES), None);
+    let mut turn = true;
+    assert!(!accounting::take_write_turn(&mut turn, true, true, false, false));
+    assert!(!accounting::take_write_turn(&mut turn, false, false, false, false));
+    assert!(!accounting::take_write_turn(&mut turn, false, true, true, false));
+    assert!(!accounting::take_write_turn(&mut turn, false, true, false, true));
+    assert!(accounting::take_write_turn(&mut turn, false, true, false, false));
+    assert!(!accounting::take_write_turn(&mut turn, false, true, false, false));
     assert!(!expired(10, 9, 1));
     assert!(expired(10, 10, 0));
     assert!(!expired(10, 10 + WIRE_TIMEOUT - 1, WIRE_TIMEOUT));
