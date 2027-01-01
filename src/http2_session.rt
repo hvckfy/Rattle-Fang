@@ -1216,7 +1216,9 @@ fn cancelled_callback_retains_global_budget_until_completion_drops() {
     assert_eq!(budget.left(), 0);
     session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 3, &block), 0).unwrap();
     assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,3,0,0,0,7]);
-    session.complete(work.run(&router())).unwrap();
+    let completion = work.run(&router());
+    assert_eq!(budget.left(), 0);
+    session.complete(completion).unwrap();
     assert_eq!(budget.left(), STREAM_BYTES);
     assert!(session.output().unwrap().is_none());
     session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 5, &block), 0).unwrap();

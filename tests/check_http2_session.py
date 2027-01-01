@@ -34,6 +34,8 @@ CASES = (
     (SESSION, "advance", "Some(*offset == size)", "Some(*offset <= size)"),
     (SESSION, "advance", "*offset += count;", "*offset += count - 1;"),
     (QUEUE, "release", "*outstanding -= count;", "*outstanding -= count / 2;"),
+    (QUEUE, "executing", "running > limit - WAITING", "running >= limit - WAITING"),
+    (QUEUE, "can_dequeue", "running < limit - WAITING", "running <= limit - WAITING"),
     (QUEUE, "room", "outstanding < limit && limit", "outstanding <= limit && limit"),
     (SLOT, "same_generation", "current <= reported", "current >= reported"),
 )

@@ -223,7 +223,10 @@ impl<'a> Mailbox<'a> {
                 let mut queue = self.queue.lock().unwrap();
                 while queue.waiting.is_empty() && !queue.closed { queue = self.changed.wait(queue).unwrap(); }
                 if queue.closed || queue.failed { return; }
-                if queue.executing(self.limit).is_none() { queue.failed = true; return; }
+                if !matches!(queue.executing(self.limit), Some(n) if accounting::can_dequeue(queue.waiting.len(), n, self.limit)) {
+                    queue.failed = true;
+                    return;
+                }
                 let Some(work) = queue.waiting.pop_front() else { return; };
                 work
             };
@@ -473,7 +476,12 @@ impl<'a,T: Wire> Peer<'a,T> {
         if let Some((dir, _)) = self.write_retry {
             if dir.matches(read, write) { self.write_turn(time)?; }
         } else if self.read_cross.is_some() {
-            if matches!(self.read_retry, Some((dir, _)) if dir.matches(read, write)) { self.read_turn(time)?; }
+            if matches!(self.read_retry, Some((dir, _)) if dir.matches(read, write)) {
+                self.read_turn(time)?;
+                // A resumed read can finish a request without another socket
+                // event. Dispatch it now, keeping TLS writes on a separate turn.
+                self.submit(mailbox, time)?;
+            }
         } else {
             if read { self.read_turn(time)?; }
             self.submit(mailbox, time)?;
@@ -1005,6 +1013,25 @@ fn cancelled_waiting_work_reclaims_saturated_slots_but_not_dequeued_work() {
     use crate::http2_session::{established_as, queue_test_work, cancel_test_work};
     const CHARGE: usize = 2 * 65536;
     let limit = WAITING + MAX_WORKERS;
+    let one = WAITING + 1;
+    // At most one task can be running in a one-worker mailbox, even if
+    // there are plenty of spare waiting or completion positions.
+    assert_eq!(accounting::executing(0, 0, 0, WAITING), None);
+    assert_eq!(accounting::executing(0, 0, 0, limit + 1), None);
+    assert_eq!(accounting::executing(0, 0, 1, one), Some(1));
+    assert_eq!(accounting::executing(0, 0, 2, one), None);
+    assert_eq!(accounting::executing(0, 0, one, one), None);
+    assert_eq!(accounting::executing(0, one, one, one), Some(0));
+    assert_eq!(accounting::executing(0, WAITING, one, one), Some(1));
+    assert_eq!(accounting::executing(1, WAITING - 1, one, one), Some(1));
+    assert!(!accounting::can_dequeue(1, 1, one));
+    assert!(!accounting::can_dequeue(0, 0, one));
+    assert!(accounting::can_dequeue(1, 0, one));
+    assert!(!accounting::room(0, 0, WAITING, false, false));
+    assert_eq!(accounting::executing(WAITING, 0, limit, limit), Some(MAX_WORKERS));
+    assert_eq!(accounting::executing(WAITING - 1, 0, limit, limit), None);
+    assert!(accounting::can_dequeue(WAITING, MAX_WORKERS - 1, limit));
+    assert!(!accounting::can_dequeue(WAITING, MAX_WORKERS, limit));
     assert_eq!(accounting::executing(WAITING, 1, limit, limit), Some(MAX_WORKERS - 1));
     assert_eq!(accounting::executing(WAITING + 1, 0, limit, limit), None);
     assert_eq!(accounting::executing(1, usize::MAX, 1, limit), None);
@@ -1201,6 +1228,22 @@ fn tls_ordinary_wait_allows_response_but_cross_read_is_exclusive_and_bounded() {
     assert_eq!(peer.read_cross, Some(3));
     assert!(peer.tick(2 + WIRE_TIMEOUT).is_ok());
     assert!(peer.tick(3 + WIRE_TIMEOUT).is_err());
+
+    // Completing a blocked read must make the request available to a worker
+    // before the next timer tick. The last WANT_READ parks the next frame.
+    let (_client2, mut resumed) = scripted(&budget,
+        vec![Step::WantWrite, Step::Bytes(9), Step::Bytes(6), Step::WantRead], vec![Step::Bytes(27)]);
+    assert!(resumed.io_turn(false, true, false, &mailbox, 1).is_ok());
+    resumed.session.receive(&[0,0,0,4,0,0,0,0,0], 2).unwrap();
+    resumed.session.receive(&[0,0,0,4,1,0,0,0,0], 2).unwrap();
+    // END_HEADERS | END_STREAM, GET https://x/
+    resumed.wire.input = vec![0,0,6,1,5,0,0,0,1,0x82,0x87,0x84,1,1,b'x'];
+    assert!(resumed.io_turn(true, false, false, &mailbox, 3).is_ok());
+    assert!(mailbox.queue.lock().unwrap().waiting.is_empty());
+    assert!(resumed.io_turn(false, true, false, &mailbox, 4).is_ok());
+    assert!(resumed.read_cross.is_none());
+    assert_eq!(resumed.wire.seen_writes.len(), 1);
+    assert_eq!(mailbox.queue.lock().unwrap().waiting.len(), 1);
 }
 
 #[test]

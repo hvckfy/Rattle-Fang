@@ -5,24 +5,40 @@ use crate::http2_frame::{DEFAULT_FRAME_LIMIT, HEADER_BYTES};
 
 // Only the queue mutex owner can change these quantities. Derive the number
 // of worker-owned positions from the actual deque lengths and reservation
-// count. There is deliberately no second, independently updated ledger.
+// count. The mailbox limit is WAITING plus the configured worker count.
+// Completed tasks still use reservations, but no longer occupy workers.
 #[total]
 pub(super) fn executing(waiting: usize, done: usize, outstanding: usize, limit: usize) -> Option<usize>
     ensures {
-        result ≡ cond (leb waiting 32 && leb limit 48 && leb outstanding limit && leb (waiting + done) outstanding)
+        result ≡ cond (leb waiting 32 && ltb 32 limit && leb limit 48 && leb outstanding limit
+            && leb (waiting + done) outstanding && leb (outstanding - (waiting + done)) (limit - 32))
             (Some (outstanding - (waiting + done))) None
     }
     ensures {
         elim result [
             None ↦ ⊤
           | Some running ↦ (waiting + running + done ≡ outstanding) × (outstanding ≤ limit)
-                × (done + running ≤ limit)
+                × (done + running ≤ limit) × (running + 32 ≤ limit) × (32 < limit) × (limit ≤ 48)
         ]
     }
 {
-    if waiting > WAITING || limit > WAITING + MAX_WORKERS || outstanding > limit || waiting > outstanding
+    if waiting > WAITING || limit <= WAITING || limit > WAITING + MAX_WORKERS || outstanding > limit || waiting > outstanding
         || done > outstanding - waiting { return None; }
-    Some(outstanding - waiting - done)
+    let running = outstanding - waiting - done;
+    if running > limit - WAITING { return None; }
+    Some(running)
+}
+
+// Under the same lock as executing(), move one waiting reservation to
+// the calling worker without changing outstanding or the completed count.
+#[total]
+pub(super) fn can_dequeue(waiting: usize, running: usize, limit: usize) -> bool
+    ensures { result ≡ (ltb 0 waiting && ltb 32 limit && ltb running (limit - 32)) }
+    ensures {
+        cond result (((waiting - 1) + (running + 1) ≡ waiting + running) × (running + 1 + 32 ≤ limit)) ⊤
+    }
+{
+    waiting > 0 && limit > WAITING && running < limit - WAITING
 }
 
 // A new waiting task always has a space for its eventual completion.
@@ -30,11 +46,11 @@ pub(super) fn executing(waiting: usize, done: usize, outstanding: usize, limit: 
 #[total]
 pub(super) fn room(waiting: usize, outstanding: usize, limit: usize, closed: bool, failed: bool) -> bool
     ensures {
-        result ≡ (not closed && not failed && ltb waiting 32 && ltb outstanding limit && leb limit 48)
+        result ≡ (not closed && not failed && ltb waiting 32 && ltb 32 limit && ltb outstanding limit && leb limit 48)
     }
     ensures { cond result ((waiting + 1 ≤ 32) × (outstanding + 1 ≤ limit)) ⊤ }
 {
-    !closed && !failed && waiting < WAITING && outstanding < limit && limit <= WAITING + MAX_WORKERS
+    !closed && !failed && waiting < WAITING && limit > WAITING && outstanding < limit && limit <= WAITING + MAX_WORKERS
 }
 
 // Reclaim only a removed waiting/completed position, a returned worker's
