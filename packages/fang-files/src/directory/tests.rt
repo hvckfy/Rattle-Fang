@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn prefix_is_literal_and_ends_on_a_component_boundary() {
+    for raw in ["/asset", "/assets2", "/Assets", "/assets%2Fchild", "/%61ssets/a"] {
+        assert!(parse(b"/assets", raw.as_bytes()).is_err());
+    }
+    for prefix in ["", "assets", "/a/", "/a//b", "/.a", "/%61"] {
+        assert!(parse(prefix.as_bytes(), prefix.as_bytes()).is_err());
+    }
+    let target = parse(b"/assets", b"/assets/img/caf%C3%a9%20a+b.svg").unwrap();
+    assert_eq!(target.relative(), b"img/caf\xc3\xa9 a+b.svg".as_slice());
+    assert_eq!(target.select(Entry::File, None, None), Selection::Serve);
+    assert!(parse(b"/", b"/").unwrap().relative().is_empty());
+    assert_eq!(parse(b"/a/b", b"/a/b/c").unwrap().relative(), b"c".as_slice());
+}
+
+#[test]
+fn reject_empty_hidden_invalid_or_ambiguous_names() {
+    let bad: &[&[u8]] = &[
+        b"", b"//", b"//host", b"/a//", b"/a//b", b"/.", b"/a/../b", b"/a/.key",
+        b"/%2E", b"/a/%2e.", b"/%2e%2E", b"/x/%2Ekey", b"/a\\b", b"/x\0",
+        b"/x%00", b"/x%0D", b"/x%7f", b"/a%2fb", b"/a%2Fb", b"/a%5cb", b"/a%5Cb",
+        b"/a%", b"/a%f", b"/a%0x", b"/a%x0", b"/%252e%252e", b"/a%252fb",
+        b"/a?query", b"/a#fragment", b"/x y", b"/\xff", b"/%c0%af", b"/%C3",
+    ];
+    for &raw in bad { assert!(parse(b"/", raw).is_err()); }
+}
+
+#[test]
+fn component_and_path_limits_include_decoding_and_redirects() {
+    let mut encoded = b"/".to_vec();
+    for _ in 0..255 { encoded.extend_from_slice(b"%41"); }
+    assert_eq!(parse(b"/", &encoded).unwrap().relative().len(), 255);
+    encoded.push(b'a');
+    assert!(matches!(parse(b"/", &encoded), Err(Error::Limit)));
+    let mut full = Vec::new();
+    for _ in 0..8 {
+        full.push(b'/');
+        full.extend_from_slice(&[b'a'; 255]);
+    }
+    assert_eq!(full.len(), 2048);
+    assert_eq!(parse(b"/", &full).unwrap().select(Entry::Directory, None, None),
+        Selection::Refused);
+    full.push(b'/');
+    assert!(matches!(parse(b"/", &full), Err(Error::Limit)));
+    full.pop();
+    full.pop();
+    let redirect = parse(b"/", &full).unwrap().select(Entry::Directory, None, None);
+    full.push(b'/');
+    assert_eq!(redirect, Selection::Redirect(full.clone()));
+    assert_eq!(parse(b"/", &full).unwrap().select(Entry::Directory, Some(b"index.html"), None),
+        Selection::Refused);
+}
+
+#[test]
+fn directory_selection_preserves_the_original_encoding() {
+    let root = parse(b"/assets", b"/assets").unwrap();
+    assert_eq!(root.select(Entry::Directory, None, None),
+        Selection::Redirect(b"/assets/".to_vec()));
+    let page = parse(b"/assets", b"/assets/part%202").unwrap();
+    assert_eq!(page.select(Entry::Directory, None, None),
+        Selection::Redirect(b"/assets/part%202/".to_vec()));
+    let folder = parse(b"/assets", b"/assets/").unwrap();
+    assert_eq!(folder.select(Entry::Directory, Some(b"index.html"), Some(b"app.html")),
+        Selection::Index(b"index.html".to_vec()));
+    assert_eq!(parse(b"/", b"/x/").unwrap().select(Entry::Directory, None, Some(b"app")),
+        Selection::Missing);
+    assert_eq!(parse(b"/", b"/x/").unwrap().select(Entry::File, None, Some(b"app")),
+        Selection::Refused);
+}
+
+#[test]
+fn only_a_missing_target_can_select_one_fallback() {
+    let fallback = Some(b"app.html".as_slice());
+    assert_eq!(parse(b"/", b"/view").unwrap().select(Entry::Missing, None, fallback),
+        Selection::Fallback(b"app.html".to_vec()));
+    assert_eq!(parse(b"/", b"/view").unwrap().select(Entry::Refused, None, fallback),
+        Selection::Refused);
+    assert_eq!(parse(b"/", b"/").unwrap().select(Entry::Missing, None, fallback),
+        Selection::Refused);
+    assert_eq!(parse(b"/", b"/%61pp.html").unwrap().select(Entry::Missing, None, fallback),
+        Selection::Missing);
+    assert_eq!(parse(b"/", b"/view").unwrap().select(Entry::Missing, None, None),
+        Selection::Missing);
+    for name in ["", ".file", "a/b", "..", "%20", "a\\b"] {
+        let invalid = Some(name.as_bytes());
+        assert_eq!(parse(b"/", b"/x").unwrap().select(Entry::Missing, None, invalid),
+            Selection::Refused);
+        assert_eq!(parse(b"/", b"/x/").unwrap().select(Entry::Directory, invalid, fallback),
+            Selection::Refused);
+    }
+}

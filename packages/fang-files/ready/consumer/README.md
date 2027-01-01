@@ -32,7 +32,13 @@ contract for Rattle.
 
 The [independent client](integration.py) runs each group on both TCP and
 TLS. It sends HTTP/1.1 wire bytes and reads even a HEAD response to EOF.
-All groups and both server exits must succeed.
+All groups and all four disposable server processes must succeed.
+
+The [rooted storage checks](https://github.com/hvckfy/Rattle-Fang/issues/807)
+use application-selected numeric IDs on the experimental Linux adapter.
+The public routes accept only fixed raw captures. These tests do not
+enable directory serving or clear the separate official runtime gates
+for selecting and creating objects.
 
 - Delay an application grant, probe a fast route and reject competing file
   requests. A refusal sends no interim status and opens no draft. An
@@ -41,6 +47,15 @@ All groups and both server exits must succeed.
   checks, incomplete uploads, collision, one-byte HTTP chunks, malformed
   later parts and invalid closing boundaries. Verify the final directory,
   file modes, untrusted filename handling and descriptor cleanup.
+- Constrain regular-file writes in a dedicated server child to four bytes.
+  Fail a longer upload after a partial write and require successful reuse
+  for a smaller object. In a separate process cancel raw and multipart
+  uploads after the interim response and inspect the live descriptor table.
+- Replace the bootstrap path before publication. Require the retained
+  directory to receive every object. Probe GET and HEAD with nonliteral
+  aliases and range headers. Substitute symlinks, extra hard links, a
+  FIFO, a directory and a writable file between requests. None may read
+  or disclose the selected version. Recheck a range after restoration.
 - Exercise in-memory short writes, write and seal failure, explicit
   discard, grant withdrawal, a multi-buffer upload and a subsequent GET.
   The witness in this fixture is for chunk ordering and error paths only.

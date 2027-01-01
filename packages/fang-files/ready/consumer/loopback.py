@@ -4,7 +4,9 @@ import http.client
 import io
 import os
 from pathlib import Path
+import resource
 import select
+import signal
 import socket
 import ssl
 import subprocess
@@ -93,8 +95,9 @@ class Server:
     def request(self, method, path, status, body=b"", fields=b"", **kwargs):
         with self.open(method, path, body, fields, **kwargs) as (_, reader):
             headers = head(reader, status)
+            require(os.fsencode(self.root.parent) not in headers.as_bytes(), "storage path in headers")
             data = reader.read(65537)
-            require(len(data) <= 65536 and os.fsencode(self.root) not in data, "body leak or oversize")
+            require(len(data) <= 65536 and os.fsencode(self.root.parent) not in data, "body leak or oversize")
             if method == "HEAD" or status in (204, 304):
                 require(not data, "unexpected payload", path)
             else:
@@ -155,11 +158,18 @@ def fixture():
         yield root, cert, key
 
 
+def restrict_writes():
+    # Child only. Force a short O_TMPFILE write followed by EFBIG.
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+
+
 @contextlib.contextmanager
-def serve(binary, engine, transport, files):
+def serve(binary, engine, transport, files, *, fault=False):
     root, cert, key = files
     tls = ssl.create_default_context(cafile=cert) if transport == "tls" else None
     with subprocess.Popen([binary, engine, transport, root, cert, key],
+                          preexec_fn=restrict_writes if fault else None,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
         try:
             yield Server(process, root, tls)

@@ -51,9 +51,43 @@ The [single-range policy](src/ranges.rt) chooses a full response, one window or 
 bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:transfer_test
 ```
 
+## Directory URL policy
+
+The [directory policy](src/directory.rt) selects names in memory. It opens
+no objects and registers no routes. Give `parse` the configured literal prefix
+and original URL path with the query removed. For example, a confirmed
+directory at `/assets/part%202` needs a redirect that preserves the escape.
+
+```rattle
+use fang_files::directory::{parse, Entry, Selection};
+
+let target = parse(b"/assets", b"/assets/part%202").unwrap();
+assert_eq!(target.relative(), b"part 2".as_slice());
+let action = target.select(Entry::Directory, None, None);
+assert_eq!(action, Selection::Redirect(b"/assets/part%202/".to_vec()));
+```
+
+Use `/` or an absolute prefix without a final slash. Prefix components,
+index names and fallback names use ASCII letters, digits and `-._~`.
+The prefix must match exactly at a component boundary. Paths and redirects
+are limited to 2,048 bytes, each decoded name to 255 bytes. Encode non-ASCII
+UTF-8 bytes and spaces with percent escapes. A plus stays literal. Parsing
+rejects malformed escapes, invalid UTF-8, controls, backslashes, encoded
+separators, residual percent signs and empty or dot-prefixed components.
+One final slash marks a directory request. Never decode the result again.
+
+Only a rooted reader can supply the actual `Entry`. Use `Refused` for access
+or storage errors, symlinks, mount crossings and special files. Only a
+confirmed `Missing` can select an optional SPA fallback at the root.
+A directory with a trailing slash selects its configured index or returns
+`Missing` without listing. Index and fallback each allow one terminal
+regular-file lookup. Never reopen a validated object by its name.
+
 ## Platform boundary
 
 The original consumer uses memory. The experimental Linux module relies on explicit foreign contracts. No filesystem is certified.
+Both official runtime gates tracked in [#807](https://github.com/hvckfy/Rattle-Fang/issues/807)
+remain open. The URL policy supplies neither a confined reader nor an exclusive creator.
 Rooted reads and exclusive creation require runtime contracts in
 [#110](https://github.com/hvckfy/Rattle-Fang/issues/110) and
 [#122](https://github.com/hvckfy/Rattle-Fang/issues/122). Never derive a path

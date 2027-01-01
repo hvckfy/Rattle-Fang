@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+
+//! URL selection only. Confinement and object identity belong to a rooted reader.
+use crate::Error;
+
+const PATH_BYTES: usize = 2048;
+const NAME_BYTES: usize = 255;
+
+/// Only a confirmed absence counts as Missing. Treat all other errors,
+/// symlinks, mount crossings and special files as Refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Entry { File, Directory, Missing, Refused }
+
+/// Serve retains the current snapshot. Index selects one child of the
+/// retained directory. Fallback selects one child of the original root.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Selection {
+    Serve,
+    Redirect(Vec<u8>),
+    Index(Vec<u8>),
+    Fallback(Vec<u8>),
+    Missing,
+    Refused,
+}
+
+pub struct Path<'a> {
+    raw: &'a [u8],
+    relative: Vec<u8>,
+}
+
+fn unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+}
+
+fn configured_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= NAME_BYTES && name[0] != b'.'
+        && name.iter().all(|b| unreserved(*b))
+}
+
+fn hex(byte: u8) -> Result<u8, Error> {
+    if byte.is_ascii_digit() { return Ok(byte - b'0'); }
+    if byte >= b'a' && byte <= b'f' { return Ok(byte - b'a' + 10); }
+    if byte >= b'A' && byte <= b'F' { return Ok(byte - b'A' + 10); }
+    Err(Error::Invalid)
+}
+
+fn append_name(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    if raw.is_empty() { return Err(Error::Invalid); }
+    let start = out.len();
+    let mut i = 0;
+    while i < raw.len() {
+        if out.len() - start == NAME_BYTES { return Err(Error::Limit); }
+        let mut byte = raw[i];
+        i += 1;
+        if byte == b'%' {
+            if raw.len() - i < 2 { return Err(Error::Invalid); }
+            byte = hex(raw[i])? * 16 + hex(raw[i + 1])?;
+            i += 2;
+        } else if !unreserved(byte) && !b"!$&'()*+,;=:@".contains(&byte) {
+            return Err(Error::Invalid);
+        }
+        // A decoded percent would make a second decoding ambiguous.
+        if byte < 32 || byte == 127 || matches!(byte, b'/' | b'\\' | b'%')
+            || (byte == b'.' && out.len() == start) {
+            return Err(Error::Invalid);
+        }
+        out.push(byte);
+    }
+    Ok(())
+}
+
+/// Match a canonical literal prefix before decoding the relative components.
+/// The caller supplies the original origin-form path without a query string.
+pub fn parse<'a>(prefix: &[u8], raw: &'a [u8]) -> Result<Path<'a>, Error> {
+    if prefix.len() > PATH_BYTES || raw.len() > PATH_BYTES { return Err(Error::Limit); }
+    if !prefix.starts_with(b"/") || !raw.starts_with(b"/") { return Err(Error::Invalid); }
+    let rest = if prefix == b"/" {
+        raw
+    } else {
+        for part in prefix[1..].split(|b| *b == b'/') {
+            if !configured_name(part) { return Err(Error::Invalid); }
+        }
+        raw.strip_prefix(prefix).ok_or(Error::Invalid)?
+    };
+    if rest.is_empty() || rest == b"/" { return Ok(Path { raw, relative: Vec::new() }); }
+    if rest.len() < 2 || rest[0] != b'/' || rest[1] == b'/' { return Err(Error::Invalid); }
+    let mut relative = Vec::with_capacity(rest.len());
+    let end = if rest.ends_with(b"/") { rest.len() - 1 } else { rest.len() };
+    for part in rest[1..end].split(|b| *b == b'/') {
+        if !relative.is_empty() { relative.push(b'/'); }
+        append_name(part, &mut relative)?;
+    }
+    if std::str::from_utf8(&relative).is_err() { return Err(Error::Invalid); }
+    Ok(Path { raw, relative })
+}
+
+#[cfg(test)]
+mod tests;
+
+impl Path<'_> {
+    /// Once-decoded, slash-delimited components. Empty denotes the root.
+    pub fn relative(&self) -> &[u8] { &self.relative }
+
+    /// Consume the original selection. Index and fallback are terminal
+    /// regular-file lookups. Neither may trigger another policy decision.
+    pub fn select(self, entry: Entry, index: Option<&[u8]>, fallback: Option<&[u8]>) -> Selection {
+        if self.relative.is_empty() && entry != Entry::Directory { return Selection::Refused; }
+        let slash = self.raw.ends_with(b"/");
+        match entry {
+            Entry::Refused => Selection::Refused,
+            Entry::File => if slash { Selection::Refused } else { Selection::Serve },
+            Entry::Directory => {
+                if !slash {
+                    if self.raw.len() == PATH_BYTES { return Selection::Refused; }
+                    let mut location = self.raw.to_vec();
+                    location.push(b'/');
+                    return Selection::Redirect(location);
+                }
+                let Some(name) = index else { return Selection::Missing; };
+                if !configured_name(name) || self.relative.len() + 1 + name.len() > PATH_BYTES {
+                    return Selection::Refused;
+                }
+                Selection::Index(name.to_vec())
+            }
+            Entry::Missing => {
+                let Some(name) = fallback else { return Selection::Missing; };
+                if !configured_name(name) { return Selection::Refused; }
+                if self.relative.as_slice() == name { return Selection::Missing; }
+                Selection::Fallback(name.to_vec())
+            }
+        }
+    }
+}

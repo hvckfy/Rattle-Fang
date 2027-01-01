@@ -36,6 +36,103 @@ def saturation(server, staged):
     return stats
 
 
+def no_file_descriptors(server):
+    # Inspect the live process. The retained root itself must stay open.
+    server.idle()
+    root_seen = False
+    for entry in Path(f"/proc/{server.process.pid}/fd").iterdir():
+        try:
+            target = os.readlink(entry)
+        except FileNotFoundError:
+            continue
+        root_seen |= target == str(server.root)
+        require(not target.startswith(str(server.root) + "/"), "live transfer descriptor")
+    require(root_seen, "missing retained root descriptor")
+
+
+def cancel_drafts(server):
+    before = server.idle()
+    for path, prefix, fields, length in (("raw", b"a", b"", 3),
+                                         ("form", START + b"a", FORM, len(START) + 3 + len(CLOSE))):
+        with server.open("POST", "/put/" + path, fields=EXPECT + fields, wire_length=length) as (conn, reader):
+            # Only the acceptance of the opened draft permits this interim response.
+            head(reader, 100)
+            conn.sendall(prefix)
+            server.wait(active=1, uploads=1)
+            server.control("cancel")
+            closed(reader)
+        no_file_descriptors(server)
+        require(server.stats()["checks"] == before["checks"], "cancelled draft reached decision")
+        for obj in (1, 2):
+            require(not (server.root / f"object-{obj}").exists(), "partial draft published")
+
+
+def failed_linux_write(server):
+    before = server.idle()
+    payload = b"too large for child"
+    checksum = f"X-RF-SHA256: {hashlib.sha256(payload).hexdigest()}\r\n".encode()
+    server.request("POST", "/mapped/blob", 500, payload, checksum)
+    no_file_descriptors(server)
+    after = server.stats()
+    require(after["opened"] == before["opened"] + 1 and after["checks"] == before["checks"],
+            "partial write was not stopped before the publication decision")
+    require(not (server.root / "object-8").exists(), "failed write published")
+    # Reuse the one lease and send a different object below the file limit.
+    server.request("POST", "/put/raw", 201, b"abc")
+    require(server.request("GET", "/private/small", 200)[1] == b"abc", "recovery after short write")
+    no_file_descriptors(server)
+
+
+def confined_reads(server):
+    before = server.idle()
+
+    def missing(path):
+        for method in ("GET", "HEAD"):
+            headers, data = server.request(method, path, 404, fields=b"Range: bytes=0-1\r\n")
+            for name in ("ETag", "Content-Range", "Content-Disposition", *CHECKSUMS):
+                single(headers, name, None)
+            require(b"private-sentinel" not in data, "outside object served")
+        no_file_descriptors(server)
+
+    # The fixture recognizes a finite set of raw captures. Exercise aliases
+    # only after the actual small object has been published.
+    for path in ("/private/%73mall", "/private/../private/small", "/private/%2e%2e%2fsmall",
+                 "/private//small", "/private/./small", "/private/small%00", "/private%2Fsmall",
+                 "/private/small%5C", "/private/%252e%252e", "/private/" + "a" * 512):
+        missing(path)
+    # The route still selects object 3. Replace its entry between requests,
+    # including a regular file with a second link outside the private root.
+    path = "/private/100m"
+    name = server.root / "object-3"
+    original = name.rename(server.root / "retained")
+    outside = server.root.parent / "sentinel"
+    outside.write_bytes(b"private-sentinel")
+    outside.chmod(0o400)
+    missing(path)
+    name.symlink_to(outside)
+    missing(path)
+    name.unlink()
+    os.link(outside, name)
+    missing(path)
+    name.unlink()
+    os.mkfifo(name, mode=0o400)
+    missing(path)
+    name.unlink()
+    name.mkdir(mode=0o700)
+    missing(path)
+    name.rmdir()
+    name.write_bytes(b"mutable")
+    name.chmod(0o600)
+    missing(path)
+    name.unlink()
+    original.rename(name)
+    require(server.idle()["reads"] == before["reads"], "unexpected read from rejected object")
+    headers, data = server.request("GET", path, 206, fields=b"Range: bytes=0-1\r\n")
+    metadata(headers, '"object-3"', 2, f"bytes 0-1/{100 * MIB}")
+    require(data == b"\0\0" and outside.read_bytes() == b"private-sentinel", "restored object")
+    no_file_descriptors(server)
+
+
 def admission(server):
     before = server.idle()
     for path, accepted in (("/put/refuse", False), ("/put/quota", True)):
@@ -307,19 +404,20 @@ def large(server):
     metadata(headers, '"object-4"', 2, f"bytes {LARGE-2}-{LARGE-1}/{LARGE}")
     require(data == b"\0\0", "large seek")
     server.transfer("/private/5g")
-    server.idle()
-    for entry in Path(f"/proc/{server.process.pid}/fd").iterdir():
-        try:
-            target = os.readlink(entry)
-        except FileNotFoundError:
-            continue
-        require(not target.startswith(str(server.root) + "/"), "live transfer descriptor")
+    no_file_descriptors(server)
 
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     for mode in ("tcp", "tls"):
+        with fixture() as files, serve(binary, "ready", mode, files, fault=True) as server:
+            failed_linux_write(server)
+            print(mode, "failed_linux_write passed", flush=True)
         with fixture() as files, serve(binary, "ready", mode, files) as server:
-            for check in (admission, uploads, cancellation, ranges, mapped, large):
+            original = server.root
+            server.root = original.rename(original.parent / "retained-root")
+            original.mkdir(mode=0o700)
+            for check in (admission, cancel_drafts, uploads, confined_reads, cancellation, ranges, mapped, large):
                 check(server)
+                require(not any(original.iterdir()), "publication followed the replaced directory name")
                 print(mode, check.__name__, "passed", flush=True)

@@ -2,6 +2,12 @@
 
 [Issue #123](https://github.com/hvckfy/Rattle-Fang/issues/123) covers static GET and HEAD, [#218](https://github.com/hvckfy/Rattle-Fang/issues/218) covers byte ranges and [#122](https://github.com/hvckfy/Rattle-Fang/issues/122) covers upload staging. This separate HTTP/1 module consumes [the experimental Linux adapter](../linux/README.md). Its trust assumptions and outstanding official runtime prerequisites apply. The adapter requires the Fang revision with `Status::PartialContent` and opt-in `Response::head_length`.
 
+[#807](https://github.com/hvckfy/Rattle-Fang/issues/807) tracks the
+separate official read and creation prerequisites. This adapter does
+not map a directory from a URL prefix, resolve request-derived names or
+serve a deployed directory tree. For private, application-selected
+transfers over HTTP and HTTPS see the [readiness consumer](../ready/consumer/README.md).
+
 For immutable assets already known at build time, prefer the [embedded asset approach](../../../docs/STATIC_ASSETS_EVALUATION.md). It avoids runtime path selection, descriptor pressure, blocking reads and storage administration. Use a private publication tree for content whose lifetime is managed independently of the executable.
 
 ## Configure explicit handlers
@@ -77,7 +83,10 @@ a real partial write, leave no visible object, then publish an exact
 four-byte payload and preserve it on collision. A separate read fixture
 checks the exact response limit, unknown MIME fallback, directory and
 writable-file rejection, HEAD errors and substitution of a symlink
-between requests. The [Linux test](../linux/tests/confinement.c) covers
+between requests. Both processes keep using the original root after
+the bootstrap path is replaced. After a successful publication the
+client rejects raw and encoded aliases on GET and HEAD, including
+requests with a range. The [Linux test](../linux/tests/confinement.c) covers
 substitution during descriptor selection and directory replacement.
 All these checks depend on the experimental Linux contract. They cannot
 establish upstream support for rooted creation or selection.

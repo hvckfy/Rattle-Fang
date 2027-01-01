@@ -4,6 +4,7 @@
 mod download;
 mod single_file;
 pub use self::single_file::SingleFile;
+pub mod directory;
 pub mod ranges;
 pub use self::download::{Download, Request, Snapshot, Window};
 #[cfg(test)]

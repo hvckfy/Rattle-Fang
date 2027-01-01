@@ -30,13 +30,36 @@ impl Snapshot for Version {
 
 fn main() {
     let mut published = b"old".to_vec();
-    let pool = Uploads::new(2, 128).unwrap();
+    let pool = Uploads::new(1, 128).unwrap();
+    // The consumer holds one lease through sealing. Neither a dropped
+    // prefix nor a rejected sealed upload may replace the old version.
+    {
+        let upload = pool.begin(Some(3), (), || Ok(Replace {
+            destination: &mut published, draft: Vec::new(),
+        })).unwrap();
+        let prefix = upload.append(b"n").unwrap();
+        assert_eq!(pool.active(), 1);
+        drop(prefix);
+    }
+    assert_eq!(pool.active(), 0);
+    assert_eq!(published.as_slice(), b"old");
+    {
+        let upload = pool.begin(Some(3), (), || Ok(Replace {
+            destination: &mut published, draft: Vec::new(),
+        })).unwrap();
+        let ready = upload.append(b"bad").unwrap().finish().unwrap();
+        assert_eq!(pool.active(), 1);
+        ready.discard();
+    }
+    assert_eq!(pool.active(), 0);
+    assert_eq!(published.as_slice(), b"old");
     let upload = pool.begin(Some(3), (), || Ok(Replace {
         destination: &mut published, draft: Vec::new(),
     })).unwrap();
     let ready = upload.append(b"n").unwrap().append(b"ew").unwrap().finish().unwrap();
     assert_eq!(ready.info().bytes, 3);
     ready.commit().unwrap();
+    assert_eq!(pool.active(), 0);
     let mut download = Download::new(Version(published), Request::Get, None, 128).unwrap();
     let mut out = [0; 3];
     assert_eq!(download.read(&mut out), Ok(3));

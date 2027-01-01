@@ -52,7 +52,15 @@ def serve(base, fault=False):
     try:
         expect(select.select([server.stdout], [], [], 10)[0], "no listener")
         port = int(server.stdout.readline())
-        run(server, root, port, fault)
+        # Both lookup and publication must follow the retained root fd even
+        # when the original bootstrap path names a new private directory.
+        retained = root.rename(base / "retained-root")
+        root.mkdir(mode=0o700)
+        decoy = root / "object-1"
+        decoy.write_bytes(b"decoy")
+        decoy.chmod(0o400)
+        run(server, retained, port, fault)
+        expect(list(root.iterdir()) == [decoy] and decoy.read_bytes() == b"decoy", "bootstrap path reused")
         expect(server.wait(timeout=10) == 0, "server exited abnormally")
     finally:
         if server.poll() is None:
@@ -129,6 +137,7 @@ def run(server, root, port, fault):
             expect(len(result) <= MAX_BODY and (length is None or length == len(result)), "response length")
             expect(response.status == status, f"{method} {path} unexpected {response.status}")
             expect(str(root).encode() not in result, "leaked a local path")
+            expect(str(root.parent).encode() not in response.headers.as_bytes(), "leaked a local header path")
             return response.headers, result
         finally:
             client.close()
@@ -176,6 +185,14 @@ def run(server, root, port, fault):
     exchange("GET", url, 404)
     exchange("POST", "/upload", 204, b"abcdefghij")
     exchange("POST", "/upload", 500, b"collision")
+    # These probes are meaningful only after the requested object exists.
+    for path in ("/static/%72eport.TXT", "/static//report.TXT", "/static/./report.TXT",
+                 "/static/%2e%2e/static/report.TXT", "/static/../static/report.TXT",
+                 "/static%2Freport.TXT", "/static%5Creport.TXT", "/static/report.TXT%00",
+                 "/static/" + "a" * 512):
+        headers, _ = exchange("GET", path, 404, headers={"Range": "bytes=0-1"})
+        expect(not headers["ETag"] and not headers["Content-Range"], "nonliteral alias exposed metadata")
+        wire_head(port, path, {}, missing=True)
     get, data = exchange("GET", url, 200)
     expect(data == b"abcdefghij" and get["Content-Type"] == "text/plain", "full response")
     expect(get["Content-Length"] == "10" and get["Accept-Ranges"] == "bytes", "metadata")
