@@ -282,12 +282,9 @@ history_append _ (first ∷ rest) highest id ordered higher bounded odd =
 pub http2_state-admission-impl-History-record-prove {𝓁} :
     needs.http2_state-admission-impl-History-record-prove-goal {𝓁}
 http2_state-admission-impl-History-record-prove known =
-    history_append 0 known.args.self.old.seen known.args.self.old.highest known.args.id grind grind grind grind
-
-pub http2_state-admission-open_fresh-prove {𝓁} : needs.http2_state-admission-open_fresh-prove-goal {𝓁}
-http2_state-admission-open_fresh-prove known =
-    let fresh = first_appearance 0 known.args.history.old.seen known.args.history.old.highest known.args.id grind grind in
-    (fresh.1, fresh.2)
+    let fresh = first_appearance 0 known.args.self.old.seen known.args.self.old.highest known.args.id grind grind in
+    (history_append 0 known.args.self.old.seen known.args.self.old.highest known.args.id grind grind grind grind,
+        fresh.1, fresh.2)
 
 -- Supply the standard library search with its sortedness premise. Every
 -- member of a suffix exceeds the ID immediately before the suffix.

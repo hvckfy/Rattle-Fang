@@ -10,7 +10,7 @@ from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌≡◌
 
--- Used directly at the successful History::record call inside open_fresh.
+-- Used directly in History::record before the successful append.
 -- The previous high-water mark bounds every earlier ID, not just the tail.
 pub first_appearance : (previous : ℕ) (ids : List ℕ) (highest id : ℕ)
     → h2_history previous ids highest ≡ true → highest < id

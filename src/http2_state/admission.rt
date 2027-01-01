@@ -71,13 +71,18 @@ impl History {
         ensures {
             cond result
                 ((self.new.seen ≡ self.old.seen ++ [ id ]) × (self.new.highest ≡ id) × (self.old.highest < id)
+                    × (specs.h2_seen self.old.seen id ≡ false) × (specs.h2_seen self.new.seen id ≡ true)
                     × (0 < id) × (id ≤ 2147483647) × (id % 2 ≡ 1) × (length self.new.seen ≤ types.http2_state-LIFETIME_STREAM_LIMIT))
                 (self.new ≡ self.old)
         }
     {
         let Some(next) = advance_highest(self.highest, id, self.seen.len(), LIFETIME_STREAM_LIMIT)
             else { return false; };
-        prove! { specs.h2_history 0 (self.old.seen ++ [ id ]) id ≡ true };
+        prove! {
+            (specs.h2_history 0 (self.old.seen ++ [ id ]) id ≡ true)
+                × (specs.h2_seen self.old.seen id ≡ false)
+                × (specs.h2_seen (self.old.seen ++ [ id ]) id ≡ true)
+        };
         self.seen.push(next);
         self.highest = next;
         true
@@ -166,10 +171,6 @@ pub(super) fn open_fresh(history: &mut History, streams: &mut Vec<Stream>, id: u
     }
 {
     if !history.record(id) { return Err(ErrorCode::EnhanceYourCalm); }
-    prove! {
-        (specs.h2_seen history.old.seen id ≡ false)
-            × (specs.h2_seen (history.old.seen ++ [ id ]) id ≡ true)
-    };
     match open(streams, id, initial, draining, admit) {
         Some(disposition) => Ok(disposition),
         None => Err(ErrorCode::FlowControl),
