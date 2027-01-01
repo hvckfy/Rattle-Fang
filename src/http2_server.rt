@@ -813,6 +813,17 @@ fn complete<'a,T: Wire>(slots: &mut [Slot<'a,T>], mailbox: &Mailbox<'a>, readine
     Ok(())
 }
 
+// The MAILBOX drain follows a wait. The next top-of-loop drain still
+// belongs to that same interval, including when stop deferred a report.
+fn next_event(readiness: &Readiness, deferred: Option<(u64, bool, bool, bool)>,
+    tls: bool, ran: bool, write_turn: &mut bool) -> io::Result<Option<(u64, bool, bool, bool)>> {
+    if deferred.is_some() { return Ok(deferred); }
+    if tls { return readiness.socket_event(if ran { 0 } else { TICK as u32 }); }
+    let event = readiness.wait_for(TICK as u32)?;
+    *write_turn = true;
+    Ok(event.map(|token| (token, true, true, false)))
+}
+
 fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readiness, wake: &Wake,
     mailbox: &Mailbox<'a>, budget: &'a BodyBudget, stop: &AtomicBool, origin: Instant, open: &F) -> io::Result<()>
     where F: Fn(&TcpStream) -> io::Result<T>, T: Wire {
@@ -825,6 +836,7 @@ fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readin
     let mut tick = 0;
     let mut scan_start = 0;
     let mut deferred_event = None;
+    let mut write_turn = false;
     let mut run_start = 0;
     loop {
         let time = now(origin)?;
@@ -848,7 +860,6 @@ fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readin
         }
         if matches!(drain, Some(end) if time >= end) { return Ok(()); }
         if listener.is_none() && slots.iter().all(|slot| slot.opening.is_none() && slot.peer.is_none() && slot.shutting.is_none() && slot.closing.is_none()) { return Ok(()); }
-        let mut write_turn = true;
         complete(&mut slots, mailbox, readiness, time, &mut write_turn)?;
         if time >= tick {
             tick = time.saturating_add(TICK);
@@ -903,11 +914,7 @@ fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readin
                 break;
             }
         }
-        let event = match deferred_event.take() {
-            Some(report) => Some(report),
-            None if T::TLS => readiness.socket_event(if ran { 0 } else { TICK as u32 })?,
-            None => readiness.wait_for(TICK as u32)?.map(|token| (token, true, true, false)),
-        };
+        let event = next_event(readiness, deferred_event.take(), T::TLS, ran, &mut write_turn)?;
         let Some((event, read, write, end)) = event else { continue; };
         let time = now(origin)?;
         // Waiting can cross the cutoff or observe a new stop request.
@@ -971,6 +978,16 @@ fn http2_listener_configuration_and_generation_tokens_are_bounded() {
     assert!(!accounting::take_write_turn(&mut turn, false, false, false, false));
     assert!(!accounting::take_write_turn(&mut turn, false, true, true, false));
     assert!(!accounting::take_write_turn(&mut turn, false, true, false, true));
+    assert!(accounting::take_write_turn(&mut turn, false, true, false, false));
+    assert!(!accounting::take_write_turn(&mut turn, false, true, false, false));
+    let readiness = Readiness::new().unwrap();
+    let wake = Wake::new().unwrap();
+    readiness.add(wake.fd(), MAILBOX).unwrap();
+    wake.ring().unwrap();
+    let report = Some((MAILBOX, true, true, false));
+    assert_eq!(next_event(&readiness, report, false, false, &mut turn).unwrap(), report);
+    assert!(!turn);
+    assert_eq!(next_event(&readiness, None, false, false, &mut turn).unwrap(), report);
     assert!(accounting::take_write_turn(&mut turn, false, true, false, false));
     assert!(!accounting::take_write_turn(&mut turn, false, true, false, false));
     assert!(!expired(10, 9, 1));
