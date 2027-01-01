@@ -502,8 +502,8 @@ H2_SESSION = {
         "        drop(profile_wait);\n"
         "        let _context = crate::profile_meter::enter_h2(identity.slot(), profile_generation, id);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WORKER_RUN, 0);",
-    "        Completion { identity, id, method, result, reservation }":
-        "        Completion { identity, id, method, result, reservation, profile_generation }",
+    "        Completion { identity, id, is_head, result, reservation }":
+        "        Completion { identity, id, is_head, result, reservation, profile_generation }",
     "pub(super) struct Session<'a> {\n    identity: Identity,":
         "pub(super) struct Session<'a> {\n"
         "    profile_generation: Option<u64>,\n"
@@ -552,8 +552,8 @@ H2_SESSION = {
         "        if now >= self.slots[index].deadline || !self.state.dispatch(id)",
     "Some(Work { identity: self.identity, id, request, reservation, gate, deadline:":
         "Some(Work { profile_generation: self.profile_generation, profile_wait: None, identity: self.identity, id, request, reservation, gate, deadline:",
-    "        let Completion { identity, id, method, result, reservation } = completion;":
-        "        let Completion { identity, id, method, result, reservation, profile_generation } = completion;\n"
+    "        let Completion { identity, id, is_head, result, reservation } = completion;":
+        "        let Completion { identity, id, is_head, result, reservation, profile_generation } = completion;\n"
         "        let _context = crate::profile_meter::enter_h2(identity.slot(), profile_generation, id);",
     "    fn header_output(&mut self, id: u32) -> Result<bool, Fatal> {":
         "    fn header_output(&mut self, id: u32) -> Result<bool, Fatal> {\n"

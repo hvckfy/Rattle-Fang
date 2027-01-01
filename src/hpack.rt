@@ -76,6 +76,15 @@ fn lookup(table: &Table, index: u32) -> Result<Header, Error> {
     }
 }
 
+// A literal with an indexed name supplies its own value. Do not copy
+// the table's value (up to the full dynamic table budget) just to drop it.
+fn lookup_name(table: &Table, index: u32) -> Result<Vec<u8>, Error> {
+    match hpack_context::address(index as usize, STATIC.len()).ok_or(Error::Index)? {
+        Address::Static(position) => Ok(STATIC[position].0.to_vec()),
+        Address::Dynamic(offset) => Ok(table.dynamic(offset).ok_or(Error::Index)?.name.clone()),
+    }
+}
+
 // Keep the bounded, charged list intact until the checked final transition.
 pub(crate) fn decode_block(table: &mut Table, block: &[u8]) -> Result<FieldList, Error> {
     let mut cursor = Cursor { input: block, pos: 0 };
@@ -106,7 +115,7 @@ pub(crate) fn decode_block(table: &mut Table, block: &[u8]) -> Result<FieldList,
             let name = if index == 0 {
                 cursor.string(remaining)?
             } else {
-                lookup(table, index)?.name
+                lookup_name(table, index)?
             };
             if name.len() > remaining { return Err(Error::Limit); }
             let value = cursor.string(remaining-name.len())?;
@@ -154,7 +163,9 @@ pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {
         let cost = field.cost()?;
         total = hpack_context::add_cost(total, cost).ok_or(Error::Limit)?;
     }
-    let mut output = Vec::new();
+    // Reserve room for common short response blocks without allocating the
+    // entire decoded field budget for a mostly indexed list.
+    let mut output = Vec::with_capacity(total.min(64));
     for field in fields {
         let mut index = 0usize;
         for i in 0..STATIC.len() {
@@ -477,6 +488,10 @@ mod tests {
         assert_eq!(decoder.table_for_test().used(), 34);
         assert_eq!(lookup(decoder.table_for_test(), 62).unwrap(), header(b"b", b"2"));
         assert_eq!(lookup(decoder.table_for_test(), 63), Err(Error::Index));
+        assert_eq!(lookup_name(decoder.table_for_test(), 0), Err(Error::Index));
+        assert_eq!(lookup_name(decoder.table_for_test(), 4).unwrap(), b":path".to_vec());
+        assert_eq!(lookup_name(decoder.table_for_test(), 62).unwrap(), b"b".to_vec());
+        assert_eq!(lookup_name(decoder.table_for_test(), 63), Err(Error::Index));
     }
 
     #[test]

@@ -346,15 +346,16 @@ fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: us
     Ok((fields, policy))
 }
 
+pub(super) fn is_head(method: &[u8]) -> bool { method == b"HEAD" }
+
 /// Buffered responses only: no producer, upgrade or deferred continuation is
 /// invoked. The caller handles an unsupported draft with a fixed safe error,
 /// never writes HTTP/1 status lines, and frames the returned block as HTTP/2.
-pub(super) fn response(draft: Response, method: &[u8], body_limit: usize, peer_limit: Option<u32>) -> Result<EncodedResponse, Error> {
+pub(super) fn response(draft: Response, is_head: bool, body_limit: usize, peer_limit: Option<u32>) -> Result<EncodedResponse, Error> {
     if body_limit == 0 || body_limit > BODY_LIMIT { return Err(Error::Limit); }
     let selected_length = draft.selected_length();
     let Some((reason, headers, body, trailers)) = draft.into_http2_parts() else { return Err(Error::Unsupported); };
     if body.len() > body_limit { return Err(Error::Limit); }
-    let is_head = method == b"HEAD";
     let length = if is_head { selected_length.unwrap_or(body.len()) } else { body.len() };
     let (fields, policy) = response_fields(reason, headers, length, !trailers.is_empty(), peer_limit)?;
     let field_block = hpack::encode(&fields).map_err(|_| Error::Limit)?;
@@ -540,7 +541,7 @@ fn buffered_response_maps_status_headers_body_and_head() {
     let mut draft = Response::text("hello").unwrap();
     draft.add_header(b"X-Example", b"yes").unwrap();
     draft.set_cookie(b"a", b"1").unwrap();
-    let output = response(draft, b"GET", BODY_LIMIT, None).unwrap();
+    let output = response(draft, is_head(b"GET"), BODY_LIMIT, None).unwrap();
     assert_eq!(output.body, b"hello");
     assert!(output.allows_trailers());
     let fields = decoded_response(&output.field_block);
@@ -550,12 +551,12 @@ fn buffered_response_maps_status_headers_body_and_head() {
     assert_eq!(fields[1].value, b"5");
     assert!(fields.iter().any(|field| field.name.as_slice() == b"x-example" && field.value.as_slice() == b"yes"));
     assert!(fields.iter().any(|field| field.name.as_slice() == b"set-cookie" && field.sensitive));
-    let output = response(Response::text("hello").unwrap(), b"HEAD", BODY_LIMIT, None).unwrap();
+    let output = response(Response::text("hello").unwrap(), is_head(b"HEAD"), BODY_LIMIT, None).unwrap();
     assert!(output.body.is_empty());
     assert!(!output.allows_trailers());
     assert!(matches!(encode_trailers(vec![field(b"x", b"y")], None, output.allows_trailers()), Err(Error::Unsupported)));
     assert_eq!(decoded_response(&output.field_block)[1].value, b"5");
-    let output = response(Response::no_content(), b"GET", BODY_LIMIT, None).unwrap();
+    let output = response(Response::no_content(), is_head(b"GET"), BODY_LIMIT, None).unwrap();
     let fields = decoded_response(&output.field_block);
     assert!(output.body.is_empty());
     assert!(!output.allows_trailers());
@@ -568,10 +569,10 @@ fn buffered_response_maps_status_headers_body_and_head() {
 fn selected_head_length_is_metadata_only() {
     let mut draft = Response::text("").unwrap();
     draft.head_length(42).unwrap();
-    let output = response(draft.copy_draft(), b"HEAD", BODY_LIMIT, None).unwrap();
+    let output = response(draft.copy_draft(), is_head(b"HEAD"), BODY_LIMIT, None).unwrap();
     assert_eq!(decoded_response(&output.field_block)[1].value, b"42");
     assert!(output.body.is_empty());
-    let ordinary = response(draft, b"GET", BODY_LIMIT, None).unwrap();
+    let ordinary = response(draft, is_head(b"GET"), BODY_LIMIT, None).unwrap();
     assert_eq!(decoded_response(&ordinary.field_block)[1].value, b"0");
 }
 
@@ -586,10 +587,10 @@ fn response_normally_forbidden_fields_are_filtered_defensively() {
     assert_eq!(fields[1].value, b"3");
     assert_eq!(fields[2].name, b"x-ok");
     assert_eq!(fields[2].value, b"yes");
-    assert!(matches!(response(Response::text("hello").unwrap(), b"GET", 4, None), Err(Error::Limit)));
-    assert!(matches!(response(Response::text("hello").unwrap(), b"GET", BODY_LIMIT, Some(40)), Err(Error::Limit)));
+    assert!(matches!(response(Response::text("hello").unwrap(), is_head(b"GET"), 4, None), Err(Error::Limit)));
+    assert!(matches!(response(Response::text("hello").unwrap(), is_head(b"GET"), BODY_LIMIT, Some(40)), Err(Error::Limit)));
     let producer = Response::stream(|_| panic!("not invoked"));
-    assert!(matches!(response(producer, b"GET", BODY_LIMIT, None), Err(Error::Unsupported)));
+    assert!(matches!(response(producer, is_head(b"GET"), BODY_LIMIT, None), Err(Error::Unsupported)));
 }
 
 #[test]

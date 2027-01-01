@@ -153,7 +153,7 @@ enum WorkResult {
 pub(super) struct Completion<'a> {
     pub(super) identity: Identity,
     pub(super) id: u32,
-    method: Vec<u8>,
+    is_head: bool,
     result: WorkResult,
     reservation: Reservation<'a>,
 }
@@ -184,7 +184,9 @@ impl<'a> Work<'a> {
                 request.http2 = Some(Box::new(Http2Context { gate, deadline, admitted_at, header_bytes }));
             }
         }
-        let method = request.method().to_vec();
+        // Capture the original method's body policy before routing. The owner
+        // does not need a second owned copy of the method across threads.
+        let is_head = fields::is_head(request.method());
         let result = if !admitted { WorkResult::Cancelled }
         else if router.body_limits(&request).is_some() {
             WorkResult::Status(b"501")
@@ -201,7 +203,7 @@ impl<'a> Work<'a> {
                 Err(error) => WorkResult::Draft(protocol::error_draft(&error)),
             }
         };
-        Completion { identity, id, method, result, reservation }
+        Completion { identity, id, is_head, result, reservation }
     }
 }
 
@@ -626,7 +628,7 @@ impl<'a> Session<'a> {
     fn complete(&mut self, completion: Completion<'a>) -> Result<(), Fatal> { self.complete_at(completion, 0) }
 
     pub(super) fn complete_at(&mut self, completion: Completion<'a>, now: u64) -> Result<(), Fatal> {
-        let Completion { identity, id, method, result, reservation } = completion;
+        let Completion { identity, id, is_head, result, reservation } = completion;
         if !transitions::belongs(&self.identity, &identity, self.fatal) || !self.state.can_publish(id) { return Ok(()); }
         let Some(index) = self.index(id) else { return Ok(()); };
         let admitted = match &self.slots[index].phase {
@@ -640,7 +642,7 @@ impl<'a> Session<'a> {
         let limit = self.state.peer_header_list();
         let response = match result {
             WorkResult::Cancelled => return self.reset_local(id, CANCEL),
-            WorkResult::Draft(draft) => match fields::response(draft, &method, BODY_LIMIT, limit) {
+            WorkResult::Draft(draft) => match fields::response(draft, is_head, BODY_LIMIT, limit) {
                 Ok(response) => Ok(response),
                 Err(fields::Error::Unsupported) => fixed(b"501", limit),
                 Err(_) => fixed(b"500", limit),

@@ -164,6 +164,10 @@ impl<'a> Queue<'a> {
     /// exactly the dropped reservations; never touch executing/completed work.
     fn prune_cancelled(&mut self) {
         let count = self.waiting.len();
+        // A single queued request is common just after notification. Inspect
+        // the gate in place instead of moving a live Work twice under lock.
+        if count == 0 { return; }
+        if count == 1 && matches!(self.waiting.front(), Some(work) if !work.cancelled()) { return; }
         for _ in 0..count {
             let Some(work) = self.waiting.pop_front() else { break; };
             if work.cancelled() { self.release(1); }
@@ -344,7 +348,7 @@ impl<'a,T: Wire> Peer<'a,T> {
         let mut scratch = [0u8; 4096];
         let mut read_progress = false;
         let mut steps = 0;
-        self.immediate = false;
+        if T::TLS { self.immediate = false; }
         while self.session.can_read() && frames < TURN_FRAMES {
             if self.input.len() == self.want {
                 match self.phase {
@@ -377,14 +381,16 @@ impl<'a,T: Wire> Peer<'a,T> {
             if bytes >= TURN_BYTES || (T::TLS && steps == TLS_STEPS) { break; }
             if T::TLS { steps += 1; }
             let cap = accounting::offer(self.want, self.input.len(), scratch.len(), bytes).ok_or(PeerError::Close)?;
-            let count = self.read_retry.map(|(_, n)| n).unwrap_or(cap);
+            let count = if T::TLS { self.read_retry.map(|(_, n)| n).unwrap_or(cap) } else { cap };
             if count == 0 || count > cap { return Err(PeerError::Close); }
             match self.wire.read(&self.socket, &mut scratch[..count]) {
                 Step::Bytes(received) => {
                     if received == 0 || received > count { return Err(PeerError::Close); }
-                    self.read_retry = None;
-                    self.read_cross = None;
-                    read_progress = true;
+                    if T::TLS {
+                        self.read_retry = None;
+                        self.read_cross = None;
+                        read_progress = true;
+                    }
                     if self.read_started.is_none() { self.read_started = Some(time); }
                     self.input.extend_from_slice(&scratch[..received]);
                     self.activity = time;
@@ -418,8 +424,10 @@ impl<'a,T: Wire> Peer<'a,T> {
         }
         // Grant one follow-up when application bytes moved but this turn ended by its
         // quota. A WANT returns above without requeue even on provider buffered records.
-        self.immediate = T::TLS && read_progress && self.session.can_read()
-            && (self.wire.pending() || frames == TURN_FRAMES || bytes == TURN_BYTES || steps == TLS_STEPS);
+        if T::TLS {
+            self.immediate = read_progress && self.session.can_read()
+                && (self.wire.pending() || frames == TURN_FRAMES || bytes == TURN_BYTES || steps == TLS_STEPS);
+        }
         Ok(())
     }
 
@@ -431,16 +439,18 @@ impl<'a,T: Wire> Peer<'a,T> {
             if T::TLS { steps += 1; }
             let cap = TURN_BYTES - bytes;
             let cap = if T::TLS { cap.min(16384) } else { cap };
-            let retry = self.write_retry.map(|(_, n)| n).unwrap_or(0);
-            let output = if T::TLS { self.session.tls_output(cap, retry) } else { self.session.output() }.map_err(PeerError::Fatal)?;
+            let output = if T::TLS {
+                let retry = self.write_retry.map(|(_, n)| n).unwrap_or(0);
+                self.session.tls_output(cap, retry)
+            } else { self.session.output() }.map_err(PeerError::Fatal)?;
             let Some(output) = output else { self.write_started = None; break; };
             if self.write_started.is_none() { self.write_started = Some(time); }
             let count = accounting::offer(output.len(), 0, cap, bytes).ok_or(PeerError::Close)?;
-            if count == 0 || matches!(self.write_retry, Some((_, n)) if n != count) { return Err(PeerError::Close); }
+            if count == 0 || (T::TLS && matches!(self.write_retry, Some((_, n)) if n != count)) { return Err(PeerError::Close); }
             match self.wire.write(&self.socket, &output[..count]) {
                 Step::Bytes(written) => {
                     if written == 0 || written > count { return Err(PeerError::Close); }
-                    self.write_retry = None;
+                    if T::TLS { self.write_retry = None; }
                     self.session.wrote(written).map_err(PeerError::Fatal)?;
                     if T::TLS && self.session.can_read() { self.immediate = true; }
                     self.activity = time;
@@ -504,7 +514,7 @@ impl<'a,T: Wire> Peer<'a,T> {
     }
 
     fn tick(&mut self, time: u64) -> Result<(), PeerError> {
-        if matches!(self.read_cross, Some(start) if expired(start, time, WIRE_TIMEOUT)) { return Err(PeerError::Close); }
+        if T::TLS && matches!(self.read_cross, Some(start) if expired(start, time, WIRE_TIMEOUT)) { return Err(PeerError::Close); }
         if !self.session.handshake_ready() && expired(self.accepted, time, WIRE_TIMEOUT) {
             return Err(PeerError::Close);
         }
@@ -554,8 +564,10 @@ impl<'a,T: Wire> Peer<'a,T> {
         if write && self.write_started.is_none() { self.write_started = Some(time); }
         if !write { self.write_started = None; }
         let read = self.session.can_read();
-        let exclusive = self.write_retry.map(|(dir, _)| dir)
-            .or_else(|| if self.read_cross.is_some() { self.read_retry.map(|(dir, _)| dir) } else { None });
+        let exclusive = if T::TLS {
+            self.write_retry.map(|(dir, _)| dir)
+                .or_else(|| if self.read_cross.is_some() { self.read_retry.map(|(dir, _)| dir) } else { None })
+        } else { None };
         let (read, write) = match exclusive {
             Some(Dir::Read) => (true, false), Some(Dir::Write) => (false, true), None => (read, write),
         };
@@ -689,7 +701,7 @@ fn retire<T: Wire>(slot: &mut Slot<'_,T>, readiness: &Readiness, token: u64, tim
 fn free_slot<T: Wire>(slots: &mut [Slot<'_,T>], time: u64) -> Option<usize> {
     let mut oldest: Option<(usize, u64)> = None;
     for (index, slot) in slots.iter().enumerate() {
-        if slot.opening.is_some() || slot.peer.is_some() || slot.generation >= MAX_GENERATION { continue; }
+        if (T::TLS && slot.opening.is_some()) || slot.peer.is_some() || slot.generation >= MAX_GENERATION { continue; }
         let since = match (&slot.shutting, &slot.closing) {
             (Some(item), _) => item.since, (_, Some(item)) => item.since, _ => return Some(index),
         };
@@ -786,7 +798,8 @@ fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readin
     where F: Fn(&TcpStream) -> io::Result<T>, T: Wire {
     let mut listener = Some(listener);
     let mut listener_backoff = false;
-    let mut slots = Vec::new();
+    // The limit is checked before starting the listener and never grows.
+    let mut slots = Vec::with_capacity(config.connections);
     for _ in 0..config.connections { slots.push(Slot { generation: 0, opening: None, peer: None, shutting: None, closing: None }); }
     let mut drain: Option<u64> = None;
     let mut tick = 0;
@@ -829,8 +842,10 @@ fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readin
                 let index = (scan_start + offset) % slots.len();
                 let slot = &mut slots[index];
                 let generation = slot.generation;
-                if matches!(&slot.opening, Some(item) if expired(item.since, time, WIRE_TIMEOUT)) { slot.opening = None; }
-                if matches!(&slot.shutting, Some(item) if expired(item.since, time, CLOSE_DRAIN_MILLIS)) { slot.shutting = None; }
+                if T::TLS {
+                    if matches!(&slot.opening, Some(item) if expired(item.since, time, WIRE_TIMEOUT)) { slot.opening = None; }
+                    if matches!(&slot.shutting, Some(item) if expired(item.since, time, CLOSE_DRAIN_MILLIS)) { slot.shutting = None; }
+                }
                 let ended = if let Some(closing) = &mut slot.closing { !closing.discard(time) } else { false };
                 if ended { slot.closing = None; }
                 let keep = if let Some(peer) = &mut slot.peer {
@@ -897,12 +912,12 @@ fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readin
             let Some((index, generation)) = decode_token(event) else { continue; };
             if !current_slot(&slots, index, generation) { continue; }
             let slot = &mut slots[index];
-            if slot.opening.is_some() {
+            if T::TLS && slot.opening.is_some() {
                 if stop.load(Ordering::Acquire) { slot.opening = None; }
                 else { handshake(slot, index, budget, readiness, time, read, write, end)?; }
                 continue;
             }
-            if slot.shutting.is_some() { finish_alert(slot, readiness, event, time, read, write, end)?; continue; }
+            if T::TLS && slot.shutting.is_some() { finish_alert(slot, readiness, event, time, read, write, end)?; continue; }
             if let Some(closing) = &mut slot.closing {
                 if closing.discard(time) { readiness.arm(closing.socket.as_raw_fd(), event)?; } else { slot.closing = None; }
                 continue;
