@@ -561,7 +561,30 @@ fn streams_and_global_admission_are_bounded_and_monotonic() {
             assert_eq!(live.can_publish(id), id != removed);
             assert!(!live.dispatch(id));
         }
+        // After the swap, a closed ID remains closed and a refused ID
+        // occupies history only. A fresh admission must append to the
+        // shortened vector without modifying the moved entry.
+        assert_eq!(live.begin_headers(removed, true, true, 0).unwrap(), HeaderAdmission::Discard);
+        assert_eq!(live.finish_headers(true).unwrap(), HeaderAdmission::Discard);
+        assert_eq!(live.begin_headers(35, true, false, 0).unwrap(), HeaderAdmission::Refused);
+        assert_eq!(live.finish_headers(true).unwrap(), HeaderAdmission::Refused);
+        assert_eq!(live.begin_headers(37, true, true, 0).unwrap(), HeaderAdmission::Opened);
+        assert_eq!(live.active(), STREAM_LIMIT);
+        let fresh = &live.streams[STREAM_LIMIT - 1];
+        assert_eq!(fresh.id, 37);
+        assert!(!fresh.headers && !fresh.dispatched && !fresh.local_end && !fresh.remote_end);
+        assert_eq!(live.history.ids().len(), STREAM_LIMIT + 2);
+        assert_eq!(live.history.highest(), 37);
+        assert!(!live.history.contains(33));
+        assert!(live.history.contains(removed) && live.history.contains(35));
+        assert!(!live.has_stream(removed) && !live.has_stream(35));
+        for i in 0..live.active() {
+            assert!(live.history.contains(live.streams[i].id));
+            for j in 0..i { assert_ne!(live.streams[i].id, live.streams[j].id); }
+        }
+        live.finish_headers(true).unwrap();
         assert_eq!(live.begin_drain(), 31);
+        assert!(!live.dispatch(37));
     }
 }
 

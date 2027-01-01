@@ -138,7 +138,8 @@ pub(super) fn open(streams: &mut Vec<Stream>, id: u32, initial: u32, draining: b
 }
 
 // Record a fresh ID even when a drain or a full ledger refuses a slot.
-// A failed history check cannot allocate or update an active entry.
+// The identity check is a proof about the old prefix, not another runtime
+// scan. A failed history check cannot allocate or update an active entry.
 #[total]
 pub(super) fn open_fresh(history: &mut History, streams: &mut Vec<Stream>, id: u32,
     initial: u32, draining: bool, admit: bool) -> Result<HeaderAdmission, ErrorCode>
@@ -147,12 +148,17 @@ pub(super) fn open_fresh(history: &mut History, streams: &mut Vec<Stream>, id: u
             && leb id 2147483647 && eqb (id % 2) 1 in
         cond fresh
             ((history.new.highest ≡ id) × (history.new.seen ≡ history.old.seen ++ [ id ])
-                × (history.old.highest < id)
+                × (history.old.highest < id) × (specs.h2_seen history.old.seen id ≡ false)
+                × (specs.h2_seen history.new.seen id ≡ true)
                 × cond (not draining && admit && ltb (length streams.old) types.http2_state-STREAM_LIMIT)
                     (cond (leb initial types.http2_credit-MAX_WINDOW)
                         ((result ≡ Ok types.http2_state-HeaderAdmission.Opened)
                             × (length streams.new ≤ types.http2_state-STREAM_LIMIT)
-                            × (length streams.new ≡ length streams.old + 1))
+                            × (length streams.new ≡ length streams.old + 1)
+                            × (streams.new ≡ streams.old ++ [ record {
+                                id = id; send = record { initial = initial; balance = pos initial };
+                                receive = record { owed = 0 }; headers = false; remote_end = false;
+                                local_end = false; dispatched = false } ]))
                         ((result ≡ Err types.http2_state-ErrorCode.FlowControl) × (streams.new ≡ streams.old)))
                     ((result ≡ Ok types.http2_state-HeaderAdmission.Refused) × (streams.new ≡ streams.old)))
             ((result ≡ Err types.http2_state-ErrorCode.EnhanceYourCalm)
@@ -160,6 +166,10 @@ pub(super) fn open_fresh(history: &mut History, streams: &mut Vec<Stream>, id: u
     }
 {
     if !history.record(id) { return Err(ErrorCode::EnhanceYourCalm); }
+    prove! {
+        (specs.h2_seen history.old.seen id ≡ false)
+            × (specs.h2_seen (history.old.seen ++ [ id ]) id ≡ true)
+    };
     match open(streams, id, initial, draining, admit) {
         Some(disposition) => Ok(disposition),
         None => Err(ErrorCode::FlowControl),

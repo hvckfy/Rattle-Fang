@@ -6,6 +6,7 @@ pub mod Cors
 pub mod Framing
 pub mod HeadLines
 pub mod Html
+pub mod Http2State
 pub mod InputErrors
 pub mod JsonStrings
 pub mod Mime
@@ -34,6 +35,7 @@ from Rattle.fang.crate.proofs.Cors use any_appended, distinct_appended, first_fi
     same_but_case, sole_field, sole_is_one
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.crate.proofs.Html use escaped_is_no_shorter
+from Rattle.fang.crate.proofs.Http2State use first_appearance
 from Rattle.fang.crate.proofs.JsonStrings use nothing_is_left, other_byte_ends, plain_byte_goes_on
 from Rattle.fang.crate.proofs.Mime use last_dot, no_dot_before, same_but_case_is_tested
 from Rattle.fang.crate.proofs.TrustedProxies use difference_shows_prefix, entry_after_comma_is_nearest, goes_on,
@@ -281,6 +283,11 @@ pub http2_state-admission-impl-History-record-prove {𝓁} :
     needs.http2_state-admission-impl-History-record-prove-goal {𝓁}
 http2_state-admission-impl-History-record-prove known =
     history_append 0 known.args.self.old.seen known.args.self.old.highest known.args.id grind grind grind grind
+
+pub http2_state-admission-open_fresh-prove {𝓁} : needs.http2_state-admission-open_fresh-prove-goal {𝓁}
+http2_state-admission-open_fresh-prove known =
+    let fresh = first_appearance 0 known.args.history.old.seen known.args.history.old.highest known.args.id grind grind in
+    (fresh.1, fresh.2)
 
 -- Supply the standard library search with its sortedness premise. Every
 -- member of a suffix exceeds the ID immediately before the suffix.

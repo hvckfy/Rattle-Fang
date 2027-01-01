@@ -1,0 +1,121 @@
+-- Identity preservation for the concrete history and live vector in
+-- http2_state/admission.rt. The live vector need not be sorted after removal.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.fang.specs use H2At, h2_history, h2_seen, h2_swap_remove
+from Rattle.fang.types use http2_state-Stream as Stream
+from native.Bool use eqb
+from native.List use get_or, get_or-append_right, length, lengths, set, take-set, take_left
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- Used directly at the successful History::record call inside open_fresh.
+-- The previous high-water mark bounds every earlier ID, not just the tail.
+pub first_appearance : (previous : ℕ) (ids : List ℕ) (highest id : ℕ)
+    → h2_history previous ids highest ≡ true → highest < id
+    → (previous < id) × (h2_seen ids id ≡ false) × (h2_seen (ids ++ [ id ]) id ≡ true)
+first_appearance _ [] _ _ ordered higher = grind only (ordered, higher)
+first_appearance _ (first ∷ rest) highest id ordered higher =
+    grind only (ordered, first_appearance first rest highest id (grind only ordered) higher)
+
+-- Each live entry has a recorded ID and no later entry with that ID.
+abbrev pub present : List Stream → ℕ → Bool
+present [] _ = false
+present (entry ∷ rest) id = eqb entry.id id || present rest id
+
+abbrev pub live : List Stream → List ℕ → Bool
+live [] _ = true
+live (entry ∷ rest) ids = h2_seen ids entry.id && not (present rest entry.id) && live rest ids
+
+still_seen : (ids : List ℕ) (next id : ℕ)
+    → h2_seen ids id ≡ true → h2_seen (ids ++ [ next ]) id ≡ true
+still_seen [] _ _ seen = absurd (grind only seen)
+still_seen (first ∷ rest) next id seen =
+    by_bool (eqb first id) (λ here. grind only here)
+        λ later. grind only (later, still_seen rest next id (grind only (later, seen)))
+
+-- Refusal at capacity or during drain updates only the history.
+pub refused : (entries : List Stream) (ids : List ℕ) (id : ℕ)
+    → live entries ids ≡ true → live entries (ids ++ [ id ]) ≡ true
+refused [] _ _ _ = refl
+refused (first ∷ rest) ids id before =
+    grind only (before, still_seen ids id first.id (grind only before), refused rest ids id (grind only before))
+
+absent_append : (entries : List Stream) (extra : Stream) (id : ℕ)
+    → present entries id ≡ false → eqb extra.id id ≡ false
+    → present (entries ++ [ extra ]) id ≡ false
+absent_append [] _ _ _ other = grind only other
+absent_append (_ ∷ rest) extra id absent other =
+    grind only (absent, absent_append rest extra id (grind only absent) other)
+
+-- An Opened result appends exactly one record with the newly recorded ID.
+-- Both membership premises are postconditions of open_fresh.
+pub opened : (entries : List Stream) (ids : List ℕ) (extra : Stream)
+    → live entries ids ≡ true
+    → h2_seen ids extra.id ≡ false → h2_seen (ids ++ [ extra.id ]) extra.id ≡ true
+    → live (entries ++ [ extra ]) (ids ++ [ extra.id ]) ≡ true
+opened [] _ _ _ _ seen = grind only seen
+opened (first ∷ rest) ids extra before fresh seen =
+    let distinct : eqb extra.id first.id ≡ false = grind only (before, fresh) in
+    grind only (still_seen ids extra.id first.id (grind only before),
+        absent_append rest extra first.id (grind only before) distinct,
+        opened rest ids extra (grind only before) fresh seen)
+
+-- Removing a slot moves the last entry into the gap. It never requires a
+-- scan to sort or deduplicate the remaining entries.
+absent_parts : (entries : List Stream) (last : Stream) (id : ℕ)
+    → present (entries ++ [ last ]) id ≡ false
+    → (present entries id ≡ false) × (eqb last.id id ≡ false)
+absent_parts [] _ _ absent = grind only absent
+absent_parts (_ ∷ rest) last id absent =
+    grind only (absent, absent_parts rest last id (grind only absent))
+
+split_live : (entries : List Stream) (last : Stream) (ids : List ℕ)
+    → live (entries ++ [ last ]) ids ≡ true
+    → (live entries ids ≡ true) × (h2_seen ids last.id ≡ true) × (present entries last.id ≡ false)
+split_live [] _ _ before = grind only before
+split_live (first ∷ rest) last ids before =
+    grind only (before, absent_parts rest last first.id (grind only before),
+        split_live rest last ids (grind only before))
+
+absent_set : (entries : List Stream) (last : Stream) (id index : ℕ)
+    → present (entries ++ [ last ]) id ≡ false → present (set entries index last) id ≡ false
+absent_set [] _ _ zero _ = refl
+absent_set [] _ _ (suc _) _ = refl
+absent_set (_ ∷ rest) last id zero absent = grind only (absent_parts rest last id (grind only absent))
+absent_set (_ ∷ rest) last id (suc index) absent =
+    grind only (absent, absent_set rest last id index (grind only absent))
+
+move_last : (entries : List Stream) (last : Stream) (index : ℕ) (ids : List ℕ)
+    → live (entries ++ [ last ]) ids ≡ true → live (set entries index last) ids ≡ true
+move_last [] _ zero _ _ = refl
+move_last [] _ (suc _) _ _ = refl
+move_last (_ ∷ rest) last zero ids before = grind only (split_live rest last ids (grind only before))
+move_last (first ∷ rest) last (suc index) ids before =
+    grind only (before, absent_set rest last first.id index (grind only before),
+        move_last rest last index ids (grind only before))
+
+split_end : (first : Stream) (rest : List Stream)
+    → (prefix : List Stream) × (last : Stream) × ((first ∷ rest) ≡ prefix ++ [ last ])
+split_end first [] = ([], first, refl)
+split_end first (next ∷ rest) =
+    let (prefix, last, parts) = split_end next rest in
+    (first ∷ prefix, last, ap (first ∷◌) parts)
+
+-- This is the exact vector equation in remove_index, including removal
+-- of the last entry where set has no destination in the shorter prefix.
+pub removed : (entries : List Stream) (index : ℕ) (entry : Stream) (ids : List ℕ)
+    → H2At entries index entry → live entries ids ≡ true
+    → live (h2_swap_remove entries index entry) ids ≡ true
+removed [] _ _ _ at _ = absurd (grind only at)
+removed (first ∷ rest) index entry ids _ before =
+    let (prefix, last, parts) = split_end first rest in
+    let size : length (prefix ++ [ last ]) - 1 ≡ length prefix = grind only lengths in
+    let found : get_or (prefix ++ [ last ]) (length prefix) entry ≡ last =
+        grind only (get_or-append_right prefix [ last ] entry (length prefix)) in
+    let moved : set prefix index last ≡ h2_swap_remove (prefix ++ [ last ]) index entry =
+        grind only (size, found, take-set (length prefix) (prefix ++ [ last ]) index last, take_left prefix [ last ]) in
+    let old = subst (λ rows. live rows ids ≡ true) parts before in
+    subst (λ rows. live (h2_swap_remove rows index entry) ids ≡ true) (sym parts)
+        (subst (λ rows. live rows ids ≡ true) moved (move_last prefix last index ids old))

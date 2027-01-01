@@ -1,7 +1,7 @@
 """Reject representative contract mutations in a disposable copy of the Fang crate.
 
 Run only from the pinned hosted proof job. The control rewrite must compile;
-a rejected mutation must be a theorem failure for its exact scalar helper,
+a rejected mutation must be a theorem failure for its exact production helper,
 not syntax, dependency, timeout or unrelated build failure.
 """
 
@@ -21,6 +21,9 @@ CASES = (
     ("advance_highest", " || id % 2 != 1", ""),
     ("advance_highest", " || id > 0x7fff_ffff", ""),
     ("can_open", "!draining && admit && active < limit", "!draining && admit && active <= limit"),
+    # Length, high-water mark and history still agree. Only the identity
+    # in the newly appended live record is wrong.
+    ("open_fresh", "match open(streams, id, initial,", "match open(streams, 1, initial,"),
     ("reserve_position", "Some(used + 1)", "Some(used)"),
     ("release_position", "Some(used - 1)", "Some(used)"),
     ("refill", "tokens + elapsed * 256", "tokens + elapsed * 64"),
@@ -43,7 +46,7 @@ def checked_result(work, method):
     )
     if run.returncode == 0:
         if method is not None:
-            raise SystemExit(f"Accepted scalar defect in {method}")
+            raise SystemExit(f"Accepted defect in {method}")
         print("Equivalent guard rewrite accepted", flush=True)
         return
     if method is not None and run.returncode == 1:
@@ -80,7 +83,8 @@ def main():
             checked_result(work, method)
             source.write_text(original)
         checked_result(work, None)
-        print("Restored candidate accepted; all fifteen planted defects rejected", flush=True)
+        count = sum(method is not None for method, _, _ in CASES)
+        print(f"Restored candidate accepted; all {count} planted defects rejected", flush=True)
 
 
 if __name__ == "__main__":
