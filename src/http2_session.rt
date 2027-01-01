@@ -816,7 +816,7 @@ impl<'a> Session<'a> {
         self.start_output()?;
         let current = self.current.as_mut().ok_or(Fatal(INTERNAL))?;
         current.offset = next;
-        if current.offset != current.bytes.len() { return Ok(()); }
+        if !transport_cursor::completed(current.offset, current.bytes.len()) { return Ok(()); }
         let Some(current) = self.current.take() else { return Err(Fatal(INTERNAL)); };
         match current.sent {
             Sent::Control(control) => {
@@ -1104,7 +1104,10 @@ fn preface_headers_data_router_and_partial_output_are_connected() {
     assert_eq!(session.wrote(update.len()), Err(Fatal(INTERNAL)));
     assert_eq!(session.state.receive_available(), 65532);
     assert_eq!(session.output().unwrap().unwrap(), &update[1..]);
-    session.wrote(update.len() - 1).unwrap();
+    session.wrote(update.len() - 2).unwrap();
+    assert_eq!(session.state.receive_available(), 65532);
+    assert_eq!(session.output().unwrap().unwrap(), &update[update.len() - 1..]);
+    session.wrote(1).unwrap();
     assert_eq!(session.state.receive_available(), 65535);
 
     let header = take_wire(&mut session).unwrap();

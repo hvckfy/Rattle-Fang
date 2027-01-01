@@ -22,6 +22,7 @@ INPUTS, ROOT = proof.INPUTS, proof.ROOT
 build, replace_one, require_rejection = proof.build, proof.replace_one, proof.require_rejection
 
 SESSION = "src/http2_session/transitions.rt"
+CURSOR = "src/http2_session/transport_cursor.rt"
 QUEUE = "src/http2_server/accounting.rt"
 SLOT = "src/http2_server/slot_identity.rt"
 CASES = (
@@ -33,6 +34,7 @@ CASES = (
     (SESSION, "finish_fragment", "if last { *lock = None; }", "if !last { *lock = None; }"),
     (SESSION, "advance", "Some(*offset == size)", "Some(*offset <= size)"),
     (SESSION, "advance", "*offset += count;", "*offset += count - 1;"),
+    (CURSOR, "completed", "total != 0 && offset == total", "total != 0 && offset <= total"),
     (QUEUE, "release", "*outstanding -= count;", "*outstanding -= count / 2;"),
     (QUEUE, "executing", "running > limit - WAITING", "running >= limit - WAITING"),
     (QUEUE, "can_dequeue", "running < limit - WAITING", "running <= limit - WAITING"),
@@ -49,7 +51,7 @@ def main():
         with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:") as archive:
             archive.extractall(work, filter="data")
         sources = (SESSION, QUEUE, SLOT, "src/http2_server.rt", "src/http2_session.rt",
-                   "src/http2_server/transport.rt", "src/http2_session/transport_cursor.rt")
+                   "src/http2_server/transport.rt", CURSOR)
         native.FANG_SOURCE_PATHS = tuple(dict.fromkeys((*native.FANG_SOURCE_PATHS, *sources)))
 
         def positive():
