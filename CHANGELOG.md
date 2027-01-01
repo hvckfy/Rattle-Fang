@@ -4,6 +4,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+### Added
+
+- The optional [H2-only TLS listener](packages/fang-https-openssl/README.md#explicit-h2-only-tls-listener-experimental-candidate) requires ALPN `h2` on a dedicated port. The existing HTTP/1 listener keeps its protocol policy. See [#403](https://github.com/hvckfy/Rattle-Fang/issues/403).
+
 ## 0.2.1
 
 Release [v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.

@@ -93,15 +93,49 @@ The server uses Fang's `serve_streaming_http1_repeated` with the same router as 
 
 The synchronous handler finishes its input work before the producer starts. A streaming upload followed by an ordinary response can reuse the connection if the body is complete and normal reuse rules permit it. A streaming response closes it. A shared `ServerConfig.request_body_budget` remains unsupported. Bound buffered bytes per request and limit concurrent workers. Application allocations and TLS buffers also consume memory.
 
-[Owned deferred responses](../../docs/ASYNC_HANDLERS.md) still return 501 without running the continuation. WebSocket upgrades, HTTP/2 and arbitrary asynchronous handlers remain unsupported over TLS.
+[Owned deferred responses](../../docs/ASYNC_HANDLERS.md) still return 501 without running the continuation. WebSocket upgrades and arbitrary asynchronous handlers remain unsupported by this HTTP/1 TLS transport; the separate H2-only candidate below does not modify it.
 
 ## Credentials and transport policy
 
-TLS 1.2 and 1.3, ECDHE authenticated cipher suites for TLS 1.2 and standard TLS 1.3 suites only; OpenSSL's security level is at least 2. Isolated mode uses the reviewed classical group/signature policy; no implicit post-quantum negotiation. System mode intersects the inherited protocol bounds and cipher preferences with the server policy, retains a smaller inherited certificate-list cap, does not replace inherited groups or signatures, and rejects an empty intersection or requested inherited client-certificate authentication (mTLS is not implemented). Disable renegotiation, compression, resumption and early data. The listener accepts no plaintext fallback or client certificate authentication. ALPN selects only http/1.1 from an offered list, rejects an incompatible nonempty list and allows HTTP/1.1 when there is no ALPN extension. No SNI certificate selection, mTLS, ACME or HTTP/2 is provided.
+TLS 1.2 and 1.3, ECDHE authenticated cipher suites for TLS 1.2 and standard TLS 1.3 suites only; OpenSSL's security level is at least 2. Isolated mode uses the reviewed classical group/signature policy; no implicit post-quantum negotiation. System mode intersects the inherited protocol bounds and cipher preferences with the server policy, retains a smaller inherited certificate-list cap, does not replace inherited groups or signatures, and rejects an empty intersection or requested inherited client-certificate authentication (mTLS is not implemented). Disable renegotiation, compression, resumption and early data. The listener accepts no plaintext fallback or client certificate authentication. ALPN selects only http/1.1 from an offered list, rejects an incompatible nonempty list and allows HTTP/1.1 when there is no ALPN extension. This HTTP/1 target does not provide SNI certificate selection, mTLS, ACME or HTTP/2.
 
 `reload(chain, key)` validates a complete immutable replacement before publication. Failed reload leaves the previous certificate in service. OpenSSL sessions retain a reference to their admitted context; a new handshake uses the new context. One reload candidate is allowed at a time; no retired-context history is retained. The caller invokes reload explicitly with a coordinated replacement pair. Load errors and I/O errors are fixed categories; OpenSSL error strings, keys and credential bytes are not sent to clients.
 
 The private foreign functions use numeric context and session handles; no C pointer is exposed. Rattle owns TCP and drops it only after releasing its foreign session; OpenSSL holds no ownership of that descriptor. Timeouts use monotonic deadlines with finite nonblocking socket operations. OpenSSL certificate parsing, cryptographic work, internal allocations, scheduling and the operator's key management remain trusted. The proof-enabled verdict names only the private server FFI assumptions; it is not a theorem about C or OpenSSL, cryptographic security, hard memory residency, or production suitability.
+
+## Explicit H2-only TLS listener (experimental candidate)
+
+[#403](https://github.com/hvckfy/Rattle-Fang/issues/403) adds a separately selected HTTPS variant with a source-level H2-only listener. The historical draft passed both provider jobs but not the required paired performance comparisons. Fresh exact-head qualification of the reconciled candidate is required; the verified HTTP/1 history below does not verify this H2 variant. The original HTTP/1 `HttpsServer` target and its current synchronous streaming behavior remain available. No same-port HTTP/1.1 + H2 negotiation, h2c upgrade or plaintext fallback; dual ALPN is tracked separately in [#525](https://github.com/hvckfy/Rattle-Fang/issues/525).
+
+Use the existing optional module and dependencies, but select `@fang_https_openssl//h2:fang_https_openssl` **instead of** `@fang_https_openssl//:fang_https_openssl`. They are alternative targets with one crate identity and must not both be linked. The H2 variant retains `HttpsServer` for separate HTTP/1 endpoints and adds `H2TlsIdentity` and `H2TlsServer`. It uses the same reviewed shared OpenSSL provider (isolated by default; system compatibility is explicit). It does not change ordinary `fang` or require another library. A proof-enabled consumer needs `fallback = False`, `cc_deps = []`, `foreign_stack = 524288` and the fourteen exact `fang_https_openssl::ffi::...` contracts listed by the [H2 variant build](h2/BUILD.bazel); the original H1 variant retains its eight contracts. Do not mix the two variants or replace the exact import list by a wildcard.
+
+```rust
+#![dialect(Rust)]
+
+use fang::{App, Http2Config, Response};
+use fang_https_openssl::{H2TlsIdentity, H2TlsServer};
+use std::{io, net::SocketAddr, sync::atomic::AtomicBool};
+
+fn serve(chain: &[u8], key: &[u8]) -> io::Result<()> {
+    let identity = H2TlsIdentity::new(chain, key)?;
+    let address: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+    let server = H2TlsServer::bind(address, Http2Config::default(), identity)?;
+    let mut app = App::new();
+    app.get(b"/healthz", |_, _| Response::text("ready"))?;
+    let router = app.into_router()?;
+    server.run(&router, &AtomicBool::new(false))
+}
+```
+
+This is the candidate API shape, not a released or independently executed example. The caller supplies bounded leaf-first PEM and unencrypted PKCS#8 credentials as above, controls file permissions and erases its original key bytes. `H2TlsIdentity::new` validates before bind; `reload` validates a full replacement and publishes one immutable generation at a time. Clone the identity handle before passing it to `bind` if the caller needs reload while serving. Established/admitted SSL sessions pin the original context. The caller owns the stop flag; the example runs until an external stop or failure. Client trust anchors and hostname/SAN verification remain the client's responsibility; no mTLS, ACME or SNI credential selection is introduced.
+
+The H2-only listener requires exact negotiated `h2` after the TLS handshake before any HTTP/2 dispatch. Offering both `h2` and `http/1.1` selects h2 in either order; absent ALPN and incompatible-only lists are rejected, without fallback. TLS 1.2 ECDHE/AEAD and the existing three TLS 1.3 suites intersect configured provider policy; verification rejects negotiation outside that set. No early data, resumption, renegotiation, compression or implicit provider policy widening. The selected provider remains an external security assumption.
+
+The same nonblocking HTTP/2 owner holds the socket, generation, HPACK/frame state and optional SSL handle, with fixed application workers; idle TLS does not retain one application worker. Handshake, active peer and closing share the `Http2Config` slots (1–64). Handshake and partial wire deadline are five seconds, idle deadline 30 seconds; each input turn permits at most 16 TLS step calls, and native frame/byte and application reservations remain bounded. HTTP/2 remains buffered only (64 KiB request/response per stream, 16 streams per connection, 16 MiB logical aggregate reservations). The provider-side H2 stages are 4 KiB input and 16 KiB output per admitted session, separate from that logical body budget; libssl/kernel buffers, native stacks and allocator capacity are not captured by these ceilings. The single owner samples deadlines between calls; neither a TLS call nor synchronous callback is forcibly interrupted.
+
+The approved six added functions are `fang_https_context_alpn_h2`, `fang_https_handshake_step`, `fang_https_read_step`, `fang_https_write_step`, `fang_https_shutdown_step` and `fang_https_pending`. The H2-only private socket BIO borrows a descriptor and uses Linux `send(MSG_NOSIGNAL)` and `recv`; it neither closes the descriptor nor changes global or thread signal policy. One SSL owns the shared BIO reference; the owner frees SSL before its independently owned socket. Stable native buffers across WANT, exact committed write retry and directional/read-cross exclusivity are the adapter contract. Only actual decrypted pending plaintext schedules immediate work; raw buffered TLS data is not itself proof of progress. An authenticated peer close_notify is not unclean EOF. A bounded local close-notify attempt does not establish peer receipt; fatal or ambiguous pending write aborts the transport without another SSL operation. No claims of proved C, OpenSSL, kernel, cryptography, total resident memory, fairness, hard deadlines or TLS gRPC compatibility.
+
+The [candidate dedicated hosted workflow](../../.github/workflows/fang-https-openssl.yml) requires independent CA and DNS/IP SAN, TLS versions/cipher intersections/ALPN, verified HTTP/2 curl and wire clients, real loopback RST and operative BIO EPIPE under default unmasked signal disposition, unclean TCP FIN, KeyUpdate, exact retry/frame and fd/reference lifecycle in both providers; it retains the original H1 checks. The [core owner and mutation gate](../../.github/workflows/http2-tls-owner.yml) and matched uninstrumented H1/H2 comparison remain separate required evidence. Until they pass at the exact head, do not claim protocol conformance or a performance result.
 
 ## Hosted verification
 

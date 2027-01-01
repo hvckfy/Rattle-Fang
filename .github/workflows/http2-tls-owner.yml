@@ -1,0 +1,153 @@
+name: Fang HTTP/2 transport ownership
+
+on:
+  pull_request:
+    paths:
+      - 'src/http2_session.rt'
+      - 'src/http2_session/**'
+      - 'src/http2_server.rt'
+      - 'src/http2_server/**'
+      - 'src/readiness.rt'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel*'
+      - 'BUILD.bazel'
+      - 'tests/**'
+      - 'tools/fang-prof/**'
+      - 'packages/fang-https-openssl/**'
+      - 'packages/fang-jose/ci/check_verdict.py'
+      - 'packages/fang-openssl-backend/**'
+      - 'packages/fang-tls-openssl/ci/**'
+      - '.github/workflows/http2-tls-owner.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  exact-native-chains:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Bind exact native chains and build materialized proof publications
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          python3 -I -m unittest discover -s tests -p 'test_proof_graph.py'
+          evidence="$RUNNER_TEMP/fang-h2-native-proof"
+          mkdir -p "$evidence"
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false)
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(fang[.]tests[.]test-list|(protocol_test_harness|tests/exchange_loopback)([.]verdict([.]axioms)?)?)$'
+          bazel aquery "${flags[@]}" --output=jsonproto --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/h2-owner-graph.json"
+          # Every tracked source, proof and specification of this checkout,
+          # including the scalar cursor in the production/test crate.
+          sources=()
+          while IFS= read -r -d '' p; do
+            case "$p" in
+              src/*.rt) sources+=(--code "$p");;
+              specs/*.antt) sources+=(--spec "$p");;
+              proofs/*.antt) sources+=(--proof "$p");;
+            esac
+          done < <(git ls-files -z -- src specs proofs)
+          test -f src/http2_session/transport_cursor.rt
+          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/h2-owner-graph.json" "${sources[@]}" \
+            --record "$evidence/chain.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
+            --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"
+          python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/h2-owner-graph.json" "${sources[@]}"
+          bazel build "${flags[@]}" "$download" //:fang //:protocol_test_harness //tests:exchange_loopback
+          bazel test "${flags[@]}" "$download" --color=no --curses=no --nocache_test_results --test_output=all \
+            //:protocol_test 2>&1 | tee "$RUNNER_TEMP/h2-owner-native.log"
+          bazel test "${flags[@]}" "$download" --nocache_test_results --test_output=all //tests:exchange_loopback_test
+          python3 -I tests/check_h2_tls_native_graph.py "$RUNNER_TEMP/h2-owner-graph.json" "$evidence/materialized.json" \
+            --native-log "$RUNNER_TEMP/h2-owner-native.log"
+          rm -- "$RUNNER_TEMP/h2-owner-graph.json" "$RUNNER_TEMP/h2-owner-native.log"
+          test -s "$evidence/chain.json"
+          test -s "$evidence/materialized.json"
+      - name: Retain sanitized native chain and byte evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-h2-native-proof
+          path: ${{ runner.temp }}/fang-h2-native-proof
+          if-no-files-found: error
+
+  ownership-controls:
+    strategy:
+      fail-fast: false
+      matrix:
+        category: [proof, native, scheme, profiler]
+    name: HTTP/2 owner controls (${{ matrix.category }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        if: matrix.category != 'profiler'
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: matrix.category != 'profiler'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: matrix.category != 'profiler'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Set up existing system OpenSSL compatibility provider for the wire mutation
+        if: matrix.category == 'scheme'
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Verify the exact pinned compiler
+        if: matrix.category != 'profiler'
+        run: |
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+      - name: Reproduce baseline, planted exact defects/equivalents and restored controls
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CATEGORY: ${{ matrix.category }}
+        run: |
+          python3 -I tests/check_h2_tls_owner.py "$CATEGORY" "$RUNNER_TEMP/fang-h2-owner-$CATEGORY.json" \
+            --head "$HEAD_SHA" --base "$BASE_SHA"
+      - name: Retain sanitized exact control summary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-h2-owner-${{ matrix.category }}
+          path: ${{ runner.temp }}/fang-h2-owner-${{ matrix.category }}.json
+          if-no-files-found: error

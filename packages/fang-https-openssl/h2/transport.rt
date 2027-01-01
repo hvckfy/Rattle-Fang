@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+
+//! Optional H2-only TLS transport. The open factory is private; an application
+//! receives no SSL token or socket borrowed from a serving owner.
+use super::{failure, ffi, Context, MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES};
+use fang::{Http2Config, Http2Server, Http2TlsStep, Http2TlsTransport, Router};
+use std::io;
+use std::mem;
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+const READ_LIMIT: usize = 4096;
+const WRITE_LIMIT: usize = 16384;
+
+fn identity(chain: &[u8], key: &[u8]) -> io::Result<Context> {
+    if chain.is_empty() || key.is_empty() || chain.len() > MAX_CERTIFICATE_BYTES || key.len() > MAX_KEY_BYTES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut status = -5;
+    let handle = ffi::fang_https_context_alpn_h2(chain, key, &mut status);
+    if handle == 0 {
+        return Err(if status == -8 { io::ErrorKind::Unsupported.into() } else { failure(status) });
+    }
+    Ok(Context { handle })
+}
+
+struct Identity { current: Mutex<Context>, reloading: Mutex<()> }
+
+/// Independent reload handle. A successfully admitted TLS session pins the
+/// previous immutable identity in libssl until its own SSL handle is freed.
+#[derive(Clone)]
+pub struct H2TlsIdentity { state: Arc<Identity> }
+
+impl H2TlsIdentity {
+    pub fn new(chain: &[u8], key: &[u8]) -> io::Result<Self> {
+        let current = identity(chain, key)?;
+        Ok(Self { state: Arc::new(Identity { current: Mutex::new(current), reloading: Mutex::new(()) }) })
+    }
+    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {
+        let _one = self.state.reloading.lock().map_err(|_| io::ErrorKind::Other)?;
+        let replacement = identity(chain, key)?;
+        let previous = {
+            let mut active = self.state.current.lock().map_err(|_| io::ErrorKind::Other)?;
+            mem::replace(&mut *active, replacement)
+        };
+        drop(previous);
+        Ok(())
+    }
+    fn attach(&self, socket: &TcpStream) -> io::Result<Connection> {
+        let current = self.state.current.lock().map_err(|_| io::ErrorKind::Other)?;
+        let mut status = -5;
+        let handle = ffi::fang_https_session(current.handle, socket.as_raw_fd(), &mut status);
+        if handle == 0 { return Err(failure(status)); }
+        Ok(Connection { handle })
+    }
+}
+
+/// A separately bound H2-only TLS port. Never infers protocol from TCP bytes
+/// and never falls back to HTTP/1. The core retains sole connection ownership.
+pub struct H2TlsServer { core: Http2Server, identity: H2TlsIdentity }
+
+impl H2TlsServer {
+    pub fn bind(address: SocketAddr, config: Http2Config, identity: H2TlsIdentity) -> io::Result<Self> {
+        let core = Http2Server::bind(address, config)?;
+        Ok(Self { core, identity })
+    }
+    pub fn local_addr(&self) -> io::Result<SocketAddr> { self.core.local_addr() }
+    pub fn run(self, router: &Router, stop: &AtomicBool) -> io::Result<()> {
+        let Self { core, identity } = self;
+        core.run_tls_h2(router, stop, |stream| identity.attach(stream))
+    }
+}
+
+struct Connection { handle: u64 }
+
+impl Drop for Connection {
+    fn drop(&mut self) { ffi::fang_https_session_close(self.handle); }
+}
+
+fn control(result: i32) -> Http2TlsStep {
+    match result {
+        0 => Http2TlsStep::Ready,
+        -6 => Http2TlsStep::WantRead,
+        -7 => Http2TlsStep::WantWrite,
+        _ => Http2TlsStep::Fatal,
+    }
+}
+
+fn transferred(result: i32, cap: usize, reading: bool) -> Http2TlsStep {
+    match result {
+        -6 => Http2TlsStep::WantRead,
+        -7 => Http2TlsStep::WantWrite,
+        0 if reading => Http2TlsStep::Closed,
+        n if n > 0 && (n as usize) <= cap => Http2TlsStep::Bytes(n as usize),
+        _ => Http2TlsStep::Fatal,
+    }
+}
+
+impl Http2TlsTransport for Connection {
+    fn handshake(&mut self) -> Http2TlsStep { control(ffi::fang_https_handshake_step(self.handle)) }
+    fn read(&mut self, out: &mut [u8]) -> Http2TlsStep {
+        let max = out.len().min(READ_LIMIT);
+        if max == 0 { return Http2TlsStep::Fatal; }
+        transferred(ffi::fang_https_read_step(self.handle, &mut out[..max]), max, true)
+    }
+    fn write(&mut self, input: &[u8]) -> Http2TlsStep {
+        if input.is_empty() || input.len() > WRITE_LIMIT { return Http2TlsStep::Fatal; }
+        transferred(ffi::fang_https_write_step(self.handle, input), input.len(), false)
+    }
+    fn pending(&self) -> bool { ffi::fang_https_pending(self.handle) == 1 }
+    fn shutdown(&mut self) -> Http2TlsStep { control(ffi::fang_https_shutdown_step(self.handle)) }
+}
+
+#[test]
+fn h2_step_results_never_confuse_eof_ready_and_io_progress() {
+    assert!(matches!(control(0), Http2TlsStep::Ready));
+    assert!(matches!(control(1), Http2TlsStep::Fatal));
+    assert!(matches!(transferred(0, 1, true), Http2TlsStep::Closed));
+    assert!(matches!(transferred(0, 1, false), Http2TlsStep::Fatal));
+    assert!(matches!(transferred(4, 4, true), Http2TlsStep::Bytes(4)));
+    assert!(matches!(transferred(5, 4, true), Http2TlsStep::Fatal));
+    assert!(matches!(transferred(-6, 4, false), Http2TlsStep::WantRead));
+    assert!(matches!(transferred(-7, 4, true), Http2TlsStep::WantWrite));
+}
+
+#[test]
+fn h2_unknown_handles_and_invalid_identity_refuse_without_writing() {
+    let mut sentinel = [0x73; 2];
+    let mut code = 0;
+    assert_eq!(ffi::fang_https_context_alpn_h2(b"x", b"y", &mut code), 0);
+    assert!(code < 0);
+    assert_eq!(ffi::fang_https_handshake_step(0), -1);
+    assert_eq!(ffi::fang_https_read_step(0, &mut sentinel), -1);
+    assert_eq!(sentinel, [0x73; 2]);
+    assert_eq!(ffi::fang_https_write_step(0, b"x"), -1);
+    assert_eq!(ffi::fang_https_pending(0), 0);
+    assert_eq!(ffi::fang_https_shutdown_step(0), -1);
+}
