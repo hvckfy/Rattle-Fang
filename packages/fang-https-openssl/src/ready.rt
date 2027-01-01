@@ -54,7 +54,8 @@ impl HttpsServer {
             Session::new(&context, socket)
         });
         let mut active = self.active.lock().map_err(|_| io::ErrorKind::Other)?;
-        if !handshake::release(&mut *active, self.capacity) { return Err(io::ErrorKind::Other.into()); }
+        let mut slots = self.capacity;
+        if !handshake::release(&mut *active, &mut slots) { return Err(io::ErrorKind::Other.into()); }
         result
     }
 }

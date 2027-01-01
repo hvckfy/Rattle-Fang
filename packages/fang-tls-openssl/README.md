@@ -24,6 +24,24 @@ The optional package exposes SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA256 (32-byte 
 
 ## Proof boundary
 
+Run `bazel test --override_module="rattle=$RATTLE_WORKSPACE" //:tls_policy_test //:shim_contracts_test`
+in this module with each provider. The [native tests](tests/shim_contracts.c)
+include the production shim in a separate test translation unit. They
+exercise clock and poll boundaries, C string and DNS limits, SNI selection,
+regular-file and CA size checks, identifier exhaustion, concurrent close,
+stale handles and late reads. The tests script clock, poll, CA loader and
+read results to isolate the transitions. The [TLS peer](tests/tls_integration.py)
+exercises the actual library and certificate validation.
+
+The registry grants a single borrow per handle. Close either removes an
+idle entry or marks a busy one for disposal on release. The wrapper must
+retain sole use of the socket until that disposal. Input and output
+buffers live through the call only. Callers must discard the entire
+operation on error even if the native provider already touched its output.
+The deadline calculation assumes a normalized nonnegative monotonic
+clock sample representable in milliseconds. It checks budget addition
+and recomputes the remaining time after an interrupted poll.
+
 The Rattle wrapper is checked with proofs enabled and a verdict explicitly naming the private foreign imports. Numeric session IDs are validated in the C shim and never reused. The wrapper retains the owned TCP socket until it releases the foreign TLS object. The C boundary assumes OpenSSL and system libraries implement their contracts; the Rattle theorem does not prove C, OpenSSL, cryptographic algorithms, TLS protocol correctness, kernel behavior or certificate trust. It also assumes the shim confines reads/writes to the supplied slices, does not retain slice pointers, returns normally, and respects ownership and synchronization. All FFI calls are private and the C shim checks identifiers and size bounds. No proof setting changes in Fang or ordinary drivers.
 
 The transport methods and standalone crypto functions are designed to be callable behind a driver's native transport/crypto interface. A future native Rattle implementation can implement that interface without this dependency. The separate [buffered HTTPS pilot](../fang-https-openssl/README.md) covers serving; [persistent HTTPS](../../docs/HTTPS_EVALUATION.md) remains distinct from this outbound client adapter. Historical security-fixed system pin runs verified Redis/Valkey, PostgreSQL and NATS clients; the selected-provider workflows verify both native backend selections; the package-specific docs record their service evidence.

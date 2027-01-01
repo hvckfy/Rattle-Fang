@@ -2,10 +2,9 @@
 
 //! Optional H2-only TLS transport. The open factory is private; an application
 //! receives no SSL token or socket borrowed from a serving owner.
-use super::{failure, ffi, Context, MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES};
+use super::{failure, ffi, handshake, Context};
 use fang::{Http2Config, Http2Server, Http2TlsStep, Http2TlsTransport, Router};
 use std::io;
-use std::mem;
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
@@ -14,7 +13,7 @@ const READ_LIMIT: usize = 4096;
 const WRITE_LIMIT: usize = 16384;
 
 fn identity(chain: &[u8], key: &[u8]) -> io::Result<Context> {
-    if chain.is_empty() || key.is_empty() || chain.len() > MAX_CERTIFICATE_BYTES || key.len() > MAX_KEY_BYTES {
+    if !handshake::credentials(chain.len(), key.len()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut status = -5;
@@ -39,13 +38,7 @@ impl H2TlsIdentity {
     }
     pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {
         let _one = self.state.reloading.lock().map_err(|_| io::ErrorKind::Other)?;
-        let replacement = identity(chain, key)?;
-        let previous = {
-            let mut active = self.state.current.lock().map_err(|_| io::ErrorKind::Other)?;
-            mem::replace(&mut *active, replacement)
-        };
-        drop(previous);
-        Ok(())
+        Context::publish(&self.state.current, identity(chain, key)?)
     }
     fn attach(&self, socket: &TcpStream) -> io::Result<Connection> {
         let current = self.state.current.lock().map_err(|_| io::ErrorKind::Other)?;

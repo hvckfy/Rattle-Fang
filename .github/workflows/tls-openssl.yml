@@ -71,7 +71,7 @@ jobs:
       - name: Test production context policy against permissive inherited flags
         working-directory: packages/fang-tls-openssl
         run: |
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:tls_policy_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:tls_policy_test //:shim_contracts_test
       - name: Exercise local TLS peers and crypto vectors
         working-directory: packages/fang-tls-openssl
         run: timeout 120s python3 -I tests/tls_integration.py

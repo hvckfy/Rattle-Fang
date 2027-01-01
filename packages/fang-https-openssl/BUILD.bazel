@@ -1,5 +1,6 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 exports_files(["src/lib.rt", "src/ffi.rt", "src/handshake.rt", "src/ready.rt", "proofs/Lib.antt", "shim.c"], visibility = ["//h2:__pkg__"])
 
@@ -20,6 +21,23 @@ cc_library(
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"],
     deps = ["@fang_openssl_backend//:openssl"],
     linkopts = ["-pthread"],
+)
+
+# Keep scripted calls in one test translation unit with the production registry.
+cc_library(
+    name = "shim_source",
+    testonly = True,
+    textual_hdrs = ["shim.c"],
+    deps = ["@fang_openssl_backend//:openssl"],
+)
+
+cc_test(
+    name = "shim_contracts_test",
+    size = "small",
+    srcs = ["tests/shim_contracts.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"],
+    linkopts = ["-pthread"],
+    deps = [":shim_source"],
 )
 
 rattle_library(

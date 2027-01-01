@@ -19,12 +19,35 @@ After the foreign handshake returns, the server compares the time since accept w
 | TLS handshake | Stop observed | Stop not observed |
 | --- | --- | --- |
 | Completed in time | `Cancelled`, close_notify | HTTP starts |
-| Completed, but the deadline has passed | `Cancelled`, close_notify | `HandshakeRejected`, close_notify |
+| Completed at or beyond the deadline, or the second elapsed sample decreased | `Cancelled`, close_notify | `HandshakeRejected`, close_notify |
 | Failed, timed out or not started because no time was left | `Cancelled` | `HandshakeRejected` |
 
 Only one cell starts HTTP. The three cells with close_notify make one attempt, bounded by the smaller of `write_timeout` and 100 ms, so a call can hold its slot for that long after the handshake deadline. The deadline itself never moves. If the foreign call itself sees the deadline pass, it discards the TLS state and counts as timed out, so there is no close_notify. A failed read of the monotonic clock returns an error and closes the session. A stop set after the flag is read is seen at the next check, before dispatch. If the foreign session cannot be created after the check that follows accept, the result is `HandshakeRejected`.
 
-[`handshake::refusal`](src/handshake.rt) holds this order, and its contract states it exactly for both inputs. The proof does not cover the clock, the flag, the foreign handshake, close_notify or cleanup. Unit tests check those steps with a scripted session and clock, and the integration test checks a stop during a real handshake.
+[`handshake::refusal`](src/handshake.rt) requires successful establishment,
+ordered elapsed samples, a remaining budget of at most 60 seconds and no
+observed stop to admit HTTP. The same module specifies the bind and
+credential size limits, the amount left at the first handshake call,
+read and write counts, and the exact slot and generation transitions.
+Releasing an owned slot count clears that count. A second release with
+the consumed count cannot remove a new reservation. Publication exchanges
+the old and admitted handles while the lock is held. A rejected candidate
+leaves the old handle in place. Both listeners drop the retired context
+after unlocking. The native registry and OpenSSL keep the generation
+alive for previously admitted sessions.
+
+These are contracts on the individual production helpers. They rely on
+the caller for lock discipline, drop order, truthful clock and stop
+samples, unique native handles and the foreign result codes. The
+[unit tests](src/lib.rt) script clock and session outcomes. The
+[loopback client](tests/https_integration.py) checks real cancellation,
+reuse limits, credential reload and descriptor cleanup.
+Run `bazel test --override_module="rattle=$RATTLE_WORKSPACE" //:shim_contracts_test`
+in this module with each provider to check the [native boundary](tests/shim_contracts.c).
+It exercises nonblocking socket admission, truncated ALPN and PEM,
+generation pinning, exhausted identifiers, close during a borrow, poll
+interruption and partial or late writes. These tests establish no
+theorem about C, the kernel or cryptography.
 
 In synchronous serving, an idle persistent TLS connection occupies its caller until progress, EOF or timeout. All caller workers can be held by idle TLS connections or stalled handshakes, while the listen backlog receives pending connections. This is not the native readiness scheduler or an asynchronous server. The caller owns lifecycle and worker count. Positive-timeout SSL operations own WANT_READ/WANT_WRITE waits and invalidate the foreign handle after a timeout. Kernel readiness alone cannot establish that decrypted TLS bytes, pending control records or write progress are available. The [persistent transport hosted diagnostic](https://github.com/hvckfy/Rattle-Fang/actions/runs/51158880027) at `5e259bc1aca990d1a6773411656d57867f7b65c4` observed a third client's handshake/response delayed 1.202 s while two admitted workers were idle against a 1.2 s configured idle budget; this is a synchronous occupancy observation, not an HTTPS throughput benchmark.
 

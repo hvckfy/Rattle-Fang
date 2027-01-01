@@ -109,6 +109,43 @@ def reset(sock):
     sock.close()
 
 
+def check_trailers(port, root):
+    with open_tls(port, root, ["h2"]) as sock:
+        begin(sock, h2.setting(1, 0) + h2.setting(4, 0))
+        h2.send(sock, h2.HEADERS, h2.END_HEADERS | h2.END, 1, headers(b"/trailer"))
+        kind, flags, stream, block = h2.receive(sock)
+        assert (kind, flags, stream) == (h2.HEADERS, h2.END_HEADERS, 1)
+        assert h2.response_status(block, True, expect_no_length=True) == b"200"
+        h2.send(sock, h2.WINDOW, 0, 1, struct.pack("!I", 6))
+        assert h2.receive(sock) == (h2.DATA, 0, 1, b"answer")
+        kind, flags, stream, block = h2.receive(sock)
+        assert (kind, flags, stream) == (h2.HEADERS, h2.END_HEADERS | h2.END, 1)
+        assert h2.trailer_fields(block) == [(b"x-result", b"ok")]
+
+
+def check_cancel(port, root):
+    # Observe the callback before reset and its cancellation before closing
+    # the connection. A connection drop or a callback timeout cannot pass.
+    with open_tls(port, root, ["h2"]) as sock:
+        begin(sock)
+        h2.send(sock, h2.HEADERS, h2.END_HEADERS | h2.END, 1, headers(b"/cancel"))
+        sid = 3
+        for expected in (b"started", b"cancelled"):
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                reply = request(sock, sid, b"/phase")
+                sid += 2
+                assert reply["status"] == b"200"
+                if reply["body"] == expected:
+                    break
+                time.sleep(0.02)
+            else:
+                raise AssertionError(("missing callback transition", expected))
+            if expected == b"started":
+                h2.send(sock, h2.RST, 0, 1, struct.pack("!I", 8))
+        healthy(sock, sid)
+
+
 def check_server(process, port, root, wrong, first, next_cert):
     for version, label in [(ssl.TLSVersion.TLSv1_2, "TLSv1.2"),
                            (ssl.TLSVersion.TLSv1_3, "TLSv1.3")]:
@@ -136,9 +173,12 @@ def check_server(process, port, root, wrong, first, next_cert):
     for offers in (["http/1.1"], ["h2c"], ["h2-16"], ["example", "http/1.1"]):
         reject(port, root, offers, strict_tls=True)
     reject(port, root, None)
-    reject(port, wrong, ["h2"], strict_tls=True)
-    reject(port, root, ["h2"], identity="wrong.invalid", strict_tls=True)
-    reject(port, root, ["h2"], identity="127.0.0.1", strict_tls=True) # DNS-only original
+    for ca, identity in ((wrong, "localhost"), (root, "wrong.invalid"), (root, "127.0.0.1")):
+        try:
+            with open_tls(port, ca, ["h2"], identity=identity):
+                raise AssertionError("incorrect CA or identity accepted")
+        except ssl.SSLCertVerificationError:
+            pass
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         raw.sendall(h2.PREFACE + h2.frame(h2.SETTINGS, 0, 0))
         try:
@@ -147,14 +187,22 @@ def check_server(process, port, root, wrong, first, next_cert):
             answer = b""
         assert not answer.startswith(b"\x00\x00") and not answer.startswith(b"HTTP/")
     # One partial TLS handshake cannot monopolize the H2 I/O owner.
-    stalled = socket.create_connection(("127.0.0.1", port), timeout=5)
-    stalled.sendall(b"\x16\x03\x03\x00")
-    start = time.monotonic()
-    with open_tls(port, root, ["h2"]) as active:
-        begin(active)
-        healthy(active)
-    assert time.monotonic() - start < 3
-    reset(stalled)
+    with socket.create_connection(("127.0.0.1", port), timeout=8) as stalled:
+        stalled.sendall(b"\x16\x03\x03\x00")
+        start = time.monotonic()
+        with open_tls(port, root, ["h2"]) as active:
+            begin(active)
+            healthy(active)
+        assert time.monotonic() - start < 3
+        # Five-second owner deadline, with scheduler/tick tolerance. A
+        # client timeout is not evidence that the owner retired the slot.
+        try:
+            assert stalled.recv(1) == b""
+        except ConnectionResetError:
+            pass
+        assert 4 < time.monotonic() - start < 8
+    check_trailers(port, root)
+    check_cancel(port, root)
 
     parked = open_tls(port, root, ["h2"])
     begin(parked)
@@ -264,7 +312,8 @@ def main():
                 assert line.startswith("READY "), line
                 port = int(line.split()[1])
                 check_server(process, port, root, wrong, prints[0], next_cert)
-                print("Independent TLS1.2/1.3, explicit ALPN, verified CA/SAN, reload, multiplexing and actual curl HTTP/2")
+                print("Independent TLS1.2/1.3, explicit ALPN, verified CA/SAN, handshake deadline, "
+                      "reload, multiplexing, trailers, reset cancellation and actual curl HTTP/2")
             finally:
                 if process.poll() is None:
                     process.kill()

@@ -85,7 +85,7 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false //:https_fixture
           test -s bazel-bin/https_fixture.verdict.axioms
           cat bazel-bin/https_fixture.verdict.axioms
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test //:shim_contracts_test
       - name: Check real loopback TLS and HTTP behavior using independent TLS client
         working-directory: packages/fang-https-openssl
         run: timeout 120 python3 tests/https_integration.py ./bazel-bin/https_fixture
@@ -98,7 +98,7 @@ jobs:
           set -euo pipefail
           # Like the shared readiness V11 gate, force the internal verdict
           # and ledger bytes even when disk action metadata is cached.
-          download='--remote_download_regex=^bazel-out/[^/]+/bin/(h2/)?((https_fixture|https_unit_test_harness|h2_tls_fixture|h2_tls_unit_test_harness)([.]verdict([.]axioms)?|_image)?|generated/(lib|ffi|handshake|h2)[.]rt|proofs/Lib[.]antt)$'
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(h2/)?((https_fixture|https_unit_test_harness|h2_tls_fixture|h2_tls_unit_test_harness)([.]verdict([.]axioms)?|_image)?|generated/(lib|ffi|handshake|ready|h2)[.]rt|proofs/Lib[.]antt)$'
           flags=(--override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=$PROVIDER" --sandbox_default_allow_network=false --strip=never "$download")
           bazel build "${flags[@]}" //:https_fixture //:https_fixture_image //:https_unit_test_harness //:https_unit_test_harness_image //h2:h2_tls_fixture //h2:h2_tls_fixture_image //h2:h2_tls_unit_test_harness //h2:h2_tls_unit_test_harness_image //h2:h2_native_probe
           bazel test "${flags[@]}" --nocache_test_results --test_output=errors //:https_unit_test //h2:h2_tls_unit_test

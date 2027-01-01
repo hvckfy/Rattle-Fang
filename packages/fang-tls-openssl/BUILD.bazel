@@ -11,6 +11,24 @@ cc_library(
     linkopts = ["-pthread"],
 )
 
+# Keep scripted calls in one test translation unit with the production registry.
+cc_library(
+    name = "shim_source",
+    testonly = True,
+    hdrs = ["tls_policy.h"],
+    textual_hdrs = ["shim.c"],
+    deps = ["@fang_openssl_backend//:openssl"],
+)
+
+cc_test(
+    name = "shim_contracts_test",
+    size = "small",
+    srcs = ["tests/shim_contracts.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"],
+    linkopts = ["-pthread"],
+    deps = [":shim_source"],
+)
+
 rattle_library(
     name = "fang_tls_openssl",
     deps = ["@rattle//library/std"],
