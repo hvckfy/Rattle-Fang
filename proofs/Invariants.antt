@@ -5,11 +5,13 @@ from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, context-slots-place-given,
     cors-field_list-impl-FieldList-contains_all-given, cors-field_list-impl-FieldList-contains_members-given,
     cors-lists-member_length-given, hpack_context-impl-Table-evict_to-given,
+    hpack_integer-continuation-given, hpack_integer-huffman-given,
     html-escaping-escape-given, input_error-report-several-given, json_scan-plain_end-given, mime-lookup-last_extension-given,
     protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
     text_input-values-all-given, text_input-values-optional-given, trusted_proxies-policy-last_entry-given,
     trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
-from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
+from Rattle.fang.crate.given use http2_fields-bounds-list_cost-given
+from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim, hpack_digits, h2_field_sizes, hpack_sum, hpack_width
 from Rattle.fang.specs.ContextSlots use Refuses
 from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
 from Rattle.fang.specs.HeadLines use plain
@@ -27,6 +29,15 @@ from native.List use drop, length, take
 from std.Bool use cond, false, true
 from std.List use ◌++◌
 from std.Path use ◌≡◌
+
+-- Previous debits plus the unvisited wire suffix pay exactly the original charge.
+abbrev pub http2_fields-bounds-list_cost {𝓁} : http2_fields-bounds-list_cost-given {𝓁, _}
+http2_fields-bounds-list_cost = record {
+  loop-field = λ now.
+      (now.left ≤ now.limit)
+      × (now.limit - now.left + hpack_sum hpack_width now.field-iterator ≡ hpack_sum hpack_width now.fields.now)
+      × (h2_field_sizes now.field-iterator ≡ h2_field_sizes now.fields.now);
+}
 
 -- Reading the rest from the current size gives what reading the whole field from zero does.
 abbrev pub content_length-decode {𝓁} : content_length-decode-given {𝓁, _}
@@ -88,6 +99,20 @@ text_input-values-optional = record {
 abbrev pub input_error-report-several {𝓁} : input_error-report-several-given {𝓁, _}
 input_error-report-several = record {
   loop-error = λ now. cond now.only_rules (only_rules now.error-iterator) false ≡ only_rules now.errors.now;
+}
+
+-- The unconsumed digits complete the same fold as the original suffix.
+abbrev pub hpack_integer-continuation {𝓁} : hpack_integer-continuation-given {𝓁, _}
+hpack_integer-continuation = record {
+  loop-byte = λ now.
+      (now.used ≤ 4) × (now.used + length now.byte-iterator ≡ length now.input.now)
+      × (hpack_digits now.value now.factor now.used now.byte-iterator ≡ hpack_digits now.start 1 0 now.input.now);
+}
+
+abbrev pub hpack_integer-huffman {𝓁} : hpack_integer-huffman-given {𝓁, _}
+hpack_integer-huffman = record {
+  loop-byte = λ now. length now.output ≤ now.limit;
+  loop-offset = λ now. length now.output ≤ now.limit;
 }
 
 -- Removing the oldest field leaves the same first fitting suffix. Positive

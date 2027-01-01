@@ -22,7 +22,6 @@ pub const MAX_CERTIFICATE_BYTES: usize = 1_048_576;
 pub const MAX_KEY_BYTES: usize = 65_536;
 const MAX_CHUNK: usize = 1_048_576;
 const MAX_TIMEOUT_SECONDS: u64 = 86_400;
-const MAX_HANDSHAKE_SECONDS: u64 = 60;
 const SHUTDOWN_MILLIS: u64 = 100;
 const ACCEPT_POLL_MILLIS: u32 = 10;
 const ACCEPT_IDLE_WAIT_MILLIS: u32 = 60_000;
@@ -52,7 +51,7 @@ struct Context { handle: u64 }
 
 impl Context {
     fn new(chain: &[u8], key: &[u8]) -> io::Result<Self> {
-        if chain.is_empty() || key.is_empty() || chain.len() > MAX_CERTIFICATE_BYTES || key.len() > MAX_KEY_BYTES {
+        if !handshake::credentials(chain.len(), key.len()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut code = -5;
@@ -106,7 +105,7 @@ impl BufferedHttpTransport for Session {
             return Err(failure(answer));
         }
         let got = answer as usize;
-        if got > count {
+        if !handshake::progress(count, got, false) {
             self.close();
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -120,13 +119,14 @@ impl BufferedHttpTransport for Session {
         if self.handle == 0 || self.eof { return Err(io::ErrorKind::NotConnected.into()); }
         let count = data.len().min(MAX_CHUNK);
         let answer = ffi::fang_https_write(self.handle, &data[..count], ms);
-        if answer <= 0 {
+        if answer < 0 {
             self.close();
             return Err(failure(answer));
         }
         let sent = answer as usize;
-        if sent > count {
+        if !handshake::progress(count, sent, true) {
             self.close();
+            if sent == 0 { return Err(failure(answer)); }
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(sent)
@@ -232,14 +232,13 @@ struct Permit<'a> { active: &'a Mutex<usize> }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() { *active -= 1; }
+        if let Ok(mut active) = self.active.lock() { assert!(handshake::release(&mut *active, 1)); }
     }
 }
 
 fn reserve_slot(active: &Mutex<usize>, capacity: usize) -> io::Result<Permit<'_>> {
     let mut held = active.lock().map_err(|_| io::ErrorKind::Other)?;
-    if *held >= capacity { return Err(io::ErrorKind::WouldBlock.into()); }
-    *held += 1;
+    if !handshake::reserve(&mut *held, capacity, false) { return Err(io::ErrorKind::WouldBlock.into()); }
     Ok(Permit { active })
 }
 
@@ -276,7 +275,7 @@ impl HttpsServer {
     /// Idle TLS sessions occupy caller workers until bytes, EOF, or timeout.
     pub fn bind_with_keep_alive(address: SocketAddr, config: ServerConfig, capacity: usize,
         handshake_timeout: Duration, max_requests: usize, chain: &[u8], key: &[u8]) -> io::Result<Self> {
-        if max_requests < 2 || max_requests > MAX_REQUESTS {
+        if max_requests < 2 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Self::bind_limited(address, config, capacity, handshake_timeout, max_requests, chain, key)
@@ -285,8 +284,8 @@ impl HttpsServer {
     fn bind_limited(address: SocketAddr, config: ServerConfig, capacity: usize, handshake_timeout: Duration,
         max_requests: usize, chain: &[u8], key: &[u8]) -> io::Result<Self> {
         config.validate()?;
-        if config.request_body_budget.is_some() || capacity == 0 || capacity > MAX_ACTIVE
-            || handshake_timeout.is_zero() || handshake_timeout > Duration::from_secs(MAX_HANDSHAKE_SECONDS) {
+        if !handshake::limits(capacity, max_requests, handshake_timeout.as_nanos(),
+            config.request_body_budget.is_some()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let context = Context::new(chain, key)?;
@@ -418,9 +417,10 @@ impl HttpsServer {
     /// HTTP. `elapsed` is the monotonic time since accept.
     fn serve_session<S: TlsSession, E: Fn() -> io::Result<Duration>, F: Fn() -> bool>(&self, mut session: S,
         router: &Router, peer: SocketAddr, elapsed: E, may_continue: F) -> io::Result<Outcome> {
-        let left = self.handshake_timeout.checked_sub(elapsed()?).unwrap_or(Duration::ZERO);
+        let budget = self.handshake_timeout.as_nanos();
+        let left = Duration::from_nanos(handshake::remaining(budget, elapsed()?.as_nanos()));
         let established = !left.is_zero() && session.handshake(left).is_ok();
-        let in_time = established && elapsed()? < self.handshake_timeout;
+        let in_time = established && handshake::remaining(budget, elapsed()?.as_nanos()) > 0;
         let shutdown = self.config.write_timeout.min(Duration::from_millis(SHUTDOWN_MILLIS));
         if let Some(outcome) = handshake::refusal(in_time, !may_continue()) {
             // The peer has a complete TLS session, so end it as one.
@@ -461,6 +461,33 @@ fn quiet_accept_windows_end_even_with_a_live_session() {
 
 #[test]
 fn reservations_bound_active_calls_and_release() {
+    let mut slots = 0;
+    assert!(!handshake::reserve(&mut slots, 0, false));
+    assert!(!handshake::reserve(&mut slots, MAX_ACTIVE + 1, true));
+    assert!(handshake::reserve(&mut slots, MAX_ACTIVE, false));
+    assert!(!handshake::reserve(&mut slots, MAX_ACTIVE, true));
+    assert_eq!(slots, 1);
+    assert!(!handshake::release(&mut slots, MAX_ACTIVE));
+    assert!(handshake::release(&mut slots, 1));
+    assert!(!handshake::release(&mut slots, 1));
+    assert!(handshake::reserve(&mut slots, MAX_ACTIVE, true));
+    assert!(!handshake::reserve(&mut slots, MAX_ACTIVE, false));
+    assert!(handshake::release(&mut slots, MAX_ACTIVE));
+    assert_eq!(slots, 0);
+    assert!(handshake::limits(MAX_ACTIVE, MAX_REQUESTS, 60_000_000_000, false));
+    assert!(!handshake::limits(1, 101, 1, false));
+    assert!(!handshake::limits(1, 1, 60_000_000_001, false));
+    assert!(!handshake::limits(1, 1, 1, true));
+    assert_eq!(handshake::remaining(60_000_000_000, 59_999_999_999), 1);
+    assert_eq!(handshake::remaining(60_000_000_000, 60_000_000_000), 0);
+    assert_eq!(handshake::remaining(1, u128::MAX), 0);
+    assert!(handshake::progress(10, 0, false));
+    assert!(!handshake::progress(10, 0, true));
+    assert!(handshake::progress(10, 9, true));
+    assert!(!handshake::progress(10, 11, false));
+    assert!(handshake::credentials(MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES));
+    assert!(!handshake::credentials(MAX_CERTIFICATE_BYTES + 1, 1));
+    assert!(!handshake::credentials(1, 0));
     let active = Mutex::new(0);
     let first = reserve_slot(&active, 2).unwrap();
     let second = reserve_slot(&active, 2).unwrap();

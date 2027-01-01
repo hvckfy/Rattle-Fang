@@ -1,6 +1,6 @@
 #![dialect(Rattle)]
 
-use crate::Outcome;
+use crate::{Outcome, MAX_ACTIVE, MAX_CERTIFICATE_BYTES, MAX_KEY_BYTES, MAX_REQUESTS};
 
 /// Why a connection ends before its first HTTP request, or `None` to start HTTP.
 ///
@@ -20,4 +20,71 @@ pub(crate) fn refusal(in_time: bool, stopped: bool) -> Option<Outcome>
     } else {
         Some(Outcome::HandshakeRejected)
     }
+}
+
+// A readiness owner takes the entire ledger. Synchronous callers take one
+// position each. The caller serializes access with the listener mutex.
+#[total]
+pub(crate) fn reserve(active: &mut usize, capacity: usize, exclusive: bool) -> bool
+    ensures { result ≡ (ltb active.old capacity && leb capacity types.MAX_ACTIVE
+        && (not exclusive || eqb active.old 0)) }
+    ensures {
+        cond result
+            ((active.new ≡ cond exclusive capacity (active.old + 1))
+                × (active.old < active.new) × (active.new ≤ capacity))
+            (active.new ≡ active.old)
+    }
+{
+    if *active >= capacity || capacity > MAX_ACTIVE || (exclusive && *active != 0) { return false; }
+    if exclusive { *active = capacity; } else { *active += 1; }
+    true
+}
+
+#[total]
+pub(crate) fn release(active: &mut usize, slots: usize) -> bool
+    ensures { result ≡ (ltb 0 slots && leb slots active.old) }
+    ensures { cond result ((active.new + slots ≡ active.old) × (active.new < active.old))
+        (active.new ≡ active.old) }
+{
+    if slots == 0 || slots > *active { return false; }
+    *active -= slots;
+    true
+}
+
+#[total]
+pub(crate) fn credentials(chain: usize, key: usize) -> bool
+    ensures { result ≡ (ltb 0 chain && leb chain types.MAX_CERTIFICATE_BYTES
+        && ltb 0 key && leb key types.MAX_KEY_BYTES) }
+{
+    chain != 0 && chain <= MAX_CERTIFICATE_BYTES && key != 0 && key <= MAX_KEY_BYTES
+}
+
+#[total]
+pub(crate) fn limits(capacity: usize, exchanges: usize, timeout_ns: u128, body_budget: bool) -> bool
+    ensures { result ≡ (ltb 0 capacity && leb capacity types.MAX_ACTIVE
+        && ltb 0 exchanges && leb exchanges types.MAX_REQUESTS
+        && ltb 0 timeout_ns && leb timeout_ns 60000000000 && not body_budget) }
+{
+    capacity > 0 && capacity <= MAX_ACTIVE && exchanges > 0 && exchanges <= MAX_REQUESTS
+        && timeout_ns > 0 && timeout_ns <= 60_000_000_000 && !body_budget
+}
+
+// The budget starts at accept. Large elapsed values are compared before
+// narrowing. No exhausted or out-of-policy interval starts a handshake.
+#[total]
+pub(crate) fn remaining(budget_ns: u128, elapsed_ns: u128) -> u64
+    ensures { result ≡ cond (leb budget_ns 60000000000 && ltb elapsed_ns budget_ns)
+        (budget_ns - elapsed_ns) 0 }
+    ensures { (result ≤ budget_ns) × (result ≤ 60000000000) }
+{
+    if budget_ns > 60_000_000_000 || elapsed_ns >= budget_ns { return 0; }
+    (budget_ns - elapsed_ns) as u64
+}
+
+// A zero-length read signals EOF. A nonempty write must make progress.
+#[total]
+pub(crate) fn progress(offered: usize, count: usize, writing: bool) -> bool
+    ensures { result ≡ (leb count offered && (not writing || ltb 0 count)) }
+{
+    count <= offered && (!writing || count > 0)
 }

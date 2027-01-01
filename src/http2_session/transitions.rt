@@ -1,0 +1,200 @@
+#![dialect(Rattle)]
+
+use super::{Identity, TaskGate, STREAM_LIMIT};
+use crate::http2_frame::{DEFAULT_FRAME_LIMIT, HEADER_BYTES};
+
+// Both the owner ID and generation survive the application handoff.
+// The stream must separately still be live and dispatched.
+#[total]
+pub(super) fn belongs(current: &Identity, report: &Identity, fatal: bool) -> bool
+    ensures {
+        result ≡ (not fatal && eqb current.now.slot report.now.slot
+            && eqb current.now.generation report.now.generation)
+    }
+{
+    !fatal && current.slot == report.slot && current.generation == report.generation
+}
+
+// Only initial HEADERS can acquire an application slot. Trailers continue
+// with the existing reservation, even when a new one would fit.
+#[total]
+pub(super) fn vacant(used: usize, present: bool) -> bool
+    ensures { result ≡ (ltb used types.http2_session-STREAM_LIMIT && not present) }
+    ensures { cond result ((used + 1 ≤ types.http2_session-STREAM_LIMIT) × (present ≡ false)) ⊤ }
+{
+    used < STREAM_LIMIT && !present
+}
+
+// One linearization point under the task mutex. No rejected start can make
+// the gate publishable, including a failed conversion to an absolute time.
+#[total]
+pub(super) fn start(gate: &mut TaskGate, now: u64, deadline: u64, valid: bool, stopping: bool) -> bool
+    ensures {
+        result ≡ elim gate.old [
+            types.http2_session-TaskGate.Queued ↦ ltb now deadline && valid && not stopping
+          | types.http2_session-TaskGate.Started ↦ false
+          | types.http2_session-TaskGate.Cancelled ↦ false
+        ]
+    }
+    ensures {
+        gate.new ≡ cond result types.http2_session-TaskGate.Started types.http2_session-TaskGate.Cancelled
+    }
+{
+    if let TaskGate::Queued = *gate {
+        if now < deadline && valid && !stopping {
+            *gate = TaskGate::Started;
+            return true;
+        }
+    }
+    *gate = TaskGate::Cancelled;
+    false
+}
+
+#[total]
+pub(super) fn cancel_queued(gate: &mut TaskGate) -> bool
+    ensures {
+        result ≡ elim gate.old [
+            types.http2_session-TaskGate.Queued ↦ true
+          | types.http2_session-TaskGate.Started ↦ false
+          | types.http2_session-TaskGate.Cancelled ↦ false
+        ]
+    }
+    ensures { gate.new ≡ cond result types.http2_session-TaskGate.Cancelled gate.old }
+{
+    if let TaskGate::Queued = *gate {
+        *gate = TaskGate::Cancelled;
+        return true;
+    }
+    false
+}
+
+#[total]
+pub(super) fn publish(gate: TaskGate, now: u64, deadline: u64) -> bool
+    ensures {
+        result ≡ elim gate [
+            types.http2_session-TaskGate.Queued ↦ false
+          | types.http2_session-TaskGate.Started ↦ ltb now deadline
+          | types.http2_session-TaskGate.Cancelled ↦ false
+        ]
+    }
+{
+    match gate {
+        TaskGate::Started => now < deadline,
+        _ => false,
+    }
+}
+
+#[total]
+pub(super) fn buffered(producer: bool, upgrade: bool, deferred: bool) -> bool
+    ensures { result ≡ (not producer && not upgrade && not deferred) }
+{
+    !producer && !upgrade && !deferred
+}
+
+// The length of a nonempty outbound field fragment, with no overflowing
+// offset addition even at the machine limit.
+#[total]
+pub(super) fn fragment(size: usize, start: usize, cap: usize) -> Option<usize>
+    ensures {
+        elim result [
+            None ↦ (size ≤ start) ⊎ (cap ≡ 0)
+          | Some count ↦ (0 < count) × (start + count ≤ size) × (count ≤ cap)
+                × ((start + count ≡ size) ⊎ (count ≡ cap))
+        ]
+    }
+{
+    if size <= start || cap == 0 { return None; }
+    let left = size - start;
+    if cap < left { Some(cap) } else { Some(left) }
+}
+
+// Each successful result is the exact next DATA segment. A zero length
+// or invalid offset cannot select a frame.
+#[total]
+pub(super) fn segment(body: &[u8], start: usize, count: usize) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ (count ≡ 0) ⊎ (length body.now < start + count)
+          | Some part ↦ (0 < count) × (start + count ≤ length body.now)
+                × (part.now ≡ take count (drop start body.now))
+        ]
+    }
+{
+    if count == 0 || start > body.len() || count > body.len() - start { return None; }
+    let (_, remaining) = body.split_at(start);
+    Some(remaining.split_at(count).0)
+}
+
+#[total]
+pub(super) fn suffix(bytes: &[u8], offset: usize) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ length bytes.now ≤ offset
+          | Some part ↦ (offset < length bytes.now) × (part.now ≡ drop offset bytes.now)
+        ]
+    }
+{
+    if offset >= bytes.len() { return None; }
+    Some(bytes.split_at(offset).1)
+}
+
+// The owner consumes the selected frame (and can restore credit) only
+// on Some(true). Rejected reports leave the original cursor intact.
+#[total]
+pub(super) fn advance(offset: &mut usize, size: usize, count: usize) -> Option<bool>
+    ensures {
+        elim result [
+            None ↦ ((count ≡ 0) ⊎ (size < offset.old + count)) × (offset.new ≡ offset.old)
+          | Some last ↦ (0 < count) × (offset.new ≡ offset.old + count)
+                × (offset.new ≤ size) × (last ≡ eqb offset.new size)
+        ]
+    }
+{
+    if count == 0 || *offset > size || count > size - *offset { return None; }
+    *offset += count;
+    Some(*offset == size)
+}
+
+// A raw stream-local error is still a bounded wire frame. Use the same
+// envelope before reading its payload and when handing it to the decoder.
+#[total]
+pub(super) fn wire_length(payload: usize) -> Option<usize>
+    ensures { result ≡ cond (leb payload 16384) (Some (9 + payload)) None }
+    ensures {
+        elim result [
+            None ↦ 16384 < payload
+          | Some size ↦ (9 ≤ size) × (size ≤ 16393)
+        ]
+    }
+{
+    if payload > DEFAULT_FRAME_LIMIT { return None; }
+    Some(HEADER_BYTES + payload)
+}
+
+// While HEADERS is open, neither a control nor another stream may appear
+// at the write boundary. A completed fragment is the only unlock point.
+#[total]
+pub(super) fn permitted(lock: Option<u32>, header: Option<u32>) -> bool
+    ensures {
+        result ≡ elim lock [
+            None ↦ true
+          | Some id ↦ elim header [ None ↦ false | Some next ↦ eqb id next ]
+        ]
+    }
+{
+    match lock {
+        None => true,
+        Some(id) => match header { Some(next) => next == id, None => false },
+    }
+}
+
+#[total]
+pub(super) fn finish_fragment(lock: &mut Option<u32>, id: u32, last: bool) -> bool
+    ensures { result ≡ elim lock.old [ None ↦ false | Some owner ↦ eqb owner id ] }
+    ensures { lock.new ≡ cond (result && last) None lock.old }
+{
+    let Some(owner) = *lock else { return false; };
+    if owner != id { return false; }
+    if last { *lock = None; }
+    true
+}

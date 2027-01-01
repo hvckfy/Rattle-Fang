@@ -1,0 +1,179 @@
+#![dialect(Rattle)]
+
+// Pure admission decisions used by the existing HTTP/2 field mapping.
+// No transport, HPACK cursor, stream ownership or request constructor here.
+use super::Error;
+use crate::hpack::{Header, MAX_FIELDS, MAX_LIST_BYTES};
+
+ghost { from Prim.Native.Nat use min };
+ghost { from Rattle.core.specs.Sequences.Search use starts_with };
+ghost { from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp };
+
+/// Initial decoded list admission: limits are independent of body capacity.
+#[total]
+pub(super) fn list_room(count: usize, ceiling: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb count types.hpack-MAX_FIELDS)
+            (Some (min ceiling types.hpack-MAX_LIST_BYTES)) None
+    }
+{
+    if count > MAX_FIELDS { return None; }
+    Some(ceiling.min(MAX_LIST_BYTES))
+}
+
+/// Debit exactly the HPACK field cost, including the 32-byte overhead.
+/// The same already-checked field-cost primitive is used by the HPACK owner.
+#[total]
+pub(super) fn debit_field(left: usize, name: usize, value: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb (name + value) types.hpack-MAX_FIELD_BYTES
+            && leb (name + value + 32) left) (Some (left - (name + value + 32))) None
+    }
+{
+    let Some(cost) = crate::hpack_context::field_cost(name, value) else { return None; };
+    if cost > left { return None; }
+    Some(left - cost)
+}
+
+// The same ordered fold is used for requests, responses and both trailer lists.
+#[total]
+pub(super) fn list_cost(fields: &[Header], limit: usize) -> Option<usize>
+    ensures {
+        let charge = specs.hpack_sum specs.hpack_width fields.now in
+        result ≡ cond (specs.h2_field_sizes fields.now && leb charge limit) (Some charge) None
+    }
+{
+    let mut left = limit;
+    for field in fields {
+        let Some(next) = debit_field(left, field.name.len(), field.value.len()) else { return None; };
+        left = next;
+    }
+    Some(limit - left)
+}
+
+// Pseudo-field admission is write-once and confined to the initial prefix.
+#[total]
+pub(super) fn set_pseudo(slot: &mut Option<Vec<u8>>, value: Vec<u8>, regular: bool) -> bool
+    ensures {
+        let accept = not regular && elim slot.old [ None ↦ true | Some _ ↦ false ] in
+        (result ≡ accept) × (slot.new ≡ cond accept (Some value) slot.old)
+    }
+{
+    if regular || slot.is_some() { return false; }
+    *slot = Some(value);
+    true
+}
+
+#[total]
+pub(super) fn join_cookie(first: &mut Vec<u8>, next: &[u8]) -> bool
+    ensures {
+        let fits = leb (length first.old + 2 + length next.now) types.hpack-MAX_LIST_BYTES in
+        (result ≡ fits) × (first.new ≡ cond fits ((first.old ++ [ b';', b' ' ]) ++ next.now) first.old)
+    }
+{
+    if first.len() > MAX_LIST_BYTES - 2 || next.len() > MAX_LIST_BYTES - 2 - first.len() { return false; }
+    first.extend_from_bytes(b"; ");
+    first.extend_from_bytes(next);
+    true
+}
+
+/// Limit rejection takes precedence over a declared Content-Length mismatch.
+/// The caller uses this decision before growing its body buffer.
+#[total]
+pub(super) fn body_progress(current: usize, additional: usize, limit: usize, declared: Option<usize>) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (current + additional ≤ limit)
+                × elim declared [ None ↦ ⊤ | Some size ↦ current + additional ≤ size ]
+          | Err reason ↦ cond (leb (current + additional) limit)
+                ((reason ≡ types.http2_fields-Error.Malformed)
+                    × elim declared [ None ↦ ⊥ | Some size ↦ size < current + additional ])
+                (reason ≡ types.http2_fields-Error.Limit)
+        ]
+    }
+{
+    let Some(total) = current.checked_add(additional) else { return Err(Error::Limit); };
+    if total > limit { return Err(Error::Limit); }
+    if let Some(size) = declared {
+        if total > size { return Err(Error::Malformed); }
+    }
+    Ok(())
+}
+
+/// At END_STREAM, an admitted body must also match any declared length.
+#[total]
+pub(super) fn complete_length(body: usize, declared: Option<usize>) -> bool
+    ensures { result ≡ elim declared [ None ↦ true | Some size ↦ eqb body size ] }
+{
+    match declared {
+        None => true,
+        Some(size) => body == size,
+    }
+}
+
+// Only final status codes are supported by the buffered response path.
+#[total]
+pub(super) fn status_code(first: u8, second: u8, third: u8) -> Option<u16>
+    ensures {
+        let valid = leb 50 first && leb first 53 && leb 48 second && leb second 57
+            && leb 48 third && leb third 57 in
+        result ≡ cond valid (Some (100 * (first - 48) + 10 * (second - 48) + (third - 48))) None
+    }
+{
+    if first < b'2' || first > b'5' || second < b'0' || second > b'9'
+        || third < b'0' || third > b'9' {
+        return None;
+    }
+    Some(100 * ((first - b'0') as u16) + 10 * ((second - b'0') as u16) + (third - b'0') as u16)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ResponsePolicy {
+    pub(super) include_length: bool,
+    pub(super) allow_body: bool,
+}
+
+// A 205 uses a zero length, whereas 204 and 304 omit the length entirely.
+// HEAD additionally suppresses the actual body in the caller.
+#[total]
+pub(super) fn response_policy(code: u16, length: usize, trailers: bool) -> Option<ResponsePolicy>
+    ensures {
+        let omit = eqb code 204 || eqb code 304 in
+        let bodyless = omit || eqb code 205 in
+        elim result [
+            None ↦ (bodyless ≡ true) × (0 < length)
+          | Some policy ↦ (policy.allow_body ≡ not bodyless)
+              × (policy.include_length ≡ (not trailers && not omit))
+              × (bodyless ≡ true → length ≡ 0)
+        ]
+    }
+{
+    let omit = code == 204 || code == 304;
+    let bodyless = omit || code == 205;
+    if bodyless && length != 0 { return None; }
+    Some(ResponsePolicy { include_length: !trailers && !omit, allow_body: !bodyless })
+}
+
+/// Interior field-value octets; edge OWS remains checked by the actual
+/// mapping. The horizontal tab is allowed but DEL and other controls are not.
+#[total]
+pub(super) fn value_octet(byte: u8) -> bool
+    ensures {
+        result ≡ cond (eqb byte 9) true (cond (eqb byte 127) false (leb 32 byte))
+    }
+{
+    byte == b'\t' || (byte >= b' ' && byte != 127)
+}
+
+/// Conditional and WebSocket trailer names are refused by exact byte prefix.
+/// The ordinary name grammar and the other fixed deny names remain separate.
+#[total]
+pub(super) fn trailer_prefix_forbidden(name: &[u8]) -> bool
+    ensures {
+        result ≡ (starts_with (λ x y. is_eq (nat_cmp x y)) name.now [ b'i', b'f', b'-' ]
+            || starts_with (λ x y. is_eq (nat_cmp x y)) name.now
+                [ b's', b'e', b'c', b'-', b'w', b'e', b'b', b's', b'o', b'c', b'k', b'e', b't', b'-' ])
+    }
+{
+    name.starts_with(b"if-") || name.starts_with(b"sec-websocket-")
+}

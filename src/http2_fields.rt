@@ -1,6 +1,8 @@
 //! Internal mapping between bounded HPACK field lists and ordinary Fang
 //! requests/responses. This is not a transport, stream API or listener.
 
+mod bounds;
+
 use crate::hpack::{self, Header};
 use crate::{protocol, Request, Response};
 use std::net::{Ipv6Addr, SocketAddr};
@@ -36,7 +38,7 @@ fn value_valid(value: &[u8]) -> bool {
     if matches!(value.first(), Some(b' ' | b'\t')) || matches!(value.last(), Some(b' ' | b'\t')) {
         return false;
     }
-    value.iter().all(|byte| *byte == b'\t' || (*byte >= b' ' && *byte != 127))
+    value.iter().all(|byte| bounds::value_octet(*byte))
 }
 
 fn name_valid(name: &[u8]) -> bool {
@@ -48,20 +50,12 @@ fn connection_field(name: &[u8]) -> bool {
 }
 
 fn field_cost(name: &[u8], value: &[u8]) -> Result<usize, Error> {
-    let count = name.len().checked_add(value.len()).ok_or(Error::Limit)?;
-    if count > hpack::MAX_FIELD_BYTES { return Err(Error::Limit); }
-    count.checked_add(32).ok_or(Error::Limit)
+    crate::hpack_context::field_cost(name.len(), value.len()).ok_or(Error::Limit)
 }
 
 fn list_limit(fields: &[Header], ceiling: usize) -> Result<usize, Error> {
-    if fields.len() > hpack::MAX_FIELDS { return Err(Error::Limit); }
-    let limit = ceiling.min(hpack::MAX_LIST_BYTES);
-    let mut left = limit;
-    for field in fields {
-        let cost = field_cost(&field.name, &field.value)?;
-        left = left.checked_sub(cost).ok_or(Error::Limit)?;
-    }
-    Ok(limit - left)
+    let limit = bounds::list_room(fields.len(), ceiling).ok_or(Error::Limit)?;
+    bounds::list_cost(fields, limit).ok_or(Error::Limit)
 }
 
 #[derive(Clone, Copy)]
@@ -133,17 +127,14 @@ impl RequestHead {
     pub(super) fn method(&self) -> &[u8] { &self.method }
 
     pub(super) fn check_body_progress(&self, current: usize, additional: usize) -> Result<(), Error> {
-        let total = current.checked_add(additional).ok_or(Error::Limit)?;
-        if total > self.limit { return Err(Error::Limit); }
-        if matches!(self.length, Some(length) if total > length) { return Err(Error::Malformed); }
-        Ok(())
+        bounds::body_progress(current, additional, self.limit, self.length)
     }
 
     /// The caller invokes this after END_STREAM and separately validated
     /// trailers. Only complete bodies reach the ordinary Request handler.
     pub(super) fn finish(self, body: Vec<u8>, peer: Option<SocketAddr>) -> Result<Request, Error> {
         self.check_body_progress(0, body.len())?;
-        if matches!(self.length, Some(length) if body.len() != length) { return Err(Error::Malformed); }
+        if !bounds::complete_length(body.len(), self.length) { return Err(Error::Malformed); }
         Ok(Request::from_http2_parts(self.method, self.path, self.fields, body, peer))
     }
 }
@@ -168,18 +159,18 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
         let Header { name, value, .. } = field;
         if !value_valid(&value) { return Err(Error::Malformed); }
         if name.starts_with(b":") {
-            if regular { return Err(Error::Malformed); }
-            match name.as_slice() {
-                b":method" if method.is_none() => method = Some(value),
-                b":scheme" if scheme.is_none() => scheme = Some(value),
-                b":path" if path.is_none() => path = Some(value),
-                b":authority" if target_authority.is_none() => target_authority = Some(value),
+            let slot = match name.as_slice() {
+                b":method" => &mut method,
+                b":scheme" => &mut scheme,
+                b":path" => &mut path,
+                b":authority" => &mut target_authority,
                 // No SETTINGS_ENABLE_CONNECT_PROTOCOL negotiation occurs in
                 // this subset. The pseudo-field itself is malformed until an
                 // actual extended CONNECT implementation enables it.
                 b":protocol" => return Err(Error::Malformed),
                 _ => return Err(Error::Malformed),
-            }
+            };
+            if !bounds::set_pseudo(slot, value, regular) { return Err(Error::Malformed); }
         } else {
             regular = true;
             if !name_valid(&name) || connection_field(&name) { return Err(Error::Malformed); }
@@ -208,10 +199,7 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
                     // RFC 9113 section 8.2.3: join split Cookie fields for
                     // non-HTTP/2 consumers, preserving their order.
                     if let Some(index) = cookie {
-                        let combined = headers[index].1.len().checked_add(2).and_then(|n| n.checked_add(value.len())).ok_or(Error::Limit)?;
-                        if combined > hpack::MAX_LIST_BYTES { return Err(Error::Limit); }
-                        headers[index].1.extend_from_slice(b"; ");
-                        headers[index].1.extend_from_slice(&value);
+                        if !bounds::join_cookie(&mut headers[index].1, &value) { return Err(Error::Limit); }
                     } else {
                         cookie = Some(headers.len());
                         headers.push((name, value));
@@ -259,7 +247,7 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
     // Cookie fields. Check it before adding Host to the application list.
     let mut left = hpack::MAX_LIST_BYTES;
     for (name, value) in &headers {
-        left = left.checked_sub(field_cost(name, value)?).ok_or(Error::Limit)?;
+        left = bounds::debit_field(left, name.len(), value.len()).ok_or(Error::Limit)?;
     }
     if field_cost(b"host", &host)? > left || headers.len() == hpack::MAX_FIELDS { return Err(Error::Limit); }
     headers.push((b"host".to_vec(), host));
@@ -271,7 +259,7 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
 /// semantics or conditional processing after initial metadata was validated.
 pub(super) fn valid_trailer(name: &[u8], value: &[u8]) -> bool {
     name_valid(name) && value_valid(value) && !connection_field(name)
-        && !name.starts_with(b"if-") && !name.starts_with(b"sec-websocket-")
+        && !bounds::trailer_prefix_forbidden(name)
         && !matches!(name, b"host" | b"content-length" | b"content-type" | b"content-encoding" | b"content-range"
             | b"authorization" | b"proxy-authorization" | b"proxy-authenticate" | b"www-authenticate"
             | b"cookie" | b"set-cookie" | b"te" | b"trailer" | b"range" | b"expect"
@@ -322,13 +310,11 @@ impl EncodedResponse {
 }
 
 fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: usize,
-    has_trailers: bool, peer_limit: Option<u32>) -> Result<Vec<Header>, Error> {
-    if reason.len() < 3 || !reason[..3].iter().all(|byte| byte.is_ascii_digit()) || reason[0] < b'2' || reason[0] > b'5' {
-        return Err(Error::Unsupported);
-    }
+    has_trailers: bool, peer_limit: Option<u32>) -> Result<(Vec<Header>, bounds::ResponsePolicy), Error> {
+    if reason.len() < 3 { return Err(Error::Unsupported); }
     let status = &reason[..3];
-    let no_content = matches!(status, b"204" | b"205" | b"304");
-    if no_content && body_len != 0 { return Err(Error::Malformed); }
+    let code = bounds::status_code(status[0], status[1], status[2]).ok_or(Error::Unsupported)?;
+    let policy = bounds::response_policy(code, body_len, has_trailers).ok_or(Error::Malformed)?;
 
     // Normal public Response helpers forbid hop-by-hop fields. Defensively
     // remove connection-nominated and known connection-specific fields even
@@ -349,7 +335,7 @@ fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: us
     // HEADERS delimit a trailer-bearing response via END_STREAM, not length.
     // Omit its optional Content-Length so length-driven HTTP/2 clients
     // cannot mistake final DATA for the end of the stream.
-    if !has_trailers && !matches!(status, b"204" | b"304") {
+    if policy.include_length {
         fields.push(Header { name: b"content-length".to_vec(), value: body_len.to_string().as_bytes().to_vec(), sensitive: false });
     }
     for (mut name, value) in headers {
@@ -363,7 +349,7 @@ fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: us
     }
     let ceiling = peer_limit.map(|value| value as usize).unwrap_or(hpack::MAX_LIST_BYTES);
     list_limit(&fields, ceiling)?;
-    Ok(fields)
+    Ok((fields, policy))
 }
 
 /// Buffered responses only: no producer, upgrade or deferred continuation is
@@ -376,9 +362,9 @@ pub(super) fn response(draft: Response, method: &[u8], body_limit: usize, peer_l
     if body.len() > body_limit { return Err(Error::Limit); }
     let is_head = method == b"HEAD";
     let length = if is_head { selected_length.unwrap_or(body.len()) } else { body.len() };
-    let fields = response_fields(reason, headers, length, !trailers.is_empty(), peer_limit)?;
+    let (fields, policy) = response_fields(reason, headers, length, !trailers.is_empty(), peer_limit)?;
     let field_block = hpack::encode(&fields).map_err(|_| Error::Limit)?;
-    let trailers_allowed = !is_head && !matches!(&reason[..3], b"204" | b"205" | b"304");
+    let trailers_allowed = !is_head && policy.allow_body;
     let trailers = if trailers.is_empty() { None } else { Some(encode_trailers(trailers, peer_limit, trailers_allowed)?) };
     let body = if trailers_allowed { body } else { Vec::new() };
     Ok(EncodedResponse { field_block, body, trailers, trailers_allowed })
@@ -452,6 +438,19 @@ fn authority_is_genuinely_normalized_and_rejects_ambiguous_values() {
 
 #[test]
 fn pseudoheaders_and_regular_fields_are_strict() {
+    let mut slot = None;
+    assert!(!bounds::set_pseudo(&mut slot, b"late".to_vec(), true));
+    assert_eq!(slot, None);
+    assert!(bounds::set_pseudo(&mut slot, b"first".to_vec(), false));
+    assert!(!bounds::set_pseudo(&mut slot, b"duplicate".to_vec(), false));
+    assert_eq!(slot, Some(b"first".to_vec()));
+
+    let mut joined = vec![b'a'; hpack::MAX_LIST_BYTES - 3];
+    assert!(bounds::join_cookie(&mut joined, b"b"));
+    let frozen = joined.clone();
+    assert!(!bounds::join_cookie(&mut joined, b""));
+    assert_eq!(joined, frozen);
+    assert_eq!(&joined[hpack::MAX_LIST_BYTES - 3..], b"; b");
     for (name, value) in [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"http"),
         (b":path", b"/"), (b":authority", b"example.test"), (b":status", b"200"),
         (b":unknown", b"x"), (b":protocol", b"websocket")] {
@@ -495,6 +494,8 @@ fn connect_and_options_asterisk_are_not_routed() {
 
 #[test]
 fn length_and_metadata_caps_are_independent() {
+    scalar_field_charge_and_mapped_list_limits_are_exact();
+    scalar_body_progress_preserves_limit_precedence_and_exact_end();
     for value in [b"".as_slice(), b"-1", b"1,1", b"+1", b"2x", b" 1"] {
         let mut fields = ordinary(); fields.push(field(b"content-length", value));
         assert!(matches!(request(fields, Scheme::Http, 16), Err(Error::Malformed)));
@@ -525,6 +526,7 @@ fn length_and_metadata_caps_are_independent() {
 
 #[test]
 fn trailers_are_validated_without_reopening_request_metadata() {
+    mapped_value_octets_and_trailer_prefixes_keep_the_same_policy();
     let fields = trailers(vec![field(b"x-result", b"ok"), field(b"trace-id", b"abc")]).unwrap();
     assert_eq!(fields.len(), 2);
     for name in [b":path".as_slice(), b"X-Test", b"host", b"content-length", b"content-type",
@@ -585,7 +587,7 @@ fn response_normally_forbidden_fields_are_filtered_defensively() {
         (b"X-Remove".to_vec(), b"bad".to_vec()), (b"Keep-Alive".to_vec(), b"timeout=1".to_vec()),
         (b"Transfer-Encoding".to_vec(), b"chunked".to_vec()), (b"Content-Length".to_vec(), b"999".to_vec()),
         (b"Trailer".to_vec(), b"x".to_vec()), (b"X-OK".to_vec(), b"yes".to_vec())];
-    let fields = response_fields(b"200 OK", raw, 3, false, None).unwrap();
+    let (fields, _) = response_fields(b"200 OK", raw, 3, false, None).unwrap();
     assert_eq!(fields.len(), 3);
     assert_eq!(fields[1].value, b"3");
     assert_eq!(fields[2].name, b"x-ok");
@@ -608,14 +610,107 @@ fn expect_is_rejected_by_metadata_mapping_before_any_body_wait() {
 
 #[test]
 fn response_fields_omit_length_only_when_trailers_delimit_stream() {
-    let ordinary = response_fields(b"200 OK", Vec::new(), 6, false, None).unwrap();
+    for reason in [b"204".as_slice(), b"205", b"304"] {
+        assert!(matches!(response_fields(reason, Vec::new(), 1, false, None), Err(Error::Malformed)));
+        let (fields, policy) = response_fields(reason, Vec::new(), 0, false, None).unwrap();
+        assert!(!policy.allow_body);
+        assert_eq!(policy.include_length, reason == b"205");
+        assert_eq!(fields.len(), if reason == b"205" { 2 } else { 1 });
+        assert_eq!(fields[0].name, b":status");
+        assert_eq!(fields[0].value, reason);
+    }
+    for reason in [b"".as_slice(), b"20", b"199", b"600", b"2a4", b"20:"] {
+        assert!(matches!(response_fields(reason, Vec::new(), 0, false, None), Err(Error::Unsupported)));
+    }
+    let (ordinary, _) = response_fields(b"200 OK", Vec::new(), 6, false, None).unwrap();
     assert_eq!(ordinary.len(), 2);
     assert_eq!(ordinary[1].name, b"content-length");
     assert_eq!(ordinary[1].value, b"6");
     for length in [0, 6, 65536] {
-        let trailing = response_fields(b"200 OK", Vec::new(), length, true, None).unwrap();
+        let (trailing, _) = response_fields(b"200 OK", Vec::new(), length, true, None).unwrap();
         assert_eq!(trailing.len(), 1);
         assert_eq!(trailing[0].name, b":status");
         assert_eq!(trailing[0].value, b"200");
     }
+}
+
+#[cfg(test)]
+fn scalar_field_charge_and_mapped_list_limits_are_exact() {
+    assert_eq!(bounds::list_room(0, 0), Some(0));
+    assert_eq!(bounds::list_room(hpack::MAX_FIELDS, usize::MAX), Some(hpack::MAX_LIST_BYTES));
+    assert_eq!(bounds::list_room(hpack::MAX_FIELDS + 1, usize::MAX), None);
+    assert_eq!(bounds::debit_field(31, 0, 0), None);
+    assert_eq!(bounds::debit_field(32, 0, 0), Some(0));
+    assert_eq!(bounds::debit_field(hpack::MAX_FIELD_BYTES + 32, 1, hpack::MAX_FIELD_BYTES - 1), Some(0));
+    assert_eq!(bounds::debit_field(usize::MAX, 1, hpack::MAX_FIELD_BYTES), None);
+    assert_eq!(bounds::debit_field(usize::MAX, usize::MAX, 1), None);
+
+    let fields = vec![field(b"x", b"a"), field(b"y", b"bc")];
+    assert_eq!(list_limit(&fields, 69), Ok(69));
+    assert_eq!(list_limit(&fields, 68), Err(Error::Limit));
+    assert_eq!(list_limit(&fields, 70), Ok(69));
+    assert_eq!(list_limit(&fields, usize::MAX), Ok(69));
+    let fields = vec![field(b"x", b""); hpack::MAX_FIELDS];
+    assert_eq!(list_limit(&fields, hpack::MAX_LIST_BYTES), Ok(33 * hpack::MAX_FIELDS));
+    let fields = vec![field(b"x", b""); hpack::MAX_FIELDS + 1];
+    assert_eq!(list_limit(&fields, hpack::MAX_LIST_BYTES), Err(Error::Limit));
+    let oversized = vec![field(b"x", &vec![b'a'; hpack::MAX_FIELD_BYTES])];
+    assert_eq!(bounds::list_cost(&oversized, usize::MAX), None);
+}
+
+#[cfg(test)]
+fn scalar_body_progress_preserves_limit_precedence_and_exact_end() {
+    let mut fields = ordinary();
+    fields.push(field(b"content-length", b"4"));
+    let head = request(fields.clone(), Scheme::Http, 16).unwrap();
+    assert_eq!(head.check_body_progress(0, 0), Ok(()));
+    assert_eq!(head.check_body_progress(1, 3), Ok(()));
+    assert_eq!(head.check_body_progress(1, 4), Err(Error::Malformed));
+    assert_eq!(head.check_body_progress(16, 1), Err(Error::Limit));
+    assert_eq!(head.check_body_progress(usize::MAX, 1), Err(Error::Limit));
+    assert!(matches!(head.finish(b"abc".to_vec(), None), Err(Error::Malformed)));
+    let head = request(fields.clone(), Scheme::Http, 16).unwrap();
+    assert_eq!(head.finish(b"abcd".to_vec(), None).unwrap().body(), b"abcd");
+    let head = request(fields, Scheme::Http, 16).unwrap();
+    assert!(matches!(head.finish(vec![0u8; 17], None), Err(Error::Limit)));
+    let head = request(ordinary(), Scheme::Http, 16).unwrap();
+    assert_eq!(head.check_body_progress(8, 8), Ok(()));
+    assert_eq!(head.finish(vec![0u8; 16], None).unwrap().body().len(), 16);
+    assert_eq!(bounds::body_progress(usize::MAX, 0, usize::MAX, None), Ok(()));
+    assert!(bounds::complete_length(usize::MAX, Some(usize::MAX)));
+    assert!(!bounds::complete_length(usize::MAX - 1, Some(usize::MAX)));
+}
+
+#[cfg(test)]
+fn mapped_value_octets_and_trailer_prefixes_keep_the_same_policy() {
+    for octet in 0u8..=255 {
+        let interior = octet == 9 || (octet >= 32 && octet != 127);
+        assert_eq!(value_valid(&[b'a', octet, b'z']), interior);
+        assert_eq!(value_valid(&[octet]), interior && octet != 9 && octet != 32);
+        assert_eq!(value_valid(&[octet, b'z']), interior && octet != 9 && octet != 32);
+    }
+    assert!(value_valid(b""));
+    for name in [b"if-".as_slice(), b"if-match", b"if-custom", b"sec-websocket-", b"sec-websocket-other"] {
+        assert!(bounds::trailer_prefix_forbidden(name));
+        assert!(matches!(trailers(vec![field(name, b"x")]), Err(Error::Malformed)));
+        assert!(matches!(encode_trailers(vec![field(name, b"x")], None, true), Err(Error::Malformed)));
+    }
+    for name in [b"if".as_slice(), b"iff-custom", b"sec-websocket", b"sec-websocketx", b"x-if-match"] {
+        assert!(!bounds::trailer_prefix_forbidden(name));
+        assert_eq!(trailers(vec![field(name, b"x")]).unwrap(), vec![field(name, b"x")]);
+    }
+    // The unchanged exact-name rules still exclude initial routing,
+    // credential and framing metadata, independently of the prefix test.
+    for name in [b"host".as_slice(), b"authorization", b"cookie", b"content-length", b"content-type",
+                 b"te", b"expect", b"connection", b"upgrade", b"range"] {
+        assert!(matches!(trailers(vec![field(name, b"x")]), Err(Error::Malformed)));
+    }
+    let mut initial = ordinary();
+    initial.push(field(b"authorization", b"initial"));
+    let head = request(initial, Scheme::Http, 16).unwrap();
+    let separate = trailers(vec![field(b"x-result", b"done")]).unwrap();
+    assert_eq!(separate, vec![field(b"x-result", b"done")]);
+    let req = head.finish(Vec::new(), None).unwrap();
+    assert_eq!(req.header_values(b"authorization"), vec![b"initial".as_slice()]);
+    assert!(req.header_values(b"x-result").is_empty());
 }

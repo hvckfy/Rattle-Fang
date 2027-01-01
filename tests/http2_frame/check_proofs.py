@@ -1,4 +1,4 @@
-"""Hosted-only rejection controls for the production HTTP/2 numeric helpers.
+"""Hosted-only rejection controls for the production HTTP/2 frame contracts.
 
 Do not infer a semantics failure from a failed build alone. All edits are
 isolated in one temporary source snapshot of the exact checked-out commit.
@@ -24,6 +24,12 @@ CASES = (
      "if payload >= 16777215 { return None; }"),
     ("frame_end", "if end > available { return None; }",
      "if end - 1 > available { return None; }"),
+    ("recognized_flags", "Kind::Continuation => END_HEADERS,", "Kind::Continuation => ACK,"),
+    ("setting", "if index >= bytes.len() / 6", "if index == 1 || index >= bytes.len() / 6"),
+    ("unpadded", "if count >= bytes.len()", "if count == 0 || count >= bytes.len()"),
+    ("emit", "payload.copy_from_slice(bytes);", "if bytes.is_empty() { payload.copy_from_slice(bytes); }"),
+    ("preflight", "id != block.stream", "id == block.stream"),
+    ("accept_fragment", "block.stream = 0;", "block.stream = id;"),
 )
 EQUIVALENT = ("if end > available { return None; }",
               "if available < end { return None; }")

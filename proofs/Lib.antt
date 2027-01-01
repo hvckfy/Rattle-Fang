@@ -43,6 +43,9 @@ from Rattle.fang.crate.proofs.Whitespace use first_goes, first_stays, last_goes,
 from Rattle.fang.specs.TrustedProxies use Spells
 from Rattle.fang.specs use decimal, h2_history, h2_seen, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
+from Rattle.fang.specs use h2_field_sizes, hpack_done, hpack_length, hpack_read_length
+from native.List use length
+from std.Bool use ◌&&◌
 from Rattle.core.specs.Sequences.Slice use HasAt
 from Rattle.core.specs.Lemmas.Auto use with_lists, with_powers
 from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
@@ -54,7 +57,11 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as context-slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
+pub ruleset hpack_integer-default_tactic = (with_lists, append_assoc)
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-slot_identity-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-accounting-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_session-transitions-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_credit-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_state-admission-default_tactic
@@ -68,6 +75,8 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as json_record-summary-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-length24-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-stream31-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-frame_end-default_tactic
+pub ruleset http2_frame-bounds-default_tactic = (with_lists, append_assoc)
+pub ruleset http2_fields-bounds-default_tactic = (with_lists, append_assoc, append-nil)
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same
@@ -88,12 +97,29 @@ mime-lookup-is_spelled-returns known =
     let tested = known.eq_ignore_ascii_case in
     sym (same_but_case_is_tested tested.result known.args.extension.now known.args.name.now tested.ensures.value)
 
+-- A raw string uses this exact seven-bit prefix. The decoder returns its
+-- advertised size, consuming no octet from the following payload or field.
+pub hpack_length_roundtrip : (size : ℕ) (suffix : List ℕ) → size ≤ 8192
+    → hpack_read_length (hpack_length size ++ suffix)
+        ≡ hpack_done (Ok size) (length (hpack_length size) - 1)
+hpack_length_roundtrip size suffix fits =
+    by_bool (ltb size 127)
+        (λ small. grind only (small, fits))
+        (λ saturated. by_bool (ltb size 255)
+            (λ medium. grind only (saturated, medium, fits))
+            (λ large. grind only (saturated, large, fits)))
+
 -- Insertion appends a newest field while the compressed indices count
 -- backwards. This lemma is about the same vector that the decoder stores.
 pub hpack_sum_snoc {ℓ} : {A : Type ℓ} (width : A → ℕ) (entries : List A) (field : A)
     → hpack_sum width (entries ++ [ field ]) ≡ hpack_sum width entries + width field
 hpack_sum_snoc _ [] _ = omega
 hpack_sum_snoc width (_ ∷ rest) field = omega only (hpack_sum_snoc width rest field)
+
+pub hpack_sizes_snoc : (fields : List hpack-Header) (field : hpack-Header)
+    → h2_field_sizes (fields ++ [ field ]) ≡ (h2_field_sizes fields && h2_field_sizes [ field ])
+hpack_sizes_snoc [] _ = refl
+hpack_sizes_snoc (_ ∷ rest) field = grind only (hpack_sizes_snoc rest field)
 
 -- Vec::remove(0) reports HasAt at zero and the remaining suffix. Relate
 -- its result to the original list before debiting the header width.
@@ -128,7 +154,7 @@ pub hpack_final_partition {ℓ} : {S R : Type ℓ} (decode : S → List ℕ → 
 hpack_final_partition decode initial prefix pieces =
     ap (decode initial) (hpack_fragment_partition prefix pieces)
 
-pub ruleset hpack_context-default_tactic = (with_lists, hpack_sum_snoc, hpack_oldest, hpack_trim_fits, hpack_trim_step, append_assoc)
+pub ruleset hpack_context-default_tactic = (with_lists, hpack_sum_snoc, hpack_sizes_snoc, hpack_oldest, hpack_trim_fits, hpack_trim_step, append_assoc)
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)
     → take count (drop start buf) ++ drop (start + count) buf ≡ drop start buf

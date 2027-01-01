@@ -1,5 +1,14 @@
 #![dialect(Rattle)]
 
+use crate::hpack::Error;
+ghost { from Rattle.core.specs.Sequences.Slice use HasAt };
+
+#[derive(Drop)]
+pub(crate) struct Integer {
+    pub(crate) value: Result<u32, Error>,
+    pub(crate) used: usize,
+}
+
 // A bounded base-128 continuation step. Using u128 avoids overflow even
 // before checking the result against the configured integer ceiling.
 #[total]
@@ -13,4 +22,214 @@ pub(crate) fn step(n: u32, digit: u8, factor: u32, limit: u32) -> Option<u32>
     let next = n as u128 + (digit as u128) * (factor as u128);
     if next > limit as u128 { return None; }
     Some(next as u32)
+}
+
+// The length of the unread suffix is independent of the integer ceiling.
+// In particular no sixth byte is consumed even if the fifth requests it.
+#[total]
+fn continuation(start: u32, input: &[u8]) -> Integer
+    ensures { result ≡ specs.hpack_digits start 1 0 input.now }
+    ensures { (result.used ≤ 5) × (result.used ≤ length input.now) }
+{
+    let mut value = start;
+    let mut factor = 1u32;
+    let mut used = 0usize;
+    for &byte in input {
+        used += 1;
+        let Some(next) = step(value, byte % 128, factor, u32::MAX) else {
+            return Integer { value: Err(Error::Integer), used };
+        };
+        if byte < 128 { return Integer { value: Ok(next), used }; }
+        if used == 5 { return Integer { value: Err(Error::Integer), used }; }
+        let Some(weight) = factor.checked_mul(128) else {
+            return Integer { value: Err(Error::Integer), used };
+        };
+        factor = weight;
+        value = next;
+    }
+    Integer { value: Err(Error::Truncated), used }
+}
+
+// Each valid prefix mask is 2^N - 1. Widen before adding one, even for N=8.
+#[total]
+pub(crate) fn integer(first: u8, mask: u8, suffix: &[u8]) -> Integer
+    ensures { result ≡ specs.hpack_integer first mask suffix.now }
+    ensures { (result.used ≤ 5) × (result.used ≤ length suffix.now) }
+{
+    let prefix = (first as u32) % (mask as u32 + 1);
+    if prefix < mask as u32 { return Integer { value: Ok(prefix), used: 0 }; }
+    continuation(prefix, suffix)
+}
+
+#[total]
+pub(crate) fn read_integer(input: &[u8], pos: &mut usize, first: u8, mask: u8) -> Result<u32, Error>
+    ensures {
+        let decoded = specs.hpack_integer first mask (drop pos.old input.now) in
+        cond (leb pos.old (length input.now))
+            ((result ≡ decoded.value) × (pos.new ≡ pos.old + decoded.used)
+                × (pos.new ≤ length input.now) × (pos.new ≤ pos.old + 5))
+            ((result ≡ Err types.hpack-Error.Truncated) × (pos.new ≡ pos.old))
+    }
+{
+    let start = *pos;
+    if start > input.len() { return Err(Error::Truncated); }
+    let (_, suffix) = input.split_at(start);
+    let decoded = integer(first, mask, suffix);
+    *pos = start + decoded.used;
+    decoded.value
+}
+
+#[total]
+pub(crate) fn next(input: &[u8], pos: &mut usize) -> Result<u8, Error>
+    ensures {
+        elim result [
+            Ok byte ↦ (pos.new ≡ pos.old + 1) × (pos.new ≤ length input.now)
+                × HasAt input.now pos.old byte
+          | Err reason ↦ (pos.new ≡ pos.old) × (length input.now ≤ pos.old)
+                × (reason ≡ types.hpack-Error.Truncated)
+        ]
+    }
+{
+    let start = *pos;
+    if start >= input.len() { return Err(Error::Truncated); }
+    let byte = input[start];
+    *pos = start + 1;
+    Ok(byte)
+}
+
+// Borrow exactly the advertised wire payload. Check the subtraction before
+// the addition so a length up to u32::MAX is safe on a 32-bit target too.
+#[total]
+pub(crate) fn payload<'a>(input: &'a [u8], pos: &mut usize, size: usize) -> Result<&'a [u8], Error>
+    ensures {
+        elim result [
+            Ok bytes ↦ (pos.new ≡ pos.old + size) × (pos.new ≤ length input.now)
+                × (length bytes.now ≡ size) × (bytes.now ≡ take size (drop pos.old input.now))
+          | Err reason ↦ (pos.new ≡ pos.old) × (length input.now < pos.old + size)
+                × (reason ≡ types.hpack-Error.Truncated)
+        ]
+    }
+{
+    let start = *pos;
+    if start > input.len() || size > input.len() - start { return Err(Error::Truncated); }
+    let (_, rest) = input.split_at(start);
+    let (bytes, _) = rest.split_at(size);
+    *pos = start + size;
+    Ok(bytes)
+}
+
+#[total]
+pub(crate) fn raw(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error>
+    ensures {
+        result ≡ cond (leb (length bytes.now) limit) (Ok bytes.now) (Err types.hpack-Error.Limit)
+    }
+{
+    if bytes.len() > limit { return Err(Error::Limit); }
+    let mut output = Vec::new();
+    output.extend_from_bytes(bytes);
+    Ok(output)
+}
+
+// Negative trie edges represent -(symbol + 1). EOS (256) is not data.
+#[total]
+pub(crate) fn emit(output: &mut Vec<u8>, symbol: u16, limit: usize) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (symbol < 256) × (length output.new ≤ limit)
+                × (output.new ≡ output.old ++ [ symbol ])
+          | Err reason ↦ (output.new ≡ output.old)
+                × cond (ltb symbol 256) ((limit ≤ length output.old) × (reason ≡ types.hpack-Error.Limit))
+                    (reason ≡ types.hpack-Error.Huffman)
+        ]
+    }
+{
+    if symbol >= 256 { return Err(Error::Huffman); }
+    if output.len() >= limit { return Err(Error::Limit); }
+    output.push(symbol as u8);
+    Ok(())
+}
+
+#[total]
+fn padding(node: u8, tail: u8, ones: bool) -> bool
+    ensures { result ≡ (eqb node 0 || (leb tail 7 && ones)) }
+{
+    node == 0 || (tail <= 7 && ones)
+}
+
+#[total]
+fn bit_at(byte: u8, offset: u8) -> u8
+    ensures { result ≡ cond (ltb offset 8) ((byte / 2 ^ (7 - offset)) % 2) 0 }
+    ensures { result < 2 }
+{
+    if offset >= 8 { return 0; }
+    (byte >> (7 - offset)) % 2
+}
+
+#[derive(Drop)]
+struct Bits {
+    node: u8,
+    tail: u8,
+    ones: bool,
+}
+
+impl Bits {
+    // The pinned trie has no internal nodes at depth 30. A terminal resets
+    // the prefix before any further bit and yields its exact symbol number.
+    #[total]
+    fn advance(&mut self, bit: u8, edge: i16) -> Result<Option<u16>, Error>
+        ensures {
+            elim result [
+                Err reason ↦ (reason ≡ types.hpack-Error.Huffman) × (self.new ≡ self.old)
+                    × ((1 < bit) ⊎ (pos 255 <ℤ edge) ⊎ ((pos 0 ≤ℤ edge) × (29 ≤ self.old.tail)))
+              | Ok maybe ↦ (bit < 2) × elim maybe [
+                    None ↦ (edge ≡ pos self.new.node) × (self.new.node < 256)
+                        × (self.new.tail ≡ self.old.tail + 1) × (self.new.tail < 30)
+                        × (self.new.ones ≡ (self.old.ones && eqb bit 1))
+                  | Some symbol ↦ (edge +ℤ pos (symbol + 1) ≡ pos 0)
+                        × (self.new.node ≡ 0) × (self.new.tail ≡ 0) × (self.new.ones ≡ true)
+                ]
+            ]
+        }
+    {
+        if bit > 1 { return Err(Error::Huffman); }
+        if edge < 0 {
+            let symbol = (0i32 - 1 - edge as i32) as u16;
+            self.node = 0;
+            self.tail = 0;
+            self.ones = true;
+            return Ok(Some(symbol));
+        }
+        if edge > 255 || self.tail >= 29 { return Err(Error::Huffman); }
+        self.node = edge as u8;
+        self.tail += 1;
+        self.ones = self.ones && bit == 1;
+        Ok(None)
+    }
+}
+
+// Keep both indexes and the bounded output in the checked implementation.
+// The exhaustive fixture checks the production rows against all 257 words.
+#[total]
+pub(crate) fn huffman(input: &[u8], limit: usize, table: &[[i16; 2]]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            Ok bytes ↦ (length bytes ≤ limit) × (length table.now ≡ 256)
+          | Err reason ↦ (reason ≡ types.hpack-Error.Huffman) ⊎ (reason ≡ types.hpack-Error.Limit)
+        ]
+    }
+{
+    if table.len() != 256 { return Err(Error::Huffman); }
+    let mut output = Vec::new();
+    let mut state = Bits { node: 0, tail: 0, ones: true };
+    for &byte in input {
+        for offset in 0u8..8 {
+            let bit = bit_at(byte, offset);
+            let edge = table[state.node as usize][bit as usize];
+            if let Some(symbol) = state.advance(bit, edge)? {
+                emit(&mut output, symbol, limit)?;
+            }
+        }
+    }
+    if !padding(state.node, state.tail, state.ones) { return Err(Error::Huffman); }
+    Ok(output)
 }

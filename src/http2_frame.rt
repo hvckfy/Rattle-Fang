@@ -3,12 +3,11 @@
 //! or implement stream state or flow control.
 //!
 //! The Rust-dialect codec retains compiler-generated safety obligations.
-//! Private Rattle-dialect numeric helpers state narrow contracts for the
-//! fixed-header length/stream value and the complete-frame end; exact hosted
-//! verification of this candidate is pending. The caller's syntax, flags,
-//! byte copy and state transitions are exercised by deterministic fixtures.
+//! Private Rattle helpers specify the fixed-header widths, bounded payload
+//! views, flag masks, continuation accounting and atomic output. Fixtures
+//! additionally cover caller dispatch, syntax and wire round trips.
 //! No unrestricted RFC, resource lifecycle, socket or flow-control theorem
-//! follows from these scalar helpers.
+//! follows from these helpers.
 
 mod bounds;
 
@@ -138,17 +137,6 @@ impl Kind {
             Self::Unknown(value) => value,
         }
     }
-
-    fn flags(self) -> u8 {
-        match self {
-            Self::Data => END_STREAM | PADDED,
-            Self::Headers => END_STREAM | END_HEADERS | PADDED | PRIORITY_FLAG,
-            Self::Settings | Self::Ping => ACK,
-            Self::PushPromise => END_HEADERS | PADDED,
-            Self::Continuation => END_HEADERS,
-            _ => 0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +196,7 @@ pub(super) fn raw_header(input: &[u8]) -> Option<Header> {
     Some(Header {
         length: bounds::length24(input[0], input[1], input[2]),
         kind,
-        flags: input[4] & kind.flags(),
+        flags: bounds::recognized_flags(kind, input[4]),
         stream: bounds::stream31(input[5], input[6], input[7], input[8]),
     })
 }
@@ -269,9 +257,8 @@ impl<'a> Settings<'a> {
     pub(super) fn len(&self) -> usize { self.bytes.len() / 6 }
 
     pub(super) fn get(&self, index: usize) -> Option<(u16, u32)> {
-        if index >= self.len() { return None; }
-        let start = index * 6;
-        Some((u16::from_be_bytes([self.bytes[start], self.bytes[start + 1]]), word(&self.bytes[start + 2..start + 6])))
+        let entry = bounds::setting(self.bytes, index)?;
+        Some((u16::from_be_bytes([entry[0], entry[1]]), word(&entry[2..])))
     }
 }
 
@@ -311,8 +298,7 @@ fn unpad(head: Header, bytes: &[u8]) -> Result<&[u8], FrameError> {
     if !head.has(PADDED) { return Ok(bytes); }
     if bytes.is_empty() { return Err(head.size_error()); }
     let count = usize::from(bytes[0]);
-    if count >= bytes.len() { return Err(connection(ErrorCode::Protocol)); }
-    Ok(&bytes[1..bytes.len() - count])
+    bounds::unpadded(bytes, count).ok_or_else(|| connection(ErrorCode::Protocol))
 }
 
 fn payload(head: Header, bytes: &[u8], sender: Peer) -> Result<Payload<'_>, FrameError> {
@@ -361,9 +347,9 @@ pub(super) struct Frame<'a> {
 }
 
 fn complete<'a>(head: Header, input: &'a [u8], sender: Peer) -> Result<Option<Frame<'a>>, FrameError> {
-    let Some(end) = bounds::frame_end(head.length, input.len()) else { return Ok(None); };
-    let payload = payload(head, &input[HEADER_BYTES..end], sender)?;
-    Ok(Some(Frame { header: head, payload, consumed: end }))
+    let Some(bytes) = bounds::payload_window(input, head.length) else { return Ok(None); };
+    let payload = payload(head, bytes, sender)?;
+    Ok(Some(Frame { header: head, payload, consumed: head.wire_length() }))
 }
 
 /// The only sequencing state in the codec: an unfinished HPACK field block.
@@ -382,15 +368,8 @@ impl FieldBlock {
     /// frames that must not interrupt an unfinished block.
     pub(super) fn header(&self, input: &[u8], limit: FrameLimit, sender: Peer) -> Result<Option<Header>, FrameError> {
         let Some(head) = raw_header(input) else { return Ok(None); };
-        if self.stream != 0 {
-            if head.kind != Kind::Continuation || head.stream != self.stream {
-                return Err(connection(ErrorCode::Protocol));
-            }
-            if self.continuations >= CONTINUATION_LIMIT || head.length > HEADER_BLOCK_LIMIT - self.bytes {
-                return Err(connection(ErrorCode::EnhanceYourCalm));
-            }
-        } else if head.kind == Kind::Continuation {
-            return Err(connection(ErrorCode::Protocol));
+        if let Some(code) = bounds::preflight(self, head.stream, head.kind == Kind::Continuation, head.length) {
+            return Err(connection(code));
         }
         validate_header(head, limit, sender)?;
         Ok(Some(head))
@@ -410,15 +389,9 @@ impl FieldBlock {
             _ => None,
         };
         if let Some(size) = fragment {
-            if size > HEADER_BLOCK_LIMIT - self.bytes { return Err(connection(ErrorCode::EnhanceYourCalm)); }
-            if head.ends_headers() {
-                self.stream = 0;
-                self.bytes = 0;
-                self.continuations = 0;
-            } else {
-                self.stream = head.stream;
-                self.bytes += size;
-                if head.kind == Kind::Continuation { self.continuations += 1; }
+            if let Some(code) = bounds::accept_fragment(self, head.stream, head.kind == Kind::Continuation,
+                size, head.ends_headers()) {
+                return Err(connection(code));
             }
         }
         Ok(Some(frame))
@@ -453,7 +426,7 @@ pub(super) enum EncodeError {
 /// The caller coordinates outgoing field-block sequencing and stream state.
 pub(super) fn encode(kind: Kind, flags: u8, stream: u32, bytes: &[u8], limit: FrameLimit,
     sender: Peer, output: &mut [u8]) -> Result<usize, EncodeError> {
-    if matches!(kind, Kind::Unknown(_)) || flags & !kind.flags() != 0 || stream > ID_MASK
+    if matches!(kind, Kind::Unknown(_)) || bounds::recognized_flags(kind, flags) != flags || stream > ID_MASK
         || bytes.len() > limit.0 {
         return Err(EncodeError::InvalidFrame);
     }
@@ -462,14 +435,10 @@ pub(super) fn encode(kind: Kind, flags: u8, stream: u32, bytes: &[u8], limit: Fr
         || !canonical_payload(head, bytes) {
         return Err(EncodeError::InvalidFrame);
     }
-    let Some(end) = bounds::frame_end(bytes.len(), output.len()) else {
-        return Err(EncodeError::OutputTooShort);
-    };
     let length = (bytes.len() as u32).to_be_bytes();
     let id = stream.to_be_bytes();
-    output[..HEADER_BYTES].copy_from_slice(&[length[1], length[2], length[3], kind.wire(), flags, id[0], id[1], id[2], id[3]]);
-    output[HEADER_BYTES..end].copy_from_slice(bytes);
-    Ok(end)
+    let header = [length[1], length[2], length[3], kind.wire(), flags, id[0], id[1], id[2], id[3]];
+    bounds::emit(&header, bytes, output).ok_or(EncodeError::OutputTooShort)
 }
 
 #[cfg(test)]
@@ -483,8 +452,10 @@ fn decode_error(input: &[u8], sender: Peer, scope: Scope, code: ErrorCode) {
 
 #[cfg(test)]
 fn all_splits<'a>(block: &mut FieldBlock, wire: &'a [u8], sender: Peer) -> Frame<'a> {
+    let before = (block.stream, block.bytes, block.continuations);
     for cut in 0..wire.len() {
         assert!(matches!(block.decode(&wire[..cut], FrameLimit::initial(), sender), Ok(None)));
+        assert_eq!((block.stream, block.bytes, block.continuations), before);
     }
     let frame = block.decode(wire, FrameLimit::initial(), sender).unwrap().unwrap();
     assert_eq!(frame.consumed, wire.len());
@@ -524,6 +495,15 @@ fn raw_header_numeric_widths_and_flag_mask_match_independent_wire_values() {
 
 #[test]
 fn frame_end_boundaries_preserve_exact_payload_and_output_tail() {
+    let mut sentinel = [0xa5; 16];
+    assert_eq!(bounds::emit(&[0; 8], b"x", &mut sentinel), None);
+    assert_eq!(bounds::emit(&[0; 10], b"x", &mut sentinel), None);
+    assert_eq!(sentinel, [0xa5; 16]);
+    assert_eq!(bounds::payload_window(&sentinel, usize::MAX), None);
+    assert_eq!(bounds::unpadded(&sentinel, usize::MAX), None);
+    assert_eq!(bounds::unpadded(&[], 0), None);
+    assert_eq!(bounds::unpadded(&[0], 0), Some(b"".as_slice()));
+    assert_eq!(bounds::unpadded(&[2, b'x', 0, 0], 2), Some(b"x".as_slice()));
     for length in [0usize, 1, 255, 256, 16384, 16777215] {
         let end = 9 + length;
         assert_eq!(bounds::frame_end(length, end - 1), None);
@@ -742,9 +722,12 @@ fn concatenated_frames_and_partial_continuations() {
 fn field_block_rejects_all_interleaved_types_and_wrong_stream() {
     for kind in [0,1,2,3,4,5,6,7,8,10,255] {
         let mut block = FieldBlock::new();
-        all_splits(&mut block, &[0,0,0,1,0,0,0,0,1], Peer::Client);
+        all_splits(&mut block, &[0,0,1,1,0,0,0,0,1,0x82], Peer::Client);
         assert!(matches!(block.header(&[0,0,0,kind,0,0,0,0,1], FrameLimit::initial(), Peer::Client),
             Err(FrameError { scope: Scope::Connection, code: ErrorCode::Protocol })));
+        assert!(matches!(block.decode(&[0,0,0,kind,0,0,0,0,1], FrameLimit::initial(), Peer::Client),
+            Err(FrameError { scope: Scope::Connection, code: ErrorCode::Protocol })));
+        assert_eq!((block.stream, block.bytes, block.continuations), (1, 1, 0));
     }
     let mut block = FieldBlock::new();
     all_splits(&mut block, &[0,0,4,5,0,0,0,0,1,0,0,0,2], Peer::Server);
@@ -765,6 +748,8 @@ fn continuation_count_and_compressed_bytes_are_bounded() {
     }
     assert!(matches!(block.header(&[0,0,0,9,4,0,0,0,1], FrameLimit::initial(), Peer::Client),
         Err(FrameError { scope: Scope::Connection, code: ErrorCode::EnhanceYourCalm })));
+    assert_eq!(bounds::accept_fragment(&mut block, 1, true, 0, true), Some(ErrorCode::EnhanceYourCalm));
+    assert_eq!((block.stream, block.bytes, block.continuations), (1, 0, CONTINUATION_LIMIT));
 
     let mut block = FieldBlock::new();
     let mut wire = vec![0u8; HEADER_BYTES + DEFAULT_FRAME_LIMIT];
@@ -776,7 +761,10 @@ fn continuation_count_and_compressed_bytes_are_bounded() {
     all_splits(&mut block, &wire, Peer::Client);
     assert!(matches!(block.header(&[0,0,1,9,4,0,0,0,1], FrameLimit::initial(), Peer::Client),
         Err(FrameError { scope: Scope::Connection, code: ErrorCode::EnhanceYourCalm })));
+    assert_eq!(bounds::accept_fragment(&mut block, 1, true, 1, true), Some(ErrorCode::EnhanceYourCalm));
+    assert_eq!((block.stream, block.bytes, block.continuations), (1, HEADER_BLOCK_LIMIT, 1));
     all_splits(&mut block, &[0,0,0,9,4,0,0,0,1], Peer::Client);
+    assert_eq!((block.stream, block.bytes, block.continuations), (0, 0, 0));
     all_splits(&mut block, &[0,0,0,1,4,0,0,0,3], Peer::Client);
 }
 

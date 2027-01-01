@@ -1,6 +1,6 @@
 //! Optional single-attempt TLS operations. Synchronous entries still require
 //! positive timeouts. Zero selects one attempt through the same eight imports.
-use super::{failure, ffi, HttpsServer, Session};
+use super::{failure, ffi, handshake, HttpsServer, Session};
 use fang::{run_ready_http1, CompletionConfig, ReadyHttpConfig, ReadyHttpTransport, ReadyStep, Router};
 use std::io;
 use std::net::TcpStream;
@@ -43,8 +43,9 @@ impl HttpsServer {
     pub fn run_ready(&self, router: &Router, stop: &AtomicBool, completion: Option<CompletionConfig>) -> io::Result<()> {
         {
             let mut active = self.active.lock().map_err(|_| io::ErrorKind::Other)?;
-            if *active != 0 { return Err(io::ErrorKind::WouldBlock.into()); }
-            *active = self.capacity;
+            if !handshake::reserve(&mut *active, self.capacity, true) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
         }
         let limits = ReadyHttpConfig { connections: self.capacity, max_requests: self.max_requests,
             handshake_timeout: self.handshake_timeout, completion };
@@ -52,7 +53,8 @@ impl HttpsServer {
             let context = self.context.lock().map_err(|_| io::ErrorKind::Other)?;
             Session::new(&context, socket)
         });
-        *self.active.lock().map_err(|_| io::ErrorKind::Other)? = 0;
+        let mut active = self.active.lock().map_err(|_| io::ErrorKind::Other)?;
+        if !handshake::release(&mut *active, self.capacity) { return Err(io::ErrorKind::Other.into()); }
         result
     }
 }

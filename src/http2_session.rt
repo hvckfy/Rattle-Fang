@@ -9,13 +9,15 @@ use crate::http2_state::{self as state, Connection, ControlBudget, DataAdmission
 use crate::{hpack, protocol, BodyReader, Request, Response, Router};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod transitions;
 
 const BODY_LIMIT: usize = 65536;
 const STREAM_BYTES: usize = 2 * BODY_LIMIT;
 const STREAM_LIMIT: usize = 16;
-const FRAME_BYTES: usize = frame::HEADER_BYTES + frame::DEFAULT_FRAME_LIMIT;
 const PROTOCOL: u32 = 1;
 const INTERNAL: u32 = 2;
 const FLOW_CONTROL: u32 = 3;
@@ -159,20 +161,22 @@ impl<'a> Work<'a> {
     /// Called only on an application worker. The initial HTTP/2 subset
     /// supports buffered callbacks, not BodyReader-based streaming callbacks.
     #[cfg(test)]
-    fn run(self, router: &Router) -> Completion<'a> { self.run_at(router, 0, Instant::now()) }
+    fn run(self, router: &Router) -> Completion<'a> { self.run_at(router, 0, Instant::now(), &AtomicBool::new(false)) }
 
     /// The mailbox may drop a cancelled task only while it still owns the
     /// waiting Work. A worker-dequeued task remains charged until completion.
     pub(super) fn cancelled(&self) -> bool { *self.gate.lock().unwrap() == TaskGate::Cancelled }
 
-    pub(super) fn run_at(self, router: &Router, now: u64, origin: Instant) -> Completion<'a> {
+    pub(super) fn run_at(self, router: &Router, now: u64, origin: Instant, stop: &AtomicBool) -> Completion<'a> {
         let Work { identity, id, mut request, reservation, gate, deadline, admitted_at, header_bytes } = self;
         let absolute = origin.checked_add(Duration::from_millis(deadline));
         let admitted_absolute = origin.checked_add(Duration::from_millis(admitted_at));
         let admitted = {
             let mut gate = gate.lock().unwrap();
-            if *gate == TaskGate::Queued && now < deadline && absolute.is_some() && admitted_absolute.is_some() { *gate = TaskGate::Started; true }
-            else { *gate = TaskGate::Cancelled; false }
+            // The worker can wait for this lock after sampling the mailbox
+            // clock. Recheck the deadline at the actual admission point.
+            let live = matches!((absolute, Instant::try_now()), (Some(end), Ok(at)) if at < end);
+            transitions::start(&mut *gate, now, deadline, live && admitted_absolute.is_some(), stop.load(Ordering::Acquire))
         };
         if admitted {
             if let (Some(deadline), Some(admitted_at)) = (absolute, admitted_absolute) {
@@ -189,7 +193,7 @@ impl<'a> Work<'a> {
                 Ok(crate::routing::Outcome::Normal(draft)) | Ok(crate::routing::Outcome::Terminal(draft)) => {
                     // Drop arbitrary producer/upgrade/deferred captures on this
                     // worker; no unsupported callback enters a completion queue.
-                    if draft.producer.is_some() || draft.upgrade.is_some() || draft.deferred.is_some() {
+                    if !transitions::buffered(draft.producer.is_some(), draft.upgrade.is_some(), draft.deferred.is_some()) {
                         WorkResult::Status(b"501")
                     } else { WorkResult::Draft(draft) }
                 },
@@ -316,14 +320,17 @@ impl<'a> Session<'a> {
     pub(super) fn frame_length(&self, input: &[u8]) -> Result<Option<usize>, Fatal> {
         if !self.preface { return Err(Fatal(PROTOCOL)); }
         match self.field_block.header(input, FrameLimit::initial(), Peer::Client) {
-            Ok(Some(header)) => Ok(Some(header.wire_length())),
+            Ok(Some(header)) => {
+                let length = transitions::wire_length(header.length()).ok_or(Fatal(FRAME_SIZE))?;
+                Ok(Some(length))
+            },
             Ok(None) => Ok(None),
             Err(error) => match error.scope {
                 frame::Scope::Connection => Err(Fatal(error.code.wire())),
                 frame::Scope::Stream(_) => {
                     let Some(header) = frame::raw_header(input) else { return Err(Fatal(INTERNAL)); };
-                    if header.wire_length() > FRAME_BYTES { Err(Fatal(error.code.wire())) }
-                    else { Ok(Some(header.wire_length())) }
+                    let length = transitions::wire_length(header.length()).ok_or(Fatal(error.code.wire()))?;
+                    Ok(Some(length))
                 }
             },
         }
@@ -434,7 +441,7 @@ impl<'a> Session<'a> {
     pub(super) fn receive(&mut self, input: &[u8], now: u64) -> Result<(), Fatal> {
         if self.fatal || !self.preface { return Err(Fatal(PROTOCOL)); }
         let Some(header) = frame::raw_header(input) else { return Err(Fatal(FRAME_SIZE)); };
-        if header.wire_length() != input.len() || input.len() > FRAME_BYTES { return Err(Fatal(FRAME_SIZE)); }
+        if transitions::wire_length(header.length()) != Some(input.len()) { return Err(Fatal(FRAME_SIZE)); }
         self.state.require_first(header.kind()).map_err(|error| Fatal(error.code.wire()))?;
         if header.kind() != Kind::Data || header.length() == 0 {
             self.state.control(now).map_err(|error| Fatal(error.code.wire()))?;
@@ -473,7 +480,7 @@ impl<'a> Session<'a> {
 
     fn headers(&mut self, id: u32, remote_end: bool, end_headers: bool, fragment: &[u8], now: u64) -> Result<(), Fatal> {
         let mut reservation = Reservation::new(Some(self.budget));
-        let admitted = self.slots.len() < STREAM_LIMIT && reservation.hold(STREAM_BYTES);
+        let admitted = transitions::vacant(self.slots.len(), self.index(id).is_some()) && reservation.hold(STREAM_BYTES);
         let disposition = self.state.begin_headers(id, remote_end, admitted, now).map_err(|error| Fatal(error.code.wire()))?;
         let reservation = if disposition == HeaderAdmission::Opened { Some(reservation) } else { None };
         self.pending = Some(Pending { id, disposition, end: remote_end, reservation, deadline: now.saturating_add(READ_MILLIS), admitted_at: now });
@@ -496,7 +503,7 @@ impl<'a> Session<'a> {
                 let Some(reservation) = pending.reservation else { return Err(Fatal(INTERNAL)); };
                 match head {
                     Ok(head) => {
-                        if self.slots.len() >= STREAM_LIMIT { return Err(Fatal(INTERNAL)); }
+                        if !transitions::vacant(self.slots.len(), self.index(id).is_some()) { return Err(Fatal(INTERNAL)); }
                         let header_bytes = head.header_bytes();
                         self.slots.push(Slot { id, phase: Phase::Collect { head, body: Vec::new(), reservation }, deadline: pending.deadline, admitted_at: pending.admitted_at, header_bytes });
                         if pending.end { self.ready(id)?; }
@@ -611,16 +618,16 @@ impl<'a> Session<'a> {
 
     pub(super) fn complete_at(&mut self, completion: Completion<'a>, now: u64) -> Result<(), Fatal> {
         let Completion { identity, id, method, result, reservation } = completion;
-        if identity != self.identity || self.fatal || !self.state.can_publish(id) { return Ok(()); }
+        if !transitions::belongs(&self.identity, &identity, self.fatal) || !self.state.can_publish(id) { return Ok(()); }
         let Some(index) = self.index(id) else { return Ok(()); };
         let admitted = match &self.slots[index].phase {
-            Phase::Running(Some(gate)) => *gate.lock().unwrap() == TaskGate::Started,
+            Phase::Running(Some(gate)) => transitions::publish(*gate.lock().unwrap(), now, self.slots[index].deadline),
             _ => return Ok(()),
         };
         // The worker completed before it entered this mailbox. No handler can
         // change its gate after publication, and only this owner cancels it
         // from the connection side. Never publish a latched cancellation.
-        if !admitted || now >= self.slots[index].deadline { return self.reset_local(id, CANCEL); }
+        if !admitted { return self.reset_local(id, CANCEL); }
         let limit = self.state.peer_header_list();
         let response = match result {
             WorkResult::Cancelled => return self.reset_local(id, CANCEL),
@@ -661,7 +668,7 @@ impl<'a> Session<'a> {
             self.slots[index].phase = phase;
             self.slots[index].deadline = now.saturating_add(WRITE_MILLIS);
         } else {
-            if self.slots.len() >= STREAM_LIMIT { return Err(Fatal(INTERNAL)); }
+            if !transitions::vacant(self.slots.len(), false) { return Err(Fatal(INTERNAL)); }
             self.slots.push(Slot { id, phase, deadline: now.saturating_add(WRITE_MILLIS), admitted_at: now, header_bytes: 0 });
         }
         Ok(())
@@ -691,7 +698,7 @@ impl<'a> Session<'a> {
             let Some(fields) = &reply.trailers else { return Ok(false); };
             (fields, reply.trailer_pos, true)
         } else { (&reply.fields, reply.header_pos, reply.body.is_empty() && reply.trailers.is_none()) };
-        let length = (fields.len() - start).min(self.state.max_send_frame());
+        let length = transitions::fragment(fields.len(), start, self.state.max_send_frame()).ok_or(Fatal(INTERNAL))?;
         let last = start + length == fields.len();
         let kind = if start == 0 { Kind::Headers } else { Kind::Continuation };
         let flags = (if last { END_HEADERS } else { 0 }) | (if start == 0 && terminal { END_STREAM } else { 0 });
@@ -704,12 +711,13 @@ impl<'a> Session<'a> {
         let Some(index) = self.index(id) else { return Ok(false); };
         let Phase::Reply(reply) = &self.slots[index].phase else { return Ok(false); };
         if reply.cancelled || !reply.header_done || reply.body_pos == reply.body.len() { return Ok(false); }
-        let left = reply.body.len() - reply.body_pos;
+        let left = reply.body.len().checked_sub(reply.body_pos).ok_or(Fatal(INTERNAL))?;
         let length = self.state.send_allowance(id, left.min(self.state.max_send_frame()));
         if length == 0 { return Ok(false); }
         let terminal = length == left && reply.trailers.is_none();
+        let payload = transitions::segment(&reply.body, reply.body_pos, length).ok_or(Fatal(INTERNAL))?;
         if !self.state.select_data(id, length, terminal) { return Ok(false); }
-        let bytes = wire(Kind::Data, if terminal { END_STREAM } else { 0 }, id, &reply.body[reply.body_pos..reply.body_pos + length])?;
+        let bytes = wire(Kind::Data, if terminal { END_STREAM } else { 0 }, id, payload)?;
         self.current = Some(Output { bytes, offset: 0, sent: Sent::Data { id, length, terminal } });
         Ok(true)
     }
@@ -757,7 +765,11 @@ impl<'a> Session<'a> {
                 }
             }
         }
-        Ok(self.current.as_ref().map(|current| &current.bytes[current.offset..]))
+        let Some(current) = &self.current else { return Ok(None); };
+        let header = match current.sent { Sent::Header { id, .. } => Some(id), _ => None };
+        if !transitions::permitted(self.header_lock, header) { return Err(Fatal(INTERNAL)); }
+        let suffix = transitions::suffix(&current.bytes, current.offset).ok_or(Fatal(INTERNAL))?;
+        Ok(Some(suffix))
     }
 
     /// Account exactly the bytes accepted by the socket write. A complete
@@ -774,8 +786,8 @@ impl<'a> Session<'a> {
                 _ => (),
             }
         }
-        current.offset += count;
-        if current.offset != current.bytes.len() { return Ok(()); }
+        let complete = transitions::advance(&mut current.offset, current.bytes.len(), count).ok_or(Fatal(INTERNAL))?;
+        if !complete { return Ok(()); }
         let Some(current) = self.current.take() else { return Err(Fatal(INTERNAL)); };
         match current.sent {
             Sent::Control(control) => {
@@ -799,11 +811,17 @@ impl<'a> Session<'a> {
             Sent::Header { id, length, last, terminal, trailing } => {
                 let Some(index) = self.index(id) else { return Err(Fatal(INTERNAL)); };
                 let Phase::Reply(reply) = &mut self.slots[index].phase else { return Err(Fatal(INTERNAL)); };
-                if trailing { reply.trailer_pos += length; }
-                else { reply.header_pos += length; }
+                let complete = if trailing {
+                    let Some(fields) = &reply.trailers else { return Err(Fatal(INTERNAL)); };
+                    transitions::advance(&mut reply.trailer_pos, fields.len(), length)
+                } else {
+                    transitions::advance(&mut reply.header_pos, reply.fields.len(), length)
+                };
+                if complete != Some(last) || !transitions::finish_fragment(&mut self.header_lock, id, last) {
+                    return Err(Fatal(INTERNAL));
+                }
                 if last {
                     reply.header_done = true;
-                    self.header_lock = None;
                     if reply.cancelled { self.remove(id); }
                     else if terminal { self.finish_reply(id)?; }
                 }
@@ -811,7 +829,9 @@ impl<'a> Session<'a> {
             Sent::Data { id, length, terminal } => {
                 if !self.state.finish_selected() { return Err(Fatal(INTERNAL)); }
                 if let Some(index) = self.index(id) {
-                    if let Phase::Reply(reply) = &mut self.slots[index].phase { reply.body_pos += length; }
+                    let Phase::Reply(reply) = &mut self.slots[index].phase else { return Err(Fatal(INTERNAL)); };
+                    let end = transitions::advance(&mut reply.body_pos, reply.body.len(), length).ok_or(Fatal(INTERNAL))?;
+                    if terminal != (end && reply.trailers.is_none()) { return Err(Fatal(INTERNAL)); }
                     if terminal { self.finish_reply(id)?; }
                 }
             }
@@ -830,6 +850,20 @@ impl<'a> Session<'a> {
             self.state.abort_stream(id);
             self.queue(Control::Reset(id, 0))?;
         }
+        Ok(())
+    }
+
+    /// Local shutdown closes admission to new callbacks. A remote GOAWAY
+    /// alone can still let previously dispatched work enter its handler.
+    pub(super) fn stop(&mut self) -> Result<(), Fatal> {
+        self.begin_drain()?;
+        let mut queued = Vec::new();
+        for slot in &self.slots {
+            if let Phase::Running(Some(gate)) = &slot.phase {
+                if transitions::cancel_queued(&mut *gate.lock().unwrap()) { queued.push(slot.id); }
+            }
+        }
+        for id in queued { self.reset_local(id, REFUSED)?; }
         Ok(())
     }
 
@@ -1032,7 +1066,11 @@ fn preface_headers_data_router_and_partial_output_are_connected() {
     let update = session.output().unwrap().unwrap().to_vec();
     assert_eq!(update, &[0,0,4,8,0,0,0,0,0,0,0,0,3]);
     assert_eq!(session.state.receive_available(), 65532);
+    assert_eq!(session.wrote(0), Err(Fatal(INTERNAL)));
+    assert_eq!(session.wrote(update.len() + 1), Err(Fatal(INTERNAL)));
+    assert_eq!(session.output().unwrap().unwrap(), update.as_slice());
     session.wrote(1).unwrap();
+    assert_eq!(session.wrote(update.len()), Err(Fatal(INTERNAL)));
     assert_eq!(session.state.receive_available(), 65532);
     assert_eq!(session.output().unwrap().unwrap(), &update[1..]);
     session.wrote(update.len() - 1).unwrap();
@@ -1109,6 +1147,31 @@ fn reset_after_partial_header_finishes_cursor_but_never_sends_body() {
     session.wrote(header.len() - 1).unwrap();
     assert!(session.output().unwrap().is_none());
     assert_eq!(budget.left(), STREAM_BYTES);
+
+    // Force a second fragment at the already-encoded boundary. After a
+    // reset, even a queued PING ack must wait for all continuation bytes.
+    let mut split = established(&budget);
+    let work = queue_test_work(&mut split, 1);
+    split.complete(work.run(&router())).unwrap();
+    let Phase::Reply(reply) = &mut split.slots[0].phase else { panic!("missing reply"); };
+    reply.fields = vec![0x88; frame::DEFAULT_FRAME_LIMIT + 1];
+    reply.fields[0] = 0x20;
+    let first = take_wire(&mut split).unwrap();
+    assert_eq!(kind(&first), Kind::Headers);
+    assert_eq!(first[4] & END_HEADERS, 0);
+    split.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    split.receive(&client(Kind::Ping, 0, 0, b"12345678"), 0).unwrap();
+    let next = split.output().unwrap().unwrap().to_vec();
+    assert_eq!(kind(&next), Kind::Continuation);
+    assert_eq!(next[4], END_HEADERS);
+    assert_eq!(budget.left(), 0);
+    split.wrote(next.len() - 1).unwrap();
+    assert_eq!(split.output().unwrap().unwrap(), &[0x88]);
+    assert_eq!(budget.left(), 0);
+    split.wrote(1).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+    assert_eq!(kind(&take_wire(&mut split).unwrap()), Kind::Ping);
+    assert!(split.output().unwrap().is_none());
 }
 
 #[test]
@@ -1186,6 +1249,24 @@ fn goaway_last_dispatched_and_new_headers_are_not_routed() {
     assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Headers);
     assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Data);
     assert!(session.drained());
+
+    // A local stop preserves an already-started result, but never starts
+    // the queued callback. The latter remains charged until Work drops.
+    let mut local = established(&budget);
+    let started = queue_test_work(&mut local, 1).run(&router());
+    let queued = queue_test_work(&mut local, 3);
+    local.stop().unwrap();
+    assert!(queued.cancelled());
+    assert_eq!(budget.left(), 0);
+    drop(queued);
+    assert_eq!(budget.left(), STREAM_BYTES);
+    local.complete(started).unwrap();
+    assert_eq!(kind(&take_wire(&mut local).unwrap()), Kind::Goaway);
+    assert_eq!(take_wire(&mut local).unwrap(), &[0,0,4,3,0,0,0,0,3,0,0,0,7]);
+    assert_eq!(kind(&take_wire(&mut local).unwrap()), Kind::Headers);
+    assert_eq!(kind(&take_wire(&mut local).unwrap()), Kind::Data);
+    assert!(local.drained());
+    assert_eq!(budget.left(), 2 * STREAM_BYTES);
 }
 
 #[test]
@@ -1204,6 +1285,9 @@ fn malformed_header_sequence_and_oversize_are_connection_bounded() {
 
 #[test]
 fn foreign_and_replaced_session_completions_never_publish() {
+    assert!(!transitions::vacant(0, true));
+    assert!(!transitions::vacant(STREAM_LIMIT, false));
+    assert!(transitions::vacant(STREAM_LIMIT - 1, false));
     let budget = BodyBudget::new(3 * STREAM_BYTES);
     let mut a = established_as(Identity::new(0, 1), &budget);
     let mut b = established_as(Identity::new(1, 1), &budget);
@@ -1461,6 +1545,15 @@ fn unsupported_producer_is_discarded_on_worker_before_completion() {
 #[test]
 fn queued_work_cancelled_or_expired_before_callback_never_invokes_handler() {
     fn forbidden(_: &Request) -> Result<Response, crate::RequestError> { panic!("cancelled callback invoked") }
+    let mut gate = TaskGate::Queued;
+    assert!(!transitions::start(&mut gate, 0, 1, false, false));
+    assert!(!transitions::start(&mut gate, 0, 1, true, false));
+    assert!(!transitions::publish(gate, 0, 1));
+    let mut gate = TaskGate::Queued;
+    assert!(transitions::start(&mut gate, 0, 1, true, false));
+    assert!(transitions::publish(gate, 0, 1));
+    assert!(!transitions::publish(gate, 1, 1));
+    assert!(!transitions::start(&mut gate, 0, 1, true, false));
     let mut builder = crate::RouterBuilder::new(&[]);
     builder.add_pattern(b"GET", b"/", forbidden, &[]).unwrap();
     let router = builder.build().unwrap();
@@ -1469,15 +1562,22 @@ fn queued_work_cancelled_or_expired_before_callback_never_invokes_handler() {
     session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
     let work = session.take_work_at(0).unwrap();
     session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 1).unwrap();
-    let completion = work.run_at(&router, 2, Instant::now());
+    let completion = work.run_at(&router, 2, Instant::now(), &AtomicBool::new(false));
     assert!(matches!(&completion.result, WorkResult::Cancelled));
     session.complete_at(completion, 2).unwrap();
     assert_eq!(budget.left(), STREAM_BYTES);
     session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &request_block(b"GET", &[])), 3).unwrap();
     let work = session.take_work_at(3).unwrap();
-    let completion = work.run_at(&router, 30003, Instant::now());
+    let completion = work.run_at(&router, 30003, Instant::now(), &AtomicBool::new(false));
     assert!(matches!(&completion.result, WorkResult::Cancelled));
     session.complete_at(completion, 30003).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+
+    // The worker may see stop before the connection owner processes it.
+    let work = queue_test_work(&mut session, 5);
+    let completion = work.run_at(&router, 0, Instant::now(), &AtomicBool::new(true));
+    assert!(matches!(&completion.result, WorkResult::Cancelled));
+    session.complete_at(completion, 0).unwrap();
     assert_eq!(budget.left(), STREAM_BYTES);
 }
 

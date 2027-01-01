@@ -26,6 +26,10 @@ CASES = (
     ("refill", "tokens + elapsed * 256", "tokens + elapsed * 64"),
     ("spend_token", "if tokens < 1000", "if tokens <= 1000"),
     ("processed_high_water", "if current < id { id } else { current }", "if current < id { current } else { id }"),
+    ("remove_index", "send.remove(removed.id);", "send.remove(0);"),
+    ("dispatch", "entry.dispatched = true;", "entry.dispatched = false;"),
+    ("impl-SettingsCursor-next", "self.consumed += 1;", "self.consumed = 0;"),
+    ("apply_setting", "5 => *frame = value as usize", "5 => *frame = 0"),
     ("freeze_cutoff", "Some(previous) => previous, None => processed", "Some(_) => processed, None => processed"),
 )
 
@@ -76,7 +80,7 @@ def main():
             checked_result(work, method)
             source.write_text(original)
         checked_result(work, None)
-        print("Restored candidate accepted; all eleven planted defects rejected", flush=True)
+        print("Restored candidate accepted; all fifteen planted defects rejected", flush=True)
 
 
 if __name__ == "__main__":

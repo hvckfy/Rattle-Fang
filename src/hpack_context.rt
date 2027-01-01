@@ -47,6 +47,7 @@ pub(crate) struct FieldList {
     fields: Vec<Header>,
     bytes: usize,
     ghost charged: { bytes ≡ specs.hpack_sum specs.hpack_width fields },
+    ghost sized: { specs.h2_field_sizes fields ≡ true },
     ghost bounded: { (bytes ≤ types.hpack-MAX_LIST_BYTES) × (length fields ≤ types.hpack-MAX_FIELDS) },
 }
 
@@ -102,6 +103,7 @@ impl FieldList {
         ensures {
             (result ≡ self.fields) × (length result ≤ types.hpack-MAX_FIELDS)
             × (specs.hpack_sum specs.hpack_width result ≤ types.hpack-MAX_LIST_BYTES)
+            × (specs.h2_field_sizes result ≡ true)
         }
     {
         self.fields
@@ -334,6 +336,17 @@ impl Decoder {
             self.old.poisoned ≡ true → (result ≡ Err types.hpack-Error.Poisoned)
                 × (self.new ≡ self.old)
         }
+        ensures decoded {
+            elim result [
+                Err _ ↦ ⊤
+              | Ok maybe ↦ elim maybe [
+                    None ↦ ⊤
+                  | Some fields ↦ (length fields ≤ types.hpack-MAX_FIELDS)
+                      × (specs.hpack_sum specs.hpack_width fields ≤ types.hpack-MAX_LIST_BYTES)
+                      × (specs.h2_field_sizes fields ≡ true)
+                ]
+            ]
+        }
         ensures error_clears {
             elim result [
                 Err _ ↦ (self.new.poisoned ≡ true) × (self.new.block ≡ [])
@@ -363,7 +376,7 @@ impl Decoder {
             }
         };
         match crate::hpack::decode_block(&mut self.table, &block) {
-            Ok(fields) => Ok(Some(fields)),
+            Ok(fields) => Ok(Some(fields.finish())),
             Err(error) => {
                 self.poison();
                 Err(error)
@@ -472,5 +485,44 @@ pub(crate) fn append_literal_prefix(output: &mut Vec<u8>, name: &[u8], explicit:
     let sensitive = never_index(name, explicit);
     output.push(literal_first(index, sensitive));
     if index >= 15 { output.push((index - 15) as u8); }
+    Ok(())
+}
+
+// The field budget bounds the seven-bit length to three bytes. Reserve
+// space for both prefix and payload before changing the output.
+#[total]
+pub(crate) fn write_string(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures {
+        let size = length bytes.now in
+        let prefix = specs.hpack_length size in
+        elim result [
+            Ok _ ↦ (size ≤ types.hpack-MAX_FIELD_BYTES)
+                × (length output.new ≤ types.hpack-MAX_BLOCK_BYTES)
+                × (output.new ≡ output.old ++ prefix ++ bytes.now)
+          | Err reason ↦ (reason ≡ types.hpack-Error.Limit) × (output.new ≡ output.old)
+                × ((types.hpack-MAX_FIELD_BYTES < size)
+                    ⊎ (types.hpack-MAX_BLOCK_BYTES < length output.old + length prefix + size))
+        ]
+    }
+{
+    let size = bytes.len();
+    if size > MAX_FIELD_BYTES { return Err(Error::Limit); }
+    let width = if size < 127 { 1 } else if size < 255 { 2 } else { 3 };
+    if output.len() > MAX_BLOCK_BYTES || width + size > MAX_BLOCK_BYTES - output.len() {
+        return Err(Error::Limit);
+    }
+    if size < 127 {
+        output.push(size as u8);
+    } else {
+        output.push(127);
+        let rest = size - 127;
+        if rest < 128 {
+            output.push(rest as u8);
+        } else {
+            output.push(128 + (rest % 128) as u8);
+            output.push((rest / 128) as u8);
+        }
+    }
+    output.extend_from_bytes(bytes);
     Ok(())
 }

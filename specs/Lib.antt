@@ -12,12 +12,14 @@ pub mod TrustedProxies
 pub mod Whitespace
 
 pub from RattleIntegers.Integer use leb_ℤ, positive_part
+pub from Rattle.alloc.specs.Vec use swap_remove as h2_swap_remove, HasAt as H2At
 from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Rattle.fang.types use MAX_STREAM_LIMIT, protocol-QueryIntegerError as QueryIntegerError
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
 from native.Bool use eqb, leb, ltb
 from native.List use length
-from Rattle.fang.types use hpack-Header
+from Rattle.fang.types use hpack-Header, hpack-Error as HpackError, hpack_integer-Integer, hpack-MAX_FIELD_BYTES
+from Prim.Native.Nat use ◌/◌
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
@@ -67,6 +69,38 @@ unsigned text =
           | Some n ↦ cond (ltb n (2 ^ 64)) (Ok n) (Err QueryIntegerError.OutOfRange)
         ])
 
+-- The first byte is already consumed by the representation parser. Count
+-- only bytes examined from its suffix, including a rejected final digit.
+abbrev pub hpack_done : Result ℕ HpackError → ℕ → hpack_integer-Integer
+hpack_done answer count = record { value = answer; used = count }
+
+-- RFC 7541 §5.1, with natural-number arithmetic before the u32 bound.
+abbrev pub hpack_digits : (value factor used : ℕ) → List ℕ → hpack_integer-Integer
+hpack_digits _ _ used [] = hpack_done (Err HpackError.Truncated) used
+hpack_digits value factor used (byte ∷ rest) =
+    let next = value + (byte % 128) * factor in
+    cond (ltb 4294967295 next) (hpack_done (Err HpackError.Integer) (used + 1))
+        (cond (ltb byte 128) (hpack_done (Ok next) (used + 1))
+            (cond (ltb used 4 && leb (factor * 128) 4294967295)
+                (hpack_digits next (factor * 128) (used + 1) rest)
+                (hpack_done (Err HpackError.Integer) (used + 1))))
+
+abbrev pub hpack_integer : ℕ → ℕ → List ℕ → hpack_integer-Integer
+hpack_integer first mask suffix =
+    let prefix = first % (mask + 1) in
+    cond (ltb prefix mask) (hpack_done (Ok prefix) 0) (hpack_digits prefix 1 0 suffix)
+
+-- Literal strings of at most 8192 octets require at most two continuations.
+abbrev pub hpack_length : ℕ → List ℕ
+hpack_length size = cond (ltb size 127) [ size ]
+    (cond (ltb size 255) [ 127, size - 127 ]
+        [ 127, 128 + (size - 127) % 128, (size - 127) / 128 ])
+
+-- Interpret the actual writer's prefix in front of an arbitrary payload.
+abbrev pub hpack_read_length : List ℕ → hpack_integer-Integer
+hpack_read_length [] = hpack_done (Err HpackError.Truncated) 0
+hpack_read_length (first ∷ suffix) = hpack_integer first 127 suffix
+
 -- Charge the actual stored fields in their oldest-first order.
 abbrev pub hpack_sum {ℓ} : {A : Type ℓ} → (A → ℕ) → List A → ℕ
 hpack_sum _ [] = 0
@@ -74,6 +108,13 @@ hpack_sum width (field ∷ rest) = width field + hpack_sum width rest
 
 abbrev pub hpack_width : hpack-Header → ℕ
 hpack_width field = length field.name + length field.value + 32
+
+-- A small aggregate alone does not imply the separate per-field bound.
+-- Shared by the HPACK decoder and the HTTP/2 field validator.
+abbrev pub h2_field_sizes : List hpack-Header → Bool
+h2_field_sizes [] = true
+h2_field_sizes (field ∷ rest) =
+    leb (length field.name + length field.value) hpack-MAX_FIELD_BYTES && h2_field_sizes rest
 
 -- Stop at the first fitting suffix; this rules out evicting an extra entry.
 abbrev pub hpack_trim : (budget used : ℕ) → List hpack-Header → List hpack-Header

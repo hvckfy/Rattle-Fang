@@ -115,12 +115,12 @@ impl Connection {
     }
 
     fn idle(&self, id: u32) -> bool {
-        id == 0 || id % 2 == 0 || id > self.history.highest()
+        admission::idle(self.history.highest(), id)
     }
 
     fn reap(&mut self, id: u32) {
         if let Some(index) = self.index(id) {
-            if self.streams[index].local_end && self.streams[index].remote_end {
+            if admission::finished(&self.streams[index]) {
                 self.remove_index(index);
             }
         }
@@ -184,13 +184,6 @@ impl Connection {
         } else { Ok(()) }
     }
 
-    /// Call only after the complete local SETTINGS frame has been written.
-    /// Selection or a partial write does not create an acknowledgeable frame.
-    /// ACKs are not applications of peer settings.
-    pub(super) fn settings_written(&mut self) -> bool {
-        admission::settings_written(&mut self.local_settings_pending)
-    }
-
     /// Process SETTINGS in wire order, including duplicates. All frames from
     /// the first prototype server are already capped to 16 KiB, even when
     /// the peer permits larger frames. Error is connection-terminal.
@@ -201,15 +194,12 @@ impl Connection {
             }
             return Ok(());
         }
-        for index in 0..entries.len() {
+        let mut sequence = admission::SettingsCursor::new(entries.len());
+        while let Some(index) = sequence.next() {
             let Some((id, value)) = entries.get(index) else { return Err(connection(ErrorCode::Protocol)); };
-            match id {
-                1 => self.peer_table = value,
-                2 => self.peer_push = value != 0,
-                4 => self.initial_window(value)?,
-                5 => self.peer_frame = value as usize,
-                6 => self.peer_header_list = Some(value),
-                _ => (), // MAX_CONCURRENT_STREAMS only bounds server-initiated push here.
+            if let Some(window) = admission::apply_setting(id, value, &mut self.peer_table,
+                &mut self.peer_push, &mut self.peer_frame, &mut self.peer_header_list) {
+                self.initial_window(window)?;
             }
         }
         self.peer_settings = true;
@@ -251,11 +241,8 @@ impl Connection {
             HeaderAdmission::Discard
         } else {
             if !self.stream_events.take(now) { return Err(connection(ErrorCode::EnhanceYourCalm)); }
-            if !self.history.record(id) {
-                return Err(connection(ErrorCode::EnhanceYourCalm));
-            }
-            admission::open(&mut self.streams, id, self.peer_initial, self.drain.is_some(), admit)
-                .ok_or(connection(ErrorCode::FlowControl))?
+            admission::open_fresh(&mut self.history, &mut self.streams, id, self.peer_initial,
+                self.drain.is_some(), admit).map_err(connection)?
         };
         self.pending = Some(PendingHeaders { id, disposition, end_stream });
         Ok(disposition)
@@ -425,12 +412,8 @@ impl Connection {
     }
 
     fn remove_index(&mut self, index: usize) {
-        let id = self.streams[index].id;
-        // A started frame survives stream removal and still has to finish.
-        self.send.remove(id);
-        let last = self.streams.len() - 1;
-        self.streams[index] = self.streams[last];
-        self.streams.truncate(last);
+        admission::remove_index(&mut self.streams, &mut self.send, index)
+            .expect("index obtained from active streams");
     }
 
     /// A locally reset/refused stream cannot publish a later callback result.
@@ -454,12 +437,6 @@ impl Connection {
     /// Bound non-DATA control work independently of flow control.
     pub(super) fn control(&mut self, now: u64) -> Result<(), Error> {
         if self.controls.take(now) { Ok(()) } else { Err(connection(ErrorCode::EnhanceYourCalm)) }
-    }
-
-    /// Freeze GOAWAY at the highest stream which may have entered a handler.
-    /// Later headers must still be decoded, and DATA connection-accounted.
-    pub(super) fn begin_drain(&mut self) -> u32 {
-        admission::begin_drain(&mut self.drain, self.last_dispatched)
     }
 }
 
@@ -520,6 +497,26 @@ fn first_settings_and_duplicate_settings_are_applied_in_wire_order() {
     assert!(session.can_start_selected(1));
     assert!(session.selected_started(1));
     assert!(session.finish_selected());
+
+    // Unknown keys cannot interrupt the sequence or restore an older value.
+    apply_settings(&mut session, &[0,0,30,4,0,0,0,0,0,
+        0,1,0,0,0,3, 0,2,0,0,0,1, 0,99,0,0,0,7,
+        0,1,0,0,0,8, 0,6,0,0,0,1]).unwrap();
+    assert_eq!(session.peer_table(), 8);
+    assert!(session.peer_allows_push());
+    assert_eq!(session.peer_header_list(), Some(1));
+
+    // A terminal initial-window error stops the suffix. Do not apply a later
+    // duplicate or roll back an already applied table limit.
+    let mut full = established();
+    full.initial_window(1).unwrap();
+    open(&mut full, 1, true);
+    full.update_send_credit(1, (MAX_WINDOW - 1) as u32).unwrap();
+    assert_eq!(apply_settings(&mut full, &[0,0,18,4,0,0,0,0,0,
+        0,1,0,0,0,9, 0,4,0,0,0,2, 0,1,0,0,0,7]), Err(connection(ErrorCode::FlowControl)));
+    assert_eq!(full.peer_table(), 9);
+    assert_eq!(full.peer_initial, 1);
+    assert!(full.streams[0].send.adjusted(2).is_none());
 }
 
 #[test]
@@ -545,6 +542,27 @@ fn streams_and_global_admission_are_bounded_and_monotonic() {
     assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Discard);
     assert_eq!(session.begin_headers(2, true, true, 0), Err(connection(ErrorCode::Protocol)));
     assert_eq!(session.reset(39, 0), Err(connection(ErrorCode::Protocol)));
+
+    // Every swap position, including removal of the last entry.
+    for slot in 0..STREAM_LIMIT {
+        let mut live = established();
+        for n in 0..STREAM_LIMIT {
+            let id = (n as u32) * 2 + 1;
+            open(&mut live, id, true);
+            assert!(live.dispatch(id));
+        }
+        let removed = (slot as u32) * 2 + 1;
+        live.reset(removed, 0).unwrap();
+        assert_eq!(live.active(), STREAM_LIMIT - 1);
+        for n in 0..STREAM_LIMIT {
+            let id = (n as u32) * 2 + 1;
+            assert!(live.history.contains(id));
+            assert_eq!(live.has_stream(id), id != removed);
+            assert_eq!(live.can_publish(id), id != removed);
+            assert!(!live.dispatch(id));
+        }
+        assert_eq!(live.begin_drain(), 31);
+    }
 }
 
 #[test]

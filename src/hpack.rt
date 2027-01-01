@@ -2,7 +2,7 @@
 
 use crate::hpack_context::{self, Address, FieldList, Table};
 pub(crate) use crate::hpack_context::Decoder;
-use crate::hpack_integer::step;
+use crate::hpack_integer;
 use crate::hpack_table::{HUFFMAN, STATIC};
 
 pub(crate) const MAX_TABLE_BYTES: usize = 4096;
@@ -43,35 +43,19 @@ struct Cursor<'a> {
 
 impl Cursor<'_> {
     fn next(&mut self) -> Result<u8, Error> {
-        if self.pos == self.input.len() { return Err(Error::Truncated); }
-        let value = self.input[self.pos];
-        self.pos += 1;
-        Ok(value)
+        hpack_integer::next(self.input, &mut self.pos)
     }
 
     fn integer(&mut self, first: u8, mask: u8) -> Result<u32, Error> {
-        let mut value = (first & mask) as u32;
-        if value < mask as u32 { return Ok(value); }
-        let mut factor = 1u32;
-        // A 32-bit integer requires at most five continuation octets.
-        for _ in 0..5 {
-            let b = self.next()?;
-            value = step(value, b & 127, factor, u32::MAX).ok_or(Error::Integer)?;
-            if b & 128 == 0 { return Ok(value); }
-            factor = factor.checked_mul(128).ok_or(Error::Integer)?;
-        }
-        Err(Error::Integer)
+        hpack_integer::read_integer(self.input, &mut self.pos, first, mask)
     }
 
     fn string(&mut self, limit: usize) -> Result<Vec<u8>, Error> {
         let first = self.next()?;
         let size = self.integer(first, 127)? as usize;
-        if size > self.input.len()-self.pos { return Err(Error::Truncated); }
-        let bytes = &self.input[self.pos..self.pos+size];
-        self.pos += size;
+        let bytes = hpack_integer::payload(self.input, &mut self.pos, size)?;
         if first & 128 == 0 {
-            if size > limit { return Err(Error::Limit); }
-            Ok(bytes.to_vec())
+            hpack_integer::raw(bytes, limit)
         } else {
             huffman(bytes, limit)
         }
@@ -79,33 +63,7 @@ impl Cursor<'_> {
 }
 
 fn huffman(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let mut output = Vec::new();
-    let mut node = 0usize;
-    let mut tail = 0usize;
-    let mut ones = true;
-    for byte in input {
-        for offset in 0..8 {
-            let bit = ((*byte >> (7-offset)) & 1) as usize;
-            tail += 1;
-            ones = ones && bit == 1;
-            let next = HUFFMAN[node][bit];
-            if next < 0 {
-                let symbol = (-next-1) as u16;
-                if symbol == 256 { return Err(Error::Huffman); }
-                if output.len() == limit { return Err(Error::Limit); }
-                output.push(symbol as u8);
-                node = 0;
-                tail = 0;
-                ones = true;
-            } else {
-                node = next as usize;
-            }
-        }
-    }
-    // EOS is thirty ones. Its prefix of at most seven bits is valid padding;
-    // a full EOS, overlong padding, or any other unfinished code is invalid.
-    if node != 0 && (tail > 7 || !ones) { return Err(Error::Huffman); }
-    Ok(output)
+    hpack_integer::huffman(input, limit, &HUFFMAN)
 }
 
 fn lookup(table: &Table, index: u32) -> Result<Header, Error> {
@@ -118,7 +76,8 @@ fn lookup(table: &Table, index: u32) -> Result<Header, Error> {
     }
 }
 
-pub(crate) fn decode_block(table: &mut Table, block: &[u8]) -> Result<Vec<Header>, Error> {
+// Keep the bounded, charged list intact until the checked final transition.
+pub(crate) fn decode_block(table: &mut Table, block: &[u8]) -> Result<FieldList, Error> {
     let mut cursor = Cursor { input: block, pos: 0 };
     let mut fields = FieldList::new();
     let mut updates = 0usize;
@@ -156,9 +115,12 @@ pub(crate) fn decode_block(table: &mut Table, block: &[u8]) -> Result<Vec<Header
         let admitted = fields.admit(field).ok_or(Error::Limit)?;
         if insert && !table.insert(admitted) { return Err(Error::Limit); }
     }
-    Ok(fields.finish())
+    Ok(fields)
 }
 
+// Independent variable-width generator for fixtures, including oversized
+// blocks that the bounded production encoder must reject.
+#[cfg(test)]
 fn write_integer(out: &mut Vec<u8>, value: usize, mask: u8, flags: u8) {
     if value < mask as usize {
         out.push(flags | value as u8);
@@ -168,6 +130,7 @@ fn write_integer(out: &mut Vec<u8>, value: usize, mask: u8, flags: u8) {
     write_remainder(out, value-mask as usize);
 }
 
+#[cfg(test)]
 fn write_remainder(out: &mut Vec<u8>, mut value: usize) {
     while value >= 128 {
         out.push(((value & 127) as u8) | 128);
@@ -176,6 +139,7 @@ fn write_remainder(out: &mut Vec<u8>, mut value: usize) {
     out.push(value as u8);
 }
 
+#[cfg(test)]
 fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
     write_integer(out, bytes.len(), 127, 0);
     out.extend_from_slice(bytes);
@@ -200,8 +164,8 @@ pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {
             }
         }
         hpack_context::append_literal_prefix(&mut output, &field.name, field.sensitive, index)?;
-        if index == 0 { write_string(&mut output, &field.name); }
-        write_string(&mut output, &field.value);
+        if index == 0 { hpack_context::write_string(&mut output, &field.name)?; }
+        hpack_context::write_string(&mut output, &field.value)?;
         // Each raw string uses fewer than 32 framing bytes,
         // hence the list budget also bounds this non-Huffman encoding.
         if output.len() > MAX_BLOCK_BYTES { return Err(Error::Limit); }
@@ -256,8 +220,69 @@ mod tests {
         }
     }
 
+    fn integer_boundaries() {
+        for mask in [1u8, 3, 7, 15, 31, 63, 127, 255] {
+            let prefix = mask as usize;
+            for n in [0usize, prefix - 1, prefix, prefix + 127, prefix + 128,
+                      prefix + 16383, prefix + 16384, u32::MAX as usize] {
+                let mut wire = Vec::new();
+                write_integer(&mut wire, n, mask, !mask);
+                for cut in 1..wire.len() {
+                    let mut short = Cursor { input: &wire[..cut], pos: 1 };
+                    assert_eq!(short.integer(wire[0], mask), Err(Error::Truncated));
+                    assert_eq!(short.pos, cut);
+                }
+                let end = wire.len();
+                wire.push(0x82);
+                let mut cursor = Cursor { input: &wire, pos: 1 };
+                assert_eq!(cursor.integer(wire[0], mask), Ok(n as u32));
+                assert_eq!(cursor.pos, end);
+                assert_eq!(cursor.next(), Ok(0x82));
+            }
+        }
+        // A sixth continuation cannot rescue a five-octet overflow.
+        for last in [0x10u8, 0x80] {
+            let mut cursor = Cursor { input: &[0x80, 0x80, 0x80, 0x80, last, 0], pos: 0 };
+            assert_eq!(cursor.integer(127, 127), Err(Error::Integer));
+            assert_eq!(cursor.pos, 5);
+        }
+    }
+
+    fn literal_string_boundaries() {
+        for n in [0usize, 1, 126, 127, 128, 254, 255, 256, MAX_FIELD_BYTES] {
+            let bytes = vec![0x83u8; n];
+            let mut reference = vec![0x82];
+            write_string(&mut reference, &bytes);
+            let mut wire = vec![0x82];
+            hpack_context::write_string(&mut wire, &bytes).unwrap();
+            assert_eq!(wire, reference);
+            wire.push(0x84);
+            let mut cursor = Cursor { input: &wire, pos: 1 };
+            assert_eq!(cursor.string(n).unwrap(), bytes);
+            assert_eq!(cursor.next(), Ok(0x84));
+            if n > 0 {
+                let mut capped = Cursor { input: &wire, pos: 1 };
+                assert_eq!(capped.string(n-1), Err(Error::Limit));
+                assert_eq!(capped.next(), Ok(0x84));
+                let mut truncated = Cursor { input: &wire[..wire.len()-2], pos: 1 };
+                assert_eq!(truncated.string(n), Err(Error::Truncated));
+                assert_eq!(truncated.pos, wire.len() - n - 1);
+            }
+        }
+        let mut block = vec![0; MAX_BLOCK_BYTES - 2];
+        assert_eq!(hpack_context::write_string(&mut block, b"ab"), Err(Error::Limit));
+        assert_eq!(block.len(), MAX_BLOCK_BYTES - 2);
+        hpack_context::write_string(&mut block, b"a").unwrap();
+        assert_eq!(block.len(), MAX_BLOCK_BYTES);
+        let mut empty = Vec::new();
+        assert_eq!(hpack_context::write_string(&mut empty, &vec![0; MAX_FIELD_BYTES+1]), Err(Error::Limit));
+        assert!(empty.is_empty());
+    }
+
     #[test]
     fn appendix_c_integers_and_literals() {
+        integer_boundaries();
+        literal_string_boundaries();
         for (value, mask, encoded) in [(10usize, 31u8, "0a"), (1337, 31, "1f9a0a"), (42, 255, "2a")] {
             let bytes = hex(encoded);
             let mut cursor = Cursor { input: &bytes, pos: 1 };
@@ -343,6 +368,15 @@ mod tests {
     fn independent_encoder_all_octets_and_dynamic_reference() {
         let mut value = Vec::new();
         for i in 0..256 { value.push(i as u8); }
+        let wire = hex(INDEPENDENT_HEX);
+        let mut cursor = Cursor { input: &wire, pos: 1 };
+        assert_eq!(cursor.string(12).unwrap(), b"x-all-octets");
+        let start = cursor.pos;
+        assert_eq!(cursor.string(256).unwrap(), value);
+        assert_eq!(cursor.pos, wire.len());
+        cursor.pos = start;
+        assert_eq!(cursor.string(255), Err(Error::Limit));
+        assert_eq!(cursor.pos, wire.len());
         check_sequence(4096, &[
             (INDEPENDENT_HEX, vec![header(b"x-all-octets", &value)]),
             ("be", vec![header(b"x-all-octets", &value)]),

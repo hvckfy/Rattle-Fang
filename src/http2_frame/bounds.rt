@@ -1,5 +1,41 @@
 #![dialect(Rattle)]
 
+use super::{ErrorCode, FieldBlock, Kind, ACK, CONTINUATION_LIMIT, END_HEADERS, END_STREAM,
+    HEADER_BLOCK_LIMIT, HEADER_BYTES, PADDED, PRIORITY_FLAG};
+
+ghost { from Prim.Native.Nat use bit_and };
+
+// Unknown bits are ignored on reception and refused on transmission.
+#[total]
+pub(super) fn recognized_flags(kind: Kind, raw: u8) -> u8
+    ensures {
+        let mask = elim kind [
+            types.http2_frame-Kind.Data ↦ 9
+          | types.http2_frame-Kind.Headers ↦ 45
+          | types.http2_frame-Kind.Priority ↦ 0
+          | types.http2_frame-Kind.Reset ↦ 0
+          | types.http2_frame-Kind.Settings ↦ 1
+          | types.http2_frame-Kind.PushPromise ↦ 12
+          | types.http2_frame-Kind.Ping ↦ 1
+          | types.http2_frame-Kind.Goaway ↦ 0
+          | types.http2_frame-Kind.WindowUpdate ↦ 0
+          | types.http2_frame-Kind.Continuation ↦ 4
+          | types.http2_frame-Kind.Unknown _ ↦ 0
+        ] in
+        result ≡ bit_and raw mask
+    }
+{
+    let mask = match kind {
+        Kind::Data => END_STREAM | PADDED,
+        Kind::Headers => END_STREAM | END_HEADERS | PADDED | PRIORITY_FLAG,
+        Kind::Settings | Kind::Ping => ACK,
+        Kind::PushPromise => END_HEADERS | PADDED,
+        Kind::Continuation => END_HEADERS,
+        _ => 0,
+    };
+    raw & mask
+}
+
 // Numeric interpretation of the fixed HTTP/2 header, not frame admission.
 // Multiplication by constant powers of two is equivalent to big-endian
 // concatenation. Widen before arithmetic and retain only the low seven
@@ -45,4 +81,142 @@ pub(super) fn frame_end(payload: usize, available: usize) -> Option<usize>
     let end = 9 + payload;
     if end > available { return None; }
     Some(end)
+}
+
+// Each successful view retains exactly the declared bytes. In particular,
+// the next frame can never supply padding, a setting, or a priority field.
+#[total]
+pub(super) fn payload_window(input: &[u8], declared: usize) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ (16777215 < declared) ⊎ (length input.now < 9 + declared)
+          | Some view ↦ (view.now ≡ drop 9 (take (9 + declared) input.now))
+                × (length view.now ≡ declared) × (9 + declared ≤ length input.now)
+                × (declared ≤ 16777215)
+        ]
+    }
+{
+    let Some(end) = frame_end(declared, input.len()) else { return None; };
+    let (frame, _) = input.split_at(end);
+    Some(frame.split_at(HEADER_BYTES).1)
+}
+
+#[total]
+pub(super) fn unpadded(bytes: &[u8], count: usize) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ length bytes.now ≤ count
+          | Some view ↦ (view.now ≡ drop 1 (take (length bytes.now - count) bytes.now))
+              × (1 + length view.now + count ≡ length bytes.now)
+        ]
+    }
+{
+    if count >= bytes.len() { return None; }
+    let (prefix, _) = bytes.split_at(bytes.len() - count);
+    Some(prefix.split_at(1).1)
+}
+
+// Index the wire sequence directly. No map, sorting or deduplication can
+// change which six bytes a repeated setting identifier refers to.
+#[total]
+pub(super) fn setting(bytes: &[u8], index: usize) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ length bytes.now < index * 6 + 6
+          | Some entry ↦ (entry.now ≡ drop (index * 6) (take (index * 6 + 6) bytes.now))
+              × (length entry.now ≡ 6) × (index * 6 + 6 ≤ length bytes.now)
+        ]
+    }
+{
+    if index >= bytes.len() / 6 { return None; }
+    let start = index * 6;
+    let (prefix, _) = bytes.split_at(start + 6);
+    Some(prefix.split_at(start).1)
+}
+
+// The encoder calls this only after validating the complete payload. There
+// is no fallible operation between the first and last byte written.
+#[total]
+pub(super) fn emit(header: &[u8], bytes: &[u8], output: &mut [u8]) -> Option<usize>
+    ensures {
+        elim result [
+            None ↦ (output.new ≡ output.old)
+                × ((¬ (length header.now ≡ 9)) ⊎ (16777215 < length bytes.now)
+                    ⊎ (length output.old < 9 + length bytes.now))
+          | Some end ↦ (end ≡ 9 + length bytes.now) × (end ≤ length output.old)
+                × (length header.now ≡ 9) × (length bytes.now ≤ 16777215)
+                × (output.new ≡ (header.now ++ bytes.now) ++ drop end output.old)
+        ]
+    }
+{
+    if header.len() != HEADER_BYTES { return None; }
+    let Some(end) = frame_end(bytes.len(), output.len()) else { return None; };
+    let (frame, _) = output.split_at_mut(end);
+    let (prefix, payload) = frame.split_at_mut(HEADER_BYTES);
+    prefix.copy_from_slice(header);
+    payload.copy_from_slice(bytes);
+    Some(end)
+}
+
+// Inspect the fixed header before the caller reserves any payload space.
+// Only CONTINUATION has no padding/priority to subtract from its length.
+#[total]
+pub(super) fn preflight(block: &FieldBlock, id: u32, continuation: bool, size: usize) -> Option<ErrorCode>
+    ensures {
+        let open = not (eqb block.now.stream 0) in
+        let room = ltb block.now.continuations types.http2_frame-CONTINUATION_LIMIT
+            && leb (block.now.bytes + size) types.http2_frame-HEADER_BLOCK_LIMIT in
+        result ≡ cond open
+            (cond (continuation && eqb id block.now.stream)
+                (cond room None (Some types.http2_frame-ErrorCode.EnhanceYourCalm))
+                (Some types.http2_frame-ErrorCode.Protocol))
+            (cond continuation (Some types.http2_frame-ErrorCode.Protocol) None)
+    }
+{
+    if block.stream == 0 {
+        if continuation { return Some(ErrorCode::Protocol); }
+        return None;
+    }
+    if !continuation || id != block.stream { return Some(ErrorCode::Protocol); }
+    if block.continuations >= CONTINUATION_LIMIT || block.bytes > HEADER_BLOCK_LIMIT
+        || size > HEADER_BLOCK_LIMIT - block.bytes {
+        return Some(ErrorCode::EnhanceYourCalm);
+    }
+    None
+}
+
+// Commit a complete, unpadded fragment in one place. Every failure precedes
+// the first mutation. END_HEADERS is still charged before clearing the block.
+#[total]
+pub(super) fn accept_fragment(block: &mut FieldBlock, id: u32, continuation: bool, size: usize,
+    last: bool) -> Option<ErrorCode>
+    ensures {
+        elim result [
+            Some _ ↦ block.new ≡ block.old
+          | None ↦ (0 < id) × (continuation ≡ not (eqb block.old.stream 0))
+              × (continuation ≡ true → id ≡ block.old.stream)
+              × (block.old.bytes + size ≤ types.http2_frame-HEADER_BLOCK_LIMIT)
+              × (block.old.continuations + cond continuation 1 0 ≤ types.http2_frame-CONTINUATION_LIMIT)
+              × (block.new.stream ≡ cond last 0 id)
+              × (block.new.bytes ≡ cond last 0 (block.old.bytes + size))
+              × (block.new.continuations ≡ cond last 0 (block.old.continuations + cond continuation 1 0))
+        ]
+    }
+{
+    if id == 0 { return Some(ErrorCode::Protocol); }
+    if let Some(error) = preflight(block, id, continuation, size) { return Some(error); }
+    if !continuation {
+        if block.bytes != 0 || block.continuations != 0 { return Some(ErrorCode::Protocol); }
+        if size > HEADER_BLOCK_LIMIT { return Some(ErrorCode::EnhanceYourCalm); }
+    }
+    if last {
+        block.stream = 0;
+        block.bytes = 0;
+        block.continuations = 0;
+    } else {
+        block.stream = id;
+        block.bytes += size;
+        if continuation { block.continuations += 1; }
+    }
+    None
 }

@@ -1,8 +1,8 @@
 #![dialect(Rattle)]
 
 use std::vec::Vec;
-use crate::http2_credit::{Receive, StreamWindow, MAX_WINDOW};
-use super::{ErrorCode, HeaderAdmission, PendingHeaders, Stream, CONTROL_LIMIT, LIFETIME_STREAM_LIMIT,
+use crate::http2_credit::{Outbound, Receive, StreamWindow, MAX_WINDOW};
+use super::{Connection, ErrorCode, HeaderAdmission, PendingHeaders, Stream, CONTROL_LIMIT, LIFETIME_STREAM_LIMIT,
     STREAM_LIMIT, TERMINAL_RESERVE};
 
 // The connection owner supplies the live stream and maps refusals to the
@@ -121,6 +121,7 @@ pub(super) fn open(streams: &mut Vec<Stream>, id: u32, initial: u32, draining: b
             (cond (leb initial types.http2_credit-MAX_WINDOW)
                 ((result ≡ Some types.http2_state-HeaderAdmission.Opened)
                     × (length streams.new ≤ types.http2_state-STREAM_LIMIT)
+                    × (length streams.new ≡ length streams.old + 1)
                     × (streams.new ≡ streams.old ++ [ record {
                         id = id; send = record { initial = initial; balance = pos initial };
                         receive = record { owed = 0 }; headers = false; remote_end = false;
@@ -134,6 +135,35 @@ pub(super) fn open(streams: &mut Vec<Stream>, id: u32, initial: u32, draining: b
     streams.push(Stream { id, send, receive: Receive::new(), headers: false,
         remote_end: false, local_end: false, dispatched: false });
     Some(HeaderAdmission::Opened)
+}
+
+// Record a fresh ID even when a drain or a full ledger refuses a slot.
+// A failed history check cannot allocate or update an active entry.
+#[total]
+pub(super) fn open_fresh(history: &mut History, streams: &mut Vec<Stream>, id: u32,
+    initial: u32, draining: bool, admit: bool) -> Result<HeaderAdmission, ErrorCode>
+    ensures {
+        let fresh = ltb history.old.highest id && ltb (length history.old.seen) types.http2_state-LIFETIME_STREAM_LIMIT
+            && leb id 2147483647 && eqb (id % 2) 1 in
+        cond fresh
+            ((history.new.highest ≡ id) × (history.new.seen ≡ history.old.seen ++ [ id ])
+                × (history.old.highest < id)
+                × cond (not draining && admit && ltb (length streams.old) types.http2_state-STREAM_LIMIT)
+                    (cond (leb initial types.http2_credit-MAX_WINDOW)
+                        ((result ≡ Ok types.http2_state-HeaderAdmission.Opened)
+                            × (length streams.new ≤ types.http2_state-STREAM_LIMIT)
+                            × (length streams.new ≡ length streams.old + 1))
+                        ((result ≡ Err types.http2_state-ErrorCode.FlowControl) × (streams.new ≡ streams.old)))
+                    ((result ≡ Ok types.http2_state-HeaderAdmission.Refused) × (streams.new ≡ streams.old)))
+            ((result ≡ Err types.http2_state-ErrorCode.EnhanceYourCalm)
+                × (history.new ≡ history.old) × (streams.new ≡ streams.old))
+    }
+{
+    if !history.record(id) { return Err(ErrorCode::EnhanceYourCalm); }
+    match open(streams, id, initial, draining, admit) {
+        Some(disposition) => Ok(disposition),
+        None => Err(ErrorCode::FlowControl),
+    }
 }
 
 #[total]
@@ -364,6 +394,103 @@ pub(crate) fn spend_token(tokens: u64) -> Option<u64>
     Some(tokens - 1000)
 }
 
+// Removal leaves the history and the GOAWAY cutoff with the owner. The
+// credit ledger keeps a started frame and abandons an unstarted selection
+// only when it belongs to the removed entry.
+#[total]
+pub(super) fn remove_index(streams: &mut Vec<Stream>, send: &mut Outbound, index: usize) -> Option<Stream>
+    ensures {
+        elim result [
+            None ↦ (length streams.old ≤ index) × (streams.new ≡ streams.old) × (send.new ≡ send.old)
+          | Some removed ↦ (index < length streams.old)
+                × specs.H2At streams.old index removed
+                × (streams.new ≡ specs.h2_swap_remove streams.old index removed)
+                × (length streams.new + 1 ≡ length streams.old)
+                × cond (ltb 0 removed.id && eqb removed.id send.old.id && not send.old.started)
+                    ((send.new.id ≡ 0) × (send.new.window ≡ send.old.window)
+                        × (send.new.bytes ≡ 0) × (send.new.started ≡ false))
+                    (send.new ≡ send.old)
+        ]
+    }
+{
+    if index >= streams.len() { return None; }
+    let removed = streams.swap_remove(index);
+    send.remove(removed.id);
+    Some(removed)
+}
+
+#[total]
+pub(super) fn finished(entry: &Stream) -> bool
+    ensures { result ≡ (entry.now.local_end && entry.now.remote_end) }
+{
+    entry.local_end && entry.remote_end
+}
+
+#[total]
+pub(super) fn idle(highest: u32, id: u32) -> bool
+    ensures { result ≡ (eqb id 0 || eqb (id % 2) 0 || ltb highest id) }
+{
+    id == 0 || id % 2 == 0 || id > highest
+}
+
+// Each successful step consumes exactly the next pair, including unknown
+// IDs and duplicates. The owner applies an initial-window change before
+// fetching another index. A failure there terminates the connection.
+#[derive(Drop)]
+pub(super) struct SettingsCursor {
+    count: usize,
+    consumed: usize,
+    ghost bounded: { consumed ≤ count },
+}
+
+impl SettingsCursor {
+    #[total]
+    pub(super) fn new(count: usize) -> Self
+        ensures { (result.count ≡ count) × (result.consumed ≡ 0) }
+    {
+        Self { count, consumed: 0 }
+    }
+
+    #[total]
+    pub(super) fn next(&mut self) -> Option<usize>
+        ensures { self.new.count ≡ self.old.count }
+        ensures {
+            elim result [
+                None ↦ (self.old.consumed ≡ self.old.count) × (self.new ≡ self.old)
+              | Some at ↦ (at ≡ self.old.consumed) × (at < self.old.count)
+                    × (self.new.consumed ≡ at + 1)
+            ]
+        }
+    {
+        if self.consumed == self.count { return None; }
+        let index = self.consumed;
+        self.consumed += 1;
+        Some(index)
+    }
+}
+
+// Field constraints belong to the frame decoder. Unknown settings, including
+// the push concurrency limit, have no effect on a server that never pushes.
+#[total]
+pub(super) fn apply_setting(id: u16, value: u32, table: &mut u32, push: &mut bool,
+    frame: &mut usize, header_list: &mut Option<u32>) -> Option<u32>
+    ensures { table.new ≡ cond (eqb id 1) value table.old }
+    ensures { push.new ≡ cond (eqb id 2) (not (eqb value 0)) push.old }
+    ensures { frame.new ≡ cond (eqb id 5) value frame.old }
+    ensures { header_list.new ≡ cond (eqb id 6) (Some value) header_list.old }
+    ensures { result ≡ cond (eqb id 4) (Some value) None }
+{
+    match id {
+        1 => *table = value,
+        2 => *push = value != 0,
+        4 => return Some(value),
+        5 => *frame = value as usize,
+        6 => *header_list = Some(value),
+        _ => (),
+    }
+    None
+}
+
 // Only a completed local SETTINGS write may call this transition. A second
 // write cannot replace a pending acknowledgement.
 #[total]
@@ -481,4 +608,33 @@ pub(super) fn begin_drain(frozen: &mut Option<u32>, processed: u32) -> u32
     let last = freeze_cutoff(*frozen, processed);
     *frozen = Some(last);
     last
+}
+
+impl Connection {
+    /// Called only after the complete local SETTINGS frame has been written.
+    #[total]
+    pub(crate) fn settings_written(&mut self) -> bool
+        ensures { (result ≡ not self.old.local_settings_pending) × (self.new.local_settings_pending ≡ true) }
+        ensures { (self.new.peer_settings ≡ self.old.peer_settings) × (self.new.drain ≡ self.old.drain)
+            × (self.new.history ≡ self.old.history) × (self.new.streams ≡ self.old.streams) }
+    {
+        settings_written(&mut self.local_settings_pending)
+    }
+
+    /// The GOAWAY cutoff cannot change after its first publication.
+    #[total]
+    pub(crate) fn begin_drain(&mut self) -> u32
+        ensures { self.new.drain ≡ Some result }
+        ensures {
+            elim self.old.drain [
+                None ↦ result ≡ self.old.last_dispatched
+              | Some cutoff ↦ result ≡ cutoff
+            ]
+        }
+        ensures { (self.new.last_dispatched ≡ self.old.last_dispatched) × (self.new.pending ≡ self.old.pending)
+            × (self.new.history ≡ self.old.history) × (self.new.streams ≡ self.old.streams)
+            × (self.new.send ≡ self.old.send) × (self.new.receive ≡ self.old.receive) }
+    {
+        begin_drain(&mut self.drain, self.last_dispatched)
+    }
 }

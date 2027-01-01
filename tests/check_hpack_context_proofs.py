@@ -16,6 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTEXT = Path("src/hpack_context.rt")
+INTEGER = Path("src/hpack_integer.rt")
 INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs")
 CASES = (
     ("field_cost", "Some(name + value + FIELD_OVERHEAD)", "Some(name + value)", "missing entry charge"),
@@ -28,6 +29,13 @@ CASES = (
     ("impl-Decoder-push", "                self.poison();\n                Err(error)", "                Err(error)", "missing poison on final error"),
     ("never_index", ' || name.eq_ignore_ascii_case(b"set-cookie")', "", "missed sensitive name"),
     ("append_literal_prefix", "output.push((index - 15) as u8)", "output.push((index - 14) as u8)", "incorrect saturated literal prefix"),
+    ("write_string", "output.push(127);", "output.push(126);", "incorrect saturated string prefix"),
+)
+INTEGER_CASES = (
+    ("continuation", "step(value, byte % 128,", "step(value, byte % 127,", "drop the high continuation digit"),
+    ("emit", "if symbol >= 256", "if symbol > 256", "emit EOS as data"),
+    ("emit", "if output.len() >= limit", "if output.len() > limit", "allow one symbol past the output limit"),
+    ("padding", "tail <= 7 && ones", "tail <= 8 && ones", "accept eight one bits"),
 )
 EQUIVALENT = ("if index > 61", "if 61 < index")
 
@@ -57,10 +65,10 @@ def replace_one(source, old, new):
     return source.replace(old, new, 1)
 
 
-def require_rejection(run, name):
+def require_rejection(run, name, source=CONTEXT):
     diagnostic = (
-        r"^error: `hpack_context-" + re.escape(name) + "`"
-        + r" has goals that its tactic doesn't prove\n[ ]+--> src/hpack_context\.rt:\d+:\d+$"
+        r"^error: `" + re.escape(source.stem + "-" + name) + "`"
+        + r" has goals that its tactic doesn't prove\n[ ]+--> " + re.escape(source.as_posix()) + r":\d+:\d+$"
     )
     errors = re.findall(r"^error: .*", run.stdout, re.MULTILINE)
     matches = re.findall(diagnostic, run.stdout, re.MULTILINE)
@@ -215,12 +223,19 @@ def main():
             if build(work).returncode != 0:
                 raise AssertionError("equivalent context guard did not prove")
             print("equivalent HPACK context guard accepted", flush=True)
-            for name, old, new, description in CASES:
-                context.write_bytes(replace_one(original, old, new).encode("utf-8"))
-                print(f"{name} ({description}): {old!r} -> {new!r}", flush=True)
-                require_rejection(build(work, negative=True), name)
-                print(f"both production and test theorem reject {name}: {description}", flush=True)
-                context.write_bytes(original.encode("utf-8"))
+            context.write_bytes(original.encode("utf-8"))
+            for source, cases in ((CONTEXT, CASES), (INTEGER, INTEGER_CASES)):
+                path = work / source
+                clean = path.read_bytes()
+                for name, old, new, description in cases:
+                    changed = replace_one(clean.decode("utf-8"), old, new)
+                    path.write_bytes(changed.encode("utf-8"))
+                    try:
+                        print(f"{name} ({description}): {old!r} -> {new!r}", flush=True)
+                        require_rejection(build(work, negative=True), name, source)
+                        print(f"both production and test theorem reject {name}: {description}", flush=True)
+                    finally:
+                        path.write_bytes(clean)
             if build(work).returncode != 0:
                 raise AssertionError("restored original context did not prove")
             print("restored original HPACK context accepted", flush=True)

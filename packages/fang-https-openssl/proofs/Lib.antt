@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as handshake-refusal-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as handshake-default_tactic
 use Rattle.fang_https_openssl.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use refl
