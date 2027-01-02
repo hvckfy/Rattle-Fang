@@ -729,20 +729,36 @@ def mutations(work,location,rows,provider,manifest,baseline,pristine,evidence,la
         and manifest["owners"]==["//:fang_session_store","//:fang_session_store.tests"],"wrong proof mutation manifest")
     selected=manifest["mutants"]
     require([x["index"] for x in selected]==list(range(20)),"wrong semantic mutation index")
+    # The independent consumer uses a different Bazel workspace and can
+    # leave the native server idle for many minutes. Start the negative
+    # series with a successful build of the exact *unchanged* target and
+    # options so that server startup and reanalysis precede the first edit.
+    args=("--keep_going","--noshow_progress","//:fang_session_store")
+    original=snapshot_sha(location,rows)
+    control=bazel(work,provider,"build",*args)
+    require(control.returncode==0 and snapshot_sha(location,rows)==original,
+        "pristine mutation control failed or changed the source")
+    receipt(evidence/"mutation-baseline.json",dict(labels,provider=provider,
+        snapshot_sha256=original,log_sha256=sha(control.stdout.encode())))
     result=[]
     for row in selected:
         mark_stage("mutations")
         changed=change(pristine,row);(work/POLICY).write_text(changed,encoding="utf-8")
         try:
             source=snapshot_sha(location,rows,mutable=True)
-            # Keep both owners' complete diagnostics, without timer-driven
-            # progress updates between the source frames and their footers.
-            run=bazel(work,provider,"build","--keep_going","--noshow_progress","//:fang_session_store")
+            run=bazel(work,provider,"build",*args)
             try:
                 owners=logs.require_mutation(run,row["function"],changed);corrupt=logs.mutation_controls(run,row["function"],changed)
             except AssertionError:
+                # Counts only. Never publish an unrecognized line or its path.
+                lines=run.stdout.splitlines()
                 receipt(evidence/("mutation-"+str(row["index"])+"-unclassified.json"),{"index":row["index"],"function":row["function"],
-                    "returncode":run.returncode,"log_sha256":sha(run.stdout.encode()),"action_failures":sum(x.startswith("ERROR: ") and "RattleTheorem command" in x for x in run.stdout.splitlines())})
+                    "returncode":run.returncode,"log_sha256":sha(run.stdout.encode()),
+                    "action_failures":sum(x.startswith("ERROR: ") and "RattleTheorem command" in x for x in lines),
+                    "matched_owners":sum(bool(logs.ACTION.fullmatch(x)) for x in lines),
+                    "warnings":sum(x.startswith("WARNING:") for x in lines),
+                    "other_info":len(logs.unusual(x for x in lines if x.startswith("INFO:"))),
+                    "other_errors":sum(x.startswith("ERROR:") and x!=logs.END and not logs.ACTION.fullmatch(x) for x in lines)})
                 # The outer reporter retains only the checked source role and
                 # line. Preserve the failing parser/control location for it.
                 raise

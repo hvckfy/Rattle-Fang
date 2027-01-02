@@ -20,7 +20,7 @@ NAME="fang-session-store-postgres"
 PKGS=("fang-postgres","fang-postgres-secure","fang-tls-openssl","fang-openssl-backend",
       "fang-session-store","fang-session","fang-api-auth")
 RATTLE="3237c1496bb7566637d2bacf51c67d8c984d4e56"
-HELPER_SHA="e6d1adb50d1c6718510ab81b7e0a6dcea443d58f103a65528d40ee58a43bae59"
+HELPER_SHA="3a5fa2f54dc865e1dba8adc1a8664ba2fcd935c03a8fe06868ce41fb57c35cd1"
 LOGS_SHA="9ef209855b4e6d308a55e6ded89bc6d10fa5d5b0915ab1b3b454bb958ef5913b"
 SPECIALIZED_LOGS_SHA="91775c5a130cea7a5a6c276a53603dc44015c4d6baa003bc78bc33c9b6e58071"
 COMPILER="f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
