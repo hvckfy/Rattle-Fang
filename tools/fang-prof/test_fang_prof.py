@@ -826,6 +826,22 @@ class ProfileTests(unittest.TestCase):
         expected = 4 if "fn arm_tls_socket(" in text else (3 if "fn arm_lasting(" in text else 2)
         self.assertEqual(transformed.count("reviewed-mod-meter"), expected)
 
+    def test_h2_completion_ends_before_inline_reply_and_rearm(self):
+        root = Path(__file__).resolve().parents[2]
+        text = (root / "src/http2_server.rt").read_text()
+        for old, new in prepare_core.H2_SERVER.items():
+            text = prepare_core.replace_once(text, old, new)
+        drain = text.split("while let Some(completion) = mailbox.take() {", 1)[1].split("\n}", 1)[0]
+        markers = ["H2_COMPLETION", "peer.session.complete_at(completion, time)",
+                   "drop(_profile);", "drop(_context);", "match publication"]
+        if "peer.session.lone_reply()" in drain:
+            markers.extend(["peer.session.lone_reply()", "peer.write_turn(time)"])
+        markers.append("peer.arm(")
+        for marker in markers:
+            self.assertEqual(drain.count(marker), 1, marker)
+        positions = [drain.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+
     def test_deferred_publication_and_disposal_scope_anchors(self):
         publish = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "slot.parked" in old)
         self.assertLess(publish.index("arm_cancel"), publish.index("DEFERRED_WAIT"))

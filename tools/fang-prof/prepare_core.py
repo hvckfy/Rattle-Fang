@@ -480,6 +480,14 @@ H2_SERVER = {
         "    while let Some(completion) = mailbox.take() {\n"
         "        let _context = crate::profile_meter::enter_h2(completion.identity.slot(), completion.profile_generation, completion.id);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_COMPLETION, 0);",
+    # A lone reply can write its final trailers inline in the success arm.
+    # Close the publication span before matching, even on the error path.
+    # Stale and missing peers still drop the guards at loop exit.
+    "            let keep = match peer.session.complete_at(completion, time) {":
+        "            let publication = peer.session.complete_at(completion, time);\n"
+        "            drop(_profile);\n"
+        "            drop(_context);\n"
+        "            let keep = match publication {",
 }
 
 H2_SESSION = {
